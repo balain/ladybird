@@ -159,6 +159,7 @@ public:
 
     WebContentView& view() const { return m_current_tab->view(); }
     WebView::IsPrivate is_private() const { return m_is_private; }
+    bool is_popup_window() const { return m_is_popup_window == IsPopupWindow::Yes; }
     SessionStore& session() const;
     Optional<WebView::HistoryEntry> history_entry_for_url(URL::URL const&) const;
     Optional<SessionWindowId> session_window_id() const { return m_session_window_id; }

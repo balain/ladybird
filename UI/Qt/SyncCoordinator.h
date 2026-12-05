@@ -1,0 +1,122 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+#include <AK/ByteString.h>
+#include <AK/Function.h>
+#include <AK/HashTable.h>
+#include <AK/NonnullOwnPtr.h>
+#include <AK/Optional.h>
+#include <AK/String.h>
+#include <AK/Vector.h>
+#include <LibCore/Forward.h>
+#include <LibHTTP/Header.h>
+#include <LibURL/URL.h>
+#include <UI/Qt/SyncState.h>
+
+namespace Ladybird {
+
+class SyncObserver {
+public:
+    virtual ~SyncObserver() = default;
+    virtual void sync_state_changed() = 0;
+};
+
+// Keeps this profile's window snapshot on the group's sync server, and the other devices' snapshots here. The server
+// only ever sees ciphertext and a token derived from the group key. Requests go one at a time.
+class SyncCoordinator {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    struct Response {
+        bool had_network_error { false };
+        Optional<u32> response_code;
+        ByteString body;
+    };
+    // Sends a request, and returns a function that stops it.
+    using SendRequest = Function<Function<void()>(ByteString method, URL::URL const&, Vector<HTTP::Header>, ByteString body, Function<void(Response)>)>;
+    using CaptureSnapshot = Function<ErrorOr<ByteString>()>;
+
+    static NonnullOwnPtr<SyncCoordinator> create(NonnullOwnPtr<SyncState>, SendRequest, CaptureSnapshot);
+    ~SyncCoordinator();
+
+    enum class Status {
+        NotEnrolled,
+        Idle,
+        Syncing,
+        Failed,
+        // The server refused the group's token, or someone else has the group's ID. Syncing stops until the user
+        // leaves the group.
+        KeyRejected,
+        // The group was deleted, or never existed. Syncing stops until the user leaves the group.
+        GroupGone,
+    };
+    Status status() const { return m_status; }
+    String const& message() const { return m_message; }
+    Optional<UnixDateTime> last_synced_at() const { return m_last_synced_at; }
+    SyncState const& state() const { return *m_state; }
+
+    ErrorOr<void> create_group(URL::URL const& server_url);
+    ErrorOr<void> join_group(StringView pairing_string);
+    ErrorOr<String> pairing_string() const;
+
+    void sync_now();
+    void leave_group();
+    void delete_group();
+
+    void add_observer(SyncObserver&);
+    void remove_observer(SyncObserver&);
+
+private:
+    SyncCoordinator(NonnullOwnPtr<SyncState>, SendRequest, CaptureSnapshot);
+
+    struct Keys {
+        ByteString token;
+        ByteBuffer encryption_key;
+    };
+    ErrorOr<Keys> derive_keys() const;
+
+    void schedule_next_sync();
+    void start_operation();
+    void finish_operation(Status, String message = {});
+    void cancel_operation();
+
+    void ensure_group(Keys);
+    void pull(Keys, Function<void(Keys)> then);
+    void publish(Keys, bool is_retry);
+    void withdraw(Keys, bool is_retry);
+    void forget_group(String message);
+
+    void send(Keys const&, ByteString method, StringView path, Vector<HTTP::Header>, ByteString body, Function<void(Response)>);
+    // Ends the operation for a response that no step expects, and says whether it did.
+    bool fail_for(Response const&);
+
+    void set_status(Status, String message);
+    void notify_observers();
+
+    NonnullOwnPtr<SyncState> m_state;
+    SendRequest m_send_request;
+    CaptureSnapshot m_capture_snapshot;
+
+    NonnullRefPtr<Core::Timer> m_timer;
+    u32 m_failures { 0 };
+
+    bool m_is_busy { false };
+    bool m_sync_again { false };
+    u64 m_operation { 0 };
+    Function<void()> m_stop_request;
+
+    Status m_status { Status::NotEnrolled };
+    Status m_status_before_operation { Status::NotEnrolled };
+    bool m_is_joining { false };
+    String m_message;
+    Optional<UnixDateTime> m_last_synced_at;
+
+    HashTable<SyncObserver*> m_observers;
+};
+
+}

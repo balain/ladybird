@@ -1,0 +1,640 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#include <AK/Base64.h>
+#include <AK/JsonArray.h>
+#include <AK/JsonObject.h>
+#include <AK/JsonValue.h>
+#include <AK/Memory.h>
+#include <AK/Random.h>
+#include <AK/Utf8View.h>
+#include <LibCore/EventLoop.h>
+#include <LibCore/Timer.h>
+#include <LibURL/Parser.h>
+#include <LibWebView/SyncCrypto.h>
+#include <UI/Qt/SyncCoordinator.h>
+#include <UI/Qt/SyncSnapshot.h>
+
+namespace Ladybird {
+
+static constexpr auto WINDOWS_COLLECTION = "windows"sv;
+
+static constexpr auto FIRST_SYNC_DELAY = AK::Duration::from_seconds(5);
+static constexpr auto SYNC_INTERVAL = AK::Duration::from_seconds(60);
+static constexpr auto MAXIMUM_BACKOFF = AK::Duration::from_seconds(60 * 60);
+
+// A device publishes its snapshot when it changes, and once a day besides, so the others can tell it is still around.
+static constexpr auto REPUBLISH_INTERVAL = AK::Duration::from_seconds(24 * 60 * 60);
+
+// The server's ETags go back to it in headers, so they must be short and printable.
+static bool is_valid_etag(StringView etag)
+{
+    return !etag.is_empty() && etag.length() <= 64 && all_of(etag, [](char c) { return c > ' ' && c < 0x7f; });
+}
+
+// The ETag that the sync server gives for an accepted write. A proxy's own page has none.
+static Optional<String> acknowledged_etag_of(SyncCoordinator::Response const& response)
+{
+    if (response.response_code != 200u)
+        return {};
+    auto json = JsonValue::from_string(response.body);
+    if (json.is_error() || !json.value().is_object())
+        return {};
+    auto etag = json.value().as_object().get_string("etag"sv);
+    if (!etag.has_value() || !is_valid_etag(*etag))
+        return {};
+    return *etag;
+}
+
+static Optional<String> error_code_of(SyncCoordinator::Response const& response)
+{
+    auto json = JsonValue::from_string(response.body);
+    if (json.is_error() || !json.value().is_object())
+        return {};
+    auto error = json.value().as_object().get_string("error"sv);
+    if (!error.has_value())
+        return {};
+    return *error;
+}
+
+NonnullOwnPtr<SyncCoordinator> SyncCoordinator::create(NonnullOwnPtr<SyncState> state, SendRequest send_request, CaptureSnapshot capture_snapshot)
+{
+    return adopt_own(*new SyncCoordinator(move(state), move(send_request), move(capture_snapshot)));
+}
+
+SyncCoordinator::SyncCoordinator(NonnullOwnPtr<SyncState> state, SendRequest send_request, CaptureSnapshot capture_snapshot)
+    : m_state(move(state))
+    , m_send_request(move(send_request))
+    , m_capture_snapshot(move(capture_snapshot))
+    , m_timer(Core::Timer::create_single_shot(FIRST_SYNC_DELAY, [this] { sync_now(); }))
+{
+    if (m_state->enrollment().has_value()) {
+        m_status = Status::Idle;
+        m_timer->start();
+    }
+}
+
+SyncCoordinator::~SyncCoordinator()
+{
+    m_timer->stop();
+    cancel_operation();
+}
+
+ErrorOr<SyncCoordinator::Keys> SyncCoordinator::derive_keys() const
+{
+    auto const& credentials = m_state->enrollment()->credentials;
+    auto token = TRY(WebView::SyncCrypto::derive_token(credentials.group_key, credentials.group_id));
+    return Keys {
+        .token = token.to_byte_string(),
+        .encryption_key = TRY(WebView::SyncCrypto::derive_encryption_key(credentials.group_key, credentials.group_id)),
+    };
+}
+
+ErrorOr<void> SyncCoordinator::create_group(URL::URL const& server_url)
+{
+    if (m_state->enrollment().has_value())
+        return Error::from_string_literal("This profile is already in a sync group");
+    if (!WebView::SyncCrypto::is_valid_server_url(server_url))
+        return Error::from_string_literal("A sync server needs an https:// address, or an http:// one on this computer");
+
+    TRY(m_state->save_enrollment({
+        .credentials = {
+            .server_url = server_url,
+            .group_id = TRY(WebView::SyncCrypto::generate_id()),
+            .group_key = TRY(WebView::SyncCrypto::generate_group_key()),
+        },
+        .group_confirmed = false,
+    }));
+    set_status(Status::Idle, {});
+    sync_now();
+    return {};
+}
+
+ErrorOr<void> SyncCoordinator::join_group(StringView pairing_string)
+{
+    if (m_state->enrollment().has_value())
+        return Error::from_string_literal("This profile is already in a sync group");
+
+    // Joining never makes a group, so a mistyped pairing string can't make one either. A join that the server doesn't
+    // accept is forgotten.
+    TRY(m_state->save_enrollment({
+                                     .credentials = TRY(WebView::SyncCrypto::parse_pairing_string(pairing_string)),
+                                     .group_confirmed = true,
+                                 },
+        SyncState::Persist::No));
+    m_is_joining = true;
+    set_status(Status::Idle, {});
+    sync_now();
+    return {};
+}
+
+ErrorOr<String> SyncCoordinator::pairing_string() const
+{
+    if (!m_state->enrollment().has_value())
+        return Error::from_string_literal("This profile is not in a sync group");
+    return WebView::SyncCrypto::encode_pairing_string(m_state->enrollment()->credentials);
+}
+
+void SyncCoordinator::sync_now()
+{
+    if (!m_state->enrollment().has_value() || m_status == Status::KeyRejected || m_status == Status::GroupGone)
+        return;
+    if (m_is_busy) {
+        m_sync_again = true;
+        return;
+    }
+
+    m_timer->stop();
+    start_operation();
+    auto keys = derive_keys();
+    if (keys.is_error()) {
+        finish_operation(Status::Failed, MUST(String::formatted("Unable to derive the group's keys: {}", keys.error())));
+        return;
+    }
+    ensure_group(keys.release_value());
+}
+
+void SyncCoordinator::leave_group()
+{
+    if (!m_state->enrollment().has_value())
+        return;
+
+    cancel_operation();
+    m_timer->stop();
+
+    // A join that the server hasn't accepted yet only needs to be called off here.
+    if (m_is_joining) {
+        m_is_joining = false;
+        start_operation();
+        forget_group({});
+        return;
+    }
+
+    // A group that refuses the key or is gone has no snapshot of this device to withdraw.
+    auto keys = derive_keys();
+    start_operation();
+    if (m_status_before_operation == Status::KeyRejected || m_status_before_operation == Status::GroupGone || !m_state->enrollment()->group_confirmed || keys.is_error()) {
+        forget_group({});
+        return;
+    }
+    withdraw(keys.release_value(), false);
+}
+
+void SyncCoordinator::forget_group(String message)
+{
+    if (auto result = m_state->clear_enrollment(); result.is_error())
+        message = MUST(String::formatted("Unable to forget the group: {}", result.error()));
+    m_failures = 0;
+    m_last_synced_at.clear();
+    finish_operation(Status::NotEnrolled, move(message));
+}
+
+// Replaces this device's snapshot with a withdrawal, so the others stop showing its windows, and then forgets the group.
+void SyncCoordinator::withdraw(Keys keys, bool is_retry)
+{
+    auto operation = m_operation;
+    auto path = ByteString::formatted("/v1/groups/{}/windows", m_state->enrollment()->credentials.group_id);
+    send(keys, "GET"sv, path, {}, {}, [this, operation, keys, is_retry](Response response) mutable {
+        if (operation != m_operation)
+            return;
+        if (response.response_code != 200u) {
+            forget_group("Left the group, but couldn't withdraw this device's windows from the server."_string);
+            return;
+        }
+
+        // Learn this device's ETag, so the withdrawal replaces the current snapshot.
+        auto json = JsonValue::from_string(response.body);
+        auto generation = !json.is_error() && json.value().is_object() ? json.value().as_object().get_integer<i64>("generation"sv) : Optional<i64> {};
+        auto records = generation.has_value() ? json.value().as_object().get_array("records"sv) : Optional<JsonArray const&> {};
+        if (!records.has_value()) {
+            forget_group("Left the group, but couldn't withdraw this device's windows from the server."_string);
+            return;
+        }
+        auto window_state = m_state->window_state();
+        window_state.generation = *generation;
+        window_state.etag.clear();
+        records->for_each([&](JsonValue const& record) {
+            if (!record.is_object() || record.as_object().get_string("device_id"sv).value_or({}) != m_state->device_id())
+                return;
+            if (auto etag = record.as_object().get_string("etag"sv); etag.has_value() && is_valid_etag(*etag))
+                window_state.etag = *etag;
+        });
+
+        auto const& credentials = m_state->enrollment()->credentials;
+        auto withdrawal = SyncSnapshot::withdrawn();
+        auto envelope = WebView::SyncCrypto::seal_record(keys.encryption_key, credentials.group_id, WINDOWS_COLLECTION, m_state->device_id(), withdrawal.bytes());
+        if (envelope.is_error()) {
+            forget_group("Left the group, but couldn't withdraw this device's windows."_string);
+            return;
+        }
+
+        Vector<HTTP::Header> headers;
+        headers.append({ "Content-Type"sv, "application/json"sv });
+        headers.append({ "X-Group-Generation"sv, ByteString::number(window_state.generation) });
+        if (window_state.etag.has_value())
+            headers.append({ "If-Match"sv, window_state.etag->to_byte_string() });
+        else
+            headers.append({ "If-None-Match"sv, "*"sv });
+
+        JsonObject body;
+        body.set("payload"sv, MUST(encode_base64url(envelope.value(), AK::OmitPadding::Yes)));
+        auto path = ByteString::formatted("/v1/groups/{}/windows/{}", credentials.group_id, m_state->device_id());
+        send(keys, "PUT"sv, path, move(headers), body.serialized().to_byte_string(), [this, operation, keys, is_retry](Response response) mutable {
+            if (operation != m_operation)
+                return;
+            if (acknowledged_etag_of(response).has_value()) {
+                forget_group({});
+                return;
+            }
+            // A publish that landed after the GET changed the ETag, so look again once.
+            if (!is_retry && (response.had_network_error || response.response_code == 412u)) {
+                withdraw(move(keys), true);
+                return;
+            }
+            forget_group("Left the group, but couldn't withdraw this device's windows from the server."_string);
+        });
+    });
+}
+
+void SyncCoordinator::delete_group()
+{
+    if (!m_state->enrollment().has_value())
+        return;
+
+    cancel_operation();
+    m_timer->stop();
+
+    // A join that the server hasn't accepted yet only needs to be called off here.
+    if (m_is_joining) {
+        m_is_joining = false;
+        start_operation();
+        forget_group({});
+        return;
+    }
+
+    auto keys = derive_keys();
+    if (keys.is_error()) {
+        set_status(Status::Failed, MUST(String::formatted("Unable to derive the group's keys: {}", keys.error())));
+        return;
+    }
+
+    start_operation();
+    auto operation = m_operation;
+    auto path = ByteString::formatted("/v1/groups/{}", m_state->enrollment()->credentials.group_id);
+    send(keys.value(), "DELETE"sv, path, {}, {}, [this, operation](Response response) {
+        if (operation != m_operation)
+            return;
+        // A group that is gone already is as good as deleted, if the sync server itself says so.
+        auto error_code = error_code_of(response);
+        auto is_gone = error_code.has_value()
+            && ((response.response_code == 404u && *error_code == "group_not_found"sv) || (response.response_code == 410u && *error_code == "group_deleted"sv));
+        auto body = JsonValue::from_string(response.body);
+        // The server acknowledges a deletion with an empty object, never with an error.
+        auto is_deleted = response.response_code == 200u && !body.is_error() && body.value().is_object() && body.value().as_object().is_empty();
+        if (is_deleted || is_gone) {
+            forget_group({});
+            return;
+        }
+        fail_for(response);
+    });
+}
+
+void SyncCoordinator::ensure_group(Keys keys)
+{
+    auto const& enrollment = *m_state->enrollment();
+    if (enrollment.group_confirmed) {
+        pull(move(keys), [this](Keys keys) {
+            // The server accepted the join, so it outlasts this run. From here on, this device may have a snapshot on
+            // the server, which leaving must withdraw.
+            if (m_is_joining) {
+                m_is_joining = false;
+                if (auto result = m_state->save_enrollment(*m_state->enrollment()); result.is_error()) {
+                    finish_operation(Status::Failed, MUST(String::formatted("Joined the group, but couldn't save it for the next time Ladybird starts: {}", result.error())));
+                    return;
+                }
+            }
+            publish(move(keys), false);
+        });
+        return;
+    }
+
+    // Making the group again with the same token succeeds, so a response lost the first time does no harm.
+    auto operation = m_operation;
+    auto path = ByteString::formatted("/v1/groups/{}", enrollment.credentials.group_id);
+    send(keys, "PUT"sv, path, {}, {}, [this, operation, keys](Response response) mutable {
+        if (operation != m_operation)
+            return;
+        if (response.response_code == 200u || response.response_code == 201u) {
+            auto enrollment = *m_state->enrollment();
+            enrollment.group_confirmed = true;
+            if (auto result = m_state->save_enrollment(move(enrollment)); result.is_error()) {
+                finish_operation(Status::Failed, MUST(String::formatted("Unable to save the group: {}", result.error())));
+                return;
+            }
+            pull(move(keys), [this](Keys keys) { publish(move(keys), false); });
+            return;
+        }
+        if (response.response_code == 409u) {
+            finish_operation(Status::KeyRejected, "Another group on this server already has this group's ID."_string);
+            return;
+        }
+        fail_for(response);
+    });
+}
+
+static Optional<UnixDateTime> captured_at(StringView snapshot)
+{
+    auto json = JsonValue::from_string(snapshot);
+    if (json.is_error() || !json.value().is_object())
+        return {};
+    auto milliseconds = json.value().as_object().get_integer<i64>("captured_at"sv);
+    if (!milliseconds.has_value())
+        return {};
+    return UnixDateTime::from_milliseconds_since_epoch(*milliseconds);
+}
+
+void SyncCoordinator::pull(Keys keys, Function<void(Keys)> then)
+{
+    auto operation = m_operation;
+    auto path = ByteString::formatted("/v1/groups/{}/windows", m_state->enrollment()->credentials.group_id);
+    send(keys, "GET"sv, path, {}, {}, [this, operation, keys, then = move(then)](Response response) mutable {
+        if (operation != m_operation)
+            return;
+        if (response.response_code != 200u) {
+            fail_for(response);
+            return;
+        }
+
+        auto json = JsonValue::from_string(response.body);
+        if (json.is_error() || !json.value().is_object()) {
+            finish_operation(Status::Failed, "The sync server sent a response that isn't JSON."_string);
+            return;
+        }
+        auto const& object = json.value().as_object();
+        auto generation = object.get_integer<i64>("generation"sv);
+        auto records = object.get_array("records"sv);
+        if (!generation.has_value() || !records.has_value()) {
+            finish_operation(Status::Failed, "The sync server sent a response without records."_string);
+            return;
+        }
+
+        auto const& group_id = m_state->enrollment()->credentials.group_id;
+        auto window_state = m_state->window_state();
+        // A new generation means the server was restored from a backup, so what this device knew of it is stale.
+        if (*generation != window_state.generation)
+            window_state = SyncWindowState { .generation = *generation, .etag = {}, .acknowledged_snapshot = {}, .acknowledged_at = {} };
+        window_state.etag.clear();
+
+        Optional<ByteString> own_snapshot;
+        Vector<SyncRemoteWindows> remote_windows;
+        size_t unreadable_records = 0;
+
+        records->for_each([&](JsonValue const& record) {
+            if (!record.is_object())
+                return;
+            auto device_id = record.as_object().get_string("device_id"sv);
+            auto etag = record.as_object().get_string("etag"sv);
+            auto payload = record.as_object().get_string("payload"sv);
+            if (!device_id.has_value() || !WebView::SyncCrypto::is_valid_id(*device_id) || !etag.has_value() || !is_valid_etag(*etag) || !payload.has_value())
+                return;
+
+            auto envelope = decode_base64url(*payload);
+            if (envelope.is_error())
+                return;
+            auto plaintext = WebView::SyncCrypto::open_record(keys.encryption_key, group_id, WINDOWS_COLLECTION, *device_id, envelope.value());
+            if (*device_id == m_state->device_id()) {
+                window_state.etag = etag.release_value();
+                if (!plaintext.is_error() && Utf8View { StringView { plaintext.value() } }.validate())
+                    own_snapshot = ByteString { plaintext.value().bytes() };
+                return;
+            }
+            if (plaintext.is_error() || !Utf8View { StringView { plaintext.value() } }.validate()) {
+                ++unreadable_records;
+                return;
+            }
+            ByteString snapshot { plaintext.value().bytes() };
+            if (SyncSnapshot::parse(snapshot).has_value())
+                remote_windows.append({ .device_id = device_id.release_value(), .snapshot = move(snapshot) });
+        });
+
+        // What the server holds for this device is what it last accepted, even if the response to that was lost.
+        if (own_snapshot != window_state.acknowledged_snapshot) {
+            window_state.acknowledged_at = own_snapshot.has_value() ? captured_at(*own_snapshot) : Optional<UnixDateTime> {};
+            window_state.acknowledged_snapshot = move(own_snapshot);
+        }
+
+        if (auto result = m_state->save_window_state(move(window_state)); result.is_error()) {
+            finish_operation(Status::Failed, MUST(String::formatted("Unable to save the sync state: {}", result.error())));
+            return;
+        }
+        if (auto result = m_state->save_remote_windows(move(remote_windows)); result.is_error()) {
+            finish_operation(Status::Failed, MUST(String::formatted("Unable to save the other devices' windows: {}", result.error())));
+            return;
+        }
+        if (unreadable_records > 0)
+            m_message = MUST(String::formatted("{} device(s) sent windows that this device couldn't read.", unreadable_records));
+        notify_observers();
+        then(move(keys));
+    });
+}
+
+void SyncCoordinator::publish(Keys keys, bool is_retry)
+{
+    auto snapshot = m_capture_snapshot();
+    if (snapshot.is_error()) {
+        finish_operation(Status::Failed, MUST(String::formatted("Unable to capture this device's windows: {}", snapshot.error())));
+        return;
+    }
+
+    auto const& window_state = m_state->window_state();
+    auto now = UnixDateTime::now();
+    if (window_state.acknowledged_snapshot.has_value() && window_state.acknowledged_at.has_value()
+        && SyncSnapshot::have_same_windows(snapshot.value(), *window_state.acknowledged_snapshot)
+        && now - *window_state.acknowledged_at < REPUBLISH_INTERVAL) {
+        finish_operation(Status::Idle);
+        return;
+    }
+
+    auto const& credentials = m_state->enrollment()->credentials;
+    auto envelope = WebView::SyncCrypto::seal_record(keys.encryption_key, credentials.group_id, WINDOWS_COLLECTION, m_state->device_id(), snapshot.value().bytes());
+    if (envelope.is_error()) {
+        finish_operation(Status::Failed, MUST(String::formatted("Unable to encrypt this device's windows: {}", envelope.error())));
+        return;
+    }
+
+    Vector<HTTP::Header> headers;
+    headers.append({ "Content-Type"sv, "application/json"sv });
+    headers.append({ "X-Group-Generation"sv, ByteString::number(window_state.generation) });
+    if (window_state.etag.has_value())
+        headers.append({ "If-Match"sv, window_state.etag->to_byte_string() });
+    else
+        headers.append({ "If-None-Match"sv, "*"sv });
+
+    JsonObject body;
+    body.set("payload"sv, MUST(encode_base64url(envelope.value(), AK::OmitPadding::Yes)));
+
+    auto operation = m_operation;
+    auto path = ByteString::formatted("/v1/groups/{}/windows/{}", credentials.group_id, m_state->device_id());
+    send(keys, "PUT"sv, path, move(headers), body.serialized().to_byte_string(), [this, operation, keys, is_retry, snapshot = snapshot.release_value(), now](Response response) mutable {
+        if (operation != m_operation)
+            return;
+
+        if (response.response_code == 200u) {
+            auto etag = acknowledged_etag_of(response);
+            if (!etag.has_value()) {
+                finish_operation(Status::Failed, "The sync server accepted this device's windows without a valid ETag."_string);
+                return;
+            }
+
+            auto window_state = m_state->window_state();
+            window_state.etag = move(etag);
+            window_state.acknowledged_snapshot = move(snapshot);
+            window_state.acknowledged_at = now;
+            if (auto result = m_state->save_window_state(move(window_state)); result.is_error()) {
+                finish_operation(Status::Failed, MUST(String::formatted("Unable to save the sync state: {}", result.error())));
+                return;
+            }
+            finish_operation(Status::Idle);
+            return;
+        }
+
+        // Another write got in first, or the response was lost and this write may have landed. Either way, look at what
+        // the server holds now, and try once more against it.
+        if (!is_retry && (response.had_network_error || response.response_code == 412u)) {
+            pull(move(keys), [this](Keys keys) { publish(move(keys), true); });
+            return;
+        }
+        fail_for(response);
+    });
+}
+
+void SyncCoordinator::send(Keys const& keys, ByteString method, StringView path, Vector<HTTP::Header> headers, ByteString body, Function<void(Response)> on_response)
+{
+    auto server = m_state->enrollment()->credentials.server_url.serialize();
+    auto base = server.bytes_as_string_view().trim("/"sv, TrimMode::Right);
+    auto url = URL::Parser::basic_parse(ByteString::formatted("{}{}", base, path));
+    if (!url.has_value()) {
+        on_response({ .had_network_error = true, .response_code = {}, .body = {} });
+        return;
+    }
+
+    headers.append({ "Authorization"sv, ByteString::formatted("Bearer {}", keys.token) });
+    m_stop_request = m_send_request(move(method), *url, move(headers), move(body), move(on_response));
+}
+
+bool SyncCoordinator::fail_for(Response const& response)
+{
+    auto error_code = error_code_of(response);
+
+    if (response.had_network_error || !response.response_code.has_value()) {
+        finish_operation(Status::Failed, "Unable to reach the sync server."_string);
+    } else if (*response.response_code == 401u) {
+        finish_operation(Status::KeyRejected, "The sync server refused this group's key."_string);
+    } else if ((*response.response_code == 404 && error_code.has_value() && *error_code == "group_not_found"sv) || (*response.response_code == 410u && error_code.has_value() && *error_code == "group_deleted"sv)) {
+        finish_operation(Status::GroupGone, "This group no longer exists on the sync server."_string);
+    } else if (*response.response_code == 413u) {
+        finish_operation(Status::Failed, "This device has too many tabs to sync."_string);
+    } else {
+        finish_operation(Status::Failed, MUST(String::formatted("The sync server answered with status {}.", *response.response_code)));
+    }
+    return true;
+}
+
+void SyncCoordinator::start_operation()
+{
+    VERIFY(!m_is_busy);
+    m_is_busy = true;
+    ++m_operation;
+    m_status_before_operation = m_status;
+    set_status(Status::Syncing, {});
+}
+
+void SyncCoordinator::cancel_operation()
+{
+    if (!m_is_busy)
+        return;
+    ++m_operation;
+    m_is_busy = false;
+    m_sync_again = false;
+    m_status = m_status_before_operation;
+    if (auto stop = move(m_stop_request))
+        stop();
+}
+
+void SyncCoordinator::finish_operation(Status status, String message)
+{
+    m_is_busy = false;
+    m_stop_request = nullptr;
+
+    if (m_is_joining) {
+        m_is_joining = false;
+        if (auto result = m_state->clear_enrollment(); result.is_error())
+            warnln("Unable to forget the group that this device couldn't join: {}", result.error());
+        m_failures = 0;
+        status = Status::NotEnrolled;
+        message = MUST(String::formatted("Couldn't join the group. {}", message));
+    }
+
+    if (status == Status::Idle) {
+        m_failures = 0;
+        m_last_synced_at = UnixDateTime::now();
+        // A warning from this operation, such as about unreadable records, stays until the next one.
+        if (message.is_empty() && m_status == Status::Syncing)
+            message = m_message;
+    } else if (status == Status::Failed) {
+        ++m_failures;
+    }
+    set_status(status, move(message));
+
+    if (status == Status::Idle || status == Status::Failed)
+        schedule_next_sync();
+
+    if (m_sync_again) {
+        m_sync_again = false;
+        Core::deferred_invoke([this] { sync_now(); });
+    }
+}
+
+void SyncCoordinator::schedule_next_sync()
+{
+    auto delay = SYNC_INTERVAL;
+    if (m_failures > 0) {
+        auto shift = min(m_failures - 1, 6u);
+        delay = min(AK::Duration::from_seconds(SYNC_INTERVAL.to_seconds() << shift), MAXIMUM_BACKOFF);
+    }
+    // Spread the devices of a group out, so they don't all come back at once.
+    auto jitter = AK::Duration::from_milliseconds(get_random_uniform(static_cast<u32>(delay.to_milliseconds() / 5) + 1));
+    m_timer->restart(delay + jitter);
+}
+
+void SyncCoordinator::set_status(Status status, String message)
+{
+    m_status = status;
+    m_message = move(message);
+    notify_observers();
+}
+
+void SyncCoordinator::add_observer(SyncObserver& observer)
+{
+    m_observers.set(&observer);
+}
+
+void SyncCoordinator::remove_observer(SyncObserver& observer)
+{
+    m_observers.remove(&observer);
+}
+
+void SyncCoordinator::notify_observers()
+{
+    // An observer may go away while hearing of the change.
+    auto observers = m_observers;
+    for (auto* observer : observers) {
+        if (m_observers.contains(observer))
+            observer->sync_state_changed();
+    }
+}
+
+}

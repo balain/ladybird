@@ -36,6 +36,7 @@ set(ABOUT_PAGES
     newtab.html
     settings.html
     support.html
+    sync.html
     version.html
     webui.css
     welcome.css

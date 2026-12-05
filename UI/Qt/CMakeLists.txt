@@ -67,6 +67,10 @@ add_library(ladybird_impl STATIC
     SiteSettingsPopover.cpp
     StringUtils.cpp
     SuggestionProvider.cpp
+    SyncCoordinator.cpp
+    SyncPage.cpp
+    SyncSnapshot.cpp
+    SyncState.cpp
     SystemAppearance.cpp
     Tab.cpp
     TabBar.cpp
