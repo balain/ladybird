@@ -1,0 +1,19 @@
+[package]
+name = "ladybird-sync-server"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# A server of its own, which the browser never builds or links. It has a lockfile of its own for that reason.
+[workspace]
+
+[dependencies]
+base64 = "0.22"
+rusqlite = { version = "0.35", features = ["bundled"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tiny_http = "0.12"
+
+[lints.clippy]
+all = "deny"
