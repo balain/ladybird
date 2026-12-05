@@ -73,6 +73,10 @@
 #include <UI/Qt/RemoteDownloads.h>
 #include <UI/Qt/SessionStore.h>
 #include <UI/Qt/StringUtils.h>
+#include <UI/Qt/SyncCoordinator.h>
+#include <UI/Qt/SyncPage.h>
+#include <UI/Qt/SyncSnapshot.h>
+#include <UI/Qt/SyncState.h>
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/Theme.h>
 #include <UI/Qt/VersionPage.h>
@@ -130,6 +134,7 @@
 #include <QShortcut>
 #include <QStandardPaths>
 #include <QStringDecoder>
+#include <QSysInfo>
 #include <QTimer>
 
 #if defined(AK_OS_MACOS)
@@ -738,6 +743,7 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
     create_session_store(state.data_directory, state.persists_sessions);
     create_history_store(state.data_directory, state.uses_sql_database);
     m_bookmark_store = make<BookmarkStore>(BookmarkStore::create(LexicalPath::join(state.config_directory, "Bookmarks.json"sv).string(), *m_favicon_store));
+    create_sync_coordinator(state.config_directory, state.data_directory, state.persists_sessions && !state.profile_is_temporary);
 
     m_browser_options.disable_sandbox = state.sandbox_is_disabled ? WebView::DisableSandbox::Yes : WebView::DisableSandbox::No;
     WebView::CrashReport::set_sandbox_is_disabled(m_browser_options.disable_sandbox);
@@ -1165,6 +1171,9 @@ void Application::initialize_platform_actions(PageOptions const& options)
     m_web_ui_pages->register_page("version"_string, "Version"_string, [](u64 web_ui_id, WebView::IsPrivate) -> NonnullOwnPtr<WebUIPage> {
         return make<VersionPage>(web_ui_id);
     });
+    m_web_ui_pages->register_page("sync"_string, "Sync"_string, [](u64 web_ui_id, WebView::IsPrivate is_private) -> NonnullOwnPtr<WebUIPage> {
+        return make<SyncPage>(web_ui_id, is_private);
+    });
 
     if (m_application) {
         m_application_menu_owner = make<QWidget>();
@@ -1396,6 +1405,65 @@ SessionLaunchPolicy Application::launch_restore_policy() const
     if (Application::settings().restore_previous_session())
         return SessionLaunchPolicy::Everything;
     return SessionLaunchPolicy::PinnedOnly;
+}
+
+static Vector<BrowserWindow*> visible_browser_windows_active_first(BrowserWindow* active_window);
+
+void Application::create_sync_coordinator(ByteString const& config_directory, ByteString const& data_directory, bool persists_sessions)
+{
+    // Sync shares this profile's windows, so a profile that forgets them has none to share.
+    if (!persists_sessions)
+        return;
+
+    auto state = SyncState::create(config_directory, data_directory);
+    if (state.is_error()) {
+        warnln("Window sync is unavailable: {}", state.error());
+        return;
+    }
+
+    auto send_request = [](ByteString method, URL::URL const& url, Vector<HTTP::Header> headers, ByteString body, Function<void(SyncCoordinator::Response)> on_response) -> Function<void()> {
+        auto* hub = HubConnection::the_if_connected();
+        if (!hub) {
+            on_response({ .had_network_error = true, .response_code = {}, .body = {} });
+            return {};
+        }
+        auto request_id = hub->sync_request(move(method), url, move(headers), move(body), [on_response = move(on_response)](auto response) {
+            on_response({ .had_network_error = response.had_network_error, .response_code = response.response_code, .body = move(response.body) });
+        });
+        return [request_id] {
+            if (auto* hub = HubConnection::the_if_connected())
+                hub->stop_request(request_id);
+        };
+    };
+
+    m_sync_coordinator = SyncCoordinator::create(state.release_value(), move(send_request), [this] { return capture_sync_snapshot(); });
+}
+
+ErrorOr<ByteString> Application::capture_sync_snapshot() const
+{
+    Vector<SyncSnapshot::Window> windows;
+    for (auto* window : visible_browser_windows_active_first(m_active_window)) {
+        SyncSnapshot::Window snapshot_window {
+            .tabs = {},
+            .active_tab_index = 0,
+            .is_private = window->is_private() == WebView::IsPrivate::Yes,
+            .is_popup = window->is_popup_window(),
+        };
+        for (int i = 0; i < window->tab_count(); ++i) {
+            auto& tab = *window->tab_at(i);
+            if (&tab == window->current_tab())
+                snapshot_window.active_tab_index = static_cast<size_t>(i);
+            if (tab.is_loaded()) {
+                auto const& view = tab.view();
+                TRY(snapshot_window.tabs.try_append({ .url = view.url(), .title = view.title().to_utf8(), .pinned = tab.is_pinned() }));
+            } else {
+                TRY(snapshot_window.tabs.try_append({ .url = tab.url(), .title = ak_string_from_qstring(tab.title()), .pinned = tab.is_pinned() }));
+            }
+        }
+        TRY(windows.try_append(move(snapshot_window)));
+    }
+
+    return SyncSnapshot::serialize(ak_string_from_qstring(QSysInfo::machineHostName()), UnixDateTime::now(), windows);
 }
 
 void Application::create_session_store(ByteString const& data_directory, bool persists_sessions)

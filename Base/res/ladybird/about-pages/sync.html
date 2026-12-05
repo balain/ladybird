@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="color-scheme" content="light dark" />
+        <title>Sync</title>
+        <link rel="icon" type="image/png" href="resource://icons/48x48/app-browser.png" />
+        <link rel="stylesheet" type="text/css" href="resource://ladybird/ladybird.css" />
+        <link rel="stylesheet" type="text/css" href="resource://ladybird/about-pages/webui.css" />
+        <style>
+            body {
+                max-width: 760px;
+                padding: 30px 24px;
+            }
+
+            .hidden {
+                display: none !important;
+            }
+
+            .actions {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 8px;
+                margin-top: 14px;
+            }
+
+            .server-row {
+                display: flex;
+                gap: 8px;
+                margin-top: 12px;
+            }
+
+            .server-row input {
+                flex: 1;
+                min-width: 0;
+            }
+
+            .facts {
+                display: grid;
+                grid-template-columns: max-content 1fr;
+                gap: 4px 16px;
+                margin: 0;
+            }
+
+            .facts dt {
+                color: var(--muted);
+            }
+
+            .facts dd {
+                margin: 0;
+                overflow-wrap: anywhere;
+            }
+
+            .error {
+                color: var(--error);
+                margin-top: 10px;
+            }
+
+            .error:empty {
+                display: none;
+            }
+
+            .device + .device {
+                margin-top: 18px;
+                padding-top: 18px;
+                border-top: 1px solid var(--separator);
+            }
+
+            .device-name {
+                font-weight: 600;
+            }
+
+            .window {
+                margin: 8px 0 0;
+                padding-left: 20px;
+            }
+
+            .window li {
+                margin: 2px 0;
+                overflow-wrap: anywhere;
+            }
+
+            .window-label {
+                margin-top: 10px;
+                color: var(--muted);
+                font-size: 13px;
+            }
+        </style>
+    </head>
+    <body>
+        <header>
+            <h1>Sync</h1>
+        </header>
+
+        <div class="card hidden" id="unavailable">
+            <div class="card-body">
+                <p id="unavailable-text">Sync isn't available for this profile.</p>
+            </div>
+        </div>
+
+        <div class="card hidden" id="not-enrolled">
+            <div class="card-body">
+                <p>
+                    Sync shows the windows of your other devices here. Everything is encrypted on this device before it
+                    reaches the sync server, which never sees your tabs or the group's key.
+                </p>
+                <div class="server-row">
+                    <input
+                        type="url"
+                        id="server-url"
+                        placeholder="https://sync.example.com/"
+                        aria-label="Sync server"
+                    />
+                    <button class="primary-button" id="create-group">Create Group</button>
+                </div>
+                <div class="actions">
+                    <button class="secondary-button" id="join-group">Join a Group…</button>
+                </div>
+            </div>
+        </div>
+
+        <div id="enrolled" class="hidden">
+            <div class="card">
+                <div class="card-body">
+                    <dl class="facts">
+                        <dt>Status</dt>
+                        <dd id="status"></dd>
+                        <dt>Server</dt>
+                        <dd id="server"></dd>
+                        <dt>Group</dt>
+                        <dd id="group"></dd>
+                        <dt>This device</dt>
+                        <dd id="device"></dd>
+                    </dl>
+                    <div class="actions">
+                        <button class="primary-button" id="sync-now">Sync Now</button>
+                        <button class="secondary-button" id="show-pairing">Pair Another Device…</button>
+                        <button class="secondary-button" id="leave-group">Leave Group…</button>
+                        <button class="secondary-button" id="delete-group">Delete Group…</button>
+                    </div>
+                </div>
+            </div>
+
+            <h2 class="card-title">Other Devices</h2>
+            <div class="card">
+                <div class="card-body" id="devices"></div>
+            </div>
+        </div>
+
+        <p class="error" id="error"></p>
+
+        <script type="module">
+            const element = id => document.getElementById(id);
+
+            const statusText = {
+                notEnrolled: "Not in a group",
+                idle: "Up to date",
+                syncing: "Syncing…",
+                failed: "Couldn't sync",
+                keyRejected: "Stopped: the server refused this group's key",
+                groupGone: "Stopped: the group no longer exists",
+            };
+
+            function formatTime(milliseconds) {
+                if (!milliseconds) return "";
+                return new Date(milliseconds).toLocaleString();
+            }
+
+            function renderDevices(devices) {
+                const container = element("devices");
+                container.replaceChildren();
+
+                if (!devices || devices.length === 0) {
+                    const empty = document.createElement("p");
+                    empty.className = "description";
+                    empty.textContent = "No other device has shared its windows yet.";
+                    container.append(empty);
+                    return;
+                }
+
+                for (const device of devices) {
+                    const section = document.createElement("section");
+                    section.className = "device";
+
+                    const name = document.createElement("div");
+                    name.className = "device-name";
+                    name.textContent = device.device_name || "Unnamed device";
+                    section.append(name);
+
+                    const captured = document.createElement("div");
+                    captured.className = "description";
+                    captured.textContent = `As of ${formatTime(device.captured_at)}`;
+                    section.append(captured);
+
+                    device.windows.forEach((syncedWindow, index) => {
+                        const label = document.createElement("div");
+                        label.className = "window-label";
+                        label.textContent = `Window ${index + 1}`;
+                        section.append(label);
+
+                        const list = document.createElement("ul");
+                        list.className = "window";
+                        for (const tab of syncedWindow.tabs) {
+                            const item = document.createElement("li");
+                            const link = document.createElement("a");
+                            // The UI only passes on http and https URLs.
+                            link.href = tab.url;
+                            link.textContent = tab.title || tab.url;
+                            link.title = tab.url;
+                            item.append(link);
+                            if (tab.pinned) item.append(" (pinned)");
+                            list.append(item);
+                        }
+                        section.append(list);
+                    });
+
+                    container.append(section);
+                }
+            }
+
+            function render(state) {
+                // A message from leaving or joining a group stays after the profile is out of it.
+                element("error").textContent = state.error || (!state.enrolled && state.message) || "";
+
+                const available = state.available;
+                element("unavailable").classList.toggle("hidden", available);
+                if (!available) {
+                    element("unavailable-text").textContent = state.private
+                        ? "Sync isn't available in private windows."
+                        : "Sync isn't available for this profile. It needs a profile that keeps its sessions.";
+                    element("not-enrolled").classList.add("hidden");
+                    element("enrolled").classList.add("hidden");
+                    return;
+                }
+
+                element("not-enrolled").classList.toggle("hidden", state.enrolled);
+                element("enrolled").classList.toggle("hidden", !state.enrolled);
+                if (!state.enrolled) return;
+
+                let status = statusText[state.status] || state.status;
+                if (state.status === "idle" && state.lastSyncedAt) status += ` (${formatTime(state.lastSyncedAt)})`;
+                if (state.message) status += `. ${state.message}`;
+                element("status").textContent = status;
+                element("server").textContent = state.server;
+                element("group").textContent = state.group;
+                element("device").textContent = state.device;
+                element("sync-now").disabled = state.status === "syncing";
+
+                renderDevices(state.devices);
+            }
+
+            element("create-group").addEventListener("click", () => {
+                ladybird.sendMessage("createGroup", { serverUrl: element("server-url").value });
+            });
+            element("join-group").addEventListener("click", () => ladybird.sendMessage("joinGroup"));
+            element("show-pairing").addEventListener("click", () => ladybird.sendMessage("showPairingString"));
+            element("sync-now").addEventListener("click", () => ladybird.sendMessage("syncNow"));
+            element("leave-group").addEventListener("click", () => ladybird.sendMessage("leaveGroup"));
+            element("delete-group").addEventListener("click", () => ladybird.sendMessage("deleteGroup"));
+
+            document.addEventListener("WebUILoaded", () => {
+                ladybird.sendMessage("loadSyncState");
+            });
+
+            document.addEventListener("WebUIMessage", event => {
+                if (event.detail.name === "syncState") render(event.detail.data);
+            });
+        </script>
+    </body>
+</html>

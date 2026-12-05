@@ -42,6 +42,8 @@ public:
     };
     u64 fetch_search_suggestions(String engine_name, String query, WebView::IsPrivate, Function<void(RequestResponse)>);
     u64 post_report(URL::URL const&, Vector<HTTP::Header>, ByteString body, Function<void(RequestResponse)>);
+    // A request to the sync server, which the Hub sends without cookies, caches, proxies or certificate exceptions.
+    u64 sync_request(ByteString method, URL::URL const&, Vector<HTTP::Header>, ByteString body, Function<void(RequestResponse)>);
     void stop_request(u64 request_id);
 
     void set_settings_from_hub(JsonValue const&);

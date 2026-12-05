@@ -85,6 +85,14 @@ u64 HubConnection::post_report(URL::URL const& url, Vector<HTTP::Header> headers
     return request_id;
 }
 
+u64 HubConnection::sync_request(ByteString method, URL::URL const& url, Vector<HTTP::Header> headers, ByteString body, Function<void(RequestResponse)> on_response)
+{
+    auto request_id = m_next_request_id++;
+    m_requests.set(request_id, move(on_response));
+    async_sync_request(request_id, move(method), url, move(headers), move(body));
+    return request_id;
+}
+
 void HubConnection::stop_request(u64 request_id)
 {
     m_requests.remove(request_id);

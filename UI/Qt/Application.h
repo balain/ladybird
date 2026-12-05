@@ -39,6 +39,7 @@ class QWidget;
 namespace Ladybird {
 
 class WebUIPages;
+class SyncCoordinator;
 
 class Bookmarks;
 class CompositorLayersWindow;
@@ -120,6 +121,9 @@ public:
     virtual Function<void()> fetch_remote_suggestions(WebView::SearchEngine const&, String const& query, WebView::IsPrivate, Function<void(RemoteResponse)>) override;
 
     static WebUIPages& web_ui_pages() { return *s_the->m_web_ui_pages; }
+
+    // Window sync, for a profile that keeps its sessions and can reach the Hub. Otherwise there is none.
+    static SyncCoordinator* sync_coordinator() { return s_the ? s_the->m_sync_coordinator.ptr() : nullptr; }
     String const& command_line() const { return m_command_line; }
 
     virtual ~Application() override;
@@ -362,6 +366,8 @@ private:
     void on_recently_closed_entries_changed() const;
     void did_clear_history_since(UnixDateTime);
     void create_session_store(ByteString const& data_directory, bool persists_sessions);
+    void create_sync_coordinator(ByteString const& config_directory, ByteString const& data_directory, bool persists_sessions);
+    ErrorOr<ByteString> capture_sync_snapshot() const;
     void create_history_store(ByteString const& data_directory, bool uses_sql_database);
     void quit_for_signal();
 
@@ -412,6 +418,7 @@ private:
     bool m_should_remove_unreferenced_favicons { false };
     Vector<int> m_session_signal_handlers;
     OwnPtr<Bookmarks> m_bookmarks;
+    OwnPtr<SyncCoordinator> m_sync_coordinator;
     // NB: Declared after the stores and the bookmarks, so the pages that show them are gone first.
     OwnPtr<WebUIPages> m_web_ui_pages;
     RefPtr<HubConnection> m_hub_connection;
