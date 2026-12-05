@@ -333,6 +333,8 @@ static bool apply_certificate_exception(X509_STORE_CTX* context, int result, AIA
 {
     collector.rejected_certificate.clear();
     collector.chain_for_system_verifier.clear();
+    if (collector.ignores_certificate_exceptions)
+        return false;
 
     auto* leaf = X509_STORE_CTX_get0_cert(context);
     if (!leaf)

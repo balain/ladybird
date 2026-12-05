@@ -47,6 +47,9 @@ public:
     // Verification checks the host name instead of curl when an exception may allow a certificate for another name.
     bool checks_host_name { false };
 
+    // A strict request trusts no exception, and has no rejected certificate for the user to review.
+    bool ignores_certificate_exceptions { false };
+
     // The server's certificate, if the last verification refused it, and why.
     struct RejectedCertificate {
         ByteString fingerprint;
