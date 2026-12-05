@@ -93,6 +93,7 @@ set(SOURCES
     IndexedDBStore.cpp
     StorageAreaRegistry.cpp
     StorageJar.cpp
+    SyncCrypto.cpp
     SystemDescription.cpp
     SystemProbeClient.cpp
     TestSpellChecker.cpp
@@ -228,6 +229,7 @@ set_property(SOURCE Authenticator.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebvi
 set_property(SOURCE AuthenticatorManager.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
 set_property(SOURCE HybridSession.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
 set_property(SOURCE SecurityKey.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE SyncCrypto.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
 if (LINUX)
     set_property(SOURCE PlatformAuthenticatorBackendLinux.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
 endif()
