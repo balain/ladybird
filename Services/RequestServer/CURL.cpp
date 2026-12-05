@@ -262,7 +262,7 @@ CURLcode configure_certificate_verification(CURL* handle, AIACollector& collecto
 
     // Exceptions may allow another host name, so our OpenSSL verifier must check names instead of curl.
     // Other backends keep curl's host name checks.
-    collector.checks_host_name = curl_uses_openssl() && has_any_certificate_exception(collector.host, collector.port);
+    collector.checks_host_name = !collector.ignores_certificate_exceptions && curl_uses_openssl() && has_any_certificate_exception(collector.host, collector.port);
     if (auto result = curl_easy_setopt(handle, CURLOPT_SSL_CTX_FUNCTION, configure_ssl_context); result != CURLE_OK)
         return result;
     if (auto result = curl_easy_setopt(handle, CURLOPT_SSL_CTX_DATA, &collector); result != CURLE_OK)

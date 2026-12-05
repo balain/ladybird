@@ -437,11 +437,16 @@ NonnullOwnPtr<Request> Request::fetch(
     HTTP::Cookie::SameSiteContext same_site_context,
     Optional<Requests::RequestTransferLeaseKey> transfer_lease,
     Optional<u32> address_selection_hint,
-    bool notify_on_cache_miss)
+    bool notify_on_cache_miss,
+    Strict strict)
 {
     auto request = adopt_own(*new Request { request_id, RequestType::Fetch, disk_cache, move(network_isolation_key), cache_mode, client, curl_multi, resolver, move(url), move(method), move(request_headers), move(request_body), include_credentials, same_site_context, move(transfer_lease) });
     request->m_address_selection_hint = address_selection_hint;
     request->m_notify_on_cache_miss = notify_on_cache_miss;
+    request->m_strict = strict;
+    // An alternative service would take the request to another host, whose connection the strict options don't cover.
+    if (strict == Strict::Yes)
+        request->m_alternative_services_disabled = true;
     request->process();
 
     return request;
@@ -1306,6 +1311,9 @@ void Request::handle_dns_lookup_state()
     }
 
     m_proxy = proxy_configuration().proxy_for(m_url).copy();
+    // A proxy would see a strict request's secret in plain HTTP, which only goes to this machine anyway.
+    if (m_strict == Strict::Yes && m_url.scheme() == "http"sv)
+        m_proxy.clear();
     // The proxy configuration can change while a lookup is pending, so resolve again for a different proxy.
     if (!m_proxy_host_resolved || m_resolved_proxy != m_proxy) {
         resolve_proxy_host(m_proxy, weak_callback(*this, [proxy = m_proxy](auto& self, ErrorOr<void> result) {
@@ -1438,6 +1446,7 @@ bool Request::configure_certificate_verification()
         m_aia_collector = make_ref_counted<AIACollector>(m_client->is_private());
         m_aia_collector->host = m_url.serialized_host().to_byte_string();
         m_aia_collector->port = m_url.port_or_default();
+        m_aia_collector->ignores_certificate_exceptions = m_strict == Strict::Yes;
     }
     if (auto result = RequestServer::configure_certificate_verification(m_curl_easy_handle, *m_aia_collector); result != CURLE_OK) {
         m_curl_result_code = result;
@@ -1563,7 +1572,12 @@ void Request::handle_fetch_state()
 
     set_option(CURLOPT_CUSTOMREQUEST, m_method.characters());
     set_option(CURLOPT_FOLLOWLOCATION, 0);
-    if constexpr (CURL_DEBUG) {
+    if (m_strict == Strict::Yes) {
+        // Another request's connection or TLS session may rest on a certificate exception.
+        set_option(CURLOPT_FRESH_CONNECT, 1L);
+        set_option(CURLOPT_FORBID_REUSE, 1L);
+        set_option(CURLOPT_SSL_SESSIONID_CACHE, 0L);
+    } else if constexpr (CURL_DEBUG) {
         set_option(CURLOPT_VERBOSE, 1);
     }
 

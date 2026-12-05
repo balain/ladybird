@@ -337,7 +337,12 @@ struct FetchResult {
     long verify_result { X509_V_OK };
 };
 
-static FetchResult fetch(TLSServer const& server, bool connect_only = false, StringView hostname = host, StringView trusted_ca = ca_certificate)
+enum class IgnoreCertificateExceptions {
+    No,
+    Yes,
+};
+
+static FetchResult fetch(TLSServer const& server, bool connect_only = false, StringView hostname = host, StringView trusted_ca = ca_certificate, IgnoreCertificateExceptions ignore_certificate_exceptions = IgnoreCertificateExceptions::No)
 {
     // A custom certificate path prevents macOS from sharing the root store, isolating each fetch's fixture root.
     RequestServer::set_default_certificate_path("fixture-root");
@@ -346,6 +351,7 @@ static FetchResult fetch(TLSServer const& server, bool connect_only = false, Str
     auto collector = make_ref_counted<RequestServer::AIACollector>(RequestServer::IsPrivate::No);
     collector->host = hostname;
     collector->port = server.port();
+    collector->ignores_certificate_exceptions = ignore_certificate_exceptions == IgnoreCertificateExceptions::Yes;
 
     auto url = ByteString::formatted("https://{}:{}/", hostname, server.port());
     auto resolve_entry = ByteString::formatted("{}:{}:127.0.0.1", hostname, server.port());
@@ -430,6 +436,20 @@ TEST_CASE(self_signed_certificate_for_another_name_can_be_trusted)
 
     TLSServer same_certificate_elsewhere { self_signed_a_certificate, self_signed_a_key };
     EXPECT_EQ(fetch(same_certificate_elsewhere).code, CURLE_PEER_FAILED_VERIFICATION);
+}
+
+TEST_CASE(strict_request_ignores_certificate_exceptions)
+{
+    TLSServer server { self_signed_a_certificate, self_signed_a_key };
+
+    auto rejected = fetch(server);
+    VERIFY(rejected.rejected_certificate.has_value());
+    trust(server, *rejected.rejected_certificate);
+    EXPECT_EQ(fetch(server).code, CURLE_OK);
+
+    auto strict = fetch(server, false, host, ca_certificate, IgnoreCertificateExceptions::Yes);
+    EXPECT_EQ(strict.code, CURLE_PEER_FAILED_VERIFICATION);
+    EXPECT(!strict.rejected_certificate.has_value());
 }
 
 TEST_CASE(exception_does_not_cover_another_self_signed_certificate)

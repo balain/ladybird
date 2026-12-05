@@ -402,6 +402,36 @@ void ConnectionFromClient::start_request(u64 request_id, ByteString method, URL:
         m_request_transfer_leases.set(*transfer_lease, RequestTransferLease { *this, request_id });
 }
 
+void ConnectionFromClient::start_strict_request(u64 request_id, ByteString method, URL::URL url, Vector<HTTP::Header> request_headers, ByteBuffer request_body)
+{
+    // Strict requests are for the browser's own secrets, so pages can't make them.
+    if (m_site_binding != SiteBinding::Unrestricted) {
+        did_misbehave("strict request by a bound client");
+        return;
+    }
+    if (is_live_request_id(request_id)) {
+        did_misbehave("reused live request ID");
+        return;
+    }
+    if (!HTTP::is_method(method) || HTTP::is_forbidden_method(method)) {
+        did_misbehave("invalid or forbidden request method");
+        return;
+    }
+    if (!are_valid_headers(request_headers)) {
+        did_misbehave("invalid request header");
+        return;
+    }
+    // Only TLS protects the secret, apart from on this machine.
+    auto is_strict_url = url.scheme() == "https"sv || (url.scheme() == "http"sv && url.host().has_value() && url.host()->is_loopback_or_localhost());
+    if (!is_fetchable_url(url) || !is_strict_url) {
+        async_request_finished(request_id, 0, {}, Requests::NetworkError::MalformedUrl);
+        return;
+    }
+
+    auto request = Request::fetch(request_id, {}, {}, HTTP::CacheMode::NoStore, *this, m_fetch_curl.handle, m_resolver, move(url), move(method), HTTP::HeaderList::create(move(request_headers)), move(request_body), HTTP::Cookie::IncludeCredentials::No, {}, {}, {}, false, Request::Strict::Yes);
+    m_active_requests.set(request_id, move(request));
+}
+
 void ConnectionFromClient::adopt_request(int source_client_id, u64 source_request_id, u64 target_request_id, bool preserve_transfer_lease, Optional<int> owner_client_id)
 {
     if (is_live_request_id(target_request_id)) {

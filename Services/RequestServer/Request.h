@@ -55,6 +55,12 @@ class Request final : public HTTP::CacheRequest {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
+    // A strict request trusts no certificate exception, shares no connection or TLS session, and is never traced.
+    enum class Strict : u8 {
+        No,
+        Yes,
+    };
+
     static NonnullOwnPtr<Request> fetch(
         u64 request_id,
         Optional<HTTP::DiskCache&> disk_cache,
@@ -71,7 +77,8 @@ public:
         HTTP::Cookie::SameSiteContext,
         Optional<Requests::RequestTransferLeaseKey>,
         Optional<u32> address_selection_hint,
-        bool notify_on_cache_miss);
+        bool notify_on_cache_miss,
+        Strict = Strict::No);
 
     static NonnullOwnPtr<Request> connect(
         u64 request_id,
@@ -351,6 +358,7 @@ private:
     RefPtr<AIACollector> m_aia_collector;
     size_t m_aia_fetch_count { 0 };
     bool m_notify_on_cache_miss { false };
+    Strict m_strict { Strict::No };
     bool m_informed_client_requires_network { false };
     bool m_informed_client_request_started { false };
     bool m_cache_entry_was_revalidated { false };

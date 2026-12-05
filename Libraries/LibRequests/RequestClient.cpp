@@ -81,6 +81,15 @@ RefPtr<Request> RequestClient::start_request(ByteString const& method, URL::URL 
     return request;
 }
 
+RefPtr<Request> RequestClient::start_strict_request(ByteString const& method, URL::URL const& url, HTTP::HeaderList const& request_headers, ReadonlyBytes request_body)
+{
+    auto request_id = m_next_request_id++;
+    IPCProxy::async_start_strict_request(request_id, method, url, request_headers.headers(), request_body);
+    auto request = Request::create_from_id({}, *this, request_id, {});
+    m_requests.set(request_id, request);
+    return request;
+}
+
 RefPtr<Request> RequestClient::adopt_request(int source_client_id, u64 source_request_id, TransferLease transfer_lease, Optional<int> owner_client_id)
 {
     auto request_id = m_next_request_id++;
