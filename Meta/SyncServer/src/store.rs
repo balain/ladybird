@@ -31,6 +31,9 @@ pub fn bookmark_record_cost(record_id: &str, payload_length: usize) -> usize {
 }
 
 /// The same, in SQL, for the records that a group has already.
+/// Names a restore that started and hasn't finished. The server won't start while it's there.
+const RESTORE_MARKER: &str = "restore-in-progress";
+
 const BOOKMARK_RECORD_COST_SQL: &str = "((LENGTH(payload) + 2) / 3) * 4 + LENGTH(record_id) + 32";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -125,6 +128,11 @@ impl Store {
     /// Opens the database and the log of deleted groups in `directory`. Groups that the log names are deleted again,
     /// so that restoring an older database never brings one back.
     pub fn open(directory: &Path) -> Result<Self, StoreError> {
+        if directory.join(RESTORE_MARKER).exists() {
+            return Err(StoreError::Internal(
+                "A restore into this data directory didn't finish. Run it again before starting the server.".to_owned(),
+            ));
+        }
         std::fs::create_dir_all(directory)?;
         let connection = Connection::open(directory.join("sync.db"))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
@@ -162,15 +170,7 @@ impl Store {
         }
 
         let deleted_groups_log = directory.join("deleted-groups.log");
-        let mut deleted_groups = HashSet::new();
-        if deleted_groups_log.exists() {
-            for line in BufReader::new(File::open(&deleted_groups_log)?).lines() {
-                let line = line?;
-                if is_valid_id(line.trim()) {
-                    deleted_groups.insert(line.trim().to_owned());
-                }
-            }
-        }
+        let deleted_groups = read_deleted_groups(&deleted_groups_log)?;
 
         let store = Self {
             connection,
@@ -459,6 +459,179 @@ impl Store {
         Ok(())
     }
 
+    /// Writes a consistent copy of the database, and of the log of deleted groups, into the empty directory `output`.
+    /// It reads the database through a connection of its own, so the server can keep running meanwhile.
+    pub fn back_up(directory: &Path, output: &Path) -> Result<(), StoreError> {
+        let database = directory.join("sync.db");
+        if !database.exists() {
+            return Err(StoreError::Internal(format!("{} has no database", directory.display())));
+        }
+        if directory.join(RESTORE_MARKER).exists() {
+            return Err(StoreError::Internal(
+                "A restore into this data directory didn't finish. Run it again before backing up.".to_owned(),
+            ));
+        }
+
+        // The backup shows up under its final name only once it's complete, so that a backup that stopped partway never
+        // passes for one. Creating its partial file claims the directory, so that two backups never write into one.
+        std::fs::create_dir_all(output)?;
+        // A restore clears out a directory inside the data directory, so backups go elsewhere.
+        if std::fs::canonicalize(output)?.starts_with(std::fs::canonicalize(directory)?) {
+            return Err(StoreError::Internal(
+                "The backup would be inside the data directory. Choose a directory elsewhere.".to_owned(),
+            ));
+        }
+        let partial = output.join("sync.db.partial");
+        if std::fs::read_dir(output)?.next().is_some()
+            || OpenOptions::new().write(true).create_new(true).open(&partial).is_err()
+            || std::fs::read_dir(output)?.count() != 1
+        {
+            return Err(StoreError::Internal(format!("{} isn't empty", output.display())));
+        }
+        let Some(partial_path) = partial.to_str() else {
+            return Err(StoreError::Internal("The backup path isn't valid UTF-8".to_owned()));
+        };
+        let connection = Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        connection.execute("VACUUM INTO ?1", params![partial_path])?;
+        drop(connection);
+
+        // The log is read after the database, so a deletion that lands in between is in the log, which keeps the group
+        // deleted when the backup is restored.
+        let log = directory.join("deleted-groups.log");
+        let contents = if log.exists() { std::fs::read(&log)? } else { Vec::new() };
+        write_synced(&output.join("deleted-groups.log"), &contents)?;
+        sync_file(&partial)?;
+        std::fs::rename(&partial, output.join("sync.db"))?;
+        sync_directory(output)?;
+        // The backup's directory may be new, and so may its parents.
+        let mut parent = std::fs::canonicalize(output)?;
+        while parent.pop() {
+            sync_directory(&parent)?;
+        }
+        Ok(())
+    }
+
+    /// Replaces the database with a backup, while the server isn't running. Groups that either log names stay deleted,
+    /// and every group gets a generation that it never had before, so that devices trust nothing they knew of the data
+    /// that the backup replaced.
+    ///
+    /// The new data is prepared beside the old, and a marker keeps the server from starting until both are swapped. A
+    /// restore that stops partway can run again from the start.
+    pub fn restore(directory: &Path, backup: &Path) -> Result<(), StoreError> {
+        let backup_database = backup.join("sync.db");
+        if !backup_database.exists() {
+            return Err(StoreError::Internal(format!(
+                "{} has no complete backup",
+                backup.display()
+            )));
+        }
+        // Restoring clears out a directory inside the data directory, which mustn't hold the backup.
+        std::fs::create_dir_all(directory)?;
+        if std::fs::canonicalize(backup)?.starts_with(std::fs::canonicalize(directory)?) {
+            return Err(StoreError::Internal(
+                "The backup is inside the data directory. Move it elsewhere first.".to_owned(),
+            ));
+        }
+        {
+            let connection = Connection::open_with_flags(&backup_database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let integrity: String = connection.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+            if integrity != "ok" {
+                return Err(StoreError::Internal(format!(
+                    "The backup's database is damaged: {integrity}"
+                )));
+            }
+            let has_groups = connection
+                .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'groups'")?
+                .exists([])?;
+            if !has_groups {
+                return Err(StoreError::Internal("The backup has no sync data".to_owned()));
+            }
+        }
+        // A backup always has a log of deleted groups, even an empty one. Without it, a group deleted while the backup
+        // ran could come back.
+        if !backup.join("deleted-groups.log").exists() {
+            return Err(StoreError::Internal(
+                "The backup has no log of deleted groups".to_owned(),
+            ));
+        }
+
+        let database = directory.join("sync.db");
+
+        // Every write that the live database took goes into its main file, so that its journal holds nothing that
+        // removing it would lose. Its highest generation is one that devices may hold, so the new ones go above it.
+        let mut highest_generation = 0;
+        if database.exists() {
+            let connection = Connection::open(&database).map_err(|error| {
+                StoreError::Internal(format!(
+                    "Unable to read the database that the backup replaces ({error}). Move it out of the data directory first."
+                ))
+            })?;
+            checkpoint(&connection)?;
+            let has_groups = connection
+                .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'groups'")?
+                .exists([])?;
+            if has_groups {
+                highest_generation =
+                    connection.query_row("SELECT COALESCE(MAX(generation), 0) FROM groups", [], |row| row.get(0))?;
+            }
+        }
+
+        // The live log knows of deletions after the backup, and the backup's log of any that the live one lost.
+        let log = directory.join("deleted-groups.log");
+        let mut deleted = read_deleted_groups(&log)?;
+        deleted.extend(read_deleted_groups(&backup.join("deleted-groups.log"))?);
+        let mut deleted: Vec<String> = deleted.into_iter().collect();
+        deleted.sort();
+        let mut contents = deleted.join("\n");
+        if !contents.is_empty() {
+            contents.push('\n');
+        }
+
+        // The new data, complete, beside the old.
+        let staging = directory.join("restoring");
+        if staging.exists() {
+            std::fs::remove_dir_all(&staging)?;
+        }
+        std::fs::create_dir(&staging)?;
+        // A new file, which the restore can write to whatever the backup's permissions.
+        std::io::copy(
+            &mut File::open(&backup_database)?,
+            &mut File::create(staging.join("sync.db"))?,
+        )?;
+        write_synced(&staging.join("deleted-groups.log"), contents.as_bytes())?;
+        {
+            let mut store = Self::open(&staging)?;
+            store.start_new_generation_above(highest_generation)?;
+            checkpoint(&store.connection)?;
+        }
+        for suffix in ["-wal", "-shm"] {
+            let path = staging.join(format!("sync.db{suffix}"));
+            if path.exists() {
+                std::fs::remove_file(path)?;
+            }
+        }
+        sync_file(&staging.join("sync.db"))?;
+        sync_directory(&staging)?;
+
+        // The swap. Until the marker goes, the server refuses to start on a mix of old and new.
+        let marker = directory.join(RESTORE_MARKER);
+        write_synced(&marker, b"")?;
+        sync_directory(directory)?;
+        for suffix in ["-wal", "-shm"] {
+            let path = directory.join(format!("sync.db{suffix}"));
+            if path.exists() {
+                std::fs::remove_file(path)?;
+            }
+        }
+        std::fs::rename(staging.join("deleted-groups.log"), &log)?;
+        std::fs::rename(staging.join("sync.db"), &database)?;
+        sync_directory(directory)?;
+        std::fs::remove_file(&marker)?;
+        std::fs::remove_dir_all(&staging)?;
+        sync_directory(directory)?;
+        Ok(())
+    }
+
     /// Gives every group a new generation and clears the window records, for use after restoring a backup. Bookmark
     /// records stay: devices take all of them in a full pull, and send back what the backup lacks.
     ///
@@ -466,6 +639,11 @@ impl Store {
     /// restoring the same backup twice gives a group a generation that it never had before, which a device might still
     /// hold, even if the clock was set back in between. That stays below 2^53, which every JSON parser reads exactly.
     pub fn start_new_generation(&mut self) -> Result<(), StoreError> {
+        self.start_new_generation_above(0)
+    }
+
+    /// The same, with every new generation above `highest`, which devices may have seen elsewhere.
+    pub fn start_new_generation_above(&mut self, highest: i64) -> Result<(), StoreError> {
         let now = i64::try_from(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -476,10 +654,63 @@ impl Store {
         // The standard library seeds each RandomState from the operating system's random number generator.
         let random = std::hash::BuildHasher::build_hasher(&std::collections::hash_map::RandomState::new());
         let floor = now.saturating_mul(1024) + i64::try_from(std::hash::Hasher::finish(&random) % 1024).unwrap_or(0);
+        let floor = floor.max(highest.saturating_add(1));
         let transaction = self.connection.transaction()?;
         transaction.execute("UPDATE groups SET generation = MAX(generation + 1, ?1)", params![floor])?;
         transaction.execute("DELETE FROM windows", [])?;
         transaction.commit()?;
         Ok(())
     }
+}
+
+/// The groups that a deletion log names.
+fn read_deleted_groups(path: &Path) -> Result<HashSet<String>, StoreError> {
+    let mut deleted = HashSet::new();
+    if path.exists() {
+        for line in BufReader::new(File::open(path)?).lines() {
+            let line = line?;
+            if is_valid_id(line.trim()) {
+                deleted.insert(line.trim().to_owned());
+            }
+        }
+    }
+    Ok(deleted)
+}
+
+/// Writes a file and waits until it's on disk.
+fn write_synced(path: &Path, contents: &[u8]) -> Result<(), StoreError> {
+    let mut file = File::create(path)?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Moves everything in a database's journal into its main file, or fails if something holds the journal open.
+fn checkpoint(connection: &Connection) -> Result<(), StoreError> {
+    let (busy, log, checkpointed): (i64, i64, i64) =
+        connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+    if busy != 0 || log != checkpointed {
+        return Err(StoreError::Internal(
+            "Something else has the database open. Stop it, and run the restore again.".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Waits until a file's contents are on disk. Some platforms flush only files that are open for writing.
+fn sync_file(path: &Path) -> Result<(), StoreError> {
+    OpenOptions::new().write(true).open(path)?.sync_all()?;
+    Ok(())
+}
+
+/// Waits until the names in a directory are on disk. Only Unix-like platforms offer that. Elsewhere, a restore that a
+/// power loss interrupts may need to run again.
+fn sync_directory(directory: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    File::open(directory)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = directory;
+    Ok(())
 }

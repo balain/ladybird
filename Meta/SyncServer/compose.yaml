@@ -1,0 +1,15 @@
+# The server, reachable only from this machine. A TLS-terminating reverse proxy on the same machine serves it to
+# others.
+services:
+    sync:
+        build: .
+        # The server has no signal handling of its own, so it needs an init process to stop promptly.
+        init: true
+        restart: unless-stopped
+        ports:
+            - "127.0.0.1:8787:8787"
+        volumes:
+            - sync-data:/data
+
+volumes:
+    sync-data:
