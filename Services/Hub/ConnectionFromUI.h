@@ -9,6 +9,7 @@
 #include <Hub/HubClientEndpoint.h>
 #include <Hub/HubServerEndpoint.h>
 #include <Hub/View.h>
+#include <LibCore/Timer.h>
 #include <LibIPC/ConnectionFromClient.h>
 #include <LibRequests/Request.h>
 #include <LibWebView/CrashReportOutbox.h>
@@ -46,6 +47,16 @@ private:
 
     // The requests that the UI has asked us to make, as it has no network of its own.
     HashMap<u64, NonnullRefPtr<Requests::Request>> m_requests;
+
+    // What has come in for a sync request so far. A sync request ends on its own once its response grows too large or
+    // its server takes too long.
+    struct SyncResponse {
+        Optional<u32> response_code;
+        Optional<ByteString> etag;
+        ByteBuffer body;
+        RefPtr<Core::Timer> deadline;
+    };
+    HashMap<u64, SyncResponse> m_sync_responses;
     u64 m_last_applied_settings_change_id { 0 };
 
     // A close that the UI got ready for, and finishes once the tab is gone from its window.
@@ -66,6 +77,8 @@ private:
     virtual Messages::HubServer::WebUiConsumeUserActivationResponse web_ui_consume_user_activation(u64 web_ui_id) override;
     virtual void fetch_search_suggestions(u64 request_id, String engine_name, String query, WebView::IsPrivate is_private) override;
     virtual void post_report(u64 request_id, URL::URL url, Vector<HTTP::Header> headers, ByteString body) override;
+    virtual void sync_request(u64 request_id, ByteString method, URL::URL url, Vector<HTTP::Header> headers, ByteString body) override;
+    void finish_sync_request(u64 request_id, bool had_network_error);
     void start_request(u64 request_id, ByteString const& method, URL::URL const&, HTTP::HeaderList const& headers, ByteString const& body, HTTP::CacheMode, HTTP::Cookie::IncludeCredentials, WebView::IsPrivate, ReadonlySpan<StringView> response_header_names);
     virtual void stop_request(u64 request_id) override;
     virtual void toggle_devtools_enabled() override;

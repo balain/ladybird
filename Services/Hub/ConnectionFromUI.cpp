@@ -23,6 +23,7 @@
 #include <LibWebView/ProcessSnapshot.h>
 #include <LibWebView/ReportSubmission.h>
 #include <LibWebView/Settings.h>
+#include <LibWebView/SyncCrypto.h>
 #include <LibWebView/TabPerformanceMonitor.h>
 #include <LibWebView/UpdateCheck.h>
 #include <LibWebView/WebCompatReport.h>
@@ -723,6 +724,84 @@ void ConnectionFromUI::post_report(u64 request_id, URL::URL url, Vector<HTTP::He
     start_request(request_id, "POST"sv, url, *request_headers, body, HTTP::CacheMode::NoStore, HTTP::Cookie::IncludeCredentials::No, WebView::IsPrivate::No, response_header_names);
 }
 
+// NB: A sync request carries the token of a sync group. It goes only to a sync server, with only the headers that sync
+//     uses, as a strict request, and its response is cut off at a size and a time that no sync response comes near.
+void ConnectionFromUI::sync_request(u64 request_id, ByteString method, URL::URL url, Vector<HTTP::Header> headers, ByteString body)
+{
+    static constexpr size_t maximum_response_size = 16 * MiB;
+    static constexpr auto deadline = AK::Duration::from_seconds(60);
+
+    static constexpr Array sync_methods { "GET"sv, "PUT"sv, "POST"sv, "DELETE"sv };
+    if (!any_of(sync_methods, [&](auto name) { return method == name; }) || !WebView::SyncCrypto::is_valid_server_url(url)) {
+        async_request_finished(request_id, true, {}, {}, {});
+        return;
+    }
+
+    static constexpr Array sync_header_names { "Authorization"sv, "Content-Type"sv, "If-Match"sv, "If-None-Match"sv, "X-Group-Generation"sv };
+    auto request_headers = HTTP::HeaderList::create();
+    for (auto& header : headers) {
+        if (any_of(sync_header_names, [&](auto name) { return header.name.equals_ignoring_ascii_case(name); }))
+            request_headers->append(move(header));
+    }
+
+    RefPtr<Requests::Request> request;
+    if (auto client = WebView::Application::request_server_client(WebView::IsPrivate::No); !client.is_error())
+        request = client.value()->start_strict_request(method, url, *request_headers, body.bytes());
+    if (!request) {
+        async_request_finished(request_id, true, {}, {}, {});
+        return;
+    }
+
+    auto timer = Core::Timer::create_single_shot(deadline, [this, request_id] {
+        finish_sync_request(request_id, true);
+    });
+    timer->start();
+    m_sync_responses.set(request_id, SyncResponse { .response_code = {}, .etag = {}, .body = {}, .deadline = move(timer) });
+
+    request->set_unbuffered_request_callbacks(
+        [this, request_id](NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const&, Requests::CacheState) {
+            auto response = m_sync_responses.get(request_id);
+            if (!response.has_value())
+                return;
+            response->response_code = response_code;
+            if (auto etag = response_headers->get("ETag"sv); etag.has_value())
+                response->etag = etag.release_value();
+        },
+        [this, request_id](Requests::ResponseData data) {
+            auto response = m_sync_responses.get(request_id);
+            if (!response.has_value())
+                return;
+            if (data.bytes().size() > maximum_response_size - response->body.size() || response->body.try_append(data.bytes()).is_error())
+                finish_sync_request(request_id, true);
+        },
+        [](Core::ImmutableBytes) {
+            // A strict request uses no cache.
+        },
+        [this, request_id](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> network_error) {
+            finish_sync_request(request_id, network_error.has_value());
+        });
+    m_requests.set(request_id, request.release_nonnull());
+}
+
+void ConnectionFromUI::finish_sync_request(u64 request_id, bool had_network_error)
+{
+    auto response = m_sync_responses.take(request_id);
+    if (!response.has_value())
+        return;
+    response->deadline->stop();
+
+    Vector<HTTP::Header> headers_for_ui;
+    if (response->etag.has_value())
+        headers_for_ui.append({ "ETag"sv, response->etag.release_value() });
+    async_request_finished(request_id, had_network_error, had_network_error ? Optional<u32> {} : response->response_code, move(headers_for_ui), had_network_error ? ByteString {} : ByteString::copy(response->body.bytes()));
+
+    // A request cannot be destroyed from inside its own callback. One that had to be cut off stops first.
+    Core::deferred_invoke([this, request_id, had_network_error] {
+        if (auto request = m_requests.take(request_id); request.has_value() && had_network_error)
+            (*request)->stop();
+    });
+}
+
 void ConnectionFromUI::start_request(u64 request_id, ByteString const& method, URL::URL const& url, HTTP::HeaderList const& headers, ByteString const& body, HTTP::CacheMode cache_mode, HTTP::Cookie::IncludeCredentials include_credentials, WebView::IsPrivate is_private, ReadonlySpan<StringView> response_header_names)
 {
     RefPtr<Requests::Request> request;
@@ -755,6 +834,8 @@ void ConnectionFromUI::start_request(u64 request_id, ByteString const& method, U
 
 void ConnectionFromUI::stop_request(u64 request_id)
 {
+    if (auto response = m_sync_responses.take(request_id); response.has_value())
+        response->deadline->stop();
     if (auto request = m_requests.take(request_id); request.has_value())
         (*request)->stop();
 }
