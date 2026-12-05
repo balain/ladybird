@@ -8,9 +8,19 @@ cargo run --release -- --listen 127.0.0.1:8787 --data-directory sync-data
 ```
 
 Browsers reach it over HTTPS, or over HTTP on the same machine, which is for testing. Put it behind a TLS-terminating
-proxy to serve other machines. After restoring `sync-data` from a backup, start it once with `--start-new-generation`,
-so that devices publish their windows again instead of trusting what they knew of the old data. Bookmarks survive the
-restore: each device reads all of them again, and sends back whatever the backup lacks.
+proxy to serve other machines. [OPERATIONS.md](OPERATIONS.md) covers deploying it with Docker, deciding who may create
+groups, backups, cutting off a lost device, and upgrades.
+
+It backs itself up while it runs, and restores a backup while it's stopped:
+
+```sh
+ladybird-sync-server backup --data-directory sync-data --output backups/2026-12-05
+ladybird-sync-server restore --data-directory sync-data --from backups/2026-12-05
+```
+
+A restore starts a new generation, so that devices publish their windows again instead of trusting what they knew of
+the old data. Bookmarks survive it: each device reads all of them again, and sends back whatever the backup lacks. A
+data directory restored by other means needs the same, from starting the server once with `--start-new-generation`.
 
 A group's bookmarks are one collection with a version that every write advances. A device reads what changed after the
 version it last saw, from `GET /v1/groups/{group}/bookmarks/after/{version}`, or all of it from
