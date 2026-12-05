@@ -4,8 +4,11 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/JsonArray.h>
+#include <AK/JsonObject.h>
 #include <LibCore/Environment.h>
 #include <LibURL/InternalURLs.h>
+#include <LibURL/Parser.h>
 #include <LibWebCommon/CSS/PreferredContrast.h>
 #include <LibWebCommon/CSS/PreferredMotion.h>
 #include <LibWebCommon/Loader/UserAgent.h>
@@ -17,6 +20,8 @@
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Menu.h>
 #include <UI/Qt/StringUtils.h>
+#include <UI/Qt/SyncCoordinator.h>
+#include <UI/Qt/SyncSnapshot.h>
 #include <UI/Qt/Tab.h>
 
 #include <QActionGroup>
@@ -556,6 +561,107 @@ void Application::create_history_actions()
         auto* tab = active_tab();
         update_history_menu(*m_history_menu, tab ? &tab->view() : nullptr);
     });
+
+    // The windows of this profile's other devices, as sync last saw them. The menu fills in only as it opens.
+    m_history_menu->addSeparator();
+    m_other_devices_menu = m_history_menu->addMenu("Other &Devices");
+    m_other_devices_menu->addAction("Not Syncing")->setEnabled(false);
+    QObject::connect(m_other_devices_menu, &QMenu::aboutToShow, m_other_devices_menu, [this]() {
+        update_other_devices_menu(*m_other_devices_menu);
+    });
+}
+
+// Text from another device shows as it is, never as a mnemonic.
+static QString menu_text(StringView text)
+{
+    return qstring_from_ak_string(text).replace('&', QStringLiteral("&&"));
+}
+
+void Application::update_other_devices_menu(QMenu& menu)
+{
+    for (auto* action : menu.actions()) {
+        menu.removeAction(action);
+        if (auto* submenu = action->menu())
+            delete_menu_later(*submenu);
+        else
+            action->deleteLater();
+    }
+
+    auto add_note = [&](char const* text) { menu.addAction(text)->setEnabled(false); };
+
+    auto* coordinator = sync_coordinator();
+    if (m_active_window && m_active_window->is_private() == WebView::IsPrivate::Yes) {
+        add_note("Not Available in Private Windows");
+    } else if (!coordinator || !coordinator->state().enrollment().has_value()) {
+        add_note("Not Syncing");
+    } else {
+        // Opening the menu is a good time to look for changes, which show the next time it opens.
+        static constexpr auto REFRESH_INTERVAL = AK::Duration::from_seconds(30);
+        auto now = UnixDateTime::now();
+        if (auto last_synced_at = coordinator->last_synced_at(); !last_synced_at.has_value() || now - *last_synced_at > REFRESH_INTERVAL)
+            coordinator->sync_now();
+
+        size_t device_count = 0;
+        for (auto const& remote : coordinator->state().remote_windows()) {
+            auto snapshot = SyncSnapshot::parse(remote.snapshot);
+            if (!snapshot.has_value() || SyncSnapshot::is_too_old(*snapshot, now))
+                continue;
+            auto const& windows = *snapshot->get_array("windows"sv);
+            if (windows.is_empty())
+                continue;
+
+            auto device_name = snapshot->get_string("device_name"sv).value_or({});
+            auto* device_menu = menu.addMenu(device_name.is_empty() ? QStringLiteral("Unnamed Device") : menu_text(device_name));
+            ++device_count;
+
+            for (size_t window_index = 0; window_index < windows.size(); ++window_index) {
+                auto const& window = windows.at(window_index).as_object();
+                Vector<BrowserWindow::TabFromOtherDevice> tabs;
+                window.get_array("tabs"sv)->for_each([&](JsonValue const& tab) {
+                    auto url = URL::Parser::basic_parse(*tab.as_object().get_string("url"sv));
+                    if (!url.has_value())
+                        return;
+                    tabs.append({ .url = url.release_value(), .title = qstring_from_ak_string(tab.as_object().get_string("title"sv).value_or({})), .pinned = tab.as_object().get_bool("pinned"sv).value_or(false) });
+                });
+                if (tabs.is_empty())
+                    continue;
+                auto active_tab_index = static_cast<size_t>(window.get_integer<i64>("active_tab_index"sv).value_or(0));
+
+                if (window_index > 0)
+                    device_menu->addSeparator();
+                if (windows.size() > 1)
+                    device_menu->addAction(QString("Window %1").arg(window_index + 1))->setEnabled(false);
+                auto* open_window = device_menu->addAction(tabs.size() == 1 ? QStringLiteral("Open in New Window") : QString("Open All %1 Tabs in New Window").arg(tabs.size()));
+                QObject::connect(open_window, &QAction::triggered, m_application.ptr(), [this, tabs, active_tab_index] {
+                    open_window_from_other_device(tabs, active_tab_index);
+                });
+
+                for (auto const& tab : tabs) {
+                    auto url = tab.url.serialize();
+                    auto* action = device_menu->addAction(tab.title.isEmpty() ? menu_text(url) : QString(tab.title).replace('&', QStringLiteral("&&")));
+                    action->setToolTip(qstring_from_ak_string(url));
+                    QObject::connect(action, &QAction::triggered, m_application.ptr(), [this, url = tab.url] {
+                        if (on_new_tab)
+                            on_new_tab({ url });
+                    });
+                }
+            }
+        }
+        if (device_count == 0)
+            add_note("No Other Devices");
+    }
+
+    menu.addSeparator();
+    add_menu_action(menu, "Sync Settings..."sv, [this] { activate_or_open_tab_with_url(URL::about_sync()); });
+}
+
+void Application::open_window_from_other_device(Vector<BrowserWindow::TabFromOtherDevice> const& tabs, size_t active_tab_index)
+{
+    if (tabs.is_empty())
+        return;
+    auto* window = new BrowserWindow({}, BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No);
+    window->open_tabs_from_other_device(tabs, active_tab_index);
+    present_window(*window, configuration_for_new_window(), ShowWindow::Yes);
 }
 
 void Application::create_debug_actions(PageOptions const& options)

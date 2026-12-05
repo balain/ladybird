@@ -51,6 +51,13 @@
                 overflow-wrap: anywhere;
             }
 
+            .share-row {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                margin-top: 14px;
+            }
+
             .error {
                 color: var(--error);
                 margin-top: 10px;
@@ -132,6 +139,10 @@
                         <dt>This device</dt>
                         <dd id="device"></dd>
                     </dl>
+                    <label class="share-row">
+                        <input type="checkbox" id="shares-windows" />
+                        Share this device's windows with the group's other devices
+                    </label>
                     <div class="actions">
                         <button class="primary-button" id="sync-now">Sync Now</button>
                         <button class="secondary-button" id="show-pairing">Pair Another Device…</button>
@@ -245,6 +256,7 @@
                 element("group").textContent = state.group;
                 element("device").textContent = state.device;
                 element("sync-now").disabled = state.status === "syncing";
+                element("shares-windows").checked = state.sharesWindows;
 
                 renderDevices(state.devices);
             }
@@ -255,6 +267,9 @@
             element("join-group").addEventListener("click", () => ladybird.sendMessage("joinGroup"));
             element("show-pairing").addEventListener("click", () => ladybird.sendMessage("showPairingString"));
             element("sync-now").addEventListener("click", () => ladybird.sendMessage("syncNow"));
+            element("shares-windows").addEventListener("change", event => {
+                ladybird.sendMessage("setSharesWindows", { sharesWindows: event.target.checked });
+            });
             element("leave-group").addEventListener("click", () => ladybird.sendMessage("leaveGroup"));
             element("delete-group").addEventListener("click", () => ladybird.sendMessage("deleteGroup"));
 

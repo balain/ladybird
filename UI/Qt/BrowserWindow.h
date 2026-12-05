@@ -189,9 +189,21 @@ public:
     void duplicate_tab(Tab&, Web::HTML::ActivateTab = Web::HTML::ActivateTab::Yes, Optional<i32> history_step = {});
     void open_history_entry_in_new_tab(Tab&, int delta, Web::HTML::ActivateTab);
     void update_tab_audio_button(Tab&);
-    // Opens a window's restored tabs, keeping the session rows the store re-adopted for them.
-    void restore_tabs(Vector<RestoredSessionTab> const&, i64 active_tab_index);
+    // Opens a window's restored tabs, keeping the session rows the store re-adopted for them. A title, where there is
+    // one, shows until a tab loads.
+    void restore_tabs(Vector<RestoredSessionTab> const&, i64 active_tab_index, Vector<Optional<QString>> const& titles = {});
+
+    struct TabFromOtherDevice {
+        URL::URL url;
+        QString title;
+        bool pinned { false };
+    };
+    // Opens copies of another device's tabs as new tabs of this window, each with a session row of its own. As in a
+    // restored window, only the active tab and the pinned ones load until the user picks the others.
+    void open_tabs_from_other_device(Vector<TabFromOtherDevice> const&, size_t active_tab_index);
     Tab* current_tab() const { return m_current_tab; }
+    // The tab that was active when a close check began, since a page's prompt during the check may switch tabs.
+    int session_active_tab_index() const { return static_cast<int>(m_window_close_active_tab_index.value_or(max(m_tabs_container->current_index(), 0))); }
 
     enum class PageCardSlot : u8 {
         RestoreSession,
@@ -300,7 +312,8 @@ private:
     virtual void new_tab_page_url_changed() override;
     virtual void config_variable_changed(WebView::ConfigVariableID) override;
 
-    Tab& create_restored_tab(RestoredSessionTab const&, int index, bool defer);
+    Tab& create_restored_tab(RestoredSessionTab const&, int index, bool defer, Optional<QString> const& title = {});
+    bool is_last_regular_window() const;
     void initialize_tab(Tab*);
     void initialize_tab_view(Tab*);
     void uninitialize_tab(Tab*);

@@ -91,6 +91,18 @@ bool have_same_windows(StringView first, StringView second)
     return first_windows.has_value() && first_windows == windows_of(second);
 }
 
+bool has_no_windows(StringView snapshot)
+{
+    auto parsed = parse(snapshot);
+    return !parsed.has_value() || parsed->get_array("windows"sv)->is_empty();
+}
+
+bool is_too_old(JsonObject const& parsed, UnixDateTime now)
+{
+    auto captured_at = UnixDateTime::from_milliseconds_since_epoch(parsed.get_integer<i64>("captured_at"sv).value_or(0));
+    return now - captured_at > MAXIMUM_AGE;
+}
+
 Optional<JsonObject> parse(StringView snapshot)
 {
     auto json = JsonValue::from_string(snapshot);
@@ -113,8 +125,12 @@ Optional<JsonObject> parse(StringView snapshot)
         if (!tabs.has_value())
             return;
 
+        auto active_tab_index = window.as_object().get_integer<i64>("active_tab_index"sv).value_or(0);
+        i64 tab_index = -1;
+        i64 parsed_active_tab_index = 0;
         JsonArray parsed_tabs;
         tabs->for_each([&](JsonValue const& tab) {
+            ++tab_index;
             if (!tab.is_object() || tab_count >= MAXIMUM_TABS)
                 return;
             auto url_string = tab.as_object().get_string("url"sv);
@@ -128,6 +144,8 @@ Optional<JsonObject> parse(StringView snapshot)
             parsed_tab.set("url"sv, url->serialize());
             parsed_tab.set("title"sv, truncated(tab.as_object().get_string("title"sv).value_or({}), MAXIMUM_TITLE_LENGTH));
             parsed_tab.set("pinned"sv, tab.as_object().get_bool("pinned"sv).value_or(false));
+            if (tab_index <= active_tab_index)
+                parsed_active_tab_index = static_cast<i64>(parsed_tabs.size());
             MUST(parsed_tabs.append(move(parsed_tab)));
             ++tab_count;
         });
@@ -136,6 +154,7 @@ Optional<JsonObject> parse(StringView snapshot)
 
         JsonObject parsed_window;
         parsed_window.set("tabs"sv, move(parsed_tabs));
+        parsed_window.set("active_tab_index"sv, parsed_active_tab_index);
         MUST(parsed_windows.append(move(parsed_window)));
     });
 

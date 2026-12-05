@@ -143,9 +143,12 @@ void SyncPage::received_message(String const& name, JsonValue const& data)
         return;
     }
 
-    // Every other message is an action, which the user has to have asked for.
-    if (!consume_user_activation())
+    // Every other message is an action, which the user has to have asked for. The page goes back to what's so, as a
+    // checkbox would otherwise show a change that didn't happen.
+    if (!consume_user_activation()) {
+        send_state();
         return;
+    }
 
     auto report = [&](ErrorOr<void> result) {
         if (result.is_error())
@@ -177,6 +180,13 @@ void SyncPage::received_message(String const& name, JsonValue const& data)
         show_pairing_string(pairing_string.value());
     } else if (name == "syncNow"sv) {
         coordinator->sync_now();
+    } else if (name == "setSharesWindows"sv) {
+        auto shares_windows = data.is_object() ? data.as_object().get_bool("sharesWindows"sv) : Optional<bool> {};
+        if (!shares_windows.has_value()) {
+            send_state();
+            return;
+        }
+        report(coordinator->set_shares_windows(*shares_windows));
     } else if (name == "leaveGroup"sv) {
         // The coordinator outlives the page, so the answer counts even if the page closes meanwhile.
         if (confirm("Leave Sync Group", "This device will stop syncing, and its windows will disappear from the group's other devices.", "Leave"))
@@ -207,6 +217,7 @@ void SyncPage::send_state(Optional<String> error)
     state.set("status"sv, status_name(coordinator->status()));
     state.set("message"sv, coordinator->message());
     state.set("device"sv, sync_state.device_id());
+    state.set("sharesWindows"sv, sync_state.shares_windows());
     if (auto last_synced_at = coordinator->last_synced_at(); last_synced_at.has_value())
         state.set("lastSyncedAt"sv, last_synced_at->milliseconds_since_epoch());
 
@@ -215,9 +226,10 @@ void SyncPage::send_state(Optional<String> error)
         state.set("group"sv, enrollment->credentials.group_id);
 
         JsonArray devices;
+        auto now = UnixDateTime::now();
         for (auto const& remote : sync_state.remote_windows()) {
             auto snapshot = SyncSnapshot::parse(remote.snapshot);
-            if (!snapshot.has_value())
+            if (!snapshot.has_value() || SyncSnapshot::is_too_old(*snapshot, now))
                 continue;
             snapshot->set("device_id"sv, remote.device_id);
             MUST(devices.append(snapshot.release_value()));

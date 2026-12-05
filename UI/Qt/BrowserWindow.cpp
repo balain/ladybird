@@ -32,6 +32,7 @@
 #include <UI/Qt/RemoteDownloads.h>
 #include <UI/Qt/SessionStore.h>
 #include <UI/Qt/StringUtils.h>
+#include <UI/Qt/SyncCoordinator.h>
 #include <UI/Qt/SystemAppearance.h>
 #if defined(AK_OS_MACOS)
 #    include <UI/Qt/MacWindow.h>
@@ -361,6 +362,11 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
         m_session_window_id = restored_session_window_id;
     else
         register_window_with_session_store();
+
+    if (is_private == WebView::IsPrivate::No && is_popup_window == IsPopupWindow::No) {
+        if (auto* sync_coordinator = Application::sync_coordinator())
+            sync_coordinator->regular_window_opened();
+    }
 
 #if defined(AK_OS_MACOS)
     setWindowFlag(Qt::ExpandedClientAreaHint);
@@ -761,19 +767,69 @@ void BrowserWindow::open_history_entry_in_new_tab(Tab& source_tab, int delta, We
         duplicate_tab(source_tab, activate_tab, *step);
 }
 
-void BrowserWindow::restore_tabs(Vector<RestoredSessionTab> const& tabs, i64 active_tab_index)
+void BrowserWindow::restore_tabs(Vector<RestoredSessionTab> const& tabs, i64 active_tab_index, Vector<Optional<QString>> const& titles)
 {
     if (tabs.is_empty())
         return;
 
+    auto title_of = [&](size_t index) { return index < titles.size() ? titles[index] : Optional<QString> {}; };
+
     // The first tab a strip gets becomes its current tab, so the active tab goes in first, at what's then index 0, and
     // every other tab goes in around it at its own index.
     auto active_index = static_cast<size_t>(clamp<i64>(active_tab_index, 0, static_cast<i64>(tabs.size()) - 1));
-    create_restored_tab(tabs[active_index], 0, false);
+    create_restored_tab(tabs[active_index], 0, false, title_of(active_index));
     for (size_t i = 0; i < tabs.size(); ++i) {
         if (i != active_index)
-            create_restored_tab(tabs[i], static_cast<int>(i), !tabs[i].pinned);
+            create_restored_tab(tabs[i], static_cast<int>(i), !tabs[i].pinned, title_of(i));
     }
+}
+
+void BrowserWindow::open_tabs_from_other_device(Vector<TabFromOtherDevice> const& tabs, size_t active_tab_index)
+{
+    if (tabs.is_empty() || !m_session_window_id.has_value())
+        return;
+
+    // Pinned tabs fill the start of a strip, so they go first, and the active tab moves along with them.
+    Vector<size_t> order;
+    for (size_t i = 0; i < tabs.size(); ++i) {
+        if (tabs[i].pinned)
+            order.append(i);
+    }
+    for (size_t i = 0; i < tabs.size(); ++i) {
+        if (!tabs[i].pinned)
+            order.append(i);
+    }
+    auto active_index = order.find_first_index(min(active_tab_index, tabs.size() - 1)).value_or(0);
+
+    // Each tab gets its row in its final place before any tab goes in, since a tab that has a row already keeps it.
+    Vector<RestoredSessionTab> restored;
+    Vector<Optional<QString>> titles;
+    Optional<size_t> restored_active_index;
+    for (size_t position = 0; position < order.size(); ++position) {
+        auto const& tab = tabs[order[position]];
+        auto is_active = position == active_index;
+        SessionStore::TabOpened opened {
+            .window_id = m_session_window_id,
+            .initial_url = tab.url,
+            .insertion_index = static_cast<i64>(restored.size()),
+            .is_active = is_active ? SessionStore::IsActive::Yes : SessionStore::IsActive::No,
+        };
+        auto tab_id = session().tab_opened(AK::move(opened));
+        if (tab_id.is_error()) {
+            dbgln("Unable to register a tab from another device with the session store: {}", tab_id.error());
+            continue;
+        }
+        if (tab.pinned) {
+            if (auto result = session().tab_pinned_changed(tab_id.value(), true); result.is_error())
+                dbgln("Unable to pin a tab from another device in the session store: {}", result.error());
+        }
+        if (is_active)
+            restored_active_index = restored.size();
+        restored.append({ .tab_id = tab_id.value(), .url = tab.url, .pinned = tab.pinned });
+        titles.append(tab.title.isEmpty() ? Optional<QString> {} : Optional<QString> { tab.title });
+    }
+
+    restore_tabs(restored, static_cast<i64>(restored_active_index.value_or(0)), titles);
 }
 
 SessionStore& BrowserWindow::session() const
@@ -788,15 +844,16 @@ Optional<WebView::HistoryEntry> BrowserWindow::history_entry_for_url(URL::URL co
     return Application::history_store().entry_for_url(url);
 }
 
-Tab& BrowserWindow::create_restored_tab(RestoredSessionTab const& restored, int index, bool defer)
+Tab& BrowserWindow::create_restored_tab(RestoredSessionTab const& restored, int index, bool defer, Optional<QString> const& title)
 {
     if (defer) {
-        // Until the tab loads, it shows what browsing history knows about its page.
+        // Until the tab loads, it shows the title it came with, or what browsing history knows about its page.
         auto entry = history_entry_for_url(restored.url);
+        auto history_title = entry.has_value() && entry->title.has_value() ? qstring_from_ak_string(*entry->title) : qstring_from_ak_string(restored.url.serialize());
         DeferredTab deferred_tab {
             .session_tab_id = restored.tab_id,
             .url = restored.url,
-            .title = entry.has_value() && entry->title.has_value() ? qstring_from_ak_string(*entry->title) : qstring_from_ak_string(restored.url.serialize()),
+            .title = title.value_or(history_title),
             .favicon = entry.has_value() && entry->favicon_png.has_value() ? favicon_from_png(entry->favicon_png->bytes(), TAB_ICON_SIZE) : QIcon {},
             .history = {},
             .discarded_tab_state_id = {},
@@ -2441,6 +2498,13 @@ void BrowserWindow::closeEvent(QCloseEvent* event)
         return;
     }
 
+    // The last regular window's tabs stand for this device's windows until another opens, so they're kept while the
+    // window is still here to take them from. A quit keeps every window's tabs before any window closes.
+    if (auto* sync_coordinator = Application::sync_coordinator(); sync_coordinator && is_last_regular_window() && !Application::the().is_finishing_quit()) {
+        sync_coordinator->hold_windows();
+        sync_coordinator->sync_now();
+    }
+
     Vector<Function<void()>> close_requests;
     for_each_tab([&](auto& tab) {
         close_requests.append(tab.prepare_for_window_close());
@@ -2476,6 +2540,18 @@ void BrowserWindow::closeEvent(QCloseEvent* event)
             dbgln("Unable to record the closing window in the session store: {}", result.error());
         Application::the().update_reopen_recently_closed_actions();
     }
+}
+
+bool BrowserWindow::is_last_regular_window() const
+{
+    if (m_is_private == WebView::IsPrivate::Yes || m_is_popup_window == IsPopupWindow::Yes)
+        return false;
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        auto* window = as_if<BrowserWindow>(widget);
+        if (window && window != this && window->isVisible() && window->is_private() == WebView::IsPrivate::No && !window->is_popup_window())
+            return false;
+    }
+    return true;
 }
 
 void BrowserWindow::request_close_preflight(Function<void(bool approved)> on_complete)

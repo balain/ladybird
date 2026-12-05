@@ -68,6 +68,18 @@ public:
     void leave_group();
     void delete_group();
 
+    // Whether this device shares its windows. A device that stops withdraws its snapshot, until the server acknowledges
+    // the withdrawal.
+    ErrorOr<void> set_shares_windows(bool);
+
+    // Takes the snapshot that stands for this device's windows while no regular window is open: as the last regular
+    // window closes, and as Ladybird quits, before any window closes. It's kept until the next launch if need be.
+    void hold_windows();
+    // The windows that the launch opens don't stand for the user's choice, so only a regular window that opens after it
+    // replaces the held snapshot.
+    void finish_launching();
+    void regular_window_opened();
+
     void add_observer(SyncObserver&);
     void remove_observer(SyncObserver&);
 
@@ -88,6 +100,9 @@ private:
     void ensure_group(Keys);
     void pull(Keys, Function<void(Keys)> then);
     void publish(Keys, bool is_retry);
+    // The snapshot to share, or nothing if the server's should stay.
+    ErrorOr<Optional<ByteString>> snapshot_to_publish();
+    void release_held_windows();
     void withdraw(Keys, bool is_retry);
     void forget_group(String message);
 
@@ -113,6 +128,11 @@ private:
     Status m_status { Status::NotEnrolled };
     Status m_status_before_operation { Status::NotEnrolled };
     bool m_is_joining { false };
+    // Until this device's windows show web pages again or a regular window opens after the launch, the held snapshot
+    // stands for them. A launch starts out holding, so that the windows it opens never replace a published snapshot
+    // with an empty one.
+    bool m_is_holding { true };
+    bool m_has_finished_launching { false };
     String m_message;
     Optional<UnixDateTime> m_last_synced_at;
 
