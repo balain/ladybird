@@ -13,9 +13,11 @@
 #include <AK/Optional.h>
 #include <AK/String.h>
 #include <AK/Vector.h>
+#include <AK/WeakPtr.h>
 #include <LibCore/Forward.h>
 #include <LibHTTP/Header.h>
 #include <LibURL/URL.h>
+#include <UI/Qt/BookmarkStore.h>
 #include <UI/Qt/SyncState.h>
 
 namespace Ladybird {
@@ -26,8 +28,9 @@ public:
     virtual void sync_state_changed() = 0;
 };
 
-// Keeps this profile's window snapshot on the group's sync server, and the other devices' snapshots here. The server
-// only ever sees ciphertext and a token derived from the group key. Requests go one at a time.
+// Keeps this profile's window snapshot on the group's sync server, and the other devices' snapshots here, and, if this
+// device syncs them, the group's bookmarks. The server only ever sees ciphertext and a token derived from the group key.
+// Requests go one at a time.
 class SyncCoordinator {
 public:
     AK_ALLOC_WITH_KMALLOC;
@@ -80,6 +83,13 @@ public:
     void finish_launching();
     void regular_window_opened();
 
+    // The bookmarks that sync with the group while this device syncs them.
+    void set_bookmark_store(BookmarkStore*);
+    BookmarkStore const* bookmark_store() const { return m_bookmark_store.ptr(); }
+    ErrorOr<void> set_syncs_bookmarks(bool);
+    // A change to the bookmarks goes up soon after it's made.
+    void bookmarks_changed();
+
     void add_observer(SyncObserver&);
     void remove_observer(SyncObserver&);
 
@@ -104,6 +114,11 @@ private:
     ErrorOr<Optional<ByteString>> snapshot_to_publish();
     void release_held_windows();
     void withdraw(Keys, bool is_retry);
+    bool syncs_bookmarks_now() const;
+    // Syncs the bookmarks once the windows are done, if this device syncs them.
+    void finish_windows(Keys);
+    void pull_bookmarks(Keys, bool is_retry, bool is_full_pull);
+    void upload_bookmarks(Keys, BookmarkStore::SyncPosition, Vector<BookmarkRecords::Record> pending, bool is_retry);
     void forget_group(String message);
 
     void send(Keys const&, ByteString method, StringView path, Vector<HTTP::Header>, ByteString body, Function<void(Response)>);
@@ -121,6 +136,7 @@ private:
     u32 m_failures { 0 };
 
     bool m_is_busy { false };
+    Optional<String> m_deferred_failure;
     bool m_sync_again { false };
     u64 m_operation { 0 };
     Function<void()> m_stop_request;
@@ -135,6 +151,8 @@ private:
     bool m_has_finished_launching { false };
     String m_message;
     Optional<UnixDateTime> m_last_synced_at;
+
+    WeakPtr<BookmarkStore> m_bookmark_store;
 
     HashTable<SyncObserver*> m_observers;
 };

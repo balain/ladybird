@@ -24,6 +24,7 @@ namespace Ladybird {
 static constexpr auto ENROLLMENT_FILE_NAME = "Sync.json"sv;
 static constexpr u32 SYNC_SCHEMA_BASELINE_VERSION = 1u;
 static constexpr u32 SYNC_SCHEMA_HELD_SNAPSHOT_VERSION = 2u;
+static constexpr u32 SYNC_SCHEMA_BOOKMARKS_VERSION = 3u;
 
 static constexpr size_t MAXIMUM_TEXT_SIZE = 256;
 static constexpr size_t MAXIMUM_REMOTE_DEVICES = 64;
@@ -60,6 +61,12 @@ static ErrorOr<void> migrate(Database::Database& database)
                 ALTER TABLE SyncDevice ADD COLUMN shares_windows INTEGER NOT NULL DEFAULT 1;
             )#"sv,
         },
+        {
+            .version = SYNC_SCHEMA_BOOKMARKS_VERSION,
+            .sql = R"#(
+                ALTER TABLE SyncDevice ADD COLUMN syncs_bookmarks INTEGER NOT NULL DEFAULT 0;
+            )#"sv,
+        },
     });
 
     if (TRY(database.migrate("Sync"sv, migrations)) == Database::MigrationOutcome::DatabaseTooNew)
@@ -70,9 +77,10 @@ static ErrorOr<void> migrate(Database::Database& database)
 static ErrorOr<SyncState::Statements> prepare_statements(Database::Database& database)
 {
     SyncState::Statements statements;
-    statements.select_device_id = TRY(database.prepare_statement("SELECT device_id, shares_windows FROM SyncDevice WHERE singleton = 1;"sv));
+    statements.select_device_id = TRY(database.prepare_statement("SELECT device_id, shares_windows, syncs_bookmarks FROM SyncDevice WHERE singleton = 1;"sv));
     statements.insert_device_id = TRY(database.prepare_statement("INSERT INTO SyncDevice (singleton, device_id) VALUES (1, :device_id);"sv));
     statements.update_shares_windows = TRY(database.prepare_statement("UPDATE SyncDevice SET shares_windows = :shares_windows WHERE singleton = 1;"sv));
+    statements.update_syncs_bookmarks = TRY(database.prepare_statement("UPDATE SyncDevice SET syncs_bookmarks = :syncs_bookmarks WHERE singleton = 1;"sv));
     statements.select_window_state = TRY(database.prepare_statement(
         "SELECT generation, etag, acknowledged_snapshot, acknowledged_at, held_snapshot FROM SyncWindowState WHERE group_id = :group_id;"sv));
     statements.upsert_window_state = TRY(database.prepare_statement(R"#(
@@ -164,6 +172,7 @@ ErrorOr<void> SyncState::load()
         [&](Database::ResultRow& row) -> ErrorOr<void> {
             device_id = TRY(row.read_text("device_id"sv, MAXIMUM_TEXT_SIZE));
             m_shares_windows = TRY(row.read_integer<i64>("shares_windows"sv)) != 0;
+            m_syncs_bookmarks = TRY(row.read_integer<i64>("syncs_bookmarks"sv)) != 0;
             return {};
         }));
 
@@ -244,11 +253,18 @@ static ErrorOr<void> write_enrollment(ByteString const& path, SyncEnrollment con
 
 ErrorOr<void> SyncState::save_enrollment(SyncEnrollment enrollment, Persist persist)
 {
+    auto is_another_group = !m_enrollment.has_value() || m_enrollment->credentials.group_id != enrollment.credentials.group_id;
+
+    // The choice to sync bookmarks belongs to a group too, even if the profile lost track of the group it was in. It
+    // goes before the new group is saved, so that a crash in between can't carry it over.
+    if (is_another_group && m_syncs_bookmarks)
+        TRY(set_syncs_bookmarks(false));
+
     if (persist == Persist::Yes)
         TRY(write_enrollment(m_enrollment_path, enrollment));
 
     // Window state belongs to a group, so joining another group starts over.
-    if (!m_enrollment.has_value() || m_enrollment->credentials.group_id != enrollment.credentials.group_id) {
+    if (is_another_group) {
         m_window_state = {};
         m_remote_windows.clear();
     }
@@ -264,10 +280,15 @@ ErrorOr<void> SyncState::clear_enrollment()
     m_enrollment.clear();
     m_window_state = {};
     m_remote_windows.clear();
+    // Syncing bookmarks is a choice for each group, so the next one starts without it.
+    m_syncs_bookmarks = false;
 
     TRY(m_database->transaction([&]() -> ErrorOr<void> {
         TRY(m_database->try_execute_bound_statement(m_statements.delete_group_window_state, [](auto&) -> ErrorOr<void> { return {}; }));
         TRY(m_database->try_execute_bound_statement(m_statements.delete_remote_windows, [](auto&) -> ErrorOr<void> { return {}; }));
+        TRY(m_database->try_execute_bound_statement(m_statements.update_syncs_bookmarks, [](auto& bind) -> ErrorOr<void> {
+            return bind("syncs_bookmarks"sv, static_cast<i64>(0));
+        }));
         return {};
     }));
     if (auto result = Core::System::unlink(m_enrollment_path); result.is_error() && !(result.error().is_errno() && result.error().code() == ENOENT))
@@ -304,6 +325,15 @@ ErrorOr<void> SyncState::set_shares_windows(bool shares_windows)
         return bind("shares_windows"sv, static_cast<i64>(shares_windows));
     }));
     m_shares_windows = shares_windows;
+    return {};
+}
+
+ErrorOr<void> SyncState::set_syncs_bookmarks(bool syncs_bookmarks)
+{
+    TRY(m_database->try_execute_bound_statement(m_statements.update_syncs_bookmarks, [&](auto& bind) -> ErrorOr<void> {
+        return bind("syncs_bookmarks"sv, static_cast<i64>(syncs_bookmarks));
+    }));
+    m_syncs_bookmarks = syncs_bookmarks;
     return {};
 }
 

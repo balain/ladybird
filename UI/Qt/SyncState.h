@@ -73,6 +73,10 @@ public:
     bool shares_windows() const { return m_shares_windows; }
     ErrorOr<void> set_shares_windows(bool);
 
+    // Whether this device syncs its bookmarks with the group. Each device chooses for itself, and none does at first.
+    bool syncs_bookmarks() const { return m_syncs_bookmarks; }
+    ErrorOr<void> set_syncs_bookmarks(bool);
+
     SyncWindowState const& window_state() const { return m_window_state; }
     ErrorOr<void> save_window_state(SyncWindowState);
 
@@ -83,6 +87,7 @@ public:
         Database::StatementID select_device_id { 0 };
         Database::StatementID insert_device_id { 0 };
         Database::StatementID update_shares_windows { 0 };
+        Database::StatementID update_syncs_bookmarks { 0 };
         Database::StatementID select_window_state { 0 };
         Database::StatementID upsert_window_state { 0 };
         Database::StatementID select_remote_windows { 0 };
@@ -101,6 +106,7 @@ private:
 
     String m_device_id;
     bool m_shares_windows { true };
+    bool m_syncs_bookmarks { false };
     Optional<SyncEnrollment> m_enrollment;
     SyncWindowState m_window_state;
     Vector<SyncRemoteWindows> m_remote_windows;

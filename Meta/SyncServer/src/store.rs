@@ -18,6 +18,21 @@ use subtle::ConstantTimeEq;
 /// The largest sealed window snapshot a device may publish.
 pub const MAXIMUM_WINDOW_SNAPSHOT_SIZE: usize = 256 * 1024;
 
+/// The largest sealed bookmark record.
+pub const MAXIMUM_BOOKMARK_RECORD_SIZE: usize = 64 * 1024;
+
+/// The most that a group's bookmark records may add up to, counted as a pull of all of them sends them: in base64, with
+/// their IDs, and with room for the JSON around each. That stays below the 16 MiB that a client reads of a response.
+pub const MAXIMUM_BOOKMARK_COLLECTION_SIZE: usize = 12 * 1024 * 1024;
+
+/// What a bookmark record counts against the collection's limit.
+pub fn bookmark_record_cost(record_id: &str, payload_length: usize) -> usize {
+    payload_length.div_ceil(3) * 4 + record_id.len() + 32
+}
+
+/// The same, in SQL, for the records that a group has already.
+const BOOKMARK_RECORD_COST_SQL: &str = "((LENGTH(payload) + 2) / 3) * 4 + LENGTH(record_id) + 32";
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum StoreError {
     GroupNotFound,
@@ -27,6 +42,7 @@ pub enum StoreError {
     GenerationMismatch,
     VersionMismatch,
     TooLarge,
+    Invalid,
     Internal(String),
 }
 
@@ -63,6 +79,18 @@ pub struct WindowRecord {
     pub payload: Vec<u8>,
 }
 
+pub struct BookmarkRecord {
+    pub record_id: String,
+    pub payload: Vec<u8>,
+}
+
+/// The bookmark records that changed after a version of a group's collection.
+pub struct BookmarkChanges {
+    pub generation: i64,
+    pub version: i64,
+    pub records: Vec<BookmarkRecord>,
+}
+
 pub struct Store {
     connection: Connection,
     deleted_groups_log: PathBuf,
@@ -72,6 +100,11 @@ pub struct Store {
 /// Group and device IDs are 32 lowercase hexadecimal digits.
 pub fn is_valid_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Bookmark record IDs are up to 64 lowercase hexadecimal digits and hyphens, as UUIDs are.
+pub fn is_valid_record_id(id: &str) -> bool {
+    (1..=64).contains(&id.len()) && id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f' | b'-'))
 }
 
 fn token_hash(token: &str) -> Vec<u8> {
@@ -110,8 +143,23 @@ impl Store {
                 payload BLOB NOT NULL,
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY (gid, device_id)
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS bookmarks (
+                gid TEXT NOT NULL REFERENCES groups (gid) ON DELETE CASCADE,
+                record_id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                payload BLOB NOT NULL,
+                PRIMARY KEY (gid, record_id)
+            );
+            CREATE INDEX IF NOT EXISTS bookmarks_by_version ON bookmarks (gid, version);",
         )?;
+        // Data directories from before bookmarks sync lack the collection's version.
+        let has_bookmarks_version = connection
+            .prepare("SELECT 1 FROM pragma_table_info('groups') WHERE name = 'bookmarks_version'")?
+            .exists([])?;
+        if !has_bookmarks_version {
+            connection.execute_batch("ALTER TABLE groups ADD COLUMN bookmarks_version INTEGER NOT NULL DEFAULT 0;")?;
+        }
 
         let deleted_groups_log = directory.join("deleted-groups.log");
         let mut deleted_groups = HashSet::new();
@@ -185,6 +233,130 @@ impl Store {
             return Err(StoreError::Unauthorized);
         }
         Ok(generation)
+    }
+
+    /// Checks a request's token inside a transaction, and gives the group's generation.
+    fn authorize_in(transaction: &rusqlite::Transaction, gid: &str, token: &str) -> Result<i64, StoreError> {
+        let row: Option<(Vec<u8>, i64)> = transaction
+            .query_row(
+                "SELECT auth_hash, generation FROM groups WHERE gid = ?1",
+                params![gid],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((hash, generation)) = row else {
+            return Err(StoreError::GroupNotFound);
+        };
+        if !bool::from(hash.ct_eq(&token_hash(token))) {
+            return Err(StoreError::Unauthorized);
+        }
+        Ok(generation)
+    }
+
+    /// Gives the group's generation, the version of its bookmark collection, and the records that changed after
+    /// `since`, read from one snapshot of the database.
+    pub fn bookmarks(&mut self, gid: &str, token: &str, since: i64) -> Result<BookmarkChanges, StoreError> {
+        if self.deleted_groups.contains(gid) {
+            return Err(StoreError::GroupDeleted);
+        }
+        let transaction = self.connection.transaction()?;
+        let generation = Self::authorize_in(&transaction, gid, token)?;
+        let version: i64 = transaction.query_row(
+            "SELECT bookmarks_version FROM groups WHERE gid = ?1",
+            params![gid],
+            |row| row.get(0),
+        )?;
+        let mut statement = transaction.prepare(
+            "SELECT record_id, payload FROM bookmarks WHERE gid = ?1 AND version > ?2 ORDER BY version, record_id",
+        )?;
+        let records = statement
+            .query_map(params![gid, since], |row| {
+                Ok(BookmarkRecord {
+                    record_id: row.get(0)?,
+                    payload: row.get(1)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(BookmarkChanges {
+            generation,
+            version,
+            records,
+        })
+    }
+
+    /// Writes bookmark records if the collection is still at the version that `etag` names, and gives its new version.
+    pub fn put_bookmarks(
+        &mut self,
+        gid: &str,
+        token: &str,
+        generation: i64,
+        etag: &str,
+        records: &[BookmarkRecord],
+    ) -> Result<i64, StoreError> {
+        if records.is_empty() {
+            return Err(StoreError::Invalid);
+        }
+        let mut record_ids = HashSet::new();
+        for record in records {
+            if !is_valid_record_id(&record.record_id) || !record_ids.insert(record.record_id.as_str()) {
+                return Err(StoreError::Invalid);
+            }
+            if record.payload.len() > MAXIMUM_BOOKMARK_RECORD_SIZE {
+                return Err(StoreError::TooLarge);
+            }
+        }
+        if self.deleted_groups.contains(gid) {
+            return Err(StoreError::GroupDeleted);
+        }
+
+        let transaction = self.connection.transaction()?;
+        if generation != Self::authorize_in(&transaction, gid, token)? {
+            return Err(StoreError::GenerationMismatch);
+        }
+        let current_version: i64 = transaction.query_row(
+            "SELECT bookmarks_version FROM groups WHERE gid = ?1",
+            params![gid],
+            |row| row.get(0),
+        )?;
+        if etag != etag_for_version(current_version) {
+            return Err(StoreError::VersionMismatch);
+        }
+
+        // The collection's size once these records replace the ones they name.
+        let mut size: i64 = transaction.query_row(
+            &format!("SELECT COALESCE(SUM({BOOKMARK_RECORD_COST_SQL}), 0) FROM bookmarks WHERE gid = ?1"),
+            params![gid],
+            |row| row.get(0),
+        )?;
+        for record in records {
+            let replaced: Option<i64> = transaction
+                .query_row(
+                    &format!("SELECT {BOOKMARK_RECORD_COST_SQL} FROM bookmarks WHERE gid = ?1 AND record_id = ?2"),
+                    params![gid, record.record_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let cost = bookmark_record_cost(&record.record_id, record.payload.len());
+            size = size - replaced.unwrap_or(0) + i64::try_from(cost).unwrap_or(i64::MAX);
+        }
+        if size > i64::try_from(MAXIMUM_BOOKMARK_COLLECTION_SIZE).unwrap_or(i64::MAX) {
+            return Err(StoreError::TooLarge);
+        }
+
+        let version: i64 = transaction.query_row(
+            "UPDATE groups SET bookmarks_version = bookmarks_version + 1 WHERE gid = ?1 RETURNING bookmarks_version",
+            params![gid],
+            |row| row.get(0),
+        )?;
+        for record in records {
+            transaction.execute(
+                "INSERT INTO bookmarks (gid, record_id, version, payload) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (gid, record_id) DO UPDATE SET version = ?3, payload = ?4",
+                params![gid, record.record_id, version, record.payload],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(version)
     }
 
     /// Gives the group's generation and every device's window record, read from one snapshot of the database.
@@ -287,10 +459,25 @@ impl Store {
         Ok(())
     }
 
-    /// Gives every group a new generation and clears the window records, for use after restoring a backup.
+    /// Gives every group a new generation and clears the window records, for use after restoring a backup. Bookmark
+    /// records stay: devices take all of them in a full pull, and send back what the backup lacks.
+    ///
+    /// A new generation is at least the time in milliseconds, times 1024, plus a random number below 1024, so that
+    /// restoring the same backup twice gives a group a generation that it never had before, which a device might still
+    /// hold, even if the clock was set back in between. That stays below 2^53, which every JSON parser reads exactly.
     pub fn start_new_generation(&mut self) -> Result<(), StoreError> {
+        let now = i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+        )
+        .unwrap_or(0);
+        // The standard library seeds each RandomState from the operating system's random number generator.
+        let random = std::hash::BuildHasher::build_hasher(&std::collections::hash_map::RandomState::new());
+        let floor = now.saturating_mul(1024) + i64::try_from(std::hash::Hasher::finish(&random) % 1024).unwrap_or(0);
         let transaction = self.connection.transaction()?;
-        transaction.execute("UPDATE groups SET generation = generation + 1", [])?;
+        transaction.execute("UPDATE groups SET generation = MAX(generation + 1, ?1)", params![floor])?;
         transaction.execute("DELETE FROM windows", [])?;
         transaction.commit()?;
         Ok(())

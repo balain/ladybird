@@ -187,6 +187,13 @@ void SyncPage::received_message(String const& name, JsonValue const& data)
             return;
         }
         report(coordinator->set_shares_windows(*shares_windows));
+    } else if (name == "setSyncsBookmarks"sv) {
+        auto syncs_bookmarks = data.is_object() ? data.as_object().get_bool("syncsBookmarks"sv) : Optional<bool> {};
+        if (!syncs_bookmarks.has_value()) {
+            send_state();
+            return;
+        }
+        report(coordinator->set_syncs_bookmarks(*syncs_bookmarks));
     } else if (name == "leaveGroup"sv) {
         // The coordinator outlives the page, so the answer counts even if the page closes meanwhile.
         if (confirm("Leave Sync Group", "This device will stop syncing, and its windows will disappear from the group's other devices.", "Leave"))
@@ -218,6 +225,13 @@ void SyncPage::send_state(Optional<String> error)
     state.set("message"sv, coordinator->message());
     state.set("device"sv, sync_state.device_id());
     state.set("sharesWindows"sv, sync_state.shares_windows());
+    if (auto const* bookmark_store = coordinator->bookmark_store(); bookmark_store && bookmark_store->can_sync()) {
+        state.set("syncsBookmarks"sv, sync_state.syncs_bookmarks());
+    } else {
+        state.set("syncsBookmarks"sv, false);
+        auto reason = bookmark_store ? bookmark_store->reason_it_cannot_sync() : Optional<String> {};
+        state.set("bookmarksUnavailable"sv, reason.value_or("This profile's bookmarks can't sync."_string));
+    }
     if (auto last_synced_at = coordinator->last_synced_at(); last_synced_at.has_value())
         state.set("lastSyncedAt"sv, last_synced_at->milliseconds_since_epoch());
 

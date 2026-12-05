@@ -372,6 +372,7 @@ private:
     void create_session_store(ByteString const& data_directory, bool persists_sessions);
     void create_sync_coordinator(ByteString const& config_directory, ByteString const& data_directory, bool persists_sessions);
     ErrorOr<ByteString> capture_sync_snapshot() const;
+    void create_bookmark_store(ByteString const& config_directory, ByteString const& data_directory, bool uses_sql_database);
     void create_history_store(ByteString const& data_directory, bool uses_sql_database);
     void quit_for_signal();
 

@@ -143,6 +143,11 @@
                         <input type="checkbox" id="shares-windows" />
                         Share this device's windows with the group's other devices
                     </label>
+                    <label class="share-row">
+                        <input type="checkbox" id="syncs-bookmarks" />
+                        Sync this device's bookmarks with the group's other devices that sync theirs
+                    </label>
+                    <div class="description hidden" id="bookmarks-unavailable"></div>
                     <div class="actions">
                         <button class="primary-button" id="sync-now">Sync Now</button>
                         <button class="secondary-button" id="show-pairing">Pair Another Device…</button>
@@ -257,6 +262,10 @@
                 element("device").textContent = state.device;
                 element("sync-now").disabled = state.status === "syncing";
                 element("shares-windows").checked = state.sharesWindows;
+                element("syncs-bookmarks").checked = state.syncsBookmarks;
+                element("syncs-bookmarks").disabled = !!state.bookmarksUnavailable;
+                element("bookmarks-unavailable").textContent = state.bookmarksUnavailable || "";
+                element("bookmarks-unavailable").classList.toggle("hidden", !state.bookmarksUnavailable);
 
                 renderDevices(state.devices);
             }
@@ -269,6 +278,9 @@
             element("sync-now").addEventListener("click", () => ladybird.sendMessage("syncNow"));
             element("shares-windows").addEventListener("change", event => {
                 ladybird.sendMessage("setSharesWindows", { sharesWindows: event.target.checked });
+            });
+            element("syncs-bookmarks").addEventListener("change", event => {
+                ladybird.sendMessage("setSyncsBookmarks", { syncsBookmarks: event.target.checked });
             });
             element("leave-group").addEventListener("click", () => ladybird.sendMessage("leaveGroup"));
             element("delete-group").addEventListener("click", () => ladybird.sendMessage("deleteGroup"));

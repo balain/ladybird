@@ -21,9 +21,15 @@
 namespace Ladybird {
 
 static constexpr auto WINDOWS_COLLECTION = "windows"sv;
+static constexpr auto BOOKMARKS_COLLECTION = "bookmarks"sv;
+
+// Bookmarks go up in batches of about this much sealed, encoded data, which keeps each request well below what the
+// server reads.
+static constexpr size_t BOOKMARK_BATCH_SIZE = 2 * MiB;
 
 static constexpr auto FIRST_SYNC_DELAY = AK::Duration::from_seconds(5);
 static constexpr auto SYNC_INTERVAL = AK::Duration::from_seconds(60);
+static constexpr auto BOOKMARK_CHANGE_DELAY = AK::Duration::from_seconds(2);
 static constexpr auto MAXIMUM_BACKOFF = AK::Duration::from_seconds(60 * 60);
 
 // A device publishes its snapshot when it changes, and once a day besides, so the others can tell it is still around.
@@ -255,6 +261,11 @@ void SyncCoordinator::leave_group()
 
 void SyncCoordinator::forget_group(String message)
 {
+    // Another group's collection is another collection, which a later join reads in full.
+    if (m_bookmark_store) {
+        if (auto result = m_bookmark_store->forget_sync_positions(); result.is_error())
+            warnln("Unable to forget how far bookmarks synced: {}", result.error());
+    }
     if (auto result = m_state->clear_enrollment(); result.is_error())
         message = MUST(String::formatted("Unable to forget the group: {}", result.error()));
     m_failures = 0;
@@ -540,11 +551,13 @@ void SyncCoordinator::publish(Keys keys, bool is_retry)
 {
     auto snapshot_or_nothing = snapshot_to_publish();
     if (snapshot_or_nothing.is_error()) {
-        finish_operation(Status::Failed, MUST(String::formatted("Unable to capture this device's windows: {}", snapshot_or_nothing.error())));
+        // The bookmarks can still sync.
+        m_deferred_failure = MUST(String::formatted("Unable to capture this device's windows: {}", snapshot_or_nothing.error()));
+        finish_windows(move(keys));
         return;
     }
     if (!snapshot_or_nothing.value().has_value()) {
-        finish_operation(Status::Idle);
+        finish_windows(move(keys));
         return;
     }
     auto snapshot = snapshot_or_nothing.release_value().release_value();
@@ -554,7 +567,7 @@ void SyncCoordinator::publish(Keys keys, bool is_retry)
     if (window_state.acknowledged_snapshot.has_value() && window_state.acknowledged_at.has_value()
         && SyncSnapshot::have_same_windows(snapshot, *window_state.acknowledged_snapshot)
         && now - *window_state.acknowledged_at < REPUBLISH_INTERVAL) {
-        finish_operation(Status::Idle);
+        finish_windows(move(keys));
         return;
     }
 
@@ -597,7 +610,7 @@ void SyncCoordinator::publish(Keys keys, bool is_retry)
                 finish_operation(Status::Failed, MUST(String::formatted("Unable to save the sync state: {}", result.error())));
                 return;
             }
-            finish_operation(Status::Idle);
+            finish_windows(move(keys));
             return;
         }
 
@@ -607,8 +620,220 @@ void SyncCoordinator::publish(Keys keys, bool is_retry)
             pull(move(keys), [this](Keys keys) { publish(move(keys), true); });
             return;
         }
+        if (response.response_code == 413u) {
+            m_deferred_failure = "This device has too many tabs to sync."_string;
+            finish_windows(move(keys));
+            return;
+        }
         fail_for(response);
     });
+}
+
+bool SyncCoordinator::syncs_bookmarks_now() const
+{
+    return m_bookmark_store && m_bookmark_store->can_sync() && m_state->syncs_bookmarks();
+}
+
+void SyncCoordinator::finish_windows(Keys keys)
+{
+    if (!syncs_bookmarks_now()) {
+        finish_operation(Status::Idle);
+        return;
+    }
+    pull_bookmarks(move(keys), false, false);
+}
+
+void SyncCoordinator::pull_bookmarks(Keys keys, bool is_retry, bool is_full_pull)
+{
+    auto const& group_id = m_state->enrollment()->credentials.group_id;
+    Optional<BookmarkStore::SyncPosition> position;
+    if (!is_full_pull)
+        position = m_bookmark_store->sync_position(group_id);
+
+    // A profile that hasn't read the collection yet reads all of it. The Hub sends sync requests without a query.
+    auto path = position.has_value()
+        ? ByteString::formatted("/v1/groups/{}/bookmarks/after/{}", group_id, position->version)
+        : ByteString::formatted("/v1/groups/{}/bookmarks", group_id);
+
+    auto operation = m_operation;
+    send(keys, "GET"sv, path, {}, {}, [this, operation, keys, is_retry, position](Response response) mutable {
+        if (operation != m_operation)
+            return;
+        if (!syncs_bookmarks_now()) {
+            finish_operation(Status::Idle);
+            return;
+        }
+        if (response.response_code != 200u) {
+            fail_for(response);
+            return;
+        }
+
+        auto json = JsonValue::from_string(response.body);
+        if (json.is_error() || !json.value().is_object()) {
+            finish_operation(Status::Failed, "The sync server sent a response that isn't JSON."_string);
+            return;
+        }
+        auto const& object = json.value().as_object();
+        auto generation = object.get_integer<i64>("generation"sv);
+        auto version = object.get_integer<i64>("version"sv);
+        auto records = object.get_array("records"sv);
+        if (!generation.has_value() || !version.has_value() || *version < 0 || !records.has_value()) {
+            finish_operation(Status::Failed, "The sync server sent a response without bookmarks."_string);
+            return;
+        }
+
+        // A new generation means the server was restored from a backup, and an older version means the same. Either
+        // way, what this profile read of it is stale.
+        if (position.has_value() && (*generation != position->generation || *version < position->version)) {
+            pull_bookmarks(move(keys), is_retry, true);
+            return;
+        }
+
+        auto const& group_id = m_state->enrollment()->credentials.group_id;
+        Vector<BookmarkRecords::Record> pulled;
+        Vector<String> unreadable_ids;
+        records->for_each([&](JsonValue const& value) {
+            if (!value.is_object())
+                return;
+            auto record_id = value.as_object().get_string("record_id"sv);
+            auto payload = value.as_object().get_string("payload"sv);
+            if (!record_id.has_value() || !BookmarkRecords::is_valid_item_id(*record_id) || !payload.has_value())
+                return;
+
+            auto record = [&]() -> Optional<BookmarkRecords::Record> {
+                auto envelope = decode_base64url(*payload);
+                if (envelope.is_error())
+                    return {};
+                auto plaintext = WebView::SyncCrypto::open_record(keys.encryption_key, group_id, BOOKMARKS_COLLECTION, *record_id, envelope.value());
+                if (plaintext.is_error() || !Utf8View { StringView { plaintext.value() } }.validate())
+                    return {};
+                return BookmarkRecords::parse(*record_id, StringView { plaintext.value() });
+            }();
+            if (record.has_value())
+                pulled.append(record.release_value());
+            else
+                unreadable_ids.append(record_id.release_value());
+        });
+
+        BookmarkStore::SyncPosition new_position { .generation = *generation, .version = *version };
+        if (auto result = m_bookmark_store->apply_pull(group_id, new_position, move(pulled), !position.has_value(), unreadable_ids); result.is_error()) {
+            finish_operation(Status::Failed, MUST(String::formatted("Unable to save the group's bookmarks: {}", result.error())));
+            return;
+        }
+        if (!unreadable_ids.is_empty())
+            m_message = MUST(String::formatted("{} bookmark(s) came from a device that this one couldn't read.", unreadable_ids.size()));
+        upload_bookmarks(move(keys), new_position, m_bookmark_store->pending_records(), is_retry);
+    });
+}
+
+void SyncCoordinator::upload_bookmarks(Keys keys, BookmarkStore::SyncPosition position, Vector<BookmarkRecords::Record> pending, bool is_retry)
+{
+    if (pending.is_empty()) {
+        finish_operation(Status::Idle);
+        return;
+    }
+
+    auto const& group_id = m_state->enrollment()->credentials.group_id;
+    JsonArray entries;
+    Vector<BookmarkRecords::Record> batch;
+    size_t batch_size = 0;
+    size_t sent = 0;
+    for (; sent < pending.size(); ++sent) {
+        auto const& record = pending[sent];
+        auto payload = BookmarkRecords::serialize(record);
+        auto envelope = WebView::SyncCrypto::seal_record(keys.encryption_key, group_id, BOOKMARKS_COLLECTION, record.id, payload.bytes());
+        if (envelope.is_error()) {
+            finish_operation(Status::Failed, MUST(String::formatted("Unable to encrypt a bookmark: {}", envelope.error())));
+            return;
+        }
+        auto encoded = MUST(encode_base64url(envelope.value(), AK::OmitPadding::Yes));
+        auto size = encoded.bytes().size() + record.id.bytes().size();
+        // Tombstones go in requests of their own, so that a collection that's full can still shrink.
+        if (!batch.is_empty() && (batch_size + size > BOOKMARK_BATCH_SIZE || record.deleted != batch.first().deleted))
+            break;
+        batch_size += size;
+
+        JsonObject entry;
+        entry.set("record_id"sv, record.id);
+        entry.set("payload"sv, move(encoded));
+        entries.must_append(move(entry));
+        batch.append(record);
+    }
+    pending.remove(0, sent);
+
+    JsonObject body;
+    body.set("records"sv, move(entries));
+
+    Vector<HTTP::Header> headers;
+    headers.append({ "Content-Type"sv, "application/json"sv });
+    headers.append({ "X-Group-Generation"sv, ByteString::number(position.generation) });
+    headers.append({ "If-Match"sv, ByteString::formatted("\"{}\"", position.version) });
+
+    auto operation = m_operation;
+    auto path = ByteString::formatted("/v1/groups/{}/bookmarks", group_id);
+    send(keys, "POST"sv, path, move(headers), body.serialized().to_byte_string(), [this, operation, keys, position, batch = move(batch), pending = move(pending), is_retry](Response response) mutable {
+        if (operation != m_operation)
+            return;
+        if (!syncs_bookmarks_now()) {
+            finish_operation(Status::Idle);
+            return;
+        }
+
+        if (response.response_code == 200u) {
+            Optional<i64> version;
+            if (auto json = JsonValue::from_string(response.body); !json.is_error() && json.value().is_object())
+                version = json.value().as_object().get_integer<i64>("version"sv);
+            if (!version.has_value() || *version <= position.version) {
+                finish_operation(Status::Failed, "The sync server accepted the bookmarks without a valid version."_string);
+                return;
+            }
+
+            BookmarkStore::SyncPosition new_position { .generation = position.generation, .version = *version };
+            if (auto result = m_bookmark_store->acknowledge(m_state->enrollment()->credentials.group_id, new_position, batch); result.is_error()) {
+                finish_operation(Status::Failed, MUST(String::formatted("Unable to save the group's bookmarks: {}", result.error())));
+                return;
+            }
+            upload_bookmarks(move(keys), new_position, move(pending), is_retry);
+            return;
+        }
+
+        // Another device wrote first, or the response was lost and the write may have landed. Either way, merge what
+        // the server holds now, and try once more against it.
+        if (!is_retry && (response.had_network_error || response.response_code == 412u)) {
+            pull_bookmarks(move(keys), true, false);
+            return;
+        }
+        if (response.response_code == 413u) {
+            finish_operation(Status::Failed, "There are too many bookmarks to sync."_string);
+            return;
+        }
+        fail_for(response);
+    });
+}
+
+void SyncCoordinator::set_bookmark_store(BookmarkStore* bookmark_store)
+{
+    m_bookmark_store = bookmark_store;
+}
+
+ErrorOr<void> SyncCoordinator::set_syncs_bookmarks(bool syncs_bookmarks)
+{
+    if (syncs_bookmarks && (!m_bookmark_store || !m_bookmark_store->can_sync()))
+        return Error::from_string_literal("This profile's bookmarks can't sync");
+    TRY(m_state->set_syncs_bookmarks(syncs_bookmarks));
+    notify_observers();
+    if (syncs_bookmarks)
+        sync_now();
+    return {};
+}
+
+void SyncCoordinator::bookmarks_changed()
+{
+    // A pull changes the bookmarks too, while an operation is under way.
+    if (m_is_busy || !syncs_bookmarks_now() || m_status != Status::Idle)
+        return;
+    if (!m_timer->is_active() || m_timer->interval() > BOOKMARK_CHANGE_DELAY)
+        m_timer->restart(BOOKMARK_CHANGE_DELAY);
 }
 
 void SyncCoordinator::send(Keys const& keys, ByteString method, StringView path, Vector<HTTP::Header> headers, ByteString body, Function<void(Response)> on_response)
@@ -647,6 +872,7 @@ void SyncCoordinator::start_operation()
 {
     VERIFY(!m_is_busy);
     m_is_busy = true;
+    m_deferred_failure.clear();
     ++m_operation;
     m_status_before_operation = m_status;
     set_status(Status::Syncing, {});
@@ -668,6 +894,12 @@ void SyncCoordinator::finish_operation(Status status, String message)
 {
     m_is_busy = false;
     m_stop_request = nullptr;
+
+    // A part of the operation that failed without stopping the rest.
+    if (auto failure = move(m_deferred_failure); failure.has_value() && status == Status::Idle) {
+        status = Status::Failed;
+        message = failure.release_value();
+    }
 
     if (m_is_joining) {
         m_is_joining = false;

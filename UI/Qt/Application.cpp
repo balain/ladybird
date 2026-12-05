@@ -742,7 +742,7 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
     m_settings = make<WebView::Settings>(WebView::Settings::create_from_json(TRY(JsonValue::from_string(state.settings_json))));
     create_session_store(state.data_directory, state.persists_sessions);
     create_history_store(state.data_directory, state.uses_sql_database);
-    m_bookmark_store = make<BookmarkStore>(BookmarkStore::create(LexicalPath::join(state.config_directory, "Bookmarks.json"sv).string(), *m_favicon_store));
+    create_bookmark_store(state.config_directory, state.data_directory, state.uses_sql_database);
     create_sync_coordinator(state.config_directory, state.data_directory, state.persists_sessions && !state.profile_is_temporary);
 
     m_browser_options.disable_sandbox = state.sandbox_is_disabled ? WebView::DisableSandbox::Yes : WebView::DisableSandbox::No;
@@ -1122,7 +1122,7 @@ void Application::create_platform_actions()
     m_profile_is_temporary = WebView::Application::profile().is_temporary();
     create_session_store(WebView::Application::profile().paths().data, hub.persists_sessions());
     create_history_store(WebView::Application::profile().paths().data, WebView::Application::browser_options().disable_sql_database == WebView::DisableSQLDatabase::No);
-    m_bookmark_store = make<BookmarkStore>(BookmarkStore::create(LexicalPath::join(WebView::Application::profile().paths().config, "Bookmarks.json"sv).string(), *m_favicon_store));
+    create_bookmark_store(WebView::Application::profile().paths().config, WebView::Application::profile().paths().data, WebView::Application::browser_options().disable_sql_database == WebView::DisableSQLDatabase::No);
 
     if (hub.devtools_enabled())
         m_devtools_port = WebView::Application::browser_options().devtools_port;
@@ -1437,6 +1437,7 @@ void Application::create_sync_coordinator(ByteString const& config_directory, By
     };
 
     m_sync_coordinator = SyncCoordinator::create(state.release_value(), move(send_request), [this] { return capture_sync_snapshot(); });
+    m_sync_coordinator->set_bookmark_store(m_bookmark_store.ptr());
 }
 
 ErrorOr<ByteString> Application::capture_sync_snapshot() const
@@ -1500,6 +1501,18 @@ void Application::create_session_store(ByteString const& data_directory, bool pe
         }
     }
 #endif
+}
+
+void Application::create_bookmark_store(ByteString const& config_directory, ByteString const& data_directory, bool uses_sql_database)
+{
+    RefPtr<Database::Database> database;
+    if (uses_sql_database) {
+        if (auto result = Database::Database::create(data_directory, "Bookmarks"sv); result.is_error())
+            warnln("Unable to open the bookmarks database: {}", result.error());
+        else
+            database = result.release_value();
+    }
+    m_bookmark_store = BookmarkStore::create(LexicalPath::join(config_directory, "Bookmarks.json"sv).string(), *m_favicon_store, move(database));
 }
 
 void Application::create_history_store(ByteString const& data_directory, bool uses_sql_database)
