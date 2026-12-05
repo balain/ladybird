@@ -157,6 +157,76 @@ void SyncCoordinator::sync_now()
     ensure_group(keys.release_value());
 }
 
+ErrorOr<void> SyncCoordinator::set_shares_windows(bool shares_windows)
+{
+    // A device that shares its windows again shares them as they are now, not as they were when it last held them. The
+    // held snapshot goes first, so a failure in between never leaves it to be shared.
+    if (shares_windows) {
+        m_is_holding = false;
+        if (m_state->enrollment().has_value() && m_state->window_state().held_snapshot.has_value()) {
+            auto window_state = m_state->window_state();
+            window_state.held_snapshot.clear();
+            TRY(m_state->save_window_state(move(window_state)));
+        }
+    }
+    TRY(m_state->set_shares_windows(shares_windows));
+    notify_observers();
+    sync_now();
+    return {};
+}
+
+void SyncCoordinator::hold_windows()
+{
+    // A join that the server hasn't accepted has no window state to keep.
+    if (!m_state->enrollment().has_value() || m_is_joining)
+        return;
+
+    auto snapshot = m_capture_snapshot();
+    if (snapshot.is_error()) {
+        warnln("Unable to capture this device's windows for sync: {}", snapshot.error());
+        return;
+    }
+    // Once the windows are held, a capture without windows doesn't replace them, as when Ladybird quits while no
+    // regular window is open.
+    if (m_is_holding && SyncSnapshot::has_no_windows(snapshot.value()))
+        return;
+
+    // The server would refuse a snapshot this large, and the next launch couldn't read it back. Holding keeps the last
+    // published snapshot in its place.
+    m_is_holding = true;
+    if (snapshot.value().length() + WebView::SyncCrypto::envelope_overhead > SyncState::maximum_snapshot_size) {
+        warnln("This device's windows are too large to keep for sync");
+        return;
+    }
+
+    auto window_state = m_state->window_state();
+    window_state.held_snapshot = snapshot.release_value();
+    if (auto result = m_state->save_window_state(move(window_state)); result.is_error())
+        warnln("Unable to keep this device's windows for sync: {}", result.error());
+}
+
+void SyncCoordinator::finish_launching()
+{
+    m_has_finished_launching = true;
+}
+
+void SyncCoordinator::regular_window_opened()
+{
+    if (m_has_finished_launching && m_is_holding)
+        release_held_windows();
+}
+
+void SyncCoordinator::release_held_windows()
+{
+    m_is_holding = false;
+    if (!m_state->enrollment().has_value() || !m_state->window_state().held_snapshot.has_value())
+        return;
+    auto window_state = m_state->window_state();
+    window_state.held_snapshot.clear();
+    if (auto result = m_state->save_window_state(move(window_state)); result.is_error())
+        warnln("Unable to let go of this device's held windows: {}", result.error());
+}
+
 void SyncCoordinator::leave_group()
 {
     if (!m_state->enrollment().has_value())
@@ -384,8 +454,10 @@ void SyncCoordinator::pull(Keys keys, Function<void(Keys)> then)
         auto const& group_id = m_state->enrollment()->credentials.group_id;
         auto window_state = m_state->window_state();
         // A new generation means the server was restored from a backup, so what this device knew of it is stale.
-        if (*generation != window_state.generation)
-            window_state = SyncWindowState { .generation = *generation, .etag = {}, .acknowledged_snapshot = {}, .acknowledged_at = {} };
+        if (*generation != window_state.generation) {
+            auto held_snapshot = move(window_state.held_snapshot);
+            window_state = SyncWindowState { .generation = *generation, .etag = {}, .acknowledged_snapshot = {}, .acknowledged_at = {}, .held_snapshot = move(held_snapshot) };
+        }
         window_state.etag.clear();
 
         Optional<ByteString> own_snapshot;
@@ -441,25 +513,53 @@ void SyncCoordinator::pull(Keys keys, Function<void(Keys)> then)
     });
 }
 
+ErrorOr<Optional<ByteString>> SyncCoordinator::snapshot_to_publish()
+{
+    auto const& window_state = m_state->window_state();
+
+    // A device that doesn't share its windows withdraws them. One without a record has none to withdraw.
+    if (!m_state->shares_windows()) {
+        if (!window_state.etag.has_value() || window_state.acknowledged_snapshot == SyncSnapshot::withdrawn())
+            return OptionalNone {};
+        return SyncSnapshot::withdrawn();
+    }
+
+    auto snapshot = TRY(m_capture_snapshot());
+    if (m_is_holding) {
+        // Windows that show web pages again speak for themselves.
+        if (!SyncSnapshot::has_no_windows(snapshot)) {
+            release_held_windows();
+            return snapshot;
+        }
+        return window_state.held_snapshot;
+    }
+    return snapshot;
+}
+
 void SyncCoordinator::publish(Keys keys, bool is_retry)
 {
-    auto snapshot = m_capture_snapshot();
-    if (snapshot.is_error()) {
-        finish_operation(Status::Failed, MUST(String::formatted("Unable to capture this device's windows: {}", snapshot.error())));
+    auto snapshot_or_nothing = snapshot_to_publish();
+    if (snapshot_or_nothing.is_error()) {
+        finish_operation(Status::Failed, MUST(String::formatted("Unable to capture this device's windows: {}", snapshot_or_nothing.error())));
         return;
     }
+    if (!snapshot_or_nothing.value().has_value()) {
+        finish_operation(Status::Idle);
+        return;
+    }
+    auto snapshot = snapshot_or_nothing.release_value().release_value();
 
     auto const& window_state = m_state->window_state();
     auto now = UnixDateTime::now();
     if (window_state.acknowledged_snapshot.has_value() && window_state.acknowledged_at.has_value()
-        && SyncSnapshot::have_same_windows(snapshot.value(), *window_state.acknowledged_snapshot)
+        && SyncSnapshot::have_same_windows(snapshot, *window_state.acknowledged_snapshot)
         && now - *window_state.acknowledged_at < REPUBLISH_INTERVAL) {
         finish_operation(Status::Idle);
         return;
     }
 
     auto const& credentials = m_state->enrollment()->credentials;
-    auto envelope = WebView::SyncCrypto::seal_record(keys.encryption_key, credentials.group_id, WINDOWS_COLLECTION, m_state->device_id(), snapshot.value().bytes());
+    auto envelope = WebView::SyncCrypto::seal_record(keys.encryption_key, credentials.group_id, WINDOWS_COLLECTION, m_state->device_id(), snapshot.bytes());
     if (envelope.is_error()) {
         finish_operation(Status::Failed, MUST(String::formatted("Unable to encrypt this device's windows: {}", envelope.error())));
         return;
@@ -478,7 +578,7 @@ void SyncCoordinator::publish(Keys keys, bool is_retry)
 
     auto operation = m_operation;
     auto path = ByteString::formatted("/v1/groups/{}/windows/{}", credentials.group_id, m_state->device_id());
-    send(keys, "PUT"sv, path, move(headers), body.serialized().to_byte_string(), [this, operation, keys, is_retry, snapshot = snapshot.release_value(), now](Response response) mutable {
+    send(keys, "PUT"sv, path, move(headers), body.serialized().to_byte_string(), [this, operation, keys, is_retry, snapshot = move(snapshot), now](Response response) mutable {
         if (operation != m_operation)
             return;
 

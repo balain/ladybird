@@ -17,6 +17,8 @@
 namespace WebView::SyncCrypto {
 
 static constexpr size_t key_length = 32;
+// What sealing adds to a record: a version byte, a 12-byte nonce, and a 16-byte tag.
+static constexpr size_t envelope_overhead = 1 + 12 + 16;
 
 // What a device needs to join a group. It is a secret: whoever has it can read and change the group's data.
 struct GroupCredentials {

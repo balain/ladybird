@@ -192,6 +192,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         }
     }
 
+    app->did_finish_launching();
+
     // NB: Messages to the Hub arrive in order, so this comes after whatever these windows have asked to show.
     if (auto* hub = Ladybird::HubConnection::the_if_connected())
         hub->async_ui_did_start();

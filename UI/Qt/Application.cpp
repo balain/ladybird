@@ -1449,10 +1449,9 @@ ErrorOr<ByteString> Application::capture_sync_snapshot() const
             .is_private = window->is_private() == WebView::IsPrivate::Yes,
             .is_popup = window->is_popup_window(),
         };
+        snapshot_window.active_tab_index = static_cast<size_t>(window->session_active_tab_index());
         for (int i = 0; i < window->tab_count(); ++i) {
             auto& tab = *window->tab_at(i);
-            if (&tab == window->current_tab())
-                snapshot_window.active_tab_index = static_cast<size_t>(i);
             if (tab.is_loaded()) {
                 auto const& view = tab.view();
                 TRY(snapshot_window.tabs.try_append({ .url = view.url(), .title = view.title().to_utf8(), .pinned = tab.is_pinned() }));
@@ -1611,6 +1610,12 @@ void Application::did_clear_history_since(UnixDateTime since)
     on_recently_closed_entries_changed();
 }
 
+void Application::did_finish_launching()
+{
+    if (m_sync_coordinator)
+        m_sync_coordinator->finish_launching();
+}
+
 void Application::quit_for_signal()
 {
     if (m_quit_is_finishing)
@@ -1620,6 +1625,8 @@ void Application::quit_for_signal()
     // NB: QApplication::quit() would ask the windows to close first, which their pages may refuse. A signal does not
     //     wait for them, so this ends the event loop directly.
     m_quit_is_finishing = true;
+    if (m_sync_coordinator)
+        m_sync_coordinator->hold_windows();
     session_store(WebView::IsPrivate::No).application_quitting();
     Core::EventLoop::current().quit(0);
 }
@@ -2067,6 +2074,9 @@ void Application::finish_quit()
     // The session store hears of the quit only once every window has agreed, so a canceled quit never reaches it. In
     // quitting mode, it keeps each window that closes as an open one, for the next launch to recover.
     m_quit_is_finishing = true;
+    // Sync keeps every window's tabs for the next launch to publish, before any window closes.
+    if (m_sync_coordinator)
+        m_sync_coordinator->hold_windows();
     session_store(WebView::IsPrivate::No).application_quitting();
 
     // Each window's pages agreed, so it closes at once; the active window goes last, so no close activates another.

@@ -23,9 +23,8 @@ namespace Ladybird {
 
 static constexpr auto ENROLLMENT_FILE_NAME = "Sync.json"sv;
 static constexpr u32 SYNC_SCHEMA_BASELINE_VERSION = 1u;
+static constexpr u32 SYNC_SCHEMA_HELD_SNAPSHOT_VERSION = 2u;
 
-// A snapshot is at most 256 KiB on the server, and its envelope adds a little.
-static constexpr size_t MAXIMUM_SNAPSHOT_SIZE = 256 * KiB;
 static constexpr size_t MAXIMUM_TEXT_SIZE = 256;
 static constexpr size_t MAXIMUM_REMOTE_DEVICES = 64;
 
@@ -54,6 +53,13 @@ static ErrorOr<void> migrate(Database::Database& database)
                 );
             )#"sv,
         },
+        {
+            .version = SYNC_SCHEMA_HELD_SNAPSHOT_VERSION,
+            .sql = R"#(
+                ALTER TABLE SyncWindowState ADD COLUMN held_snapshot TEXT;
+                ALTER TABLE SyncDevice ADD COLUMN shares_windows INTEGER NOT NULL DEFAULT 1;
+            )#"sv,
+        },
     });
 
     if (TRY(database.migrate("Sync"sv, migrations)) == Database::MigrationOutcome::DatabaseTooNew)
@@ -64,13 +70,14 @@ static ErrorOr<void> migrate(Database::Database& database)
 static ErrorOr<SyncState::Statements> prepare_statements(Database::Database& database)
 {
     SyncState::Statements statements;
-    statements.select_device_id = TRY(database.prepare_statement("SELECT device_id FROM SyncDevice WHERE singleton = 1;"sv));
+    statements.select_device_id = TRY(database.prepare_statement("SELECT device_id, shares_windows FROM SyncDevice WHERE singleton = 1;"sv));
     statements.insert_device_id = TRY(database.prepare_statement("INSERT INTO SyncDevice (singleton, device_id) VALUES (1, :device_id);"sv));
+    statements.update_shares_windows = TRY(database.prepare_statement("UPDATE SyncDevice SET shares_windows = :shares_windows WHERE singleton = 1;"sv));
     statements.select_window_state = TRY(database.prepare_statement(
-        "SELECT generation, etag, acknowledged_snapshot, acknowledged_at FROM SyncWindowState WHERE group_id = :group_id;"sv));
+        "SELECT generation, etag, acknowledged_snapshot, acknowledged_at, held_snapshot FROM SyncWindowState WHERE group_id = :group_id;"sv));
     statements.upsert_window_state = TRY(database.prepare_statement(R"#(
-        INSERT OR REPLACE INTO SyncWindowState (group_id, generation, etag, acknowledged_snapshot, acknowledged_at)
-        VALUES (:group_id, :generation, :etag, :acknowledged_snapshot, :acknowledged_at);
+        INSERT OR REPLACE INTO SyncWindowState (group_id, generation, etag, acknowledged_snapshot, acknowledged_at, held_snapshot)
+        VALUES (:group_id, :generation, :etag, :acknowledged_snapshot, :acknowledged_at, :held_snapshot);
     )#"sv));
     statements.select_remote_windows = TRY(database.prepare_statement(
         "SELECT device_id, snapshot FROM SyncRemoteWindows WHERE group_id = :group_id ORDER BY device_id;"sv));
@@ -156,6 +163,7 @@ ErrorOr<void> SyncState::load()
         [](auto&) -> ErrorOr<void> { return {}; },
         [&](Database::ResultRow& row) -> ErrorOr<void> {
             device_id = TRY(row.read_text("device_id"sv, MAXIMUM_TEXT_SIZE));
+            m_shares_windows = TRY(row.read_integer<i64>("shares_windows"sv)) != 0;
             return {};
         }));
 
@@ -186,10 +194,12 @@ ErrorOr<void> SyncState::load()
         [&](Database::ResultRow& row) -> ErrorOr<void> {
             m_window_state.generation = TRY(row.read_integer<i64>("generation"sv));
             m_window_state.etag = TRY(row.read_optional_text("etag"sv, MAXIMUM_TEXT_SIZE));
-            if (auto snapshot = TRY(row.read_optional_text("acknowledged_snapshot"sv, MAXIMUM_SNAPSHOT_SIZE)); snapshot.has_value())
+            if (auto snapshot = TRY(row.read_optional_text("acknowledged_snapshot"sv, maximum_snapshot_size)); snapshot.has_value())
                 m_window_state.acknowledged_snapshot = snapshot->to_byte_string();
             if (auto at = TRY(row.read_optional_integer<i64>("acknowledged_at"sv)); at.has_value())
                 m_window_state.acknowledged_at = UnixDateTime::from_milliseconds_since_epoch(*at);
+            if (auto snapshot = TRY(row.read_optional_text("held_snapshot"sv, maximum_snapshot_size)); snapshot.has_value())
+                m_window_state.held_snapshot = snapshot->to_byte_string();
             return {};
         }));
 
@@ -198,7 +208,7 @@ ErrorOr<void> SyncState::load()
         MAXIMUM_REMOTE_DEVICES,
         [&](auto& bind) -> ErrorOr<void> { return bind("group_id"sv, group_id); },
         [&](Database::ResultRow& row) -> ErrorOr<SyncRemoteWindows> {
-            auto snapshot = TRY(row.read_text("snapshot"sv, MAXIMUM_SNAPSHOT_SIZE));
+            auto snapshot = TRY(row.read_text("snapshot"sv, maximum_snapshot_size));
             return SyncRemoteWindows {
                 .device_id = TRY(row.read_text("device_id"sv, MAXIMUM_TEXT_SIZE)),
                 .snapshot = snapshot.to_byte_string(),
@@ -278,9 +288,22 @@ ErrorOr<void> SyncState::save_window_state(SyncWindowState state)
             acknowledged_snapshot = TRY(String::from_byte_string(*state.acknowledged_snapshot));
         TRY(bind("acknowledged_snapshot"sv, acknowledged_snapshot));
         TRY(bind("acknowledged_at"sv, state.acknowledged_at));
+        Optional<String> held_snapshot;
+        if (state.held_snapshot.has_value())
+            held_snapshot = TRY(String::from_byte_string(*state.held_snapshot));
+        TRY(bind("held_snapshot"sv, held_snapshot));
         return {};
     }));
     m_window_state = move(state);
+    return {};
+}
+
+ErrorOr<void> SyncState::set_shares_windows(bool shares_windows)
+{
+    TRY(m_database->try_execute_bound_statement(m_statements.update_shares_windows, [&](auto& bind) -> ErrorOr<void> {
+        return bind("shares_windows"sv, static_cast<i64>(shares_windows));
+    }));
+    m_shares_windows = shares_windows;
     return {};
 }
 

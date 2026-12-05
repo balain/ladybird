@@ -87,6 +87,31 @@ TEST_CASE(snapshots_compare_by_their_windows_not_their_time)
     EXPECT(!SyncSnapshot::parse("not json"sv).has_value());
 }
 
+TEST_CASE(snapshots_keep_their_active_tab_and_age)
+{
+    Vector<SyncSnapshot::Window> windows;
+    windows.append({
+        .tabs = { tab("about:newtab"sv, "New Tab"sv), tab("https://example.com/"sv, "Example"sv), tab("about:settings"sv, "Settings"sv), tab("https://example.org/"sv, "Org"sv) },
+        .active_tab_index = 3,
+        .is_private = false,
+        .is_popup = false,
+    });
+    auto captured_at = UnixDateTime::from_milliseconds_since_epoch(1'000'000);
+    auto snapshot = MUST(SyncSnapshot::serialize("Laptop"sv, captured_at, windows));
+    auto parsed = SyncSnapshot::parse(snapshot).value();
+    EXPECT_EQ(parsed.get_array("windows"sv)->at(0).as_object().get_integer<i64>("active_tab_index"sv).value(), 1);
+    EXPECT(!SyncSnapshot::has_no_windows(snapshot));
+
+    // A device hides another's snapshot once it's 30 days old.
+    EXPECT(!SyncSnapshot::is_too_old(parsed, captured_at + SyncSnapshot::MAXIMUM_AGE));
+    EXPECT(SyncSnapshot::is_too_old(parsed, captured_at + SyncSnapshot::MAXIMUM_AGE + AK::Duration::from_seconds(1)));
+
+    // A snapshot of windows without web pages, or a withdrawal, has no windows to show.
+    windows[0].tabs = { tab("about:newtab"sv, "New Tab"sv) };
+    EXPECT(SyncSnapshot::has_no_windows(MUST(SyncSnapshot::serialize("Laptop"sv, captured_at, windows))));
+    EXPECT(SyncSnapshot::has_no_windows(SyncSnapshot::withdrawn()));
+}
+
 static WebView::SyncCrypto::GroupCredentials credentials()
 {
     return {
@@ -112,7 +137,7 @@ TEST_CASE(sync_state_keeps_the_device_and_the_group_in_their_places)
         EXPECT(!state->enrollment().has_value());
 
         MUST(state->save_enrollment({ .credentials = group, .group_confirmed = true }));
-        MUST(state->save_window_state({ .generation = 3, .etag = "\"7\""_string, .acknowledged_snapshot = ByteString { "{}" }, .acknowledged_at = UnixDateTime::from_milliseconds_since_epoch(99) }));
+        MUST(state->save_window_state({ .generation = 3, .etag = "\"7\""_string, .acknowledged_snapshot = ByteString { "{}" }, .acknowledged_at = UnixDateTime::from_milliseconds_since_epoch(99), .held_snapshot = {} }));
         MUST(state->save_remote_windows({ { .device_id = "0123456789abcdef0123456789abcdef"_string, .snapshot = ByteString { "{\"windows\":[]}" } } }));
     }
 
@@ -287,17 +312,34 @@ private:
 
 struct Device {
     QTemporaryDir directory;
+    FakeSyncServer& server;
+    ByteString name;
     Vector<SyncSnapshot::Window> windows;
     OwnPtr<SyncCoordinator> coordinator;
 
     Device(FakeSyncServer& server, StringView name)
+        : server(server)
+        , name(name)
     {
         VERIFY(directory.isValid());
+        start();
+    }
+
+    void start()
+    {
         auto path = ByteString { directory.path().toUtf8().constData() };
         auto state = MUST(SyncState::create(ByteString::formatted("{}/config", path), ByteString::formatted("{}/data", path)));
-        coordinator = SyncCoordinator::create(move(state), server.transport(), [this, name = ByteString { name }]() {
+        coordinator = SyncCoordinator::create(move(state), server.transport(), [this]() {
             return SyncSnapshot::serialize(name, UnixDateTime::now(), windows);
         });
+    }
+
+    // Ladybird quits and launches again, with the windows that the launch opens.
+    void restart(Vector<SyncSnapshot::Window> launch_windows = {})
+    {
+        coordinator = nullptr;
+        windows = move(launch_windows);
+        start();
     }
 
     bool has_saved_enrollment() const
@@ -517,4 +559,126 @@ TEST_CASE(a_withdrawal_that_a_proxy_answers_is_reported)
     laptop.coordinator->leave_group();
     EXPECT_EQ(laptop.coordinator->status(), SyncCoordinator::Status::NotEnrolled);
     EXPECT(laptop.coordinator->message().contains("couldn't withdraw"sv));
+}
+
+TEST_CASE(the_last_windows_stay_shared_until_a_regular_window_opens)
+{
+    Core::EventLoop event_loop;
+    FakeSyncServer server;
+
+    Device laptop(server, "Laptop"sv);
+    laptop.open("https://laptop.example/"sv);
+    MUST(laptop.coordinator->create_group(parse_url("http://127.0.0.1:8787/"sv)));
+    laptop.coordinator->finish_launching();
+    Device desktop(server, "Desktop"sv);
+    MUST(desktop.coordinator->join_group(MUST(laptop.coordinator->pairing_string())));
+    EXPECT_EQ(desktop.remote_urls(), Vector<ByteString> { "https://laptop.example/" });
+
+    // The last regular window closes. Its tabs stand for the laptop's windows, so the others still see them.
+    laptop.coordinator->hold_windows();
+    laptop.windows.clear();
+    laptop.coordinator->sync_now();
+    desktop.coordinator->sync_now();
+    EXPECT_EQ(desktop.remote_urls(), Vector<ByteString> { "https://laptop.example/" });
+
+    // Quitting with no regular window open keeps them too.
+    laptop.coordinator->hold_windows();
+    laptop.coordinator->sync_now();
+    desktop.coordinator->sync_now();
+    EXPECT_EQ(desktop.remote_urls(), Vector<ByteString> { "https://laptop.example/" });
+
+    // A regular window that the user opens stands for itself, even with no web pages in it.
+    laptop.coordinator->regular_window_opened();
+    laptop.coordinator->sync_now();
+    desktop.coordinator->sync_now();
+    EXPECT(desktop.remote_urls().is_empty());
+}
+
+TEST_CASE(a_launch_never_replaces_shared_windows_with_none)
+{
+    Core::EventLoop event_loop;
+    FakeSyncServer server;
+
+    Device laptop(server, "Laptop"sv);
+    laptop.open("https://first.example/"sv);
+    MUST(laptop.coordinator->create_group(parse_url("http://127.0.0.1:8787/"sv)));
+    Device desktop(server, "Desktop"sv);
+    MUST(desktop.coordinator->join_group(MUST(laptop.coordinator->pairing_string())));
+
+    // A tab opens, and Ladybird quits before it's shared. The quit keeps it for the next launch to share.
+    laptop.open("https://second.example/"sv);
+    laptop.coordinator->hold_windows();
+
+    // The launch restores no tabs, and opens a window of its own, which doesn't stand for the user's windows.
+    laptop.restart();
+    laptop.coordinator->regular_window_opened();
+    laptop.coordinator->finish_launching();
+    laptop.coordinator->sync_now();
+    desktop.coordinator->sync_now();
+    EXPECT_EQ(desktop.remote_urls(), (Vector<ByteString> { "https://first.example/", "https://second.example/" }));
+
+    // Once the user opens a web page, it's shared.
+    laptop.open("https://third.example/"sv);
+    laptop.coordinator->sync_now();
+    desktop.coordinator->sync_now();
+    EXPECT_EQ(desktop.remote_urls(), Vector<ByteString> { "https://third.example/" });
+
+    // After a crash, nothing was held, and the launch still leaves the shared windows be.
+    laptop.restart();
+    laptop.coordinator->finish_launching();
+    laptop.coordinator->sync_now();
+    desktop.coordinator->sync_now();
+    EXPECT_EQ(desktop.remote_urls(), Vector<ByteString> { "https://third.example/" });
+}
+
+TEST_CASE(a_device_that_stops_sharing_withdraws_until_the_server_acknowledges_it)
+{
+    Core::EventLoop event_loop;
+    FakeSyncServer server;
+
+    Device laptop(server, "Laptop"sv);
+    laptop.open("https://laptop.example/"sv);
+    MUST(laptop.coordinator->create_group(parse_url("http://127.0.0.1:8787/"sv)));
+    Device desktop(server, "Desktop"sv);
+    desktop.open("https://desktop.example/"sv);
+    MUST(desktop.coordinator->join_group(MUST(laptop.coordinator->pairing_string())));
+    EXPECT_EQ(desktop.remote_urls().size(), 1u);
+
+    // The withdrawal fails, so it's sent again, from the next launch on if need be.
+    server.replace_response_of = server.request_count + 2;
+    server.replacement_status = 500;
+    MUST(laptop.coordinator->set_shares_windows(false));
+    EXPECT_EQ(laptop.coordinator->status(), SyncCoordinator::Status::Failed);
+    laptop.restart(laptop.windows);
+    EXPECT(!laptop.coordinator->state().shares_windows());
+    laptop.coordinator->sync_now();
+    EXPECT_EQ(laptop.coordinator->status(), SyncCoordinator::Status::Idle);
+    desktop.coordinator->sync_now();
+    EXPECT(desktop.remote_urls().is_empty());
+
+    // Once acknowledged, the withdrawal isn't sent again, and the laptop still sees the others' windows.
+    auto requests = server.request_count;
+    laptop.coordinator->sync_now();
+    EXPECT_EQ(server.request_count, requests + 1);
+    EXPECT_EQ(laptop.remote_urls(), Vector<ByteString> { "https://desktop.example/" });
+
+    // A server restored from a backup has no record for the laptop, which is as good as withdrawn.
+    server.groups.begin()->value.generation = 2;
+    server.groups.begin()->value.records.remove(laptop.coordinator->state().device_id().to_byte_string());
+    requests = server.request_count;
+    laptop.coordinator->sync_now();
+    EXPECT_EQ(server.request_count, requests + 1);
+
+    MUST(laptop.coordinator->set_shares_windows(true));
+    desktop.coordinator->sync_now();
+    EXPECT_EQ(desktop.remote_urls(), Vector<ByteString> { "https://laptop.example/" });
+
+    // Sharing again after a launch that opened no web pages shares the windows as they are, not as the quit held them.
+    laptop.coordinator->hold_windows();
+    laptop.restart();
+    laptop.coordinator->finish_launching();
+    MUST(laptop.coordinator->set_shares_windows(false));
+    MUST(laptop.coordinator->set_shares_windows(true));
+    desktop.coordinator->sync_now();
+    EXPECT(desktop.remote_urls().is_empty());
 }

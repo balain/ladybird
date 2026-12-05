@@ -140,6 +140,8 @@ public:
     void offer_to_restore_unexpectedly_closed_tabs();
     void open_startup_tabs(BrowserWindow&, Vector<URL::URL> const&);
     SessionLaunchPolicy launch_restore_policy() const;
+    // Once the launch has opened its windows, a regular window that opens is the user's doing.
+    void did_finish_launching();
 
     void open_new_tab();
     void open_new_window(WebView::IsPrivate);
@@ -256,6 +258,8 @@ private:
     void create_application_actions(PageOptions const&);
     void create_view_actions();
     void create_history_actions();
+    void update_other_devices_menu(QMenu&);
+    void open_window_from_other_device(Vector<BrowserWindow::TabFromOtherDevice> const&, size_t active_tab_index);
     void create_debug_actions(PageOptions const&);
     void create_help_actions();
 
@@ -430,6 +434,7 @@ private:
 
     QMenu* m_bookmarks_menu { nullptr };
     QMenu* m_history_menu { nullptr };
+    QMenu* m_other_devices_menu { nullptr };
     QMenu* m_inspect_menu { nullptr };
     QMenu* m_debug_menu { nullptr };
     QMenu* m_help_menu { nullptr };
