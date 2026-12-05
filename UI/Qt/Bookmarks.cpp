@@ -14,6 +14,7 @@
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/Menu.h>
 #include <UI/Qt/StringUtils.h>
+#include <UI/Qt/SyncCoordinator.h>
 #include <UI/Qt/Tab.h>
 
 #include <QActionGroup>
@@ -33,10 +34,13 @@ Bookmarks::Bookmarks(BookmarkStore& store)
     update_autocomplete_bookmarks();
     create_actions();
 
-    HashTable<String> favicon_hashes;
-    for (auto const& favicon_hash : m_store.favicon_hashes())
-        favicon_hashes.set(favicon_hash);
-    Application::the().remove_unreferenced_favicons(move(favicon_hashes));
+    // Bookmarks that live only in memory might not name every favicon that the saved ones use.
+    if (m_store.knows_every_favicon()) {
+        HashTable<String> favicon_hashes;
+        for (auto const& favicon_hash : m_store.favicon_hashes())
+            favicon_hashes.set(favicon_hash);
+        Application::the().remove_unreferenced_favicons(move(favicon_hashes));
+    }
 }
 
 Bookmarks::~Bookmarks() = default;
@@ -44,6 +48,9 @@ Bookmarks::~Bookmarks() = default;
 void Bookmarks::bookmarks_changed()
 {
     update_autocomplete_bookmarks();
+
+    if (auto* sync_coordinator = Application::sync_coordinator())
+        sync_coordinator->bookmarks_changed();
 
     for (auto const& menu : m_menus) {
         if (menu)
@@ -202,9 +209,9 @@ QMenu& Bookmarks::create_context_menu(QWidget& parent, ContextMenuType type, Str
                 return;
             Application::the().display_edit_bookmark_dialog(*current_bookmark, parent_folder_id)->when_resolved([this, id, parent_folder_id](Application::BookmarkDialogResult result) {
                 auto& bookmark = result.data.get<BookmarkItem::Bookmark>();
-                m_store.edit_bookmark(id, move(bookmark.url), move(bookmark.title));
+                auto edited_id = m_store.edit_bookmark(id, move(bookmark.url), move(bookmark.title));
                 if (parent_folder_id != result.target_folder_id)
-                    m_store.move_item(id, result.target_folder_id, NumericLimits<size_t>::max());
+                    m_store.move_item(edited_id, result.target_folder_id, NumericLimits<size_t>::max());
             });
         });
         add_menu_action(*menu, "Copy Link"sv, [this, id]() {

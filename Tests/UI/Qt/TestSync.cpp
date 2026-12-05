@@ -10,10 +10,15 @@
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
 #include <AK/OwnPtr.h>
+#include <LibCore/Directory.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/System.h>
 #include <LibDatabase/Database.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
+#include <LibWebView/FaviconStore.h>
+#include <LibWebView/Utilities.h>
+#include <UI/Qt/BookmarkStore.h>
 #include <UI/Qt/SyncCoordinator.h>
 #include <UI/Qt/SyncSnapshot.h>
 #include <UI/Qt/SyncState.h>
@@ -176,11 +181,17 @@ public:
         ByteString etag;
         ByteString payload;
     };
+    struct BookmarkRecord {
+        i64 version { 0 };
+        ByteString payload;
+    };
     struct Group {
         ByteString token;
         i64 generation { 1 };
         u64 version { 0 };
         HashMap<ByteString, Record> records;
+        i64 bookmarks_version { 0 };
+        HashMap<ByteString, BookmarkRecord> bookmarks;
     };
 
     size_t request_count { 0 };
@@ -195,11 +206,18 @@ public:
     Function<void()> interference;
 
     HashMap<ByteString, Group> groups;
+    size_t bookmark_uploads { 0 };
+    bool refuses_windows_as_too_large { false };
 
     SyncCoordinator::SendRequest transport()
     {
         return [this](ByteString method, URL::URL const& url, Vector<HTTP::Header> headers, ByteString body, Function<void(SyncCoordinator::Response)> on_response) -> Function<void()> {
             ++request_count;
+            // The Hub relays only requests to a valid server URL.
+            if (!WebView::SyncCrypto::is_valid_server_url(url)) {
+                on_response({ .had_network_error = true, .response_code = {}, .body = {} });
+                return {};
+            }
             if (interfere_before == request_count)
                 interference();
             if (replace_response_of == request_count) {
@@ -251,7 +269,7 @@ private:
         if (segments.size() == 3 && method == "PUT"sv) {
             if (auto group = groups.get(group_id); group.has_value())
                 return group->token == bearer ? respond(200, {}) : error(409, "group_exists"sv);
-            groups.set(group_id, Group { .token = bearer, .generation = 1, .version = 0, .records = {} });
+            groups.set(group_id, Group { .token = bearer, .generation = 1, .version = 0, .records = {}, .bookmarks_version = 0, .bookmarks = {} });
             return respond(201, {});
         }
 
@@ -282,6 +300,8 @@ private:
         }
 
         if (segments.size() == 5 && segments[3] == "windows"sv && method == "PUT"sv) {
+            if (refuses_windows_as_too_large)
+                return { .had_network_error = false, .response_code = 413, .body = R"({"error":"too_large"})" };
             ByteString device_id = segments[4];
             if (header(headers, "X-Group-Generation"sv) != ByteString::number(group->value.generation))
                 return error(412, "generation_mismatch"sv);
@@ -306,6 +326,45 @@ private:
             return respond(200, move(response));
         }
 
+        if (segments.size() >= 4 && segments[3] == "bookmarks"sv && method == "GET"sv) {
+            i64 since = 0;
+            if (segments.size() == 6 && segments[4] == "after"sv)
+                since = segments[5].to_number<i64>().value();
+            else if (segments.size() != 4)
+                return error(404, "not_found"sv);
+            JsonArray records;
+            for (auto const& [record_id, record] : group->value.bookmarks) {
+                if (record.version <= since)
+                    continue;
+                JsonObject object;
+                object.set("record_id"sv, MUST(String::from_byte_string(record_id)));
+                object.set("payload"sv, MUST(encode_base64url(record.payload.bytes(), AK::OmitPadding::Yes)));
+                MUST(records.append(move(object)));
+            }
+            JsonObject response;
+            response.set("generation"sv, group->value.generation);
+            response.set("version"sv, group->value.bookmarks_version);
+            response.set("records"sv, move(records));
+            return respond(200, move(response));
+        }
+
+        if (segments.size() == 4 && segments[3] == "bookmarks"sv && method == "POST"sv) {
+            if (header(headers, "X-Group-Generation"sv) != ByteString::number(group->value.generation))
+                return error(412, "generation_mismatch"sv);
+            if (header(headers, "If-Match"sv) != ByteString::formatted("\"{}\"", group->value.bookmarks_version))
+                return error(412, "version_mismatch"sv);
+            auto json = MUST(JsonValue::from_string(body));
+            auto version = ++group->value.bookmarks_version;
+            json.as_object().get_array("records"sv)->for_each([&](JsonValue const& record) {
+                auto payload = MUST(decode_base64url(record.as_object().get_string("payload"sv).value()));
+                group->value.bookmarks.set(record.as_object().get_string("record_id"sv)->to_byte_string(), { .version = version, .payload = ByteString { payload.bytes() } });
+            });
+            ++bookmark_uploads;
+            JsonObject response;
+            response.set("version"sv, version);
+            return respond(200, move(response));
+        }
+
         return error(404, "not_found"sv);
     }
 };
@@ -315,13 +374,22 @@ struct Device {
     FakeSyncServer& server;
     ByteString name;
     Vector<SyncSnapshot::Window> windows;
+    OwnPtr<WebView::FaviconStore> favicon_store { WebView::FaviconStore::create() };
+    OwnPtr<BookmarkStore> bookmarks;
     OwnPtr<SyncCoordinator> coordinator;
+    bool fails_to_capture_windows { false };
 
-    Device(FakeSyncServer& server, StringView name)
+    // A profile from before bookmarks moved into a database can start with the JSON file of that time.
+    Device(FakeSyncServer& server, StringView name, Optional<StringView> legacy_bookmarks_json = {})
         : server(server)
         , name(name)
     {
         VERIFY(directory.isValid());
+        if (legacy_bookmarks_json.has_value()) {
+            auto config = ByteString::formatted("{}/config", directory.path().toUtf8().constData());
+            MUST(Core::Directory::create(config, Core::Directory::CreateDirectories::Yes));
+            MUST(WebView::write_json_file(ByteString::formatted("{}/Bookmarks.json", config), MUST(JsonValue::from_string(*legacy_bookmarks_json))));
+        }
         start();
     }
 
@@ -329,15 +397,21 @@ struct Device {
     {
         auto path = ByteString { directory.path().toUtf8().constData() };
         auto state = MUST(SyncState::create(ByteString::formatted("{}/config", path), ByteString::formatted("{}/data", path)));
-        coordinator = SyncCoordinator::create(move(state), server.transport(), [this]() {
+        coordinator = SyncCoordinator::create(move(state), server.transport(), [this]() -> ErrorOr<ByteString> {
+            if (fails_to_capture_windows)
+                return Error::from_string_literal("No windows");
             return SyncSnapshot::serialize(name, UnixDateTime::now(), windows);
         });
+        auto database = MUST(Database::Database::create(ByteString::formatted("{}/data", path), "Bookmarks"sv));
+        bookmarks = BookmarkStore::create(ByteString::formatted("{}/config/Bookmarks.json", path), *favicon_store, move(database));
+        coordinator->set_bookmark_store(bookmarks.ptr());
     }
 
     // Ladybird quits and launches again, with the windows that the launch opens.
     void restart(Vector<SyncSnapshot::Window> launch_windows = {})
     {
         coordinator = nullptr;
+        bookmarks = nullptr;
         windows = move(launch_windows);
         start();
     }
@@ -351,6 +425,29 @@ struct Device {
     void open(StringView url)
     {
         windows.append({ .tabs = { tab(url, "Page"sv) }, .active_tab_index = 0, .is_private = false, .is_popup = false });
+    }
+
+    // The bookmarks as they show: titles, with a folder's contents in brackets after it.
+    ByteString bookmark_tree() const
+    {
+        StringBuilder builder;
+        auto append = [&](auto& self, Vector<BookmarkItem> const& items) -> void {
+            for (size_t i = 0; i < items.size(); ++i) {
+                if (i > 0)
+                    builder.append(' ');
+                auto const& item = items[i];
+                if (item.is_folder()) {
+                    builder.append(item.folder().title.value_or({}));
+                    builder.append('[');
+                    self(self, item.folder().children);
+                    builder.append(']');
+                } else {
+                    builder.append(item.bookmark().title.value_or({}));
+                }
+            }
+        };
+        append(append, bookmarks->root_items());
+        return builder.to_byte_string();
     }
 
     Vector<ByteString> remote_urls() const
@@ -681,4 +778,299 @@ TEST_CASE(a_device_that_stops_sharing_withdraws_until_the_server_acknowledges_it
     MUST(laptop.coordinator->set_shares_windows(true));
     desktop.coordinator->sync_now();
     EXPECT(desktop.remote_urls().is_empty());
+}
+
+static constexpr auto DEFAULT_BOOKMARKS = "Ladybird Ladybird GitHub Ladybird Discord"sv;
+
+static void join(Device& device, Device& other)
+{
+    MUST(device.coordinator->join_group(MUST(other.coordinator->pairing_string())));
+    EXPECT_EQ(device.coordinator->status(), SyncCoordinator::Status::Idle);
+}
+
+TEST_CASE(bookmarks_sync_between_devices_that_choose_to)
+{
+    Core::EventLoop event_loop;
+    FakeSyncServer server;
+
+    Device laptop(server, "Laptop"sv);
+    MUST(laptop.coordinator->create_group(parse_url("http://127.0.0.1:8787/"sv)));
+    Device desktop(server, "Desktop"sv);
+    join(desktop, laptop);
+
+    // Nothing syncs until a device chooses to.
+    laptop.bookmarks->add_bookmark(parse_url("https://one.example/"sv), "One"_string, {});
+    laptop.coordinator->sync_now();
+    EXPECT(server.groups.begin()->value.bookmarks.is_empty());
+
+    MUST(laptop.coordinator->set_syncs_bookmarks(true));
+    EXPECT_EQ(laptop.coordinator->status(), SyncCoordinator::Status::Idle);
+    // The defaults are alike everywhere, so only the new bookmark goes up, as ciphertext.
+    auto const& group = server.groups.begin()->value;
+    EXPECT_EQ(group.bookmarks.size(), 1u);
+    EXPECT(!group.bookmarks.begin()->value.payload.contains("one.example"sv));
+
+    desktop.bookmarks->add_bookmark(parse_url("https://two.example/"sv), "Two"_string, {});
+    MUST(desktop.coordinator->set_syncs_bookmarks(true));
+    laptop.coordinator->sync_now();
+    EXPECT_EQ(laptop.bookmark_tree(), desktop.bookmark_tree());
+    EXPECT(laptop.bookmark_tree().contains("One"sv));
+    EXPECT(laptop.bookmark_tree().contains("Two"sv));
+
+    // Changes of every kind arrive, and the trees stay the same.
+    auto folder = laptop.bookmarks->add_folder("Folder"_string);
+    auto one_id = laptop.bookmarks->find_bookmark_by_url(parse_url("https://one.example/"sv))->id;
+    laptop.bookmarks->move_item(one_id, folder, 0);
+    laptop.bookmarks->edit_folder(folder, "Renamed"_string);
+    laptop.bookmarks->remove_item("00000000-0000-4000-8000-000000000003"sv);
+    laptop.coordinator->sync_now();
+    desktop.coordinator->sync_now();
+    EXPECT_EQ(desktop.bookmark_tree(), laptop.bookmark_tree());
+    EXPECT(desktop.bookmark_tree().contains("Renamed[One]"sv));
+    EXPECT(!desktop.bookmark_tree().contains("Discord"sv));
+
+    // Removing a folder removes what it held, everywhere.
+    desktop.bookmarks->remove_item(folder);
+    desktop.coordinator->sync_now();
+    laptop.coordinator->sync_now();
+    EXPECT_EQ(laptop.bookmark_tree(), "Ladybird Ladybird GitHub Two"sv);
+    EXPECT_EQ(desktop.bookmark_tree(), laptop.bookmark_tree());
+    EXPECT(laptop.bookmarks->pending_records().is_empty());
+
+    // A pull that finds nothing new sends nothing.
+    auto uploads = server.bookmark_uploads;
+    laptop.coordinator->sync_now();
+    EXPECT_EQ(server.bookmark_uploads, uploads);
+}
+
+TEST_CASE(bookmarks_that_only_this_device_can_open_stay_on_it)
+{
+    Core::EventLoop event_loop;
+    FakeSyncServer server;
+
+    Device laptop(server, "Laptop"sv);
+    MUST(laptop.coordinator->create_group(parse_url("http://127.0.0.1:8787/"sv)));
+    MUST(laptop.coordinator->set_syncs_bookmarks(true));
+    Device desktop(server, "Desktop"sv);
+    join(desktop, laptop);
+    MUST(desktop.coordinator->set_syncs_bookmarks(true));
+
+    laptop.bookmarks->add_bookmark(parse_url("file:///home/notes.txt"sv), "Notes"_string, {});
+    laptop.bookmarks->add_bookmark(parse_url("https://web.example/"sv), "Web"_string, {});
+    laptop.coordinator->sync_now();
+    desktop.coordinator->sync_now();
+    EXPECT(desktop.bookmark_tree().contains("Web"sv));
+    EXPECT(!desktop.bookmark_tree().contains("Notes"sv));
+
+    // A bookmark that moves off the web leaves the other devices, and stays on this one.
+    auto web_id = laptop.bookmarks->find_bookmark_by_url(parse_url("https://web.example/"sv))->id;
+    laptop.bookmarks->edit_bookmark(web_id, parse_url("file:///home/web.html"sv), "Web"_string);
+    laptop.coordinator->sync_now();
+    desktop.coordinator->sync_now();
+    EXPECT(laptop.bookmark_tree().contains("Web"sv));
+    EXPECT(!desktop.bookmark_tree().contains("Web"sv));
+}
+
+TEST_CASE(concurrent_bookmark_changes_converge)
+{
+    Core::EventLoop event_loop;
+    FakeSyncServer server;
+
+    Device laptop(server, "Laptop"sv);
+    MUST(laptop.coordinator->create_group(parse_url("http://127.0.0.1:8787/"sv)));
+    MUST(laptop.coordinator->set_syncs_bookmarks(true));
+    Device desktop(server, "Desktop"sv);
+    join(desktop, laptop);
+    MUST(desktop.coordinator->set_syncs_bookmarks(true));
+
+    auto first = "00000000-0000-4000-8000-000000000001"_string;
+    auto second = "00000000-0000-4000-8000-000000000002"_string;
+
+    // Both rename the same bookmark, and both add at the same place, before either syncs.
+    laptop.bookmarks->edit_bookmark(first, parse_url("https://ladybird.org/"sv), "Laptop's"_string);
+    desktop.bookmarks->edit_bookmark(first, parse_url("https://ladybird.org/"sv), "Desktop's"_string);
+    laptop.bookmarks->add_bookmark(parse_url("https://a.example/"sv), "A"_string, {});
+    desktop.bookmarks->add_bookmark(parse_url("https://b.example/"sv), "B"_string, {});
+    laptop.coordinator->sync_now();
+    desktop.coordinator->sync_now();
+    laptop.coordinator->sync_now();
+    EXPECT_EQ(laptop.bookmark_tree(), desktop.bookmark_tree());
+    EXPECT(laptop.bookmark_tree().contains("A"sv) && laptop.bookmark_tree().contains("B"sv));
+
+    // A folder moved into another on one device, while the other moves that one into it, shows the lowest ID at the
+    // root on both.
+    auto x = laptop.bookmarks->add_folder("X"_string);
+    auto y = laptop.bookmarks->add_folder("Y"_string);
+    laptop.coordinator->sync_now();
+    desktop.coordinator->sync_now();
+    laptop.bookmarks->move_item(x, y, 0);
+    desktop.bookmarks->move_item(y, x, 0);
+    laptop.coordinator->sync_now();
+    desktop.coordinator->sync_now();
+    laptop.coordinator->sync_now();
+    EXPECT_EQ(laptop.bookmark_tree(), desktop.bookmark_tree());
+    auto tree = laptop.bookmark_tree();
+    EXPECT(tree.contains("X[Y[]]"sv) || tree.contains("Y[X[]]"sv));
+
+    // A delete wins over an edit made meanwhile.
+    laptop.bookmarks->remove_item(second);
+    desktop.bookmarks->edit_bookmark(second, parse_url("https://github.com/LadybirdBrowser/ladybird"sv), "Edited"_string);
+    desktop.coordinator->sync_now();
+    laptop.coordinator->sync_now();
+    desktop.coordinator->sync_now();
+    EXPECT_EQ(laptop.bookmark_tree(), desktop.bookmark_tree());
+    EXPECT(!laptop.bookmark_tree().contains("GitHub"sv) && !laptop.bookmark_tree().contains("Edited"sv));
+}
+
+TEST_CASE(a_lost_bookmark_upload_or_a_conflict_is_resolved_by_looking_again)
+{
+    Core::EventLoop event_loop;
+    FakeSyncServer server;
+
+    Device laptop(server, "Laptop"sv);
+    MUST(laptop.coordinator->create_group(parse_url("http://127.0.0.1:8787/"sv)));
+    MUST(laptop.coordinator->set_syncs_bookmarks(true));
+
+    // The upload lands, but its response is lost. Looking again finds it there, and sends nothing more.
+    laptop.bookmarks->add_bookmark(parse_url("https://one.example/"sv), "One"_string, {});
+    // Windows GET, bookmarks GET, then the POST.
+    server.lose_response_of = server.request_count + 3;
+    auto uploads = server.bookmark_uploads;
+    laptop.coordinator->sync_now();
+    EXPECT_EQ(laptop.coordinator->status(), SyncCoordinator::Status::Idle);
+    EXPECT_EQ(server.bookmark_uploads, uploads + 1);
+    EXPECT(laptop.bookmarks->pending_records().is_empty());
+
+    // Another device writes between the pull and the upload. The retry merges its change, and keeps this one's.
+    Device desktop(server, "Desktop"sv);
+    join(desktop, laptop);
+    MUST(desktop.coordinator->set_syncs_bookmarks(true));
+    desktop.bookmarks->add_bookmark(parse_url("https://two.example/"sv), "Two"_string, {});
+    laptop.bookmarks->add_bookmark(parse_url("https://three.example/"sv), "Three"_string, {});
+    server.interfere_before = server.request_count + 3;
+    server.interference = [&] { desktop.coordinator->sync_now(); };
+    laptop.coordinator->sync_now();
+    EXPECT_EQ(laptop.coordinator->status(), SyncCoordinator::Status::Idle);
+    desktop.coordinator->sync_now();
+    EXPECT_EQ(laptop.bookmark_tree(), desktop.bookmark_tree());
+    EXPECT(laptop.bookmark_tree().contains("Two"sv) && laptop.bookmark_tree().contains("Three"sv));
+}
+
+TEST_CASE(a_restored_server_gets_back_the_bookmarks_it_lost)
+{
+    Core::EventLoop event_loop;
+    FakeSyncServer server;
+
+    Device laptop(server, "Laptop"sv);
+    MUST(laptop.coordinator->create_group(parse_url("http://127.0.0.1:8787/"sv)));
+    MUST(laptop.coordinator->set_syncs_bookmarks(true));
+    laptop.bookmarks->add_bookmark(parse_url("https://one.example/"sv), "One"_string, {});
+    laptop.coordinator->sync_now();
+
+    // A backup from before the bookmark comes back, with a new generation.
+    auto& group = server.groups.begin()->value;
+    group.bookmarks.clear();
+    group.bookmarks_version = 0;
+    ++group.generation;
+
+    laptop.restart();
+    laptop.coordinator->sync_now();
+    EXPECT_EQ(laptop.coordinator->status(), SyncCoordinator::Status::Idle);
+    EXPECT_EQ(server.groups.begin()->value.bookmarks.size(), 1u);
+
+    Device desktop(server, "Desktop"sv);
+    join(desktop, laptop);
+    MUST(desktop.coordinator->set_syncs_bookmarks(true));
+    EXPECT_EQ(desktop.bookmark_tree(), laptop.bookmark_tree());
+}
+
+TEST_CASE(leaving_a_group_keeps_the_bookmarks)
+{
+    Core::EventLoop event_loop;
+    FakeSyncServer server;
+
+    Device laptop(server, "Laptop"sv);
+    MUST(laptop.coordinator->create_group(parse_url("http://127.0.0.1:8787/"sv)));
+    MUST(laptop.coordinator->set_syncs_bookmarks(true));
+    Device desktop(server, "Desktop"sv);
+    join(desktop, laptop);
+    MUST(desktop.coordinator->set_syncs_bookmarks(true));
+    laptop.bookmarks->add_bookmark(parse_url("https://one.example/"sv), "One"_string, {});
+    laptop.coordinator->sync_now();
+    desktop.coordinator->sync_now();
+
+    desktop.coordinator->leave_group();
+    EXPECT(desktop.bookmark_tree().contains("One"sv));
+    EXPECT(!desktop.bookmarks->sync_position(server.groups.begin()->key).has_value());
+    // Syncing bookmarks is a choice that the next group asks for again.
+    EXPECT(!desktop.coordinator->state().syncs_bookmarks());
+    desktop.restart();
+    EXPECT(!desktop.coordinator->state().syncs_bookmarks());
+    EXPECT(desktop.bookmark_tree().contains("One"sv));
+    EXPECT_NE(desktop.bookmark_tree(), DEFAULT_BOOKMARKS);
+}
+
+TEST_CASE(a_profile_that_loses_its_group_asks_again_to_sync_bookmarks)
+{
+    Core::EventLoop event_loop;
+    FakeSyncServer server;
+
+    Device laptop(server, "Laptop"sv);
+    MUST(laptop.coordinator->create_group(parse_url("http://127.0.0.1:8787/"sv)));
+    MUST(laptop.coordinator->set_syncs_bookmarks(true));
+
+    // The file that names the group goes, but the choice to sync bookmarks doesn't belong to the next group.
+    MUST(Core::System::unlink(ByteString::formatted("{}/config/Sync.json", laptop.directory.path().toUtf8().constData())));
+    laptop.restart();
+    MUST(laptop.coordinator->create_group(parse_url("http://127.0.0.1:8787/"sv)));
+    EXPECT(!laptop.coordinator->state().syncs_bookmarks());
+}
+
+TEST_CASE(windows_that_fail_to_sync_leave_bookmarks_to_sync)
+{
+    Core::EventLoop event_loop;
+    FakeSyncServer server;
+
+    Device laptop(server, "Laptop"sv);
+    MUST(laptop.coordinator->create_group(parse_url("http://127.0.0.1:8787/"sv)));
+    MUST(laptop.coordinator->set_syncs_bookmarks(true));
+
+    // The windows can't be captured, but the bookmarks still go up, and the failure shows.
+    laptop.fails_to_capture_windows = true;
+    laptop.bookmarks->add_bookmark(parse_url("https://one.example/"sv), "One"_string, {});
+    laptop.coordinator->sync_now();
+    EXPECT_EQ(laptop.coordinator->status(), SyncCoordinator::Status::Failed);
+    EXPECT(laptop.bookmarks->pending_records().is_empty());
+
+    // The server refuses the windows as too many, and the bookmarks still go up.
+    laptop.fails_to_capture_windows = false;
+    laptop.open("https://page.example/"sv);
+    laptop.bookmarks->add_bookmark(parse_url("https://two.example/"sv), "Two"_string, {});
+    server.refuses_windows_as_too_large = true;
+    laptop.coordinator->sync_now();
+    EXPECT_EQ(laptop.coordinator->status(), SyncCoordinator::Status::Failed);
+    EXPECT(laptop.coordinator->message().contains("too many tabs"sv));
+    EXPECT(laptop.bookmarks->pending_records().is_empty());
+
+    // The next sync that goes through clears the failure.
+    server.refuses_windows_as_too_large = false;
+    laptop.coordinator->sync_now();
+    EXPECT_EQ(laptop.coordinator->status(), SyncCoordinator::Status::Idle);
+}
+
+TEST_CASE(defaults_removed_before_the_database_stay_removed_everywhere)
+{
+    Core::EventLoop event_loop;
+    FakeSyncServer server;
+
+    // This profile's user removed the default bookmarks before bookmarks moved into the database.
+    Device laptop(server, "Laptop"sv, R"({"version":2,"items":[{"type":"bookmark","id":"x","url":"https://mine.example/","title":"Mine"}]})"sv);
+    EXPECT_EQ(laptop.bookmark_tree(), "Mine"sv);
+
+    MUST(laptop.coordinator->create_group(parse_url("http://127.0.0.1:8787/"sv)));
+    MUST(laptop.coordinator->set_syncs_bookmarks(true));
+    Device desktop(server, "Desktop"sv);
+    join(desktop, laptop);
+    MUST(desktop.coordinator->set_syncs_bookmarks(true));
+    EXPECT_EQ(desktop.bookmark_tree(), "Mine"sv);
 }

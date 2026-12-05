@@ -18,6 +18,7 @@ add_library(ladybird_impl STATIC
     ApplicationActions.cpp
     Autocomplete.cpp
     BookmarkDialog.cpp
+    BookmarkRecords.cpp
     BookmarkStore.cpp
     BookmarkPopover.cpp
     Bookmarks.cpp

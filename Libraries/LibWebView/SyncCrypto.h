@@ -42,6 +42,9 @@ WEBVIEW_API ErrorOr<String> derive_token(ReadonlyBytes group_key, StringView gro
 WEBVIEW_API ErrorOr<ByteBuffer> seal_record(ReadonlyBytes encryption_key, StringView group_id, StringView collection, StringView record_id, ReadonlyBytes plaintext);
 WEBVIEW_API ErrorOr<ByteBuffer> open_record(ReadonlyBytes encryption_key, StringView group_id, StringView collection, StringView record_id, ReadonlyBytes envelope);
 
+// The SHA-256 digest of some bytes, as sync breaks ties between records with it.
+WEBVIEW_API ByteBuffer sha256(ReadonlyBytes);
+
 // ladybird-sync:1:<base64url of the server URL>:<group ID>:<base64url of the group key>
 WEBVIEW_API ErrorOr<String> encode_pairing_string(GroupCredentials const&);
 WEBVIEW_API ErrorOr<GroupCredentials> parse_pairing_string(StringView);

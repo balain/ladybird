@@ -1,0 +1,525 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#include <AK/JsonArray.h>
+#include <AK/JsonObject.h>
+#include <AK/JsonValue.h>
+#include <AK/StringBuilder.h>
+#include <AK/Utf8View.h>
+#include <LibCore/EventLoop.h>
+#include <LibDatabase/Database.h>
+#include <LibFileSystem/FileSystem.h>
+#include <LibTest/TestCase.h>
+#include <LibURL/Parser.h>
+#include <LibWebView/FaviconStore.h>
+#include <LibWebView/Utilities.h>
+#include <UI/Qt/BookmarkRecords.h>
+#include <UI/Qt/BookmarkStore.h>
+
+#include <QTemporaryDir>
+
+using namespace Ladybird;
+using BookmarkRecords::Record;
+
+static URL::URL parse_url(StringView url)
+{
+    return URL::Parser::basic_parse(url).release_value();
+}
+
+static ByteString describe(Vector<BookmarkItem> const& items)
+{
+    StringBuilder builder;
+    auto append = [&](auto& self, Vector<BookmarkItem> const& items) -> void {
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (i > 0)
+                builder.append(' ');
+            auto const& item = items[i];
+            if (item.is_folder()) {
+                builder.append(item.folder().title.value_or({}));
+                builder.append('[');
+                self(self, item.folder().children);
+                builder.append(']');
+            } else {
+                builder.append(item.bookmark().title.value_or({}));
+            }
+        }
+    };
+    append(append, items);
+    return builder.to_byte_string();
+}
+
+static constexpr auto DEFAULT_BOOKMARKS = "Ladybird Ladybird GitHub Ladybird Discord"sv;
+
+TEST_CASE(order_keys_always_leave_room)
+{
+    // Keys for the end of a list keep growing in order.
+    Vector<String> keys;
+    Optional<String> previous;
+    for (int i = 0; i < 200; ++i) {
+        auto key = BookmarkRecords::order_key_between(previous.map([](auto const& key) { return key.bytes_as_string_view(); }), {});
+        EXPECT(BookmarkRecords::is_valid_order_key(key));
+        if (previous.has_value())
+            EXPECT(BookmarkRecords::compare_order_keys(*previous, key) < 0);
+        previous = key;
+        keys.append(key);
+    }
+
+    // Inserting again and again at the front of a list, or between the same two keys, never runs out of room.
+    auto low = keys[0];
+    auto high = keys[1];
+    for (int i = 0; i < 200; ++i) {
+        auto front = BookmarkRecords::order_key_between({}, low.bytes_as_string_view());
+        EXPECT(BookmarkRecords::is_valid_order_key(front));
+        EXPECT(BookmarkRecords::compare_order_keys(front, low) < 0);
+        low = front;
+
+        auto middle = BookmarkRecords::order_key_between(keys[0].bytes_as_string_view(), high.bytes_as_string_view());
+        EXPECT(BookmarkRecords::is_valid_order_key(middle));
+        EXPECT(BookmarkRecords::compare_order_keys(keys[0], middle) < 0);
+        EXPECT(BookmarkRecords::compare_order_keys(middle, high) < 0);
+        high = middle;
+    }
+
+    EXPECT(!BookmarkRecords::is_valid_order_key(""sv));
+    EXPECT(!BookmarkRecords::is_valid_order_key("A0"sv));
+    EXPECT(!BookmarkRecords::is_valid_order_key("A-"sv));
+}
+
+static Record record(StringView id, Optional<StringView> parent, StringView order_key, bool is_folder = false)
+{
+    return {
+        .id = MUST(String::from_utf8(id)),
+        .deleted = false,
+        .is_folder = is_folder,
+        .title = MUST(String::from_utf8(id)),
+        .url = is_folder ? Optional<URL::URL> {} : Optional<URL::URL> { parse_url("https://example.com/"sv) },
+        .date_added = UnixDateTime::from_milliseconds_since_epoch(1),
+        .last_modified = UnixDateTime::from_milliseconds_since_epoch(1),
+        .parent_id = parent.map([](auto parent) { return MUST(String::from_utf8(parent)); }),
+        .order_key = MUST(String::from_utf8(order_key)),
+        .revision = { .counter = 1, .device = "aa"_string },
+        .favicon_hash = {},
+        .pending = false,
+    };
+}
+
+TEST_CASE(the_tree_shows_whatever_the_records_add_up_to)
+{
+    HashMap<String, Record> records;
+    auto add = [&](Record record) { records.set(record.id, move(record)); };
+
+    add(record("a"sv, {}, "V"sv, true));
+    add(record("b"sv, "a"sv, "V"sv));
+    // Ties sort by ID.
+    add(record("c"sv, "a"sv, "V"sv));
+    // An item whose parent is missing, deleted or not a folder shows at the root.
+    add(record("d"sv, "0"sv, "W"sv));
+    add(record("e"sv, {}, "X"sv, true));
+    records.find("e"sv)->value.deleted = true;
+    add(record("f"sv, "e"sv, "Y"sv));
+    add(record("1"sv, "b"sv, "Z"sv));
+    EXPECT_EQ(describe(BookmarkRecords::build_tree(records)), "a[b c] d f 1"sv);
+
+    // A cycle of folders shows its member with the lowest ID at the root, with the rest of the cycle inside it.
+    add(record("7"sv, "8"sv, "V"sv, true));
+    add(record("8"sv, "9"sv, "V"sv, true));
+    add(record("9"sv, "7"sv, "V"sv, true));
+    add(record("ab"sv, "8"sv, "V"sv));
+    EXPECT_EQ(describe(BookmarkRecords::build_tree(records)), "7[9[8[ab]]] a[b c] d f 1"sv);
+}
+
+TEST_CASE(records_merge_by_revision)
+{
+    auto older = record("a"sv, {}, "V"sv);
+    auto newer = older;
+    newer.revision.counter = 2;
+    newer.title = "Newer"_string;
+    EXPECT(BookmarkRecords::wins_over(newer, older));
+    EXPECT(!BookmarkRecords::wins_over(older, newer));
+
+    // A tombstone wins over any live record, and ties break by device, then by content.
+    auto tombstone = older;
+    tombstone.deleted = true;
+    EXPECT(BookmarkRecords::wins_over(tombstone, newer));
+    auto other_device = newer;
+    other_device.revision.device = "bb"_string;
+    EXPECT(BookmarkRecords::wins_over(other_device, newer));
+    auto other_content = newer;
+    other_content.title = "Other"_string;
+    EXPECT_NE(BookmarkRecords::wins_over(other_content, newer), BookmarkRecords::wins_over(newer, other_content));
+
+    // A record survives the trip through its payload, and a payload for another ID is refused.
+    auto payload = BookmarkRecords::serialize(newer);
+    auto parsed = BookmarkRecords::parse("a"sv, payload);
+    EXPECT(parsed.has_value());
+    EXPECT_EQ(BookmarkRecords::serialize(*parsed), payload);
+    EXPECT(!BookmarkRecords::parse("b"sv, payload).has_value());
+    EXPECT(!BookmarkRecords::parse("a"sv, "{}"sv).has_value());
+}
+
+struct Profile {
+    QTemporaryDir directory;
+    NonnullOwnPtr<WebView::FaviconStore> favicon_store { WebView::FaviconStore::create() };
+
+    Profile() { VERIFY(directory.isValid()); }
+
+    ByteString path() const { return ByteString { directory.path().toUtf8().constData() }; }
+    ByteString json_path() const { return ByteString::formatted("{}/Bookmarks.json", path()); }
+
+    NonnullOwnPtr<BookmarkStore> open(bool with_database = true)
+    {
+        RefPtr<Database::Database> database;
+        if (with_database)
+            database = MUST(Database::Database::create(path(), "Bookmarks"sv));
+        return BookmarkStore::create(json_path(), *favicon_store, move(database));
+    }
+
+    void write_json(StringView json)
+    {
+        MUST(WebView::write_json_file(json_path(), MUST(JsonValue::from_string(json))));
+    }
+};
+
+TEST_CASE(a_new_profile_gets_the_default_bookmarks)
+{
+    Core::EventLoop event_loop;
+    Profile profile;
+    auto store = profile.open();
+    EXPECT(store->can_sync());
+    EXPECT_EQ(describe(store->root_items()), DEFAULT_BOOKMARKS);
+    EXPECT(store->pending_records().is_empty());
+    EXPECT(!FileSystem::exists(profile.json_path()));
+}
+
+TEST_CASE(the_database_takes_over_from_the_json_file_once)
+{
+    Core::EventLoop event_loop;
+    Profile profile;
+    profile.write_json(R"({"version":2,"items":[
+        {"type":"bookmark","id":"x1","url":"https://ladybird.org/","title":"Ladybird","dateAdded":5},
+        {"type":"folder","id":"11111111-1111-4111-8111-111111111111","title":"Folder","children":[
+            {"type":"bookmark","id":"11111111-1111-4111-8111-111111111111","url":"https://example.com/","title":"Duplicate ID"},
+            {"type":"bookmark","id":"22222222-2222-4222-8222-222222222222","url":"file:///notes","title":"Local"}
+        ]},
+        {"type":"bookmark","id":"33333333-3333-4333-8333-333333333333","url":"https://example.org/","title":"Org"}
+    ]})"sv);
+
+    {
+        auto store = profile.open();
+        EXPECT(store->can_sync());
+        EXPECT_EQ(describe(store->root_items()), "Ladybird Folder[Duplicate ID Local] Org"sv);
+        // The bookmark that matches a default takes the default's ID, so devices that migrate agree on it.
+        EXPECT_EQ(store->root_items()[0].id, "00000000-0000-4000-8000-000000000001"sv);
+        EXPECT_EQ(store->root_items()[0].date_added.milliseconds_since_epoch(), 5);
+        // The duplicate ID got one of its own.
+        auto const& folder = store->root_items()[1];
+        EXPECT_NE(folder.folder().children[0].id, folder.id);
+        EXPECT(!FileSystem::exists(profile.json_path()));
+        EXPECT(FileSystem::exists(ByteString::formatted("{}.migrated", profile.json_path())));
+
+        store->add_bookmark(parse_url("https://new.example/"sv), "New"_string, {});
+    }
+
+    // The next launch reads the database, and leaves the old file alone.
+    profile.write_json(R"({"version":2,"items":[]})"sv);
+    auto store = profile.open();
+    EXPECT_EQ(describe(store->root_items()), "Ladybird Folder[Duplicate ID Local] Org New"sv);
+    EXPECT(FileSystem::exists(ByteString::formatted("{}.migrated", profile.json_path())));
+}
+
+TEST_CASE(without_a_database_bookmarks_stay_in_the_json_file)
+{
+    Core::EventLoop event_loop;
+    Profile profile;
+    {
+        auto store = profile.open(false);
+        EXPECT(!store->can_sync());
+        EXPECT(store->reason_it_cannot_sync().has_value());
+        EXPECT(store->knows_every_favicon());
+        store->add_bookmark(parse_url("https://new.example/"sv), "New"_string, {});
+    }
+    {
+        auto store = profile.open(false);
+        EXPECT_EQ(describe(store->root_items()), "Ladybird Ladybird GitHub Ladybird Discord New"sv);
+    }
+
+    // Once the database has taken over, a run without it changes nothing that lasts.
+    {
+        auto store = profile.open();
+        EXPECT(store->can_sync());
+        EXPECT_EQ(describe(store->root_items()), "Ladybird Ladybird GitHub Ladybird Discord New"sv);
+    }
+    {
+        auto store = profile.open(false);
+        EXPECT(!store->can_sync());
+        EXPECT(!store->knows_every_favicon());
+        EXPECT_EQ(describe(store->root_items()), "Ladybird Ladybird GitHub Ladybird Discord New"sv);
+        store->add_bookmark(parse_url("https://lost.example/"sv), "Lost"_string, {});
+        EXPECT(!FileSystem::exists(profile.json_path()));
+    }
+    auto store = profile.open();
+    EXPECT_EQ(describe(store->root_items()), "Ladybird Ladybird GitHub Ladybird Discord New"sv);
+}
+
+TEST_CASE(changes_keep_their_order_and_last)
+{
+    Core::EventLoop event_loop;
+    Profile profile;
+    String folder;
+    {
+        auto store = profile.open();
+        folder = store->add_folder("Folder"_string);
+        store->add_bookmark(parse_url("https://a.example/"sv), "A"_string, {}, folder);
+        store->add_bookmark(parse_url("https://b.example/"sv), "B"_string, {}, folder);
+        store->add_bookmark(parse_url("https://c.example/"sv), "C"_string, {}, folder);
+        EXPECT_EQ(describe(store->root_items()), "Ladybird Ladybird GitHub Ladybird Discord Folder[A B C]"sv);
+
+        // Moving within a list counts the index from before the move.
+        auto c = store->find_bookmark_by_url(parse_url("https://c.example/"sv))->id;
+        store->move_item(c, folder, 0);
+        auto a = store->find_bookmark_by_url(parse_url("https://a.example/"sv))->id;
+        store->move_item(a, folder, 3);
+        EXPECT_EQ(describe(store->root_items()), "Ladybird Ladybird GitHub Ladybird Discord Folder[C B A]"sv);
+
+        // A folder can't move into itself or what it holds.
+        store->move_item(folder, folder, 0);
+        store->move_item("00000000-0000-4000-8000-000000000001"sv, {}, 4);
+        EXPECT_EQ(describe(store->root_items()), "Ladybird GitHub Ladybird Discord Folder[C B A] Ladybird"sv);
+
+        store->edit_folder(folder, "Renamed"_string);
+        store->remove_item("00000000-0000-4000-8000-000000000002"sv);
+        EXPECT(!store->pending_records().is_empty());
+    }
+
+    auto store = profile.open();
+    EXPECT_EQ(describe(store->root_items()), "Ladybird Discord Renamed[C B A] Ladybird"sv);
+
+    // Removing a folder removes what it holds.
+    store->remove_item(folder);
+    EXPECT_EQ(describe(store->root_items()), "Ladybird Discord Ladybird"sv);
+    EXPECT(!store->find_bookmark_by_url(parse_url("https://a.example/"sv)).has_value());
+
+    // An import gets IDs of its own.
+    auto items = MUST(JsonValue::from_string(R"([{"type":"bookmark","id":"00000000-0000-4000-8000-000000000001","url":"https://i.example/","title":"I"}])"sv));
+    store->import_items(items.as_array());
+    EXPECT_EQ(describe(store->root_items()), "Ladybird Discord Ladybird Imported Bookmarks[I]"sv);
+}
+
+TEST_CASE(tied_order_keys_get_room_before_an_insert)
+{
+    Core::EventLoop event_loop;
+    Profile profile;
+    auto store = profile.open();
+
+    // Two devices put bookmarks at the same place with the same key.
+    auto tied = record("aaaa"sv, {}, "W"sv);
+    tied.title = "Tied"_string;
+    tied.revision = { .counter = 5, .device = "bb"_string };
+    MUST(store->apply_pull("ab"sv, { .generation = 1, .version = 1 }, { tied }, false));
+    EXPECT_EQ(describe(store->root_items()), "Ladybird Ladybird GitHub Tied Ladybird Discord"sv);
+
+    // Moving between them still lands between them.
+    store->move_item("00000000-0000-4000-8000-000000000003"sv, {}, 2);
+    EXPECT_EQ(describe(store->root_items()), "Ladybird Ladybird GitHub Ladybird Discord Tied"sv);
+}
+
+TEST_CASE(a_tree_too_deep_shows_its_lower_folders_at_the_root)
+{
+    // A chain of folders, each inside the one before, deeper than a tree may be.
+    HashMap<String, Record> records;
+    size_t const count = BookmarkRecords::MAXIMUM_DEPTH * 2 + 5;
+    auto id_of = [](size_t i) { return MUST(String::formatted("{:x}", i + 1)); };
+    for (size_t i = 0; i < count; ++i) {
+        auto id = id_of(i);
+        auto parent = i == 0 ? String {} : id_of(i - 1);
+        auto folder = record(id, i == 0 ? Optional<StringView> {} : Optional<StringView> { parent }, "V"sv, true);
+        records.set(folder.id, move(folder));
+    }
+
+    auto tree = BookmarkRecords::build_tree(records);
+    size_t deepest = 0;
+    size_t shown = 0;
+    auto walk = [&](auto& self, Vector<BookmarkItem> const& items, size_t depth) -> void {
+        for (auto const& item : items) {
+            ++shown;
+            deepest = max(deepest, depth);
+            self(self, item.folder().children, depth + 1);
+        }
+    };
+    walk(walk, tree, 1);
+    EXPECT_EQ(shown, count);
+    EXPECT_EQ(deepest, BookmarkRecords::MAXIMUM_DEPTH);
+    // The chain breaks into three, each starting at the root.
+    EXPECT_EQ(tree.size(), 3u);
+}
+
+TEST_CASE(titles_and_keys_stay_within_what_a_record_may_hold)
+{
+    Core::EventLoop event_loop;
+    Profile profile;
+    auto store = profile.open();
+
+    // A long title is cut at a character boundary.
+    StringBuilder long_title;
+    long_title.append('a');
+    for (size_t i = 0; i < BookmarkRecords::MAXIMUM_TITLE_LENGTH; ++i)
+        long_title.append("é"sv);
+    store->add_bookmark(parse_url("https://long.example/"sv), long_title.to_string_without_validation(), {});
+    auto title = *store->find_bookmark_by_url(parse_url("https://long.example/"sv))->bookmark().title;
+    EXPECT(title.bytes().size() <= BookmarkRecords::MAXIMUM_TITLE_LENGTH);
+    EXPECT(Utf8View { title }.validate());
+    EXPECT(all_of(store->pending_records(), [](auto const& record) { return BookmarkRecords::is_syncable(record); }));
+
+    // Inserting between the same two bookmarks again and again keeps keys short.
+    for (int i = 0; i < 600; ++i) {
+        store->add_bookmark(parse_url("https://between.example/"sv), "Between"_string, {});
+        store->move_item(store->root_items().last().id, {}, 1);
+    }
+    for (auto const& record : store->pending_records())
+        EXPECT(record.order_key.bytes().size() <= BookmarkRecords::REBALANCE_ORDER_KEY_LENGTH);
+    EXPECT_EQ(store->root_items().first().bookmark().title, "Ladybird"_string);
+    EXPECT_EQ(store->root_items().size(), 604u);
+    EXPECT_EQ(store->root_items()[601].bookmark().title, "Ladybird GitHub"_string);
+
+    // Imports and migrations spread their keys out.
+    auto keys = BookmarkRecords::spread_order_keys(5000);
+    for (size_t i = 0; i < keys.size(); ++i) {
+        EXPECT(BookmarkRecords::is_valid_order_key(keys[i]));
+        EXPECT(keys[i].bytes().size() <= 3);
+        if (i > 0)
+            EXPECT(BookmarkRecords::compare_order_keys(keys[i - 1], keys[i]) < 0);
+    }
+}
+
+TEST_CASE(bookmarks_saved_without_the_database_after_it_took_over_are_kept_aside)
+{
+    Core::EventLoop event_loop;
+    Profile profile;
+    auto migrated_path = ByteString::formatted("{}.migrated", profile.json_path());
+    auto unmerged_path = ByteString::formatted("{}.unmerged", profile.json_path());
+
+    // A new profile's database takes over without a JSON file, and leaves a mark that it did.
+    {
+        auto store = profile.open();
+        EXPECT(FileSystem::exists(migrated_path));
+    }
+    // So a run without the database doesn't start a JSON file that the next run would drop.
+    {
+        auto store = profile.open(false);
+        EXPECT(!store->knows_every_favicon());
+        store->add_bookmark(parse_url("https://lost.example/"sv), "Lost"_string, {});
+        EXPECT(!FileSystem::exists(profile.json_path()));
+    }
+
+    // A JSON file that turns up anyway, beside the mark, isn't the one that the database took over from.
+    profile.write_json(R"({"version":2,"items":[{"type":"bookmark","id":"x","url":"https://kept.example/","title":"Kept"}]})"sv);
+    {
+        auto store = profile.open();
+        EXPECT_EQ(describe(store->root_items()), DEFAULT_BOOKMARKS);
+        EXPECT(!FileSystem::exists(profile.json_path()));
+        EXPECT(FileSystem::exists(unmerged_path));
+    }
+
+    // Another one doesn't replace the first.
+    profile.write_json(R"({"version":2,"items":[]})"sv);
+    auto store = profile.open();
+    EXPECT(FileSystem::exists(ByteString::formatted("{}.unmerged-2", profile.json_path())));
+    EXPECT(MUST(WebView::read_json_file(unmerged_path)).serialized().contains("kept.example"sv));
+}
+
+TEST_CASE(pending_changes_put_tombstones_first_and_leave_unreadable_records_alone)
+{
+    Core::EventLoop event_loop;
+    Profile profile;
+    auto store = profile.open();
+
+    store->add_bookmark(parse_url("https://a.example/"sv), "A"_string, {});
+    store->remove_item("00000000-0000-4000-8000-000000000001"sv);
+    auto pending = store->pending_records();
+    EXPECT_EQ(pending.size(), 2u);
+    EXPECT(pending[0].deleted);
+
+    // A record that a newer version wrote, and this one can't read, keeps what the server has, even after a later edit
+    // here, and a later launch.
+    auto github = "00000000-0000-4000-8000-000000000002"_string;
+    auto is_github = [&](auto const& record) { return record.id == github; };
+    store->edit_bookmark(github, parse_url("https://github.com/LadybirdBrowser/ladybird"sv), "Edited"_string);
+    MUST(store->apply_pull("ab"sv, { .generation = 1, .version = 1 }, {}, false, { github }));
+    EXPECT(!any_of(store->pending_records(), is_github));
+    store->edit_bookmark(github, parse_url("https://github.com/LadybirdBrowser/ladybird"sv), "Edited again"_string);
+    MUST(store->apply_pull("ab"sv, { .generation = 1, .version = 2 }, {}, false));
+    store = profile.open();
+    EXPECT(!any_of(store->pending_records(), is_github));
+
+    // Once a readable record replaces it, changes here go up again.
+    auto readable = record(github, {}, "W"sv);
+    readable.revision = { .counter = 1000, .device = "bb"_string };
+    MUST(store->apply_pull("ab"sv, { .generation = 1, .version = 3 }, { readable }, false));
+    store->edit_bookmark(github, parse_url("https://github.com/LadybirdBrowser/ladybird"sv), "Edited at last"_string);
+    EXPECT(any_of(store->pending_records(), is_github));
+}
+
+TEST_CASE(a_folder_never_moves_into_a_folder_that_it_holds)
+{
+    Core::EventLoop event_loop;
+    Profile profile;
+    auto store = profile.open();
+
+    // A chain of folders deep enough that its lowest folder shows at the root.
+    Vector<String> folders;
+    for (size_t i = 0; i <= BookmarkRecords::MAXIMUM_DEPTH; ++i)
+        folders.append(store->add_folder("Folder"_string, folders.is_empty() ? Optional<String const&> {} : Optional<String const&> { folders.last() }));
+    EXPECT(any_of(store->root_items(), [&](auto const& item) { return item.id == folders.last(); }));
+
+    auto tree = describe(store->root_items());
+    store->move_item(folders.first(), folders.last(), 0);
+    EXPECT_EQ(describe(store->root_items()), tree);
+
+    // Two devices that each moved a folder into the other leave a cycle, and moves into it still go through.
+    auto a = record("aaaa"sv, "bbbb"sv, "V"sv, true);
+    auto b = record("bbbb"sv, "aaaa"sv, "V"sv, true);
+    a.revision.counter = b.revision.counter = 5000;
+    MUST(store->apply_pull("ab"sv, { .generation = 1, .version = 1 }, { a, b }, false));
+    store->move_item("00000000-0000-4000-8000-000000000001"sv, "bbbb"_string, 0);
+    EXPECT(store->find_item_by_id("bbbb"sv)->folder().children.first().id == "00000000-0000-4000-8000-000000000001"sv);
+}
+
+TEST_CASE(a_new_database_beside_one_that_took_over_starts_from_its_file)
+{
+    Core::EventLoop event_loop;
+    Profile profile;
+    auto migrated_path = ByteString::formatted("{}.migrated", profile.json_path());
+    profile.write_json(R"({"version":2,"items":[{"type":"bookmark","id":"x","url":"https://kept.example/","title":"Kept"}]})"sv);
+    {
+        auto store = profile.open();
+        EXPECT_EQ(describe(store->root_items()), "Kept"sv);
+    }
+    auto migrated = MUST(WebView::read_json_file(migrated_path)).serialized();
+
+    // The database goes, and the next one starts from the file that the first took over from, which stays as it was,
+    // even beside a JSON file that a run without the database left.
+    MUST(FileSystem::remove(ByteString::formatted("{}/Bookmarks.db", profile.path()), FileSystem::RecursionMode::Disallowed));
+    profile.write_json(R"({"version":2,"items":[]})"sv);
+    auto store = profile.open();
+    EXPECT_EQ(describe(store->root_items()), "Kept"sv);
+    EXPECT_EQ(MUST(WebView::read_json_file(migrated_path)).serialized(), migrated);
+    EXPECT(!FileSystem::exists(profile.json_path()));
+    EXPECT(FileSystem::exists(ByteString::formatted("{}.unmerged", profile.json_path())));
+}
+
+TEST_CASE(a_bookmark_that_stops_syncing_gets_a_new_id)
+{
+    Core::EventLoop event_loop;
+    Profile profile;
+    auto store = profile.open();
+
+    auto id = "00000000-0000-4000-8000-000000000001"_string;
+    EXPECT_EQ(store->edit_bookmark(id, parse_url("https://ladybird.org/"sv), "Same"_string), id);
+    auto local_id = store->edit_bookmark(id, parse_url("file:///home/ladybird.html"sv), "Local"_string);
+    EXPECT_NE(local_id, id);
+    EXPECT(store->find_item_by_id(local_id).has_value());
+    EXPECT(!store->find_item_by_id(id).has_value());
+}

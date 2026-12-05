@@ -8,6 +8,7 @@
 #include <AK/Memory.h>
 #include <AK/ScopeGuard.h>
 #include <AK/StringBuilder.h>
+#include <LibCrypto/Hash/Hash.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/SyncCrypto.h>
 #include <RustFFI.h>
@@ -137,6 +138,12 @@ ErrorOr<GroupCredentials> parse_pairing_string(StringView pairing_string)
         .group_id = TRY(String::from_utf8(parts[1])),
         .group_key = move(group_key),
     };
+}
+
+ByteBuffer sha256(ReadonlyBytes bytes)
+{
+    auto digest = Crypto::Hash::digest(Crypto::Hash::HashKind::SHA256, bytes);
+    return MUST(ByteBuffer::copy(digest.bytes()));
 }
 
 }
