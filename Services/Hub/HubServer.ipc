@@ -137,6 +137,7 @@ endpoint HubServer
     web_ui_consume_user_activation(u64 web_ui_id) => (bool consumed)
     fetch_search_suggestions(u64 request_id, String engine_name, String query, WebView::IsPrivate is_private) =|
     post_report(u64 request_id, URL::URL url, Vector<HTTP::Header> headers, ByteString body) =|
+    sync_request(u64 request_id, ByteString method, URL::URL url, Vector<HTTP::Header> headers, ByteString body) =|
     stop_request(u64 request_id) =|
 
     toggle_devtools_enabled() =|
