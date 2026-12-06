@@ -946,6 +946,10 @@ impl Request {
         if self.kind != RequestType::Fetch || self.export.is_some() {
             return Err("Only a fetched response can be exported");
         }
+        // Its request headers carry a secret of the browser's own.
+        if self.strict {
+            return Err("A strict request's response can't be exported");
+        }
         let Some(pipe) = self
             .client_request_pipe
             .as_ref()
@@ -1769,7 +1773,7 @@ impl Request {
     }
 
     fn update_alternative_services(&mut self) {
-        if self.proxy.is_some() || self.url.scheme() != "https" {
+        if self.strict || self.proxy.is_some() || self.url.scheme() != "https" {
             return;
         }
         let Some(host) = self.url.serialized_host() else {
@@ -1872,9 +1876,6 @@ impl Request {
     }
 
     fn may_rely_on_certificate_exception(&self) -> bool {
-        if self.strict {
-            return false;
-        }
         // Imported responses rely on the exporter to report certificate exceptions this RequestServer cannot see.
         if let Some(import) = &self.import {
             return import.may_rely_on_certificate_exception;
@@ -2716,6 +2717,9 @@ impl Request {
             // NB: Advertised HTTP/3 is often unreachable (e.g. UDP blocked along the path). Give up on the alternative
             //     quickly so the request falls back to the origin instead of waiting out the full connect timeout.
             self.set_long_option(CURLOPT_CONNECTTIMEOUT, ALTERNATIVE_SERVICE_CONNECT_TIMEOUT_IN_SECONDS);
+        } else if self.strict {
+            // Another request could share a multiplexing connection while it is in use, before FORBID_REUSE closes it.
+            self.set_long_option(CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
         } else {
             // NB: By default, libcurl lets a request reuse any multiplexing connection to its host, including an
             //     HTTP/3 connection to an alternative service. A request that is retrying because such a connection

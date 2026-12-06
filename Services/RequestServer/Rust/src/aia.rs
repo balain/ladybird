@@ -147,13 +147,11 @@ impl AiaCollector {
     }
 
     /// The same collector, for a request that trusts no certificate exception.
-    pub fn ignoring_certificate_exceptions(self: Rc<Self>, ignores: bool) -> Rc<Self> {
-        if !ignores {
-            return self;
-        }
-        let mut collector = Rc::into_inner(self).expect("a new collector has no other owner");
-        collector.ignores_certificate_exceptions = true;
-        Rc::new(collector)
+    pub fn ignoring_certificate_exceptions(mut self: Rc<Self>, ignores: bool) -> Rc<Self> {
+        Rc::get_mut(&mut self)
+            .expect("a new collector has no other owner")
+            .ignores_certificate_exceptions = ignores;
+        self
     }
 
     /// Forgets what the last verification refused, ahead of another attempt.
