@@ -21,6 +21,15 @@
 
 #include <QTemporaryDir>
 
+#if !defined(AK_OS_WINDOWS)
+#    include <errno.h>
+#    include <poll.h>
+#    include <signal.h>
+#    include <sqlite3.h>
+#    include <sys/wait.h>
+#    include <unistd.h>
+#endif
+
 using namespace Ladybird;
 using BookmarkRecords::Record;
 
@@ -523,3 +532,155 @@ TEST_CASE(a_bookmark_that_stops_syncing_gets_a_new_id)
     EXPECT(store->find_item_by_id(local_id).has_value());
     EXPECT(!store->find_item_by_id(id).has_value());
 }
+
+#if !defined(AK_OS_WINDOWS)
+static int s_stall_signal_fd = -1;
+
+// Tells the test process that the transaction got this far, and never returns.
+static void stall_here(sqlite3_context*, int, sqlite3_value**)
+{
+    VERIFY(write(s_stall_signal_fd, "!", 1) == 1);
+    for (;;)
+        pause();
+}
+
+static int register_stall_here(sqlite3* database, char**, sqlite3_api_routines const*)
+{
+    return sqlite3_create_function(database, "stall_here", 0, SQLITE_UTF8, nullptr, stall_here, nullptr, nullptr);
+}
+
+// Runs `change` in another process, and kills that process once its transaction has written to `table`, before it
+// commits.
+static void kill_before_commit(Profile& profile, StringView table, Function<void(BookmarkStore&)> change)
+{
+    {
+        auto database = MUST(Database::Database::create(profile.path(), "Bookmarks"sv));
+        MUST(database->execute_raw(ByteString::formatted("CREATE TRIGGER StallWrites AFTER INSERT ON {} BEGIN SELECT stall_here(); END;", table)));
+    }
+
+    int pipe_fds[2];
+    VERIFY(pipe(pipe_fds) == 0);
+    auto child = fork();
+    VERIFY(child >= 0);
+    if (child == 0) {
+        close(pipe_fds[0]);
+        s_stall_signal_fd = pipe_fds[1];
+        VERIFY(sqlite3_auto_extension(reinterpret_cast<void (*)()>(register_stall_here)) == SQLITE_OK);
+        auto store = profile.open();
+        VERIFY(write(pipe_fds[1], "o", 1) == 1);
+        change(*store);
+        _exit(0);
+    }
+    close(pipe_fds[1]);
+
+    // The child opens the store, and then its change reaches the trigger. A child that ends first closes the pipe.
+    auto read_signal = [&] {
+        pollfd poll_fd { .fd = pipe_fds[0], .events = POLLIN, .revents = 0 };
+        if (poll(&poll_fd, 1, 10'000) != 1)
+            return '\0';
+        char byte = 0;
+        return read(pipe_fds[0], &byte, 1) == 1 ? byte : '\0';
+    };
+    auto opened = read_signal();
+    auto stalled = read_signal();
+    close(pipe_fds[0]);
+
+    int status = 0;
+    VERIFY(kill(child, SIGKILL) == 0 || errno == ESRCH);
+    VERIFY(waitpid(child, &status, 0) == child);
+    EXPECT_EQ(opened, 'o');
+    EXPECT_EQ(stalled, '!');
+    EXPECT(WIFSIGNALED(status));
+
+    auto database = MUST(Database::Database::create(profile.path(), "Bookmarks"sv));
+    MUST(database->execute_raw("DROP TRIGGER StallWrites;"));
+}
+
+static ByteString describe_pending(BookmarkStore const& store)
+{
+    StringBuilder builder;
+    for (auto const& record : store.pending_records())
+        builder.appendff("{}:{}:{} ", record.id, record.deleted, record.revision.counter);
+    return builder.to_byte_string();
+}
+
+TEST_CASE(a_change_killed_before_it_commits_leaves_the_bookmarks_as_they_were)
+{
+    Core::EventLoop event_loop;
+    Profile profile;
+    String folder;
+    ByteString tree;
+    ByteString pending;
+    {
+        auto store = profile.open();
+        folder = store->add_folder("Folder"_string);
+        store->add_bookmark(parse_url("https://a.example/"sv), "A"_string, {}, folder);
+        store->add_bookmark(parse_url("https://b.example/"sv), "B"_string, {}, folder);
+        MUST(store->apply_pull("ab"sv, { .generation = 1, .version = 4 }, {}, false));
+        tree = describe(store->root_items());
+        pending = describe_pending(*store);
+    }
+
+    // Removing the folder writes a tombstone for it and for each bookmark that it holds, and then the counter, and the
+    // process dies before they commit.
+    kill_before_commit(profile, "BookmarkMeta"sv, [&](BookmarkStore& store) { store.remove_item(folder); });
+
+    // The next launch finds the bookmarks, the changes still to go up, and how far sync read, as they were.
+    auto store = profile.open();
+    EXPECT_EQ(describe(store->root_items()), tree);
+    EXPECT_EQ(describe_pending(*store), pending);
+    EXPECT_EQ(store->sync_position("ab"sv)->version, 4);
+
+    // The same change goes through now, and stays.
+    store->remove_item(folder);
+    EXPECT_EQ(describe(store->root_items()), DEFAULT_BOOKMARKS);
+    auto tombstones = store->pending_records();
+    EXPECT_EQ(tombstones.size(), 3u);
+    EXPECT(all_of(tombstones, [](auto const& record) { return record.deleted; }));
+    store = profile.open();
+    EXPECT_EQ(describe(store->root_items()), DEFAULT_BOOKMARKS);
+    EXPECT_EQ(store->pending_records().size(), 3u);
+}
+
+TEST_CASE(a_pull_killed_before_it_commits_leaves_the_bookmarks_and_the_position_as_they_were)
+{
+    Core::EventLoop event_loop;
+    Profile profile;
+    ByteString tree;
+    ByteString pending;
+    {
+        auto store = profile.open();
+        store->add_bookmark(parse_url("https://local.example/"sv), "Local"_string, {});
+        MUST(store->apply_pull("ab"sv, { .generation = 1, .version = 1 }, {}, false));
+        tree = describe(store->root_items());
+        pending = describe_pending(*store);
+    }
+
+    // Another device's batch adds a bookmark and renames a default. Its records, the counter, and the position that the
+    // batch reached are written, and the process dies before they commit.
+    auto incoming = record("aaaa"sv, {}, "z"sv);
+    incoming.revision = { .counter = 7000, .device = "bb"_string };
+    auto rename = BookmarkRecords::default_records()[0];
+    rename.title = "Renamed"_string;
+    rename.revision = { .counter = 7001, .device = "bb"_string };
+    Vector<Record> batch { incoming, rename };
+    // The batch also holds a record that this version can't read, which is the last thing written.
+    Vector<String> unreadable { "cccc"_string };
+    kill_before_commit(profile, "BookmarkUnreadableRecords"sv, [&](BookmarkStore& store) {
+        MUST(store.apply_pull("ab"sv, { .generation = 1, .version = 3 }, batch, false, unreadable));
+    });
+
+    auto store = profile.open();
+    EXPECT_EQ(describe(store->root_items()), tree);
+    EXPECT_EQ(describe_pending(*store), pending);
+    EXPECT_EQ(store->sync_position("ab"sv)->version, 1);
+
+    // Reading on from the position that the last launch saved brings the batch in.
+    MUST(store->apply_pull("ab"sv, { .generation = 1, .version = 3 }, batch, false, unreadable));
+    store = profile.open();
+    EXPECT(describe(store->root_items()).starts_with("Renamed "sv));
+    EXPECT(store->find_item_by_id("aaaa"sv).has_value());
+    EXPECT_EQ(describe_pending(*store), pending);
+    EXPECT_EQ(store->sync_position("ab"sv)->version, 3);
+}
+#endif

@@ -9,6 +9,12 @@ add_library(QtTestMain OBJECT
 target_link_libraries(QtTestMain PRIVATE AK LibCore LibTest Qt::Core Qt::Gui Qt::Widgets)
 ladybird_test_suite(UI/Qt NO_TEST CUSTOM_MAIN "$<TARGET_OBJECTS:QtTestMain>")
 target_link_libraries(TestUIQt PRIVATE LibCore LibDatabase LibFileSystem LibGfx LibIPC LibURL LibWeb LibWebCommon LibWebView ladybird_impl)
+# TestBookmarkStore stops a transaction partway with an SQL function of its own.
+if (CMAKE_VERSION VERSION_GREATER_EQUAL 4.3.1)
+    target_link_libraries(TestUIQt PRIVATE SQLite3::SQLite3)
+else()
+    target_link_libraries(TestUIQt PRIVATE SQLite::SQLite3)
+endif()
 
 add_library(QtEventLoopTestMain OBJECT
     QtEventLoopTestMain.cpp

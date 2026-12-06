@@ -14,6 +14,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/System.h>
 #include <LibDatabase/Database.h>
+#include <LibDatabase/ResultRow.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/FaviconStore.h>
@@ -447,6 +448,38 @@ struct Device {
             }
         };
         append(append, bookmarks->root_items());
+        return builder.to_byte_string();
+    }
+
+    // Every record that this profile keeps, tombstones too, as the next launch would read them. Only what syncs counts:
+    // a tombstone is its ID and revision, and whether a change is still to go up, and favicons, are this device's own.
+    ByteString stored_bookmark_records() const
+    {
+        auto database = MUST(Database::Database::create(ByteString::formatted("{}/data", directory.path().toUtf8().constData()), "Bookmarks"sv));
+        auto statement = MUST(database->prepare_statement(R"#(
+            SELECT item_id, deleted, is_folder, title, url, date_added, parent_id, order_key, revision_counter, revision_device
+            FROM BookmarkRecords ORDER BY item_id;
+        )#"sv));
+        StringBuilder builder;
+        MUST(database->try_execute_bound_statement(
+            statement, [](auto&) -> ErrorOr<void> { return {}; },
+            [&](Database::ResultRow& row) -> ErrorOr<void> {
+                auto id = TRY(row.read_text("item_id"sv, 256));
+                auto revision = ByteString::formatted("{}:{}", TRY(row.read_integer<i64>("revision_counter"sv)), TRY(row.read_text("revision_device"sv, 256)));
+                if (TRY(row.read_integer<i64>("deleted"sv)) != 0) {
+                    builder.appendff("{} deleted {}\n", id, revision);
+                    return {};
+                }
+                builder.appendff("{} {} {} {} {} {} {} {}\n", id,
+                    TRY(row.read_integer<i64>("is_folder"sv)),
+                    TRY(row.read_optional_text("title"sv, 4096)),
+                    TRY(row.read_optional_text("url"sv, 8192)),
+                    TRY(row.read_integer<i64>("date_added"sv)),
+                    TRY(row.read_optional_text("parent_id"sv, 256)),
+                    TRY(row.read_text("order_key"sv, 256)),
+                    revision);
+                return {};
+            }));
         return builder.to_byte_string();
     }
 
@@ -1073,4 +1106,168 @@ TEST_CASE(defaults_removed_before_the_database_stay_removed_everywhere)
     join(desktop, laptop);
     MUST(desktop.coordinator->set_syncs_bookmarks(true));
     EXPECT_EQ(desktop.bookmark_tree(), "Mine"sv);
+}
+
+static void sync_both(Device& first, Device& second)
+{
+    first.coordinator->sync_now();
+    second.coordinator->sync_now();
+    first.coordinator->sync_now();
+    EXPECT_EQ(first.coordinator->status(), SyncCoordinator::Status::Idle);
+    EXPECT_EQ(second.coordinator->status(), SyncCoordinator::Status::Idle);
+}
+
+static void expect_same_bookmarks(Device const& first, Device const& second)
+{
+    EXPECT_EQ(first.bookmark_tree(), second.bookmark_tree());
+    EXPECT_EQ(first.stored_bookmark_records(), second.stored_bookmark_records());
+    EXPECT(first.bookmarks->pending_records().is_empty());
+    EXPECT(second.bookmarks->pending_records().is_empty());
+}
+
+TEST_CASE(duplicate_urls_and_the_order_of_the_root_sync_as_they_are)
+{
+    Core::EventLoop event_loop;
+    FakeSyncServer server;
+
+    Device laptop(server, "Laptop"sv);
+    MUST(laptop.coordinator->create_group(parse_url("http://127.0.0.1:8787/"sv)));
+    MUST(laptop.coordinator->set_syncs_bookmarks(true));
+    Device desktop(server, "Desktop"sv);
+    join(desktop, laptop);
+    MUST(desktop.coordinator->set_syncs_bookmarks(true));
+
+    // Someone who bookmarks a page twice gets two bookmarks everywhere.
+    laptop.bookmarks->add_bookmark(parse_url("https://same.example/"sv), "Same"_string, {});
+    laptop.bookmarks->add_bookmark(parse_url("https://same.example/"sv), "Same"_string, {});
+    sync_both(laptop, desktop);
+    EXPECT_EQ(desktop.bookmark_tree(), "Ladybird Ladybird GitHub Ladybird Discord Same Same"sv);
+    expect_same_bookmarks(laptop, desktop);
+
+    // Each device reorders the root before either syncs, and both end up with the same order.
+    laptop.bookmarks->move_item("00000000-0000-4000-8000-000000000003"sv, {}, 0);
+    desktop.bookmarks->move_item("00000000-0000-4000-8000-000000000001"sv, {}, 5);
+    sync_both(laptop, desktop);
+    EXPECT_EQ(laptop.bookmark_tree(), "Ladybird Discord Ladybird GitHub Same Same Ladybird"sv);
+    expect_same_bookmarks(laptop, desktop);
+}
+
+TEST_CASE(a_deleted_folder_takes_a_bookmark_moved_out_of_it_and_leaves_one_added_to_it)
+{
+    Core::EventLoop event_loop;
+    FakeSyncServer server;
+
+    Device laptop(server, "Laptop"sv);
+    MUST(laptop.coordinator->create_group(parse_url("http://127.0.0.1:8787/"sv)));
+    MUST(laptop.coordinator->set_syncs_bookmarks(true));
+    Device desktop(server, "Desktop"sv);
+    join(desktop, laptop);
+    MUST(desktop.coordinator->set_syncs_bookmarks(true));
+
+    auto folder = laptop.bookmarks->add_folder("Folder"_string);
+    laptop.bookmarks->add_bookmark(parse_url("https://moved.example/"sv), "Moved"_string, {}, folder);
+    laptop.bookmarks->add_bookmark(parse_url("https://kept.example/"sv), "Kept"_string, {}, folder);
+    sync_both(laptop, desktop);
+    EXPECT(desktop.bookmark_tree().ends_with("Folder[Moved Kept]"sv));
+
+    // One device deletes the folder, while the other moves a bookmark out of it and adds one to it. The deletion wins
+    // for what the folder held when it was deleted. What arrived in it meanwhile shows at the root, rather than going.
+    laptop.bookmarks->remove_item(folder);
+    auto moved = desktop.bookmarks->find_bookmark_by_url(parse_url("https://moved.example/"sv))->id;
+    desktop.bookmarks->move_item(moved, {}, 0);
+    desktop.bookmarks->add_bookmark(parse_url("https://new.example/"sv), "New"_string, {}, folder);
+    sync_both(laptop, desktop);
+    EXPECT_EQ(laptop.bookmark_tree(), "Ladybird Ladybird GitHub Ladybird Discord New"sv);
+    expect_same_bookmarks(laptop, desktop);
+
+    // The deletion wins even over a move with the later revision.
+    folder = laptop.bookmarks->add_folder("Other"_string);
+    laptop.bookmarks->add_bookmark(parse_url("https://inside.example/"sv), "Inside"_string, {}, folder);
+    sync_both(laptop, desktop);
+    auto inside = laptop.bookmarks->find_bookmark_by_url(parse_url("https://inside.example/"sv))->id;
+    desktop.bookmarks->remove_item(folder);
+    for (auto title : { "One"sv, "Two"sv, "Ladybird"sv })
+        laptop.bookmarks->edit_bookmark("00000000-0000-4000-8000-000000000001"sv, parse_url("https://ladybird.org/"sv), MUST(String::from_utf8(title)));
+    laptop.bookmarks->move_item(inside, {}, 0);
+    auto revision_of = [](Device const& device, StringView id) {
+        auto pending = device.bookmarks->pending_records();
+        return pending.first_matching([&](auto const& record) { return record.id == id; })->revision.counter;
+    };
+    EXPECT(revision_of(laptop, inside) > revision_of(desktop, inside));
+    sync_both(laptop, desktop);
+    EXPECT(!laptop.bookmark_tree().contains("Inside"sv));
+    expect_same_bookmarks(laptop, desktop);
+}
+
+TEST_CASE(an_edit_made_during_an_upload_goes_up_next)
+{
+    Core::EventLoop event_loop;
+    FakeSyncServer server;
+
+    Device laptop(server, "Laptop"sv);
+    MUST(laptop.coordinator->create_group(parse_url("http://127.0.0.1:8787/"sv)));
+    MUST(laptop.coordinator->set_syncs_bookmarks(true));
+    Device desktop(server, "Desktop"sv);
+    join(desktop, laptop);
+    MUST(desktop.coordinator->set_syncs_bookmarks(true));
+
+    // The bookmark changes again after its upload set off. Windows GET, bookmarks GET, then the POST.
+    laptop.bookmarks->add_bookmark(parse_url("https://one.example/"sv), "One"_string, {});
+    auto id = laptop.bookmarks->find_bookmark_by_url(parse_url("https://one.example/"sv))->id;
+    server.interfere_before = server.request_count + 3;
+    server.interference = [&] { laptop.bookmarks->edit_bookmark(id, parse_url("https://one.example/"sv), "Edited"_string); };
+    laptop.coordinator->sync_now();
+    EXPECT_EQ(laptop.coordinator->status(), SyncCoordinator::Status::Idle);
+
+    // The edit stays a change to send, through a restart, and the next sync sends it.
+    laptop.restart();
+    EXPECT_EQ(laptop.bookmarks->pending_records().size(), 1u);
+    EXPECT_EQ(laptop.bookmarks->pending_records().first().title, "Edited"_string);
+    sync_both(laptop, desktop);
+    EXPECT(desktop.bookmark_tree().ends_with("Edited"sv));
+    expect_same_bookmarks(laptop, desktop);
+}
+
+TEST_CASE(a_device_that_was_offline_for_long_catches_up_and_keeps_its_changes)
+{
+    Core::EventLoop event_loop;
+    FakeSyncServer server;
+
+    Device laptop(server, "Laptop"sv);
+    MUST(laptop.coordinator->create_group(parse_url("http://127.0.0.1:8787/"sv)));
+    MUST(laptop.coordinator->set_syncs_bookmarks(true));
+    Device desktop(server, "Desktop"sv);
+    join(desktop, laptop);
+    MUST(desktop.coordinator->set_syncs_bookmarks(true));
+
+    // While the desktop is away, the laptop syncs change after change: bookmarks come and go, folders fill, a default
+    // goes, and another is renamed.
+    auto folder = laptop.bookmarks->add_folder("Reading"_string);
+    for (int i = 0; i < 60; ++i) {
+        laptop.bookmarks->add_bookmark(parse_url(ByteString::formatted("https://page{}.example/", i)), MUST(String::formatted("Page {}", i)), {}, i % 2 ? folder : String {});
+        if (i % 3 == 2)
+            laptop.bookmarks->remove_item(laptop.bookmarks->find_bookmark_by_url(parse_url(ByteString::formatted("https://page{}.example/", i - 1)))->id);
+        laptop.coordinator->sync_now();
+    }
+    laptop.bookmarks->remove_item("00000000-0000-4000-8000-000000000003"sv);
+    laptop.bookmarks->edit_bookmark("00000000-0000-4000-8000-000000000002"sv, parse_url("https://github.com/LadybirdBrowser/ladybird"sv), "Code"_string);
+    laptop.coordinator->sync_now();
+
+    // Meanwhile the desktop adds a bookmark, edits the default that the laptop deleted, and moves the one it renamed.
+    desktop.bookmarks->add_bookmark(parse_url("https://offline.example/"sv), "Offline"_string, {});
+    desktop.bookmarks->edit_bookmark("00000000-0000-4000-8000-000000000003"sv, parse_url("https://discord.gg/nvfjVJ4Svh"sv), "Chat"_string);
+    desktop.bookmarks->move_item("00000000-0000-4000-8000-000000000002"sv, {}, 0);
+    desktop.restart();
+    sync_both(desktop, laptop);
+
+    // The desktop's new bookmark stays. Its changes to the defaults lose: the deletion wins over the edit, and the
+    // laptop's rename is the later change to that bookmark, so its place stays too.
+    auto tree = laptop.bookmark_tree();
+    // Where the desktop's bookmark falls among the laptop's at the end of the root depends on the random part of
+    // their order keys, but it's the same on both.
+    EXPECT(tree.starts_with("Ladybird Code "sv));
+    EXPECT(tree.contains("Reading[Page 3 Page 5 Page 9 "sv) && tree.contains("Offline"sv));
+    EXPECT(tree.contains(" Page 0 Page 2 Page 6 "sv) && tree.contains(" Page 54 Page 56"sv));
+    EXPECT(!tree.contains("Discord"sv) && !tree.contains("Chat"sv) && !tree.contains("Page 1 "sv));
+    expect_same_bookmarks(laptop, desktop);
 }
