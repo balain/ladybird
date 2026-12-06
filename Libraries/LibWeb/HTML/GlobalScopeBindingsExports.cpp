@@ -10,7 +10,6 @@
 #include <LibJS/Runtime/Realm.h>
 #include <LibWeb/Bindings/CSS.h>
 #include <LibWeb/Bindings/MessagePort.h>
-#include <LibWeb/Bindings/RustSerialization.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
@@ -22,17 +21,18 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/Event.h>
+#include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/HTML/BarProp.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
 #include <LibWeb/HTML/DedicatedWorkerGlobalScope.h>
 #include <LibWeb/HTML/External.h>
 #include <LibWeb/HTML/History.h>
+#include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Location.h>
 #include <LibWeb/HTML/Navigation.h>
 #include <LibWeb/HTML/Navigator.h>
 #include <LibWeb/HTML/RemoteWindow.h>
-#include <LibWeb/HTML/Scripting/ExceptionReporter.h>
 #include <LibWeb/HTML/SharedWorkerGlobalScope.h>
 #include <LibWeb/HTML/Storage.h>
 #include <LibWeb/HTML/Window.h>
@@ -165,12 +165,6 @@ static WindowOrWorkerGlobalScopeMixin& as_window_or_worker_global_scope(DOM::Eve
     return as_worker_global_scope(target);
 }
 
-// The completion of a result, whose exception is thrown in the current realm, as the bindings throw it.
-static JSCompletion completion_of(JS::VM& vm, WebIDL::ExceptionOr<JS::Value> result)
-{
-    return Bindings::completion_to_abi(*vm.current_realm(), move(result));
-}
-
 template<typename T>
 static JS::Value wrapped(JS::Realm& realm, GC::Ref<T> object)
 {
@@ -197,7 +191,7 @@ static JS::Value window_proxy_value(JS::Realm& realm, GC::Ptr<WindowProxy const>
 extern "C" {
 double web_html_window_metric(DOM::EventTarget*, WindowMetric);
 void web_html_window_move_or_resize(DOM::EventTarget*, WindowMoveOrResize, i32, i32);
-JSCompletion web_html_global_scope_object(DOM::EventTarget*, bool is_window, JS::Realm*, GlobalScopeObject);
+bool web_html_global_scope_object(DOM::RustFFI::HookException*, DOM::EventTarget*, bool is_window, JS::Realm*, GlobalScopeObject, JSValue* result);
 CSS::FontFaceSet* web_html_worker_global_scope_fonts(DOM::EventTarget*);
 CustomElementRegistry* web_html_window_custom_elements(DOM::EventTarget*);
 FlatPtr web_html_global_scope_string(DOM::EventTarget*, bool is_window, GlobalScopeString);
@@ -209,11 +203,11 @@ void web_html_window_alert(DOM::EventTarget*, FlatPtr message);
 bool web_html_window_confirm(DOM::EventTarget*, FlatPtr message);
 bool web_html_window_prompt(DOM::EventTarget*, FlatPtr message, FlatPtr default_, FlatPtr* result);
 bool web_html_window_find(DOM::EventTarget*, FlatPtr string);
-JSCompletion web_html_window_open(DOM::EventTarget*, JS::Realm*, FlatPtr url, FlatPtr target, FlatPtr features);
+bool web_html_window_open(DOM::RustFFI::HookException*, DOM::EventTarget*, FlatPtr url, FlatPtr target, FlatPtr features, WindowProxy** result);
 JSValue web_html_window_cross_origin_value(DOM::EventTarget*, RemoteWindow*, JS::Realm*, WindowCrossOriginValue);
 void web_html_window_cross_origin_steps(DOM::EventTarget*, RemoteWindow*, WindowCrossOriginSteps);
 RemoteNavigable* web_html_remote_window_navigable(RemoteWindow*);
-JSCompletion web_html_window_set_opener(DOM::EventTarget*, JS::Realm*, JSValue);
+void web_html_window_set_opener_browsing_context_to_null(DOM::EventTarget*);
 void* web_html_window_get_computed_style(DOM::EventTarget*, DOM::Element*, bool has_pseudo_element, FlatPtr pseudo_element);
 CSS::MediaQueryList* web_html_window_match_media(DOM::EventTarget*, FlatPtr query);
 Selection::Selection* web_html_window_get_selection(DOM::EventTarget*);
@@ -221,16 +215,15 @@ void web_html_window_scroll(DOM::EventTarget*, WindowScroll, u8 behavior, bool h
 void web_html_window_scroll_to_coordinates(DOM::EventTarget*, WindowScroll, double x, double y, WebIDL::Promise*);
 u32 web_html_window_request_idle_callback(DOM::EventTarget*, WebIDL::CallbackType*, bool has_timeout, u32 timeout);
 void web_html_window_cancel_idle_callback(DOM::EventTarget*, u32);
-JSCompletion web_html_global_scope_request_animation_frame(DOM::EventTarget*, bool is_window, WebIDL::CallbackType*);
-JSCompletion web_html_global_scope_cancel_animation_frame(DOM::EventTarget*, bool is_window, u32);
-void web_html_global_scope_report_error(DOM::EventTarget*, bool is_window, JSValue);
-JSCompletion web_html_global_scope_btoa(DOM::EventTarget*, bool is_window, FlatPtr data, FlatPtr* result);
-JSCompletion web_html_global_scope_atob(DOM::EventTarget*, bool is_window, FlatPtr data, FlatPtr* result);
-JSCompletion web_html_global_scope_set_timer(DOM::EventTarget*, bool is_window, TimerHandlerKind, FlatPtr string, void* handler, i32 timeout, JSValue const* arguments, size_t argument_count, bool repeat, i32* id);
+bool web_html_global_scope_request_animation_frame(DOM::RustFFI::HookException*, DOM::EventTarget*, bool is_window, WebIDL::CallbackType*, u32* handle);
+bool web_html_global_scope_cancel_animation_frame(DOM::RustFFI::HookException*, DOM::EventTarget*, bool is_window, u32);
+JSObject* web_html_global_scope_relevant_global_object(DOM::EventTarget*, bool is_window);
+bool web_html_global_scope_btoa(DOM::RustFFI::HookException*, DOM::EventTarget*, bool is_window, FlatPtr data, FlatPtr* result);
+bool web_html_global_scope_atob(DOM::RustFFI::HookException*, DOM::EventTarget*, bool is_window, FlatPtr data, FlatPtr* result);
+bool web_html_global_scope_set_timer(DOM::RustFFI::HookException*, DOM::EventTarget*, bool is_window, TimerHandlerKind, FlatPtr string, void* handler, i32 timeout, JSValue const* arguments, size_t argument_count, bool repeat, i32* id);
 void web_html_global_scope_clear_timer(DOM::EventTarget*, bool is_window, i32 id, bool repeat);
-void web_html_global_scope_queue_microtask(DOM::EventTarget*, bool is_window, WebIDL::CallbackType*);
-JSCompletion web_html_worker_global_scope_import_scripts(DOM::EventTarget*, FlatPtr const* urls, size_t count);
-JSCompletion web_html_dedicated_worker_global_scope_post_message(DOM::EventTarget*, JS::Realm*, JSValue message, JSObject* const* transfer, size_t count);
+bool web_html_worker_global_scope_import_scripts(DOM::RustFFI::HookException*, DOM::EventTarget*, FlatPtr const* urls, size_t count);
+MessagePort* web_html_dedicated_worker_global_scope_internal_port(DOM::EventTarget*);
 void web_html_worker_global_scope_close(DOM::EventTarget*, bool is_dedicated);
 }
 
@@ -276,9 +269,8 @@ void web_html_window_move_or_resize(DOM::EventTarget* target, WindowMoveOrResize
     VERIFY_NOT_REACHED();
 }
 
-JSCompletion web_html_global_scope_object(DOM::EventTarget* target, bool is_window, JS::Realm* realm, GlobalScopeObject which)
+bool web_html_global_scope_object(DOM::RustFFI::HookException* exception, DOM::EventTarget* target, bool is_window, JS::Realm* realm, GlobalScopeObject which, JSValue* result)
 {
-    auto& vm = realm->vm();
     auto value = [&]() -> WebIDL::ExceptionOr<JS::Value> {
         switch (which) {
         case GlobalScopeObject::History:
@@ -348,7 +340,10 @@ JSCompletion web_html_global_scope_object(DOM::EventTarget* target, bool is_wind
             VERIFY_NOT_REACHED();
         }
     }();
-    return completion_of(vm, move(value));
+    if (!DOM::completed_normally(*exception, value))
+        return false;
+    *result = JS::HostABI::value_to_abi(value.release_value());
+    return true;
 }
 
 FlatPtr web_html_global_scope_string(DOM::EventTarget* target, bool is_window, GlobalScopeString which)
@@ -427,12 +422,14 @@ bool web_html_window_find(DOM::EventTarget* target, FlatPtr string)
     return as_window(target).find(Utf16String::from_raw(string));
 }
 
-JSCompletion web_html_window_open(DOM::EventTarget* target, JS::Realm* realm, FlatPtr url, FlatPtr window_target, FlatPtr features)
+bool web_html_window_open(DOM::RustFFI::HookException* exception, DOM::EventTarget* target, FlatPtr url, FlatPtr window_target, FlatPtr features, WindowProxy** result)
 {
-    auto result = as_window(target).open(Utf16String::from_raw(url), Utf16String::from_raw(window_target), Utf16String::from_raw(features));
-    if (result.is_exception())
-        return completion_of(realm->vm(), result.release_error());
-    return completion_of(realm->vm(), window_proxy_value(*realm, result.release_value()));
+    *result = nullptr;
+    auto window_proxy = as_window(target).open(Utf16String::from_raw(url), Utf16String::from_raw(window_target), Utf16String::from_raw(features));
+    if (!DOM::completed_normally(*exception, window_proxy))
+        return false;
+    *result = window_proxy.release_value().ptr();
+    return true;
 }
 
 JSValue web_html_window_cross_origin_value(DOM::EventTarget* target, RemoteWindow* remote_window, JS::Realm* realm, WindowCrossOriginValue which)
@@ -489,12 +486,17 @@ RemoteNavigable* web_html_remote_window_navigable(RemoteWindow* remote_window)
     return remote_window->post_message_target().ptr();
 }
 
-JSCompletion web_html_window_set_opener(DOM::EventTarget* target, JS::Realm* realm, JSValue value)
+// Step 1 of https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-opener, whose other step runs in Rust.
+void web_html_window_set_opener_browsing_context_to_null(DOM::EventTarget* target)
 {
-    auto result = as_window(target).set_opener(JS::HostABI::value_from_abi(value));
-    if (result.is_exception())
-        return completion_of(realm->vm(), result.release_error());
-    return completion_of(realm->vm(), JS::js_undefined());
+    auto& window = as_window(target);
+    // 1. If the given value is null and this's browsing context is non-null, then set this's browsing context's opener browsing context to null.
+    auto browsing_context = window.browsing_context();
+    if (!browsing_context)
+        return;
+    browsing_context->set_opener_browsing_context(nullptr);
+    if (auto navigable = window.navigable(); navigable && navigable->active_browsing_context() == browsing_context)
+        navigable->report_opener_browsing_context();
 }
 
 void* web_html_window_get_computed_style(DOM::EventTarget* target, DOM::Element* element, bool has_pseudo_element, FlatPtr pseudo_element)
@@ -550,14 +552,17 @@ u32 web_html_window_request_idle_callback(DOM::EventTarget* target, WebIDL::Call
     // NB: A plain GC reference rather than a GC::Root, for the same reason as in
     //     web_html_global_scope_request_animation_frame() below: the window's idle callback lists trace the handler, so
     //     the callback lives exactly as long as the window's document.
-    auto handler = GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *callback }), [](GC::Ref<WebIDL::CallbackType>& callback, GC::Ref<RequestIdleCallback::IdleDeadline> deadline) -> JS::Completion {
+    // NB: An exception that the callback throws is reported to the console of the window's principal realm.
+    auto& window = as_window(target);
+    auto handler = GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *callback }, GC::Ref { window }), [](GC::Ref<WebIDL::CallbackType>& callback, GC::Ref<Window>& window, GC::Ref<RequestIdleCallback::IdleDeadline> deadline) {
         auto& callback_realm = callback->callback->shape().realm();
-        return WebIDL::invoke_callback(*callback, {}, { { wrap(Bindings::host_defined_wrapper_world(callback_realm), callback_realm, deadline) } });
+        JS::Value arguments[] { wrap(Bindings::host_defined_wrapper_world(callback_realm), callback_realm, deadline) };
+        WebIDL::web_webidl_invoke_callback_and_report_exception_in_realm(*callback, arguments, 1, window->principal_realm());
     });
     Optional<u32> options_timeout;
     if (has_timeout)
         options_timeout = timeout;
-    return as_window(target).request_idle_callback(handler, options_timeout);
+    return window.request_idle_callback(handler, options_timeout);
 }
 
 void web_html_window_cancel_idle_callback(DOM::EventTarget* target, u32 handle)
@@ -565,14 +570,15 @@ void web_html_window_cancel_idle_callback(DOM::EventTarget* target, u32 handle)
     as_window(target).cancel_idle_callback(handle);
 }
 
-JSCompletion web_html_global_scope_request_animation_frame(DOM::EventTarget* target, bool is_window, WebIDL::CallbackType* callback)
+bool web_html_global_scope_request_animation_frame(DOM::RustFFI::HookException* exception, DOM::EventTarget* target, bool is_window, WebIDL::CallbackType* callback, u32* handle)
 {
-    auto& vm = callback->callback->vm();
+    *handle = 0;
     if (!is_window) {
-        auto handle = static_cast<DedicatedWorkerGlobalScope&>(*target).request_animation_frame(*callback);
-        if (handle.is_exception())
-            return completion_of(vm, handle.release_error());
-        return completion_of(vm, JS::Value(handle.release_value()));
+        auto result = static_cast<DedicatedWorkerGlobalScope&>(*target).request_animation_frame(*callback);
+        if (!DOM::completed_normally(*exception, result))
+            return false;
+        *handle = result.release_value();
+        return true;
     }
 
     // NB: The handler captures the callback as a plain GC reference, not a GC::Root: the driver that stores the
@@ -580,57 +586,52 @@ JSCompletion web_html_global_scope_request_animation_frame(DOM::EventTarget* tar
     //     would keep a callback that never runs (a hidden document gets no animation frames) alive for the life of
     //     the process, and with it the window, its document, and everything the document holds.
     auto handler = GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *callback }), [](GC::Ref<WebIDL::CallbackType>& callback, double now) {
-        auto& callback_realm = callback->callback->shape().realm();
-        auto result = WebIDL::invoke_callback(*callback, {}, { { JS::Value(now) } });
-        if (result.is_error())
-            report_exception(result, callback_realm);
+        JS::Value arguments[] { JS::Value(now) };
+        WebIDL::web_webidl_invoke_callback_and_report_exception_in_realm(*callback, arguments, 1, callback->callback->shape().realm());
     });
-    return completion_of(vm, JS::Value(as_window(target).request_animation_frame(handler)));
+    *handle = as_window(target).request_animation_frame(handler);
+    return true;
 }
 
-JSCompletion web_html_global_scope_cancel_animation_frame(DOM::EventTarget* target, bool is_window, u32 handle)
+bool web_html_global_scope_cancel_animation_frame(DOM::RustFFI::HookException* exception, DOM::EventTarget* target, bool is_window, u32 handle)
 {
-    auto& vm = target->vm();
     if (!is_window) {
         auto result = static_cast<DedicatedWorkerGlobalScope&>(*target).cancel_animation_frame(handle);
-        if (result.is_exception())
-            return completion_of(vm, result.release_error());
-        return completion_of(vm, JS::js_undefined());
+        return DOM::completed_normally(*exception, result);
     }
     as_window(target).cancel_animation_frame(handle);
-    return completion_of(vm, JS::js_undefined());
+    return true;
 }
 
-void web_html_global_scope_report_error(DOM::EventTarget* target, bool is_window, JSValue error)
+JSObject* web_html_global_scope_relevant_global_object(DOM::EventTarget* target, bool is_window)
 {
-    as_window_or_worker_global_scope(target, is_window).report_error(JS::HostABI::value_from_abi(error));
+    return JS::HostABI::object_to_abi(&relevant_global_object(as_window_or_worker_global_scope(target, is_window)));
 }
 
-static JSCompletion string_completion(JS::VM& vm, WebIDL::ExceptionOr<Utf16String> result, FlatPtr* out)
+static bool string_completed(DOM::RustFFI::HookException& exception, WebIDL::ExceptionOr<Utf16String> result, FlatPtr* out)
 {
     *out = 0;
-    if (result.is_exception())
-        return completion_of(vm, result.release_error());
+    if (!DOM::completed_normally(exception, result))
+        return false;
     *out = result.release_value().to_raw_leaked();
-    return completion_of(vm, JS::js_undefined());
+    return true;
 }
 
-JSCompletion web_html_global_scope_btoa(DOM::EventTarget* target, bool is_window, FlatPtr data, FlatPtr* result)
+bool web_html_global_scope_btoa(DOM::RustFFI::HookException* exception, DOM::EventTarget* target, bool is_window, FlatPtr data, FlatPtr* result)
 {
     auto string = Utf16String::from_raw(data);
-    return string_completion(target->vm(), as_window_or_worker_global_scope(target, is_window).btoa(string), result);
+    return string_completed(*exception, as_window_or_worker_global_scope(target, is_window).btoa(string), result);
 }
 
-JSCompletion web_html_global_scope_atob(DOM::EventTarget* target, bool is_window, FlatPtr data, FlatPtr* result)
+bool web_html_global_scope_atob(DOM::RustFFI::HookException* exception, DOM::EventTarget* target, bool is_window, FlatPtr data, FlatPtr* result)
 {
     auto string = Utf16String::from_raw(data);
-    return string_completion(target->vm(), as_window_or_worker_global_scope(target, is_window).atob(string), result);
+    return string_completed(*exception, as_window_or_worker_global_scope(target, is_window).atob(string), result);
 }
 
-JSCompletion web_html_global_scope_set_timer(DOM::EventTarget* target, bool is_window, TimerHandlerKind kind, FlatPtr string, void* handler, i32 timeout, JSValue const* arguments, size_t argument_count, bool repeat, i32* id)
+bool web_html_global_scope_set_timer(DOM::RustFFI::HookException* exception, DOM::EventTarget* target, bool is_window, TimerHandlerKind kind, FlatPtr string, void* handler, i32 timeout, JSValue const* arguments, size_t argument_count, bool repeat, i32* id)
 {
     *id = 0;
-    auto& vm = target->vm();
     TimerHandler timer_handler = [&]() -> TimerHandler {
         switch (kind) {
         case TimerHandlerKind::String:
@@ -649,10 +650,10 @@ JSCompletion web_html_global_scope_set_timer(DOM::EventTarget* target, bool is_w
     auto& global_scope = as_window_or_worker_global_scope(target, is_window);
     auto result = repeat ? global_scope.set_interval(move(timer_handler), timeout, move(timer_arguments))
                          : global_scope.set_timeout(move(timer_handler), timeout, move(timer_arguments));
-    if (result.is_exception())
-        return completion_of(vm, result.release_error());
+    if (!DOM::completed_normally(*exception, result))
+        return false;
     *id = result.release_value();
-    return completion_of(vm, JS::js_undefined());
+    return true;
 }
 
 void web_html_global_scope_clear_timer(DOM::EventTarget* target, bool is_window, i32 id, bool repeat)
@@ -663,33 +664,19 @@ void web_html_global_scope_clear_timer(DOM::EventTarget* target, bool is_window,
     global_scope.clear_timeout(id);
 }
 
-void web_html_global_scope_queue_microtask(DOM::EventTarget* target, bool is_window, WebIDL::CallbackType* callback)
-{
-    as_window_or_worker_global_scope(target, is_window).queue_microtask(*callback);
-}
-
-JSCompletion web_html_worker_global_scope_import_scripts(DOM::EventTarget* target, FlatPtr const* urls, size_t count)
+bool web_html_worker_global_scope_import_scripts(DOM::RustFFI::HookException* exception, DOM::EventTarget* target, FlatPtr const* urls, size_t count)
 {
     Vector<Utf16String> url_strings;
     url_strings.ensure_capacity(count);
     for (size_t i = 0; i < count; ++i)
         url_strings.unchecked_append(Utf16String::from_raw(urls[i]));
     auto result = as_worker_global_scope(target).import_scripts(url_strings);
-    if (result.is_exception())
-        return completion_of(target->vm(), result.release_error());
-    return completion_of(target->vm(), JS::js_undefined());
+    return DOM::completed_normally(*exception, result);
 }
 
-JSCompletion web_html_dedicated_worker_global_scope_post_message(DOM::EventTarget* target, JS::Realm* realm, JSValue message, JSObject* const* transfer, size_t count)
+MessagePort* web_html_dedicated_worker_global_scope_internal_port(DOM::EventTarget* target)
 {
-    GC::RootVector<GC::Ref<JS::Object>> transfer_objects;
-    transfer_objects.ensure_capacity(count);
-    for (size_t i = 0; i < count; ++i)
-        transfer_objects.unchecked_append(*JS::HostABI::object_from_abi(transfer[i]));
-    auto result = static_cast<DedicatedWorkerGlobalScope&>(*target).post_message(*realm, JS::HostABI::value_from_abi(message), transfer_objects);
-    if (result.is_exception())
-        return completion_of(realm->vm(), result.release_error());
-    return completion_of(realm->vm(), JS::js_undefined());
+    return static_cast<DedicatedWorkerGlobalScope&>(*target).internal_port().ptr();
 }
 
 void web_html_worker_global_scope_close(DOM::EventTarget* target, bool is_dedicated)

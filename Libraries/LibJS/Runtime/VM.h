@@ -35,7 +35,6 @@
 #include <LibJS/Export.h>
 #include <LibJS/Heap/Cell.h>
 #include <LibJS/Heap/EngineCell.h>
-#include <LibJS/ModuleLoading.h>
 #include <LibJS/Runtime/Agent.h>
 #include <LibJS/Runtime/CommonPropertyNames.h>
 #include <LibJS/Runtime/Completion.h>
@@ -44,7 +43,6 @@
 #include <LibJS/Runtime/ExecutionContext.h>
 #include <LibJS/Runtime/ExternalMemory.h>
 #include <LibJS/Runtime/FunctionKind.h>
-#include <LibJS/Runtime/InterpreterStack.h>
 #include <LibJS/Runtime/ModuleRequest.h>
 #include <LibJS/Runtime/Promise.h>
 #include <LibJS/Runtime/PromiseJob.h>
@@ -70,21 +68,9 @@ struct AsyncWaitHooks {
     void (*cancel_timeout)(void*, Realm&, i32);
 };
 
-enum class HandledByHost {
-    Handled,
-    Unhandled,
-};
-
 enum class EvalMode {
     Direct,
     Indirect
-};
-
-enum class CompilationType {
-    DirectEval,
-    IndirectEval,
-    Function,
-    Timer,
 };
 
 // The constructors of the errors that the runtime creates for the embedder, in the order of the runtime's own list.
@@ -365,11 +351,6 @@ public:
     Value argument(size_t index) const { return running_execution_context().argument(index); }
     Value this_value() const { return running_execution_context().this_value.value(); }
 
-    InterpreterStack& interpreter_stack() { return m_interpreter_stack; }
-
-    // Ends the synchronous run of code during which the targets of the WeakRefs it dereferenced stay alive.
-    void finish_execution_generation();
-
     // 9.4.2 ResolveBinding ( name [ , env ] ), https://tc39.es/ecma262/#sec-resolvebinding
     // Returns the base of the Reference Record, or null if the reference is unresolvable.
     ThrowCompletionOr<GC::Ptr<Environment>> resolve_binding(Utf16FlyString const&, Strict, GC::Ptr<Environment> = nullptr);
@@ -442,32 +423,15 @@ public:
 
     // The host hooks, which start out with the runtime's own behavior.
 
-    // 16.2.1.10 HostLoadImportedModule ( referrer, moduleRequest, hostDefined, payload ), https://tc39.es/ecma262/#sec-HostLoadImportedModule
-    Function<void(ImportedModuleReferrer, ModuleRequest const&, GC::Ptr<GC::Cell> load_state, ImportedModulePayload)> host_load_imported_module;
-
-    Function<GC::RootHashMap<PropertyKey, Value>(SourceTextModule&)> host_get_import_meta_properties;
-
-    Function<Vector<Utf16String>()> host_get_supported_import_attributes;
-
     Function<void(Promise&, Promise::RejectionOperation)> host_promise_rejection_tracker;
     Function<ThrowCompletionOr<Value>(JobCallback&, Value, ReadonlySpan<Value>)> host_call_job_callback;
-    Function<void(FinalizationRegistry&)> host_enqueue_finalization_registry_cleanup_job;
     Function<void(PromiseJob, GC::Ptr<Realm>)> host_enqueue_promise_job;
     Function<GC::Ref<JobCallback>(FunctionObject&)> host_make_job_callback;
-    Function<GC::Ptr<PrimitiveString>(Object const&)> host_get_code_for_eval;
-    Function<ThrowCompletionOr<void>(Realm&, ReadonlySpan<Utf16String>, Utf16View, Utf16View, CompilationType, ReadonlySpan<Value>, Value)> host_ensure_can_compile_strings;
-    Function<ThrowCompletionOr<void>(Object&)> host_ensure_can_add_private_element;
-    Function<ThrowCompletionOr<HandledByHost>(ArrayBuffer&, size_t)> host_resize_array_buffer;
-    Function<ThrowCompletionOr<HandledByHost>(ArrayBuffer&, size_t)> host_grow_shared_array_buffer;
     Function<void(Utf16View)> host_unrecognized_date_string;
     Function<bool()> host_promise_job_queue_is_empty;
 
     // The frames of the execution context stack from the running one down, with where in its source code each one is.
     [[nodiscard]] Vector<StackTraceElement> stack_trace() const;
-
-    // Where the given value was thrown, if it is the last exception thrown. Only one report may take the location of a
-    // throw.
-    [[nodiscard]] Optional<SourceRange> take_throw_site_of(Value);
 
     // Whether errors keep at least 200 frames, for a debugger that lists them, even when Error.stackTraceLimit is not a
     // number. What script can observe stays the same: stack strings show as many frames as Error.stackTraceLimit says,
@@ -478,7 +442,6 @@ public:
     [[nodiscard]] Optional<SourceRange> innermost_source_range() const;
 
 private:
-    friend class InterpreterStack;
     friend struct HostHookThunks;
 
     enum class WellKnownSymbol : u8 {
@@ -558,7 +521,6 @@ private:
 
     mutable u32 m_reference_count { 1 };
     GC::Heap* m_heap { nullptr };
-    InterpreterStack m_interpreter_stack { *this };
     ErrorMessages m_error_messages;
     OwnPtr<Agent> m_agent;
 };

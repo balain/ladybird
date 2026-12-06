@@ -10,12 +10,12 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
-use libjs_rust::api::{MarkedVec, RawNativeFunctionResult, Trace, Value, Vm};
+use libjs_rust::api::{Gc, MarkedVec, Object, Trace, Value, Vm};
 use liburl_rust::origin::{Host, Origin};
 use liburl_rust::{FfiOrigin, FfiUrlHost, Url};
 use libweb_rust::dom::bindings::{
     self as dom_bindings, AdoptNodeError, CollectionFilter, CreateCDATASectionError, CreateProcessingInstructionError,
-    DocumentBodyColor, RangeCell, SetBodyError,
+    DocumentBodyColor, HookException, RangeCell, SetBodyError,
 };
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::web_animations::TimelineRecordRef;
@@ -32,10 +32,11 @@ use crate::animations::animation_timeline::{AnyAnimationTimeline, timeline_objec
 use crate::animations::document_or_shadow_root;
 use crate::animations::document_timeline::DocumentTimeline;
 use crate::bindings::callback::{CallbackInterface, CallbackInterfaceObject};
-use crate::bindings::conversions::{CppInterface, UsvString};
-use crate::bindings::cpp_cell::{CppCell, LentCppCell, WeakCppCell, cpp_class};
+use crate::bindings::conversions::{CppInterface, UsvString, window_proxy_in_realm};
+use crate::bindings::cpp_cell::{CppCell, LentCppCell, WeakCppCell, cpp_class, vm_of_cell};
 use crate::bindings::dom_node::{
-    DomNode, check_validity, dom_exception, kept_collection, validate_and_extract_exception, wrapped_cpp_object,
+    DomNode, check_validity, dom_exception, hook_exception, kept_collection, validate_and_extract_exception,
+    wrapped_cpp_object,
 };
 use crate::bindings::dom_range::DomRange;
 use crate::bindings::interface::{Ref, cell_from_abi, cell_into_abi};
@@ -75,7 +76,7 @@ unsafe extern "C" {
     fn web_bindings_document_observe_visibility_state(
         document: *mut c_void,
         cell: *mut c_void,
-        steps: unsafe extern "C" fn(*mut c_void, *mut c_void, bool),
+        steps: unsafe extern "C" fn(*mut c_void, bool),
     ) -> *mut c_void;
     fn web_bindings_document_has_been_destroyed(document: *mut c_void) -> bool;
     fn web_bindings_document_url(document: *mut c_void) -> liburl_rust::RustUrl;
@@ -189,12 +190,12 @@ impl CppDocument {
         }
     }
 
-    /// Calls the steps with the VM, the cell and whether the Document is visible whenever its visibility state
+    /// Calls the steps with the cell and whether the Document is visible whenever its visibility state
     /// changes, for as long as the returned DocumentObserver lives.
     pub(crate) fn observe_visibility_state(
         &self,
         cell: *mut c_void,
-        steps: unsafe extern "C" fn(*mut c_void, *mut c_void, bool),
+        steps: unsafe extern "C" fn(*mut c_void, bool),
     ) -> CppCell {
         // SAFETY: The Document and the cell are live, and LibWeb returns a live DocumentObserver.
         unsafe {
@@ -767,18 +768,20 @@ enum QueryCommand {
 
 unsafe extern "C" {
     fn web_dom_document_string(document: *mut c_void, which: DocumentString) -> usize;
-    fn web_dom_document_cookie(document: *mut c_void, result: *mut usize) -> RawNativeFunctionResult;
+    fn web_dom_document_cookie(exception: *mut HookException, document: *mut c_void, result: *mut usize) -> bool;
     fn web_dom_document_set_string(
+        exception: *mut HookException,
         document: *mut c_void,
         which: DocumentSetString,
         value: usize,
-    ) -> RawNativeFunctionResult;
+    ) -> bool;
     fn web_dom_document_boolean(document: *mut c_void, which: DocumentBoolean) -> bool;
     fn web_dom_document_ready_state(document: *mut c_void) -> u8;
     fn web_dom_document_element(document: *mut c_void, which: DocumentElement) -> *mut NodeCell;
     fn web_dom_document_object(document: *mut c_void, which: DocumentObject) -> *mut c_void;
-    fn web_dom_document_default_view(document: *mut c_void, realm: *mut c_void) -> Value;
+    fn web_dom_document_default_view(document: *mut c_void) -> *mut c_void;
     fn web_dom_document_create_element(
+        exception: *mut HookException,
         document: *mut c_void,
         is_namespaced: bool,
         has_namespace: bool,
@@ -790,50 +793,56 @@ unsafe extern "C" {
         has_registry: bool,
         registry: *mut c_void,
         result: *mut *mut c_void,
-    ) -> RawNativeFunctionResult;
+    ) -> bool;
     fn web_dom_document_import_node(
+        exception: *mut HookException,
         document: *mut c_void,
         node: *mut c_void,
         self_only: bool,
         registry: *mut c_void,
         result: *mut *mut c_void,
-    ) -> RawNativeFunctionResult;
+    ) -> bool;
     fn web_dom_document_create_event(
+        exception: *mut HookException,
         document: *mut c_void,
         interface: usize,
         result: *mut *mut c_void,
-    ) -> RawNativeFunctionResult;
-    fn web_dom_document_open(document: *mut c_void) -> RawNativeFunctionResult;
+    ) -> bool;
+    fn web_dom_document_open(exception: *mut HookException, document: *mut c_void) -> bool;
     fn web_dom_document_open_window(
+        exception: *mut HookException,
         document: *mut c_void,
-        realm: *mut c_void,
         url: usize,
         name: usize,
         features: usize,
-    ) -> RawNativeFunctionResult;
-    fn web_dom_document_close(document: *mut c_void) -> RawNativeFunctionResult;
+        result: *mut *mut c_void,
+    ) -> bool;
+    fn web_dom_document_close(exception: *mut HookException, document: *mut c_void) -> bool;
     fn web_dom_document_write(
+        exception: *mut HookException,
         document: *mut c_void,
         is_writeln: bool,
         trusted_html: *const *mut c_void,
         strings: *const usize,
         count: usize,
-    ) -> RawNativeFunctionResult;
+    ) -> bool;
     fn web_dom_document_exec_command(
+        exception: *mut HookException,
         document: *mut c_void,
         command: usize,
         show_ui: bool,
         trusted_html: *mut c_void,
         value: usize,
         result: *mut bool,
-    ) -> RawNativeFunctionResult;
+    ) -> bool;
     fn web_dom_document_query_command(
+        exception: *mut HookException,
         document: *mut c_void,
         which: QueryCommand,
         command: usize,
         boolean_result: *mut bool,
         string_result: *mut usize,
-    ) -> RawNativeFunctionResult;
+    ) -> bool;
     fn web_dom_document_run(document: *mut c_void, steps: DocumentSteps);
     fn web_dom_document_exit_fullscreen(document: *mut c_void, promise: *mut c_void);
     fn web_dom_document_exit_picture_in_picture(document: *mut c_void) -> *mut c_void;
@@ -973,6 +982,19 @@ fn document_ptr(this: &DomNode) -> *mut c_void {
     this.as_ptr()
 }
 
+/// Runs steps of LibWeb on the document that store what they throw in a hook exception slot, and throws what they
+/// stored in the current realm.
+#[inline(always)]
+fn run_document_steps(this: &DomNode, steps: impl FnOnce(*mut HookException) -> bool) -> WebIdlResult<()> {
+    let mut exception = HookException::new();
+    if steps(&raw mut exception) {
+        return Ok(());
+    }
+    // SAFETY: The node is a live document.
+    let vm = unsafe { vm_of_cell(document_ptr(this)) };
+    Err(hook_exception(vm, &mut exception))
+}
+
 fn registry_pointer(registry: Option<Ref<CustomElementRegistry>>) -> *mut c_void {
     registry.map_or(core::ptr::null_mut(), cell_into_abi)
 }
@@ -986,7 +1008,9 @@ fn document_object(this: &DomNode, cx: &CallContext, which: DocumentObject) -> O
 
 fn set_document_string(this: &DomNode, which: DocumentSetString, value: &Utf16String) -> WebIdlResult<()> {
     // SAFETY: The node is a live document, and the string is lent for the call.
-    unsafe { web_dom_document_set_string(document_ptr(this), which, value.raw_identity()) }.into_completion()?;
+    run_document_steps(this, |exception| unsafe {
+        web_dom_document_set_string(exception, document_ptr(this), which, value.raw_identity())
+    })?;
     Ok(())
 }
 
@@ -1026,7 +1050,9 @@ pub(crate) fn set_domain(this: &DomNode, _: &mut CallContext, value: UsvString) 
 pub(crate) fn cookie(this: &DomNode, _: &mut CallContext) -> WebIdlResult<Utf16String> {
     let mut cookie = 0;
     // SAFETY: The node is a live document.
-    unsafe { web_dom_document_cookie(document_ptr(this), &raw mut cookie) }.into_completion()?;
+    run_document_steps(this, |exception| unsafe {
+        web_dom_document_cookie(exception, document_ptr(this), &raw mut cookie)
+    })?;
     // SAFETY: LibWeb wrote an owned string where the call completed normally.
     // NB: The cookie string is converted to a JS value as is, as the C++ bindings did.
     Ok(unsafe { Utf16String::from_raw_owned(cookie) })
@@ -1049,13 +1075,13 @@ pub(crate) fn ready_state(this: &DomNode, _: &mut CallContext) -> WebIdlResult<D
 }
 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-document-defaultview
-pub(crate) fn default_view(this: &DomNode, cx: &mut CallContext) -> WebIdlResult<Option<CppInterface>> {
-    // SAFETY: The node is a live document, and the realm is live.
-    let window_proxy = unsafe { web_dom_document_default_view(document_ptr(this), cx.realm().as_ptr().cast()) };
-    // SAFETY: LibWeb returns null or a WindowProxy.
-    Ok(window_proxy
-        .is_object()
-        .then(|| unsafe { CppInterface::from_wrapper(window_proxy.as_object()) }))
+pub(crate) fn default_view(this: &DomNode, _: &mut CallContext) -> WebIdlResult<Option<CppInterface>> {
+    // NB: The conversion to a JS value finds the object that scripts of the realm of the call see for the WindowProxy.
+    // SAFETY: The node is a live document.
+    let window_proxy = unsafe { web_dom_document_default_view(document_ptr(this)) };
+    // SAFETY: LibWeb returns null or the live object of a WindowProxy.
+    Ok(NonNull::new(window_proxy.cast::<Object>())
+        .map(|window_proxy| unsafe { CppInterface::from_wrapper(Gc::from_non_null(window_proxy)) }))
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#designMode
@@ -1117,8 +1143,9 @@ fn create_an_element(
     };
     let mut element = core::ptr::null_mut();
     // SAFETY: The node is a live document, the strings and the registry are lent for the call.
-    unsafe {
+    run_document_steps(this, |exception| unsafe {
         web_dom_document_create_element(
+            exception,
             document_ptr(this),
             namespace.is_some(),
             namespace.flatten().is_some(),
@@ -1131,8 +1158,7 @@ fn create_an_element(
             registry_pointer(registry.flatten()),
             &raw mut element,
         )
-    }
-    .into_completion()?;
+    })?;
     // SAFETY: LibWeb wrote a live element where the call completed normally.
     Ok(unsafe { DomNode::from_ptr(element) }.expect("LibWeb creates an element"))
 }
@@ -1171,16 +1197,16 @@ pub(crate) fn import_node(
     };
     let mut imported_node = core::ptr::null_mut();
     // SAFETY: The nodes are live, this is a document, and the registry is lent for the call.
-    unsafe {
+    run_document_steps(this, |exception| unsafe {
         web_dom_document_import_node(
+            exception,
             document_ptr(this),
             node.as_ptr(),
             self_only,
             registry_pointer(registry),
             &raw mut imported_node,
         )
-    }
-    .into_completion()?;
+    })?;
     // SAFETY: LibWeb wrote a live node where the call completed normally.
     Ok(unsafe { DomNode::from_ptr(imported_node) }.expect("LibWeb imports the node"))
 }
@@ -1189,8 +1215,9 @@ pub(crate) fn import_node(
 pub(crate) fn create_event(this: &DomNode, cx: &mut CallContext, interface: Utf16String) -> WebIdlResult<CppInterface> {
     let mut event = core::ptr::null_mut();
     // SAFETY: The node is a live document, and the string is lent for the call.
-    unsafe { web_dom_document_create_event(document_ptr(this), interface.raw_identity(), &raw mut event) }
-        .into_completion()?;
+    run_document_steps(this, |exception| unsafe {
+        web_dom_document_create_event(exception, document_ptr(this), interface.raw_identity(), &raw mut event)
+    })?;
     // SAFETY: LibWeb wrote a live event where the call completed normally.
     Ok(unsafe { wrapped_cpp_object(cx, event) }.expect("LibWeb creates an event"))
 }
@@ -1220,7 +1247,9 @@ pub(crate) fn open(
     _: Option<Utf16String>,
 ) -> WebIdlResult<DomNode> {
     // SAFETY: The node is a live document.
-    unsafe { web_dom_document_open(document_ptr(this)) }.into_completion()?;
+    run_document_steps(this, |exception| unsafe {
+        web_dom_document_open(exception, document_ptr(this))
+    })?;
     Ok(*this)
 }
 
@@ -1232,27 +1261,28 @@ pub(crate) fn open_window(
     name: Utf16String,
     features: Utf16String,
 ) -> WebIdlResult<Option<CppInterface>> {
-    // SAFETY: The node is a live document, the realm is live, and the strings are lent for the call.
-    let window_proxy = unsafe {
+    let mut window_proxy = core::ptr::null_mut();
+    // SAFETY: The node is a live document, and the strings are lent for the call.
+    run_document_steps(this, |exception| unsafe {
         web_dom_document_open_window(
+            exception,
             document_ptr(this),
-            cx.realm().as_ptr().cast(),
             url.as_utf16_string().raw_identity(),
             name.raw_identity(),
             features.raw_identity(),
+            &raw mut window_proxy,
         )
-    }
-    .into_completion()?;
-    // SAFETY: LibWeb returns null or a WindowProxy.
-    Ok(window_proxy
-        .is_object()
-        .then(|| unsafe { CppInterface::from_wrapper(window_proxy.as_object()) }))
+    })?;
+    // SAFETY: LibWeb wrote null or a live WindowProxy where the call completed normally.
+    Ok(unsafe { window_proxy_in_realm(cx, window_proxy) })
 }
 
 /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-close
 pub(crate) fn close(this: &DomNode, _: &mut CallContext) -> WebIdlResult<()> {
     // SAFETY: The node is a live document.
-    unsafe { web_dom_document_close(document_ptr(this)) }.into_completion()?;
+    run_document_steps(this, |exception| unsafe {
+        web_dom_document_close(exception, document_ptr(this))
+    })?;
     Ok(())
 }
 
@@ -1266,16 +1296,16 @@ fn write_text(this: &DomNode, text: &MarkedVec<'_, TrustedHTMLOrDOMString>, is_w
         strings.push(string);
     }
     // SAFETY: The node is a live document, and the MarkedVec keeps the values that the arrays lend alive for the call.
-    unsafe {
+    run_document_steps(this, |exception| unsafe {
         web_dom_document_write(
+            exception,
             document_ptr(this),
             is_writeln,
             trusted_html.as_ptr(),
             strings.as_ptr(),
             count,
         )
-    }
-    .into_completion()?;
+    })?;
     Ok(())
 }
 
@@ -1308,8 +1338,9 @@ pub(crate) fn exec_command(
     let (trusted_html, string) = value.to_abi();
     let mut result = false;
     // SAFETY: The node is a live document, and the value and the command are lent for the call.
-    unsafe {
+    run_document_steps(this, |exception| unsafe {
         web_dom_document_exec_command(
+            exception,
             document_ptr(this),
             command_id.raw_identity(),
             show_ui,
@@ -1317,8 +1348,7 @@ pub(crate) fn exec_command(
             string,
             &raw mut result,
         )
-    }
-    .into_completion()?;
+    })?;
     Ok(result)
 }
 
@@ -1330,16 +1360,16 @@ fn query_command(
 ) -> WebIdlResult<bool> {
     let mut boolean_result = false;
     // SAFETY: The node is a live document, and the command is lent for the call.
-    unsafe {
+    run_document_steps(this, |exception| unsafe {
         web_dom_document_query_command(
+            exception,
             document_ptr(this),
             which,
             command_id.raw_identity(),
             &raw mut boolean_result,
             string_result,
         )
-    }
-    .into_completion()?;
+    })?;
     Ok(boolean_result)
 }
 

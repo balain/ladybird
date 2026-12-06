@@ -14,7 +14,6 @@
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Heap.h>
 #include <LibGC/RootVector.h>
-#include <LibJS/HostClassBuilder.h>
 #include <LibJS/Runtime/Date.h>
 #include <LibJS/Runtime/Promise.h>
 #include <LibMedia/MediaSupport.h>
@@ -27,7 +26,6 @@
 #include <LibMediaCodecs/VideoFrame.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/Bindings/HTMLMediaElement.h>
-#include <LibWeb/Bindings/RustSerialization.h>
 #include <LibWeb/CSS/Invalidation/ElementStateInvalidator.h>
 #include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
 #include <LibWeb/Compositor/CompositorHost.h>
@@ -98,7 +96,7 @@ enum class TextTrackEventTask : u8 {
 
 extern "C" {
 // Defined in Bindings/Rust/src/html/text_track_list.rs.
-void web_rust_text_track_list_time_marches_on(JSVM*, void* list, HTMLMediaElement::TimeMarchesOnReason);
+void web_rust_text_track_list_time_marches_on(void* list, HTMLMediaElement::TimeMarchesOnReason);
 void web_rust_text_track_list_unset_active_flag_of_cues(void* list);
 
 // Declared in Bindings/Rust/src/html/text_track_list.rs.
@@ -2815,6 +2813,11 @@ void HTMLMediaElement::pause_element()
     DOM::RustFFI::rust_html_media_pause_element(this);
 }
 
+void HTMLMediaElement::set_playback_rate_from_user(double playback_rate)
+{
+    DOM::RustFFI::rust_html_media_set_playback_rate_from_user(this, playback_rate);
+}
+
 void HTMLMediaElement::seek_element(double playback_position)
 {
     DOM::RustFFI::rust_html_media_seek_element(this, playback_position);
@@ -2938,7 +2941,7 @@ void HTMLMediaElement::dispatch_time_update_event()
 // https://html.spec.whatwg.org/multipage/media.html#time-marches-on
 void HTMLMediaElement::time_marches_on(TimeMarchesOnReason reason)
 {
-    web_rust_text_track_list_time_marches_on(JS::HostABI::vm_to_abi(vm()), m_text_tracks.ptr(), reason);
+    web_rust_text_track_list_time_marches_on(m_text_tracks.ptr(), reason);
 }
 
 double web_html_media_element_current_playback_position(HTMLMediaElement& element)
@@ -3187,7 +3190,7 @@ u8 web_html_media_element_can_play_type(HTMLMediaElement*, FlatPtr type);
 double web_html_media_element_timeline_offset(HTMLMediaElement*);
 void web_html_media_element_play(HTMLMediaElement*, WebIDL::Promise*);
 MediaProviderKind web_html_media_element_src_object(HTMLMediaElement*, void** provider);
-JSCompletion web_html_media_element_set_src_object(HTMLMediaElement*, MediaProviderKind, void* provider);
+bool web_html_media_element_set_src_object(DOM::RustFFI::HookException*, HTMLMediaElement*, MediaProviderKind, void* provider);
 void* web_html_media_element_text_tracks(HTMLMediaElement*);
 }
 
@@ -3239,7 +3242,7 @@ MediaProviderKind web_html_media_element_src_object(HTMLMediaElement* element, v
         });
 }
 
-JSCompletion web_html_media_element_set_src_object(HTMLMediaElement* element, MediaProviderKind kind, void* provider)
+bool web_html_media_element_set_src_object(DOM::RustFFI::HookException* exception, HTMLMediaElement* element, MediaProviderKind kind, void* provider)
 {
     auto* cell = static_cast<Bindings::RustInterfaceCell*>(provider);
     MediaProvider media_provider;
@@ -3256,11 +3259,8 @@ JSCompletion web_html_media_element_set_src_object(HTMLMediaElement* element, Me
         media_provider = GC::Ref { static_cast<FileAPI::Blob&>(*cell) };
         break;
     }
-    auto& vm = JS::VM::the();
     auto result = element->set_src_object(move(media_provider));
-    if (result.is_exception())
-        return Bindings::completion_to_abi(*vm.current_realm(), result.release_error());
-    return Bindings::completion_to_abi(*vm.current_realm(), JS::js_undefined());
+    return DOM::completed_normally(*exception, result);
 }
 
 void* web_html_media_element_text_tracks(HTMLMediaElement* element)

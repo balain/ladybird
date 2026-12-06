@@ -34,9 +34,6 @@
 #include <LibHTTP/Cookie/Cookie.h>
 #include <LibHTTP/Cookie/ParsedCookie.h>
 #include <LibJS/Console.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/Iterator.h>
-#include <LibJS/Runtime/NativeFunction.h>
 #include <LibTextCodec/Decoder.h>
 #include <LibURL/Origin.h>
 #include <LibURL/Parser.h>
@@ -197,7 +194,6 @@
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/ExceptionReporter.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
 #include <LibWeb/HTML/Scripting/WindowRealm.h>
@@ -268,7 +264,6 @@
 #include <LibWeb/WebIDL/AbstractOperations.h>
 #include <LibWeb/WebIDL/DOMException.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
-#include <LibWeb/WebIDL/ObservableArray.h>
 #include <LibWeb/WebIDL/Promise.h>
 #include <LibWeb/WebLocks/AbstractOperations.h>
 #include <LibWeb/WebRTC/WebRTCAgent.h>
@@ -296,20 +291,20 @@ struct PendingAnimationEventHost {
 extern "C" {
 
 // Defined in Bindings/Rust/src/animations/animation.rs.
-void web_animation_dispatch_pending_animation_events(JSVM*, Document*, Animations::RustFFI::DocumentAnimations*, Animations::RustFFI::FfiTreeOrder, PendingAnimationEventHost const*);
+void web_animation_dispatch_pending_animation_events(Document*, Animations::RustFFI::DocumentAnimations*, Animations::RustFFI::FfiTreeOrder, PendingAnimationEventHost const*);
 
 // Defined in Bindings/Rust/src/resize_observer/document_resize_observers.rs.
 bool web_rust_document_resize_observers_is_empty(GC::ForeignCell*);
 bool web_rust_document_resize_observers_gather_active_observations_at_depth(GC::ForeignCell*, size_t depth, u64 rendering_update_serial);
 bool web_rust_document_resize_observers_has_active_observations(GC::ForeignCell*);
 bool web_rust_document_resize_observers_has_skipped_observations(GC::ForeignCell*);
-size_t web_rust_document_resize_observers_broadcast_active_observations(JSVM*, GC::ForeignCell*, Layout::BegunRead const*);
-void web_rust_document_resize_observers_document_was_destroyed(JSVM*, GC::ForeignCell*);
+size_t web_rust_document_resize_observers_broadcast_active_observations(GC::ForeignCell*, Layout::BegunRead const*);
+void web_rust_document_resize_observers_document_was_destroyed(GC::ForeignCell*);
 
 // Defined in Bindings/Rust/src/intersection_observer/document_intersection_observers.rs.
 bool web_rust_document_intersection_observers_has_observers(GC::ForeignCell*);
 bool web_rust_document_intersection_observers_has_observation_targets(GC::ForeignCell*);
-bool web_rust_document_intersection_observers_run_update_steps(JSVM*, void* document, GC::ForeignCell*, double time, MonotonicTime const* visual_animation_sample_time);
+bool web_rust_document_intersection_observers_run_update_steps(void* document, GC::ForeignCell*, double time, MonotonicTime const* visual_animation_sample_time);
 void web_rust_document_intersection_observers_visit(GC::ForeignCell*, void* context, void (*on_observer)(void*, Web::IntersectionObserver::ObserverView const*), void (*on_target)(void*, void*));
 }
 
@@ -923,6 +918,16 @@ void Document::synchronize_dirty_style_attributes()
     }
 }
 
+bool Document::has_dirty_style_attributes_to_report() const
+{
+    if (!m_elements_with_dirty_svg_presentation_attribute_style.is_empty())
+        return true;
+    if (m_elements_with_dirty_style_attributes.is_empty())
+        return false;
+    auto& style_engine = const_cast<Document&>(*this).style_computer().style_engine();
+    return !style_engine.attribute_is_known_unread(style_engine.intern_attribute_name(HTML::AttributeNames::style, {}));
+}
+
 bool Document::has_unreported_style_attributes_to_report() const
 {
     if (m_elements_with_unreported_style_attributes.is_empty())
@@ -1058,6 +1063,8 @@ void Document::visit_edges(Cell::Visitor& visitor)
     m_paint_timing_state.visit_edges(visitor);
     m_commit_messages->visit_edges(visitor);
     m_live_ranges.visit_edges(visitor);
+    for (auto& frame : m_pending_marquee_frames)
+        visitor.visit(frame.marquee);
     for (auto const& import : m_pending_css_import_rules)
         import->visit_edges(visitor);
     visitor.visit(m_page);
@@ -1619,7 +1626,11 @@ WebIDL::ExceptionOr<Document*> Document::open(Optional<Utf16String> const&, Opti
     if (auto* window = HTML::window_from_global_object(HTML::relevant_global_object(*this)); window && &window->associated_document() == this)
         window->erase_all_event_listeners_and_handlers();
 
-    // 11. Replace all with null within document, without firing any mutation events.
+    // 11. If document has an active parser, then abort that parser.
+    if (auto parser = active_parser())
+        parser->abort();
+
+    // 12. Replace all with null within document.
     replace_all(nullptr);
 
     // https://w3c.github.io/editing/docs/execCommand/#state-override
@@ -1631,7 +1642,7 @@ WebIDL::ExceptionOr<Document*> Document::open(Optional<Utf16String> const&, Opti
     reset_command_state_overrides();
     reset_command_value_overrides();
 
-    // 12. If document is fully active, then:
+    // 13. If document is fully active:
     if (is_fully_active()) {
         // 1. Let newURL be a copy of entryDocument's URL.
         auto new_url = entry_document.url();
@@ -1648,15 +1659,15 @@ WebIDL::ExceptionOr<Document*> Document::open(Optional<Utf16String> const&, Opti
     if (is_initial_about_blank())
         HTML::relevant_window(*this).navigation()->set_was_initial_about_blank_opened();
 
-    // 13. Set document's is initial about:blank to false.
+    // 14. Set document's is initial about:blank to false.
     set_is_initial_about_blank(false);
 
-    // 14. If document's iframe load in progress flag is set, then set document's mute iframe load flag.
+    // 15. If document's iframe load in progress flag is set, then set document's mute iframe load flag.
     // AD-HOC: Other engines only skip the load of a document opened during its iframe load, so opening it again
     //         later unmutes it. See https://github.com/whatwg/html/issues/4292
     set_mute_iframe_load(iframe_load_in_progress());
 
-    // 15. Set document to no-quirks mode.
+    // 16. Set document to no-quirks mode.
     set_quirks_mode(QuirksMode::No);
 
     // INTEROP: The HTML Standard says the document open steps do not affect whether a Document is ready for post-load
@@ -1694,21 +1705,21 @@ WebIDL::ExceptionOr<Document*> Document::open(Optional<Utf16String> const&, Opti
     m_pending_parsing_blocking_script = nullptr;
     m_scripts_to_execute_when_parsing_has_finished.clear();
 
-    // 16. Create an HTML parser whose allow declarative shadow roots is document's allow declarative shadow roots, and
+    // 17. Create an HTML parser whose allow declarative shadow roots is document's allow declarative shadow roots, and
     //     associate it with document. This is a script-created parser (meaning that it can be closed by the document.open()
     //     and document.close() methods, and that the tokenizer will wait for an explicit call to document.close() before
     //     emitting an end-of-file token). The encoding confidence is irrelevant.
     m_parser = HTML::HTMLParser::create_for_scripting(*this);
     m_parser->set_allow_declarative_shadow_roots(allow_declarative_shadow_roots());
 
-    // 17. Set the insertion point to point at just before the end of the input stream (which at this point will be empty).
+    // 18. Set the insertion point to point at just before the end of the input stream (which at this point will be empty).
     m_parser->tokenizer().update_insertion_point();
 
     // FIXME: Preserve the parser's inherited allow declarative shadow roots value; the document open steps do not
     //        override it.
     m_parser->set_allow_declarative_shadow_roots(HTML::HTMLParser::AllowDeclarativeShadowRoots::Yes);
 
-    // 18. Update the current document readiness of document to "loading".
+    // 19. Update the current document readiness of document to "loading".
     update_readiness(HTML::DocumentReadyState::Loading);
 
     // INTEROP: The HTML Standard leaves the during-loading navigation ID for WebDriver BiDi null for the contents that
@@ -1716,7 +1727,7 @@ WebIDL::ExceptionOr<Document*> Document::open(Optional<Utf16String> const&, Opti
     if (WebDriver::BiDi::is_active())
         m_navigation_id = Utf16String::from_utf8(Crypto::generate_random_uuid());
 
-    // 19. Return document.
+    // 20. Return document.
     return this;
 }
 
@@ -2859,12 +2870,20 @@ void Document::did_render_list_item_counter_value(Element& element)
 {
     if (m_stale_list_item_counter_rendered || m_list_owners_with_stale_item_counters.is_empty())
         return;
-    for (GC::Ptr<Element> ancestor = element; ancestor; ancestor = ancestor->parent_element()) {
+    // NB: A list item's list is a flat tree ancestor, as layout builds the list from the flat tree.
+    for (GC::Ptr<Element> ancestor = element; ancestor; ancestor = ancestor->flat_tree_parent_element()) {
         if (m_list_owners_with_stale_item_counters.contains(*ancestor)) {
             m_stale_list_item_counter_rendered = true;
             return;
         }
     }
+}
+
+// A tree build that kept the boxes of a list whose `list-item` values a change moved left them with the values they
+// had, as none of them showed one. A box built later that shows one inside the list is built from those.
+void Document::did_leave_list_item_counters_stale(Element& list_owner)
+{
+    m_list_owners_with_stale_item_counters.set(list_owner);
 }
 
 bool Document::reconcile_stale_list_item_counters_after_tree_build(ReadonlySpan<Layout::RustFFI::FfiNodeIdentity> rebuilt_roots)
@@ -2874,8 +2893,8 @@ bool Document::reconcile_stale_list_item_counters_after_tree_build(ReadonlySpan<
         return false;
     }
 
-    // A rebuilt subtree has re-resolved the counters sets of any stale owner inside it, and an owner that has left
-    // the document renders nothing.
+    // A subtree the build made whole, holding no box the tree had, has re-resolved the counters sets of any stale
+    // owner inside it, and an owner that has left the document renders nothing.
     GC::RootHashTable<GC::Ptr<Node const>> rebuilt_dom_roots;
     for (auto root : rebuilt_roots) {
         if (auto dom_node = Painting::node_identity_of(root).resolve(*this))
@@ -2884,7 +2903,7 @@ bool Document::reconcile_stale_list_item_counters_after_tree_build(ReadonlySpan<
     m_list_owners_with_stale_item_counters.remove_all_matching([&](GC::Ref<Element> const& list_owner) {
         if (!list_owner->is_connected())
             return true;
-        for (Node const* node = list_owner.ptr(); node; node = node->parent()) {
+        for (Node const* node = list_owner.ptr(); node; node = node->flat_tree_parent()) {
             if (rebuilt_dom_roots.contains(node))
                 return true;
         }
@@ -3309,7 +3328,7 @@ Layout::RustFFI::FfiPaintPreparationHostCallbacks Document::paint_preparation_ho
             auto navigable = document.navigable();
             viewport->device_viewport_size = navigable ? navigable->viewport_size_in_device_pixels() : Gfx::IntSize {}; },
         .resolve_svg_filter = [](void* context, Layout::BegunRead const* read, Compositing::RustFFI::NodeSlotId slot, void const* url_value, void* sink) { return Painting::push_svg_filter_reference(*read, *static_cast<Document*>(context), slot, url_value, sink); },
-        .resolve_svg_paint_server = [](void* context, Layout::BegunRead const* read, Compositing::RustFFI::NodeSlotId slot, bool is_stroke, void* sink) { Painting::push_svg_paint_server_description(*read, *static_cast<Document*>(context), slot, is_stroke, sink); },
+        .resolve_svg_paint_server = [](void* context, Layout::BegunRead const* read, Compositing::RustFFI::NodeSlotId slot, bool is_stroke, void* sink) { return Painting::push_svg_paint_server_description(*read, *static_cast<Document*>(context), slot, is_stroke, sink); },
         .require_display_list_recording = [](void* context, bool request_frame) {
             auto& document = *static_cast<Document*>(context);
             if (request_frame)
@@ -4903,6 +4922,10 @@ void Document::scroll_to_the_fragment(bool allow_text_directive_scroll)
             scroll_options.block = block_position;
             scroll_options.inline_ = Bindings::ScrollLogicalPosition::Nearest;
             target->scroll_into_view(scroll_options, nullptr);
+            if (auto navigable = this->navigable(); navigable && !is_completely_loaded()) {
+                m_element_fragment_scrolled_to_while_loading = *target;
+                m_viewport_scroll_offset_after_element_fragment_scroll = navigable->viewport_scroll_offset();
+            }
         }
 
         // 11. Run the focusing steps for target, with the Document's viewport as the fallback
@@ -4985,6 +5008,24 @@ void Document::try_to_scroll_to_the_fragment([[maybe_unused]] bool allow_text_di
     // If a UA chooses not to scroll automatically, it must scroll a fallback element-id into
     // view, if provided, regardless of whether a text fragment was matched.
     scroll_to_the_fragment();
+}
+
+// AD-HOC: Without CSS scroll anchoring, content that loads above the element a fragment scrolled to, while the document
+//         loads, moves the element down and out of view. So once the load completes, scroll the element into view
+//         again, unless something has scrolled the viewport since.
+// https://drafts.csswg.org/css-scroll-anchoring/
+void Document::scroll_to_the_element_fragment_again_if_nothing_scrolled_since()
+{
+    GC::Ptr<Element> element = exchange(m_element_fragment_scrolled_to_while_loading, nullptr).ptr();
+    auto scroll_offset = exchange(m_viewport_scroll_offset_after_element_fragment_scroll, {});
+    auto navigable = this->navigable();
+    if (!element || element.ptr() != target_element() || !scroll_offset.has_value() || !navigable
+        || navigable->viewport_scroll_offset() != *scroll_offset)
+        return;
+    HTML::ScrollIntoViewOptions scroll_options;
+    scroll_options.block = Bindings::ScrollLogicalPosition::Start;
+    scroll_options.inline_ = Bindings::ScrollLogicalPosition::Nearest;
+    element->scroll_into_view(scroll_options, nullptr);
 }
 
 void Document::schedule_text_fragment_search_after_parser_progress(Badge<HTML::HTMLParser>)
@@ -5500,6 +5541,31 @@ bool Document::append_pending_scroll_event(PendingScrollEvent event)
         return false;
     m_pending_scroll_events.append(move(event));
     return true;
+}
+
+void Document::schedule_marquee_frame(GC::Ref<Element> marquee, u64 generation)
+{
+    m_pending_marquee_frames.append({ marquee, generation });
+    page().client().request_frame();
+}
+
+void Document::cancel_marquee_frame(Element const& marquee)
+{
+    m_pending_marquee_frames.remove_all_matching([&](auto const& frame) { return frame.marquee.ptr() == &marquee; });
+}
+
+void Document::run_marquee_frames(double now)
+{
+    // A frame schedules the next one, for the rendering update after this one.
+    GC::RootVector<GC::Ref<Element>> marquees;
+    Vector<u64> generations;
+    for (auto& frame : m_pending_marquee_frames) {
+        marquees.append(frame.marquee);
+        generations.append(frame.generation);
+    }
+    m_pending_marquee_frames.clear();
+    for (size_t i = 0; i < marquees.size(); ++i)
+        RustFFI::rust_html_marquee_run_frame(marquees[i].ptr(), generations[i], now);
 }
 
 // https://drafts.csswg.org/cssom-view-1/#document-run-the-scroll-steps
@@ -6321,7 +6387,7 @@ void Document::destroy()
     rendering_pending_document_changed(*this);
     rendering_pending_document_changed(*this);
     if (m_resize_observers)
-        web_rust_document_resize_observers_document_was_destroyed(JS::HostABI::vm_to_abi(vm()), m_resize_observers.ptr());
+        web_rust_document_resize_observers_document_was_destroyed(m_resize_observers.ptr());
 
     // 6. Set document's browsing context to null.
     m_browsing_context = nullptr;
@@ -6558,8 +6624,8 @@ void Document::abort()
         // 1. Set document's active parser was aborted to true.
         m_active_parser_was_aborted = true;
 
-        // 2. Abort that parser.
-        parser->abort();
+        // 2. Abort that parser with updateReadiness set to true.
+        parser->abort(HTML::HTMLParser::UpdateReadiness::Yes);
 
         // 3. Make document unsalvageable given document and "parser-aborted".
         make_unsalvageable("parser-aborted"_utf16);
@@ -7418,11 +7484,6 @@ HTML::ListOfAvailableImages& Document::list_of_available_images()
     return *m_list_of_available_images;
 }
 
-HTML::ListOfAvailableImages const& Document::list_of_available_images() const
-{
-    return *m_list_of_available_images;
-}
-
 CSSPixelRect Document::viewport_rect() const
 {
     if (auto const navigable = this->navigable())
@@ -7501,7 +7562,7 @@ void Document::run_the_update_intersection_observations_steps(HighResolutionTime
     // NB: The steps run in Bindings/Rust/src/intersection_observer, which reads the geometry of the observers through
     //     IntersectionObserver/IntersectionObserver.cpp. A document whose intersection observers are all gone lets go
     //     of their cell, so that its rendering updates make no call into Rust until another observer is registered.
-    if (!web_rust_document_intersection_observers_run_update_steps(JS::HostABI::vm_to_abi(JS::VM::the()), static_cast<GC::Cell*>(this), m_intersection_observers.ptr(), time, &visual_animation_sample_time))
+    if (!web_rust_document_intersection_observers_run_update_steps(static_cast<GC::Cell*>(this), m_intersection_observers.ptr(), time, &visual_animation_sample_time))
         m_intersection_observers = nullptr;
 }
 
@@ -7544,11 +7605,7 @@ void Document::start_observing_video_viewport_intersection(HTML::HTMLVideoElemen
     VERIFY(&video.document() == this);
     if (!m_video_viewport_intersection_observer) {
         // The sinks read the observations themselves, in the rendering update that made them.
-        auto& realm = relevant_settings_object().realm();
-        auto callback = JS::NativeFunction::create(realm, Utf16FlyString {}, GC::create_function(GC::Heap::the(), [](JS::VM&) -> JS::ThrowCompletionOr<JS::Value> {
-            return JS::js_undefined();
-        }));
-        auto wrapped_callback = GC::Heap::the().allocate<WebIDL::CallbackType>(callback, realm);
+        auto wrapped_callback = WebIDL::create_native_callback(relevant_settings_object(), GC::create_function(GC::Heap::the(), [](DOM::Event*) { }));
         // Videos start decoding a little before they scroll into view, so that their frames are ready when they do.
         m_video_viewport_intersection_observer = IntersectionObserver::IntersectionObserver::create_internal(*this, wrapped_callback, "250px"_utf16, "0px"_utf16);
     }
@@ -7712,7 +7769,7 @@ void Document::restore_the_history_object_state(NonnullRefPtr<HTML::SessionHisto
 
     // 2. Let state be StructuredDeserialize(entry's classic history API state, targetRealm). If this throws an exception, catch it and let state be null.
     // 3. Set document's history object's state to state.
-    auto state_or_error = HTML::structured_deserialize(target_realm.vm(), entry->classic_history_api_state(), target_realm);
+    auto state_or_error = HTML::structured_deserialize(entry->classic_history_api_state(), target_realm);
     if (state_or_error.is_error())
         m_history->set_state(JS::js_null());
     else
@@ -8886,7 +8943,7 @@ void Document::update_animations_and_send_events(double timestamp)
         .dispatch_at_element = [](void*, void* element, void* event) { static_cast<Element*>(element)->dispatch_event(*static_cast<Event*>(event)); },
         .dispatch_time_event = [](void*, Animations::RustFFI::AnimationCell const* animation, Animations::RustFFI::FfiPendingAnimationEvent const* event) { static_cast<SVG::SVGAnimationElement*>(Animations::RustFFI::animations_smil_animation_element(animation))->dispatch_pending_time_event(*event); },
     };
-    web_animation_dispatch_pending_animation_events(JS::HostABI::vm_to_abi(JS::VM::the()), this, m_animations, Animations::compare_elements_in_tree_order_for_composite_order, &host);
+    web_animation_dispatch_pending_animation_events(this, m_animations, Animations::compare_elements_in_tree_order_for_composite_order, &host);
 
     // AD-HOC: Nothing else re-requests a rendering update while time-driven animations are running, since
     //         Document::set_needs_animated_style_update() only requests a frame when its flag flips from
@@ -9307,7 +9364,7 @@ void Document::gather_active_resize_observations_at_depth(size_t depth, u64 rend
 size_t Document::broadcast_active_resize_observations(Layout::BegunRead const& read)
 {
     VERIFY(m_resize_observers);
-    return web_rust_document_resize_observers_broadcast_active_observations(JS::HostABI::vm_to_abi(vm()), m_resize_observers.ptr(), &read);
+    return web_rust_document_resize_observers_broadcast_active_observations(m_resize_observers.ptr(), &read);
 }
 
 bool Document::has_active_resize_observations()
@@ -9320,7 +9377,7 @@ bool Document::has_skipped_resize_observations()
     return m_resize_observers && web_rust_document_resize_observers_has_skipped_observations(m_resize_observers.ptr());
 }
 
-GC::Ref<WebIDL::ObservableArray> Document::adopted_style_sheets() const
+GC::Ref<GC::ForeignCell> Document::adopted_style_sheets() const
 {
     if (!m_adopted_style_sheets)
         m_adopted_style_sheets = create_adopted_style_sheets_list(const_cast<Document&>(*this));
@@ -10219,10 +10276,16 @@ void Document::rebuild_css_box_clip_path_referrers(Utf16FlyString const& id)
 
 void Document::note_svg_paint_resources_changed()
 {
+    ++m_svg_paint_resource_changes;
     if (!m_layout_node_arena)
         return;
     if (Layout::RustFFI::render_state_note_svg_paint_resources_changed(m_layout_node_arena->host()))
         set_needs_accumulated_visual_contexts_update();
+}
+
+bool Document::svg_paint_resources_are_as_painted_frame_saw_them() const
+{
+    return !m_reads_layout_as_it_flew || m_svg_paint_resource_changes == m_svg_paint_resource_changes_when_layout_flew;
 }
 
 void Document::schedule_full_accumulated_visual_context_rebuild(Layout::RustFFI::VisualContextUpdateScope scope)
@@ -11380,27 +11443,6 @@ JS::Value document(JS::Realm& realm, GC::Ref<DOM::Document> document)
 GC::Ref<CSS::StyleSheetList> style_sheets(DOM::Document& document)
 {
     return document.style_sheets();
-}
-
-JS::Value adopted_style_sheets(DOM::Document& document)
-{
-    return DOM::AdoptedStyleSheetsAccess::adopted_style_sheets(document)->array_object();
-}
-
-WebIDL::ExceptionOr<void> set_adopted_style_sheets(DOM::Document& document, JS::Value new_value)
-{
-    auto adopted_style_sheets = DOM::AdoptedStyleSheetsAccess::adopted_style_sheets(document);
-    adopted_style_sheets->clear();
-
-    auto iterator_record = TRY(JS::get_iterator(document.vm(), new_value, JS::IteratorHint::Sync));
-    while (true) {
-        auto next = TRY(JS::iterator_step_value(document.vm(), iterator_record));
-        if (!next.has_value())
-            break;
-        TRY(adopted_style_sheets->append(*next));
-    }
-
-    return {};
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-parsehtml

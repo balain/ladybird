@@ -6,13 +6,8 @@
  */
 
 #include <LibFetch/Fetch/Infrastructure/HTTP/Responses.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/VM.h>
-#include <LibWeb/Fetch/BodyInit.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
 #include <LibWeb/Fetch/Response.h>
-#include <LibWeb/Infra/JSON.h>
-#include <LibWeb/WebIDL/ExceptionOrUtils.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/Statuses.h>
 
 // The responses that the Response objects in Bindings/Rust/src/fetch/response.rs hold, which are C++ objects.
@@ -23,7 +18,7 @@ using Infrastructure::ResponseView;
 
 extern "C" {
 // Defined in Bindings/Rust/src/fetch/response.rs.
-Response* web_rust_fetch_response_create(JSVM*, ResponseView*, u8 guard);
+Response* web_rust_fetch_response_create(ResponseView*, u8 guard);
 ResponseView* web_rust_fetch_response_response(Response const*);
 
 // Declared in Bindings/Rust/src/fetch/infrastructure/http/response_view.rs.
@@ -35,12 +30,11 @@ u8 web_fetch_response_type(ResponseView*);
 bool web_fetch_response_redirected(ResponseView*);
 Infrastructure::Body* web_fetch_response_body(ResponseView*);
 ResponseView* web_fetch_response_clone(void* realm, ResponseView*);
-JSCompletion web_fetch_extract_json_body(void* realm, JSValue data, Infrastructure::Body** out_body);
 }
 
 GC::Ref<Response> Response::create(GC::Ref<ResponseView> response, Headers::Guard guard)
 {
-    return *web_rust_fetch_response_create(JS::HostABI::vm_to_abi(JS::VM::the()), response.ptr(), to_underlying(guard));
+    return *web_rust_fetch_response_create(response.ptr(), to_underlying(guard));
 }
 
 GC::Ref<ResponseView> Response::response() const
@@ -112,24 +106,6 @@ Infrastructure::Body* web_fetch_response_body(ResponseView* response)
 ResponseView* web_fetch_response_clone(void* realm, ResponseView* response)
 {
     return response->clone(*static_cast<JS::Realm*>(realm)).ptr();
-}
-
-// Steps 1 and 2 of the static json(data, init) method steps.
-JSCompletion web_fetch_extract_json_body(void* realm, JSValue data, Infrastructure::Body** out_body)
-{
-    auto& js_realm = *static_cast<JS::Realm*>(realm);
-    auto result = [&]() -> WebIDL::ExceptionOr<GC::Ref<Infrastructure::Body>> {
-        // 1. Let bytes the result of running serialize a JavaScript value to JSON bytes on data.
-        auto bytes = TRY(Infra::serialize_javascript_value_to_json_bytes(js_realm, JS::HostABI::value_from_abi(data)));
-
-        // 2. Let body be the result of extracting bytes.
-        auto [body, _] = TRY(extract_body(js_realm, { bytes.bytes() }));
-        return body;
-    }();
-    if (result.is_error())
-        return JS::HostABI::throw_completion_to_abi(WebIDL::exception_to_throw_completion(js_realm.vm(), js_realm, result.release_error()).value());
-    *out_body = result.value().ptr();
-    return JS::HostABI::normal_completion_to_abi(JS::HostABI::value_to_abi(JS::js_undefined()));
 }
 
 }

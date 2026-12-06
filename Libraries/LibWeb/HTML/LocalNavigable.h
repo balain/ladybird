@@ -110,6 +110,7 @@ public:
     void report_hosted_state();
     void report_opener_browsing_context();
     void report_state_to_remote_container();
+    void set_natural_size_of_active_document_for_remote_container(CSS::SizeWithAspectRatio const&);
     bool is_script_closable();
 
     void stop_loading();
@@ -182,8 +183,6 @@ public:
 
     GC::Ptr<Navigable> find_a_navigable_by_target_name(Utf16View name);
     bool is_familiar_with(Navigable&);
-
-    void handle_as_a_download(GC::Ref<Fetch::Infrastructure::ResponseView>, URL::URL const& fallback_url, GC::Ptr<Fetch::Infrastructure::FetchController>, Optional<ByteString> proposed_filename, Optional<URL::Origin> interface_origin);
 
     void inform_the_navigation_api_about_aborting_navigation();
 
@@ -485,8 +484,6 @@ private:
     void clear_parent_compositor_context();
     void destroy_compositor_context();
 
-    void start_download_for_response(GC::Ref<Fetch::Infrastructure::ResponseView>, URL::URL const& download_url, ByteString suggested_filename, GC::Ptr<Fetch::Infrastructure::FetchController>);
-
     // A request toward the position a scroll is already headed for joins that scroll rather than restarting it, so one
     // scroll can owe more than one promise.
     using ScrollPromises = Vector<GC::Ref<WebIDL::Promise>, 1>;
@@ -634,6 +631,7 @@ private:
     GC::Ptr<RemoteNavigable> m_provisional_for;
 
     ReplicatedContainerState m_root_container_state;
+    CSS::SizeWithAspectRatio m_natural_size_of_active_document;
 
     CSSPixelSize m_viewport_size;
     Optional<CSSPixelSize> m_viewport_size_held_for_rendering_update_in_flight;

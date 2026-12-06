@@ -5,7 +5,6 @@
  */
 
 #include <LibGC/Function.h>
-#include <LibJS/HostClassBuilder.h>
 #include <LibJS/Runtime/Realm.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
@@ -19,13 +18,13 @@
 namespace Web::WebLocks {
 
 extern "C" {
-void web_locks_queue_task(JS::Realm*, GC::Cell*, void (*steps)(JSVM*, void*));
-void web_locks_queue_callback_task(WebIDL::CallbackType*, GC::Cell*, void (*steps)(JSVM*, void*));
-void web_locks_queue_notices_task(void (*steps)(JSVM*));
+void web_locks_queue_task(JS::Realm*, GC::Cell*, void (*steps)(void*));
+void web_locks_queue_callback_task(WebIDL::CallbackType*, GC::Cell*, void (*steps)(void*));
+void web_locks_queue_notices_task(void (*steps)());
 
 u64 web_rust_web_locks_agent_id();
 void web_rust_web_locks_terminate_remaining_locks_and_requests_of_agent(u64 agent_id);
-void web_rust_web_locks_terminate_remaining_locks_and_requests_of_client(JSVM*, HTML::EnvironmentSettingsObject*);
+void web_rust_web_locks_terminate_remaining_locks_and_requests_of_client(HTML::EnvironmentSettingsObject*);
 }
 
 // https://w3c.github.io/web-locks/#lock-task-queue
@@ -40,29 +39,28 @@ static HTML::ParallelQueue& lock_task_queue()
     return *agent.lock_task_queue;
 }
 
-void web_locks_queue_task(JS::Realm* realm, GC::Cell* cell, void (*steps)(JSVM*, void*))
+void web_locks_queue_task(JS::Realm* realm, GC::Cell* cell, void (*steps)(void*))
 {
     lock_task_queue().enqueue(GC::create_function(realm->heap(), GC::captures(GC::Ref { *realm }, GC::Ref { *cell }, steps), [](auto& realm, auto& cell, auto& steps) {
         HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-        steps(JS::HostABI::vm_to_abi(realm->vm()), cell.ptr());
+        steps(cell.ptr());
     }));
 }
 
-void web_locks_queue_callback_task(WebIDL::CallbackType* callback, GC::Cell* cell, void (*steps)(JSVM*, void*))
+void web_locks_queue_callback_task(WebIDL::CallbackType* callback, GC::Cell* cell, void (*steps)(void*))
 {
     auto& callback_context = callback->callback_context;
     HTML::queue_global_task(HTML::Task::Source::WebLocks, callback_context->global_object(), GC::create_function(callback_context->realm().heap(), GC::captures(GC::Ref { *callback }, GC::Ref { *cell }, steps), [](auto& callback, auto& cell, auto& steps) {
         HTML::TemporaryExecutionContext execution_context { callback->callback_context, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-        steps(JS::HostABI::vm_to_abi(callback->callback_context->realm().vm()), cell.ptr());
+        steps(cell.ptr());
     }));
 }
 
 // NB: The steps act on objects of more than one realm, and enter the realm of each themselves.
-void web_locks_queue_notices_task(void (*steps)(JSVM*))
+void web_locks_queue_notices_task(void (*steps)())
 {
-    auto& vm = JS::VM::the();
-    lock_task_queue().enqueue(GC::create_function(vm.heap(), GC::captures(steps), [](auto& steps) {
-        steps(JS::HostABI::vm_to_abi(JS::VM::the()));
+    lock_task_queue().enqueue(GC::create_function(GC::Heap::the(), GC::captures(steps), [](auto& steps) {
+        steps();
     }));
 }
 
@@ -86,7 +84,7 @@ void run_unloading_cleanup_steps(DOM::Document& document)
     if (!window || &window->associated_document() != &document || document.window_is_taken_over_after_unload())
         return;
     auto& environment = HTML::relevant_settings_object(*window);
-    web_rust_web_locks_terminate_remaining_locks_and_requests_of_client(JS::HostABI::vm_to_abi(JS::VM::the()), &environment);
+    web_rust_web_locks_terminate_remaining_locks_and_requests_of_client(&environment);
 }
 
 }

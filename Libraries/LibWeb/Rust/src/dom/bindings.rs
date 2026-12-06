@@ -200,6 +200,7 @@ pub use crate::html::input::InputException;
 use crate::html::input_state;
 use crate::html::label;
 use crate::html::legend;
+use crate::html::marquee;
 pub use crate::html::media::MediaException;
 use crate::html::option;
 pub use crate::html::option::OptionMember;
@@ -364,6 +365,22 @@ pub unsafe fn event_phase(this: &EventCell) -> u16 {
     // SAFETY: The event is live.
     let event = unsafe { EventRef::from_cell(this, &main_thread) };
     u16::from(event.core().event_phase())
+}
+
+/// https://dom.spec.whatwg.org/#dom-event-currenttarget
+///
+/// # Safety
+///
+/// The event must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn event_current_target(this: &EventCell) -> Option<NonNull<EventTargetCell>> {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The event is live.
+    let event = unsafe { EventRef::from_cell(this, &main_thread) };
+    // SAFETY: The event is live, and keeps its current target alive.
+    let current_target = unsafe { event.core().current_target() }?;
+    NonNull::new(current_target.as_ptr().cast_mut())
 }
 
 /// The offset of the GC::Member that names the start node of a range.
@@ -928,10 +945,10 @@ pub unsafe fn base_element_href(this: &NodeCell) -> ak::Utf16String {
     // SAFETY: The node is live.
     let element = unsafe { NodeRef::from_cell(this, &main_thread) };
 
-    // 1. Let document be element's node document.
+    // 1. Let document be this's node document.
     let document = element.document();
 
-    // 2. Let url be the value of the href attribute of this element, if it has one, and the empty string otherwise.
+    // 2. Let url be the value of this's href content attribute, if present, or the empty string otherwise.
     let href = ReflectedAttribute::short("href").expect("href is a short string");
     let url = get_the_content_attribute(&mut main_thread, element, href)
         .map_or_else(ak::Utf16String::default, |index| attribute_value_at(element, index));
@@ -2923,6 +2940,50 @@ pub unsafe fn set_progress_member(
     // SAFETY: The node is live.
     let progress = unsafe { NodeRef::from_cell(this, &main_thread) };
     gauges::set_progress_member(&mut main_thread, progress, member, value, serialize);
+}
+
+/// The loop IDL attribute of `this`, a marquee element.
+/// https://html.spec.whatwg.org/multipage/obsolete.html#dom-marquee-loop
+///
+/// # Safety
+///
+/// The node must be a live marquee element, and the call must be made on the main thread.
+pub unsafe fn marquee_loop(this: &NodeCell) -> i32 {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let marquee = unsafe { NodeRef::from_cell(this, &main_thread) };
+    marquee::loop_count(&main_thread, marquee)
+}
+
+/// Sets the loop IDL attribute of `this`, a marquee element, to `value`.
+///
+/// # Safety
+///
+/// The node must be a live marquee element, and the call must be made on the main thread.
+pub unsafe fn set_marquee_loop(this: &NodeCell, value: i32) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let marquee = unsafe { NodeRef::from_cell(this, &main_thread) };
+    marquee::set_loop(&mut main_thread, marquee, value);
+}
+
+/// Turns `this`, a marquee element, on, where `start` is true, or off.
+///
+/// # Safety
+///
+/// The node must be a live marquee element, and the call must be made on the main thread.
+pub unsafe fn turn_marquee_on_or_off(this: &NodeCell, start: bool) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let marquee = unsafe { NodeRef::from_cell(this, &main_thread) };
+    if start {
+        marquee::start(&mut main_thread, marquee);
+    } else {
+        marquee::stop(&mut main_thread, marquee);
+    }
 }
 
 /// https://html.spec.whatwg.org/multipage/links.html#api-for-a-and-area-elements

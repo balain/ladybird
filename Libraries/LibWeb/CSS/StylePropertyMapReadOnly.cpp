@@ -4,8 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/CSS/CSSStyleDeclaration.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/CSS/ComputedValues.h>
@@ -33,8 +31,8 @@ using StyleValueData = StyleValueFFI::StyleValueData;
 extern "C" {
 
 // Defined in Bindings/Rust/src/css/exports.rs.
-void* web_style_property_map_create(JSVM*, void* declaration);
-void* web_style_property_map_read_only_create(JSVM*, void* element);
+void* web_style_property_map_create(void* declaration);
+void* web_style_property_map_read_only_create(void* element);
 
 // Declared in Bindings/Rust/src/css/style_property_map_read_only.rs.
 bool web_css_style_map_property(FlatPtr name, u16* id, FlatPtr* canonical_name);
@@ -132,6 +130,28 @@ static StyleValueVector subdivide_property_value(StyleValue const& value, Proper
     return value.subdivide_into_iterations(property);
 }
 
+static void update_style_for_computed_style_map(DOM::AbstractElement const& element)
+{
+    auto needs_display_none_style_update = [&] {
+        auto const& current_style = element.pseudo_element().has_value()
+            ? element.element().installed_style()
+            : element.installed_style();
+        if (!current_style)
+            return true;
+        if (has_flag(current_style.dependency_flags(), StyleRecordDependencyFlag::InDisplayNoneSubtree))
+            return true;
+        return !element.document().layout_is_up_to_date()
+            && element.element().has_inclusive_ancestor_with_display_none_ignoring_animations();
+    };
+    if (needs_display_none_style_update()) {
+        element.document().update_style_for_element(element);
+    } else {
+        element.document().update_style_for_element(element, DOM::Document::StyleUpdateMode::OnlyIfNeeded);
+        if (needs_display_none_style_update())
+            element.document().update_style_for_element(element);
+    }
+}
+
 static RefPtr<StyleValue const> get_style_value(Source& source, PropertyNameAndID const& property)
 {
     return source.visit(
@@ -143,7 +163,7 @@ static RefPtr<StyleValue const> get_style_value(Source& source, PropertyNameAndI
             // registered custom property, and every non-registered custom property which is not set to its initial
             // value on this"
             // Ensure style is computed on the element before we try to read it.
-            element.document().update_style_for_element(element);
+            update_style_for_computed_style_map(element);
             if (property.is_custom_property()) {
                 if (auto custom_property = element.get_custom_property(property.name()))
                     return custom_property;
@@ -202,13 +222,13 @@ static RefPtr<StyleValue const> get_style_value(Source& source, PropertyNameAndI
 
 GC::Ref<StylePropertyMapReadOnly> StylePropertyMapReadOnly::create_computed_style(DOM::Element& element)
 {
-    auto* map = web_style_property_map_read_only_create(JS::HostABI::vm_to_abi(JS::VM::the()), static_cast<GC::Cell*>(&element));
+    auto* map = web_style_property_map_read_only_create(static_cast<GC::Cell*>(&element));
     return GC::Ref { *static_cast<StylePropertyMapReadOnly*>(map) };
 }
 
 GC::Ref<StylePropertyMap> StylePropertyMap::create(GC::Ref<CSSStyleDeclaration> declaration)
 {
-    auto* map = web_style_property_map_create(JS::HostABI::vm_to_abi(JS::VM::the()), static_cast<GC::Cell*>(declaration.ptr()));
+    auto* map = web_style_property_map_create(static_cast<GC::Cell*>(declaration.ptr()));
     return GC::Ref { *static_cast<StylePropertyMap*>(map) };
 }
 
@@ -254,7 +274,7 @@ bool web_css_style_map_has(bool is_computed, void* raw_source, FlatPtr name)
             // registered custom property, and every non-registered custom property which is not set to its initial
             // value on this"
             // Ensure style is computed on the element before we try to read it, so we can check custom properties.
-            element.document().update_style_for_element(element);
+            update_style_for_computed_style_map(element);
             if (property.is_custom_property()) {
                 if (element.get_custom_property(property.name()))
                     return true;
@@ -291,7 +311,7 @@ void web_css_style_map_property_names(bool is_computed, void* raw_source, void* 
                 if (!has_computed_style(element))
                     return;
 
-                element.document().update_style_for_element(element);
+                update_style_for_computed_style_map(element);
                 for (auto id = to_underlying(first_longhand_property_id); id <= to_underlying(last_longhand_property_id); ++id)
                     append(names, string_from_property_id(static_cast<PropertyID>(id)).to_utf16_string().into_raw());
                 for (auto const& name : computed_custom_property_names(element))
@@ -312,7 +332,7 @@ size_t web_css_style_map_property_count(bool is_computed, void* raw_source)
                 if (!has_computed_style(element))
                     return 0;
 
-                element.document().update_style_for_element(element);
+                update_style_for_computed_style_map(element);
                 return number_of_longhand_properties + computed_custom_property_names(element).size();
             },
             [](GC::Ref<CSSStyleDeclaration> const& declaration) -> size_t {

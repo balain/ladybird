@@ -721,17 +721,14 @@ pub extern "C" fn web_web_socket_may_connect(web_socket: &InterfaceCell) -> MayC
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_web_socket_on_open(vm: &Vm, web_socket: &InterfaceCell) {
+pub extern "C" fn web_web_socket_on_open(web_socket: &InterfaceCell) {
+    let vm = web_socket.vm();
     WebSocket::on_open(web_socket.object::<WebSocket>(), vm);
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_web_socket_on_message(
-    vm: &Vm,
-    web_socket: &InterfaceCell,
-    message: ak::Span<'_, u8>,
-    is_text: bool,
-) {
+pub extern "C" fn web_web_socket_on_message(web_socket: &InterfaceCell, message: ak::Span<'_, u8>, is_text: bool) {
+    let vm = web_socket.vm();
     WebSocket::on_message(
         web_socket.object::<WebSocket>(),
         vm,
@@ -741,29 +738,27 @@ pub extern "C" fn web_web_socket_on_message(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_web_socket_on_message_bytes_transmitted(vm: &Vm, web_socket: &InterfaceCell, byte_count: u64) {
+pub extern "C" fn web_web_socket_on_message_bytes_transmitted(web_socket: &InterfaceCell, byte_count: u64) {
+    let vm = web_socket.vm();
     WebSocket::on_message_bytes_transmitted(web_socket.object::<WebSocket>(), vm, byte_count);
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_web_socket_on_closing_handshake_started(vm: &Vm, web_socket: &InterfaceCell) {
+pub extern "C" fn web_web_socket_on_closing_handshake_started(web_socket: &InterfaceCell) {
+    let vm = web_socket.vm();
     WebSocket::on_closing_handshake_started(web_socket.object::<WebSocket>(), vm);
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_web_socket_on_error(vm: &Vm, web_socket: &InterfaceCell) {
+pub extern "C" fn web_web_socket_on_error(web_socket: &InterfaceCell) {
+    let vm = web_socket.vm();
     WebSocket::on_error(web_socket.object::<WebSocket>(), vm);
 }
 
 /// The reason is the raw word of a string whose reference passes to Rust.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_web_socket_on_close(
-    vm: &Vm,
-    web_socket: &InterfaceCell,
-    code: u16,
-    reason: usize,
-    was_clean: bool,
-) {
+pub extern "C" fn web_web_socket_on_close(web_socket: &InterfaceCell, code: u16, reason: usize, was_clean: bool) {
+    let vm = web_socket.vm();
     // SAFETY: C++ passes the reference to the string.
     let reason = unsafe { Utf16String::from_raw_owned(reason) };
     WebSocket::on_close(web_socket.object::<WebSocket>(), vm, code, reason, was_clean);
@@ -772,6 +767,8 @@ pub extern "C" fn web_web_socket_on_close(
 /// Makes disappear the WebSockets whose relevant global object is the global object of the realm, and answers whether
 /// there were any.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_web_socket_make_disappear_all(vm: &Vm, realm: Gc<Realm>) -> bool {
+pub extern "C" fn web_web_socket_make_disappear_all(realm: Gc<Realm>) -> bool {
+    // SAFETY: The caller passes a live realm.
+    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
     WebSocket::make_disappear_all(vm, realm)
 }

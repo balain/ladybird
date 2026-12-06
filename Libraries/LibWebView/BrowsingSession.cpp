@@ -8,6 +8,7 @@
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/CookieJar.h>
+#include <LibWebView/FetchController.h>
 #include <LibWebView/FileSystemStore.h>
 #include <LibWebView/HSTSStore.h>
 #include <LibWebView/IndexedDBRegistry.h>
@@ -27,8 +28,8 @@ BrowsingSession::BrowsingSession(IsPrivate is_private)
 
 BrowsingSession::~BrowsingSession()
 {
-    if (navigation_fetch_executor)
-        navigation_fetch_executor->shutdown();
+    if (fetch_executor)
+        fetch_executor->shutdown();
     IndexedDBRegistry::the().remove_session(m_id);
 }
 

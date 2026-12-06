@@ -60,7 +60,6 @@
 #include <LibWeb/HTML/PreloadEntry.h>
 #include <LibWeb/HTML/SanitizerConfiguration.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/ExceptionReporter.h>
 #include <LibWeb/HTML/Scripting/SimilarOriginWindowAgent.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTMLTokenizerRustFFI.h>
@@ -797,7 +796,7 @@ static void perform_pre_progress_microtask_checkpoint()
     auto& vm = event_loop.vm();
     vm.save_execution_context_stack();
     vm.clear_execution_context_stack();
-    event_loop.perform_a_microtask_checkpoint();
+    perform_a_microtask_checkpoint();
     vm.restore_execution_context_stack();
 }
 
@@ -1150,6 +1149,9 @@ void HTMLParserEndState::complete()
             }
         }
 
+        if (!document->policy_container()->force_load_at_top)
+            document->scroll_to_the_element_fragment_again_if_nothing_scrolled_since();
+
         // 6. Invoke WebDriver BiDi load complete with the Document's browsing context, and a new WebDriver BiDi navigation status whose id is the Document object's during-loading navigation ID for WebDriver BiDi, status is "complete", and url is the Document object's URL.
         // NB: The initial about:blank document of a navigable is not loaded by a navigation.
         if (WebDriver::BiDi::is_active() && !document->is_initial_about_blank()) {
@@ -1403,11 +1405,6 @@ void HTMLParser::resume_after_parser_blocking_script()
     if (!m_parser_pause_flag)
         return;
     if (m_aborted || m_stop_parsing)
-        return;
-
-    // INTEROP: Blink and WebKit detach a parser when document.open() replaces it. Do not let resume work from the
-    //          detached parser consume a parsing-blocking script owned by the replacement parser.
-    if (m_document->parser().ptr() != this)
         return;
 
     // The spec reaches the steps below only from the "text" insertion mode's script end-tag handling, at script-nesting
@@ -1874,7 +1871,7 @@ WebIDL::ExceptionOr<GC::Ref<DOM::DocumentFragment>> HTMLParser::parse_html_fragm
     //     Let this start tag token be the start tag token of context; e.g. for the purposes of determining if it is an
     //     HTML integration point.
     // 18. Reset the parser's insertion mode appropriately.
-    // NB: The parser will reference the context element as part of that algorithm.
+    // NB: The parser will reference its fragment context element as part of that algorithm.
 
     // 19. Set the HTML parser's form element pointer to the nearest node to context that is a form element
     //     (going straight up the ancestor chain, and including the element itself, if it is a form element), if any.
@@ -2081,25 +2078,41 @@ void HTMLParser::stop_the_speculative_html_parser()
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#abort-a-parser
-void HTMLParser::abort()
+void HTMLParser::abort(UpdateReadiness update_readiness)
 {
-    // 1. Throw away any pending content in the input stream, and discard any future content that would have been added to it.
+    // 1. Assert: the parser's aborted is false.
+    VERIFY(!m_aborted);
+
+    // 2. Set the parser's aborted to true.
+    m_aborted = true;
+
+    // 3. Throw away any pending content in the input stream, and discard any future content that would have been added to it.
     m_tokenizer.abort();
 
-    // 2. Stop the speculative HTML parser for this HTML parser.
+    // 4. Stop the speculative HTML parser for this HTML parser.
     stop_the_speculative_html_parser();
     discard_speculative_preloads(*m_document);
 
-    // 3. Update the current document readiness to "interactive".
-    m_document->update_readiness(DocumentReadyState::Interactive);
+    // FIXME: 5. Flush pending text.
 
-    // 4. Pop all the nodes off the stack of open elements.
+    // FIXME: 6. If the parser's fragment context element is non-null (fragment case):
+    //           1. For each script element script of the stack of open elements, set script's already started to true,
+    //              its parser document to null, and its intended document to null.
+    //           2. If the parser's Document's pending parsing-blocking script is non-null, then unblock rendering on
+    //              it, and set the parser's Document's pending parsing-blocking script to null.
+    //           3. For each script of the parser's Document's list of scripts that will execute when the document has
+    //              finished parsing, unblock rendering on script.
+
+    // 7. If updateReadiness is true, then update the current document readiness to "interactive".
+    if (update_readiness == UpdateReadiness::Yes)
+        m_document->update_readiness(DocumentReadyState::Interactive);
+
+    // 8. Repeatedly pop the current node off the stack of open elements until it is empty.
     pop_all_open_elements();
 
-    // 5. Update the current document readiness to "complete".
-    m_document->update_readiness(DocumentReadyState::Complete);
-
-    m_aborted = true;
+    // 9. If updateReadiness is true, then update the current document readiness to "complete".
+    if (update_readiness == UpdateReadiness::Yes)
+        m_document->update_readiness(DocumentReadyState::Complete);
 }
 
 extern "C" void ladybird_html_parser_log_parse_error(void* parser, u8 const* message_ptr, size_t message_len)

@@ -24,8 +24,6 @@
 #include <LibGfx/DecodedImageFrame.h>
 #include <LibGfx/ScalingMode.h>
 #include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/NativeFunction.h>
-#include <LibJS/Runtime/PrimitiveString.h>
 #include <LibJS/Runtime/TypedArray.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/MessagePort.h>
@@ -42,11 +40,9 @@
 #include <LibWeb/HTML/ImageData.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/OffscreenCanvas.h>
-#include <LibWeb/HTML/PromiseRejectionEvent.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/ExceptionReporter.h>
 #include <LibWeb/HTML/Scripting/Fetching.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/StructuredSerialize.h>
@@ -119,7 +115,6 @@ void WindowOrWorkerGlobalScopeMixin::visit_edges(JS::Cell::Visitor& visitor)
     visitor.visit(m_crypto);
     visitor.visit(m_cache_storage);
     visitor.visit(m_trusted_type_policy_factory);
-    visitor.visit(m_about_to_be_notified_rejected_promises_list);
 }
 
 void WindowOrWorkerGlobalScopeMixin::finalize()
@@ -191,19 +186,6 @@ WebIDL::ExceptionOr<Utf16String> WindowOrWorkerGlobalScopeMixin::atob(Utf16View 
     return builder.to_string();
 }
 
-// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-queuemicrotask
-void WindowOrWorkerGlobalScopeMixin::queue_microtask(WebIDL::CallbackType& callback)
-{
-    GC::Ptr<DOM::Document> document;
-    if (is<Window>(this_impl()))
-        document = &static_cast<Window&>(this_impl()).associated_document();
-
-    // The queueMicrotask(callback) method must queue a microtask to invoke callback with « » and "report".
-    HTML::queue_a_microtask(document, GC::create_function(GC::Heap::the(), GC::captures(callback), [](auto& callback) {
-        (void)WebIDL::invoke_callback(callback, {}, WebIDL::ExceptionBehavior::Report, {});
-    }));
-}
-
 // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#dom-createimagebitmap
 void WindowOrWorkerGlobalScopeMixin::create_image_bitmap(JS::Realm& realm, ImageBitmapSource image, ImageBitmapOptions options, GC::Ref<WebIDL::Promise> promise) const
 {
@@ -220,11 +202,11 @@ extern "C" {
 // Defined in Bindings/Rust/src/canvas_2d/exports.rs.
 bool web_canvas_2d_read_back_video_frame(void* video_wrapper, Optional<Gfx::DecodedImageFrame>* out_frame);
 // Defined in Bindings/Rust/src/html/exports.rs.
-void web_rust_event_source_forcibly_close_all(JSVM*, void* realm);
+void web_rust_event_source_forcibly_close_all(void* realm);
 // Defined in Bindings/Rust/src/performance_timeline/exports.rs.
-HighResolutionTime::Performance* web_rust_performance_timeline_performance(JSVM*, void* realm);
-void web_rust_performance_timeline_queue_performance_entry(JSVM*, void* realm, PerformanceTimeline::PerformanceEntry*);
-void web_rust_performance_timeline_add_performance_entry(JSVM*, void* realm, PerformanceTimeline::PerformanceEntry*, bool check_if_performance_buffer_is_full);
+HighResolutionTime::Performance* web_rust_performance_timeline_performance(void* realm);
+void web_rust_performance_timeline_queue_performance_entry(void* realm, PerformanceTimeline::PerformanceEntry*);
+void web_rust_performance_timeline_add_performance_entry(void* realm, PerformanceTimeline::PerformanceEntry*, bool check_if_performance_buffer_is_full);
 }
 
 static Compositor::CompositorHost* compositor_host_for(JS::Object& global_object)
@@ -872,9 +854,10 @@ WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initializatio
 
         // 5. Perform EnsureCSPDoesNotBlockStringCompilation(global's relevant realm, « », handler, handler, timer, « »,
         //    handler). If this throws an exception, catch it and return 0.
+        // NB: For a timer, EnsureCSPDoesNotBlockStringCompilation skips the steps that check Trusted Types, and throws
+        //     if it returns "Blocked".
         auto const& source = handler.get<Utf16String>();
-        auto handler_primitive_string = JS::PrimitiveString::create(this_impl().vm(), source);
-        if (ContentSecurityPolicy::ensure_csp_does_not_block_string_compilation(relevant_realm(*this), {}, source, source, JS::CompilationType::Timer, {}, handler_primitive_string).is_throw_completion())
+        if (ContentSecurityPolicy::web_content_security_policy_ensure_does_not_block_string_compilation(relevant_realm(*this), source.raw_identity(), false) == ContentSecurityPolicy::StringCompilationResult::Blocked)
             return 0;
     }
     auto function_or_string = move(handler).downcast<GC::Ref<WebIDL::CallbackType>, Utf16String>();
@@ -888,9 +871,7 @@ WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initializatio
     //    then let nesting level be the task's timer nesting level. Otherwise, let nesting level be 0.
     // NB: Only a task created by this algorithm, or a microtask run in such a task's checkpoint, carries a nonzero
     //     timer nesting level — so reading the level of whatever task is running covers both cases.
-    u32 nesting_level = 0;
-    if (auto currently_running_task = relevant_agent(relevant_global_object(*this)).event_loop->currently_running_task())
-        nesting_level = currently_running_task->timer_nesting_level();
+    u32 nesting_level = relevant_agent(relevant_global_object(*this)).event_loop->timer_nesting_level_of_currently_running_task();
 
     // 5. If timeout is less than 0, then set timeout to 0.
     if (timeout < 0)
@@ -936,7 +917,7 @@ WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initializatio
                     auto& realm = relevant_realm(self);
                     return Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, GC::Ref { self.this_impl() });
                 }();
-                (void)WebIDL::invoke_callback(*callback, this_value, WebIDL::ExceptionBehavior::Report, arguments);
+                WebIDL::web_webidl_invoke_callback_and_report(*callback, this_value, arguments.data(), arguments.size());
             },
             // 6. Otherwise:
             [&](Utf16String const& source) {
@@ -1049,19 +1030,19 @@ WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initializatio
 void WindowOrWorkerGlobalScopeMixin::queue_performance_entry(GC::Ref<PerformanceTimeline::PerformanceEntry> new_entry)
 {
     auto& realm = relevant_realm(*this);
-    web_rust_performance_timeline_queue_performance_entry(JS::HostABI::vm_to_abi(realm.vm()), &realm, new_entry.ptr());
+    web_rust_performance_timeline_queue_performance_entry(&realm, new_entry.ptr());
 }
 
 void WindowOrWorkerGlobalScopeMixin::add_performance_entry(GC::Ref<PerformanceTimeline::PerformanceEntry> new_entry, CheckIfPerformanceBufferIsFull check_if_performance_buffer_is_full)
 {
     auto& realm = relevant_realm(*this);
-    web_rust_performance_timeline_add_performance_entry(JS::HostABI::vm_to_abi(realm.vm()), &realm, new_entry.ptr(), check_if_performance_buffer_is_full == CheckIfPerformanceBufferIsFull::Yes);
+    web_rust_performance_timeline_add_performance_entry(&realm, new_entry.ptr(), check_if_performance_buffer_is_full == CheckIfPerformanceBufferIsFull::Yes);
 }
 
 void WindowOrWorkerGlobalScopeMixin::forcibly_close_all_event_sources()
 {
     auto& realm = relevant_realm(*this);
-    web_rust_event_source_forcibly_close_all(JS::HostABI::vm_to_abi(realm.vm()), &realm);
+    web_rust_event_source_forcibly_close_all(&realm);
 }
 
 void WindowOrWorkerGlobalScopeMixin::add_strong_reference_to_broadcast_channel(GC::Ref<DOM::EventTarget> channel)
@@ -1093,12 +1074,12 @@ bool WindowOrWorkerGlobalScopeMixin::has_pending_activity(DOM::EventTarget const
 }
 
 // Defined in Bindings/Rust/src/web_sockets/web_socket.rs.
-extern "C" bool web_web_socket_make_disappear_all(JSVM*, void* realm);
+extern "C" bool web_web_socket_make_disappear_all(void* realm);
 
 WindowOrWorkerGlobalScopeMixin::AffectedAnyWebSockets WindowOrWorkerGlobalScopeMixin::make_disappear_all_web_sockets()
 {
     // NB: The WebSockets of the realm are in Rust, which makes them disappear.
-    if (web_web_socket_make_disappear_all(JS::HostABI::vm_to_abi(JS::VM::the()), &relevant_realm(*this)))
+    if (web_web_socket_make_disappear_all(&relevant_realm(*this)))
         return AffectedAnyWebSockets::Yes;
     return AffectedAnyWebSockets::No;
 }
@@ -1357,91 +1338,11 @@ void WindowOrWorkerGlobalScopeMixin::document_audio_play_state_changed(Badge<DOM
     realign_timers();
 }
 
-void WindowOrWorkerGlobalScopeMixin::push_onto_outstanding_rejected_promises_weak_set(GC::Ptr<JS::Promise> promise)
-{
-    m_outstanding_rejected_promises_weak_set.append(promise);
-}
-
-bool WindowOrWorkerGlobalScopeMixin::remove_from_outstanding_rejected_promises_weak_set(GC::Ptr<JS::Promise> promise)
-{
-    return m_outstanding_rejected_promises_weak_set.remove_first_matching([&](auto const& promise_in_set) {
-        return promise == promise_in_set.ptr();
-    });
-}
-
-void WindowOrWorkerGlobalScopeMixin::push_onto_about_to_be_notified_rejected_promises_list(GC::Ref<JS::Promise> promise)
-{
-    if (!m_about_to_be_notified_rejected_promises_list)
-        m_about_to_be_notified_rejected_promises_list = GC::Heap::the().allocate<GC::HeapVector<GC::Ref<JS::Promise>>>();
-    m_about_to_be_notified_rejected_promises_list->elements().append(promise);
-}
-
-bool WindowOrWorkerGlobalScopeMixin::remove_from_about_to_be_notified_rejected_promises_list(GC::Ref<JS::Promise> promise)
-{
-    if (!m_about_to_be_notified_rejected_promises_list)
-        return false;
-    return m_about_to_be_notified_rejected_promises_list->elements().remove_first_matching([&](auto& promise_in_list) {
-        return promise == promise_in_list;
-    });
-}
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#notify-about-rejected-promises
-void WindowOrWorkerGlobalScopeMixin::notify_about_rejected_promises(Badge<EventLoop>)
-{
-    // 1. Let list be a copy of settings object's about-to-be-notified rejected promises list.
-    auto list = m_about_to_be_notified_rejected_promises_list;
-
-    // 2. If list is empty, return.
-    if (!list || list->elements().is_empty())
-        return;
-
-    // 3. Clear settings object's about-to-be-notified rejected promises list.
-    m_about_to_be_notified_rejected_promises_list = nullptr;
-
-    // 4. Let global be settings object's global object.
-    auto& global = this_impl();
-    auto& global_object = relevant_global_object(*this);
-
-    // 5. Queue a global task on the DOM manipulation task source given global to run the following substep:
-    queue_global_task(Task::Source::DOMManipulation, global_object, GC::create_function(GC::Heap::the(), GC::captures(global, move(list)), [](auto& global, auto& list) {
-        auto& self = as<WindowOrWorkerGlobalScopeMixin>(global);
-        auto& realm = relevant_realm(self);
-
-        // NB: The weak set drops the promises that died once here, rather than each time a promise is added to it.
-        self.m_outstanding_rejected_promises_weak_set.remove_all_matching([](auto const& promise_in_set) { return !promise_in_set; });
-
-        // 1. For each promise p in list:
-        for (auto const& promise : list->elements()) {
-
-            // 1. If p's [[PromiseIsHandled]] internal slot is true, continue to the next iteration of the loop.
-            if (promise->is_handled())
-                continue;
-
-            // 2. Let notHandled be the result of firing an event named unhandledrejection at global, using PromiseRejectionEvent, with the cancelable attribute initialized to true,
-            //    the promise attribute initialized to p, and the reason attribute initialized to the value of p's [[PromiseResult]] internal slot.
-            auto promise_rejection_event = create_promise_rejection_event(realm, HTML::EventNames::unhandledrejection, { .cancelable = true }, *promise, promise->result());
-
-            bool not_handled = global.dispatch_event(*promise_rejection_event);
-
-            // 3. If notHandled is false, then the promise rejection is handled. Otherwise, the promise rejection is not handled.
-
-            // 4. If p's [[PromiseIsHandled]] internal slot is false, add p to settings object's outstanding rejected promises weak set.
-            if (!promise->is_handled())
-                self.push_onto_outstanding_rejected_promises_weak_set(promise);
-
-            // This algorithm results in promise rejections being marked as handled or not handled. These concepts parallel handled and not handled script errors.
-            // If a rejection is still not handled after this, then the rejection may be reported to a developer console.
-            if (not_handled)
-                HTML::report_exception_to_console(promise->result(), realm, ErrorInPromise::Yes);
-        }
-    }));
-}
-
 // https://w3c.github.io/hr-time/#dom-windoworworkerglobalscope-performance
 GC::Ref<HighResolutionTime::Performance> WindowOrWorkerGlobalScopeMixin::performance()
 {
     auto& realm = relevant_realm(*this);
-    return *web_rust_performance_timeline_performance(JS::HostABI::vm_to_abi(realm.vm()), &realm);
+    return *web_rust_performance_timeline_performance(&realm);
 }
 
 GC::Ref<IndexedDB::IDBFactory> WindowOrWorkerGlobalScopeMixin::indexed_db()
@@ -1449,13 +1350,6 @@ GC::Ref<IndexedDB::IDBFactory> WindowOrWorkerGlobalScopeMixin::indexed_db()
     if (!m_indexed_db)
         m_indexed_db = IndexedDB::IDBFactory::create(relevant_realm(*this));
     return *m_indexed_db;
-}
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#dom-reporterror
-void WindowOrWorkerGlobalScopeMixin::report_error(JS::Value e)
-{
-    // The reportError(e) method steps are to report an exception e for this.
-    report_an_exception(relevant_global_object(*this), e);
 }
 
 // https://w3c.github.io/webcrypto/#dom-windoworworkerglobalscope-crypto
@@ -1538,6 +1432,25 @@ bool WindowOrWorkerGlobalScopeMixin::expose_experimental_interface(EnvironmentSe
 
 namespace Web::HTML {
 
+extern "C" DOM::EventTarget* web_html_set_in_error_reporting_mode(JSObject* global_object, bool enter);
+
+// Sets the in error reporting mode of the global object, if it is a Window or a WorkerGlobalScope. When entering the
+// mode, returns its EventTarget if it was not in the mode already, and null otherwise.
+DOM::EventTarget* web_html_set_in_error_reporting_mode(JSObject* global_object, bool enter)
+{
+    auto* global_scope = window_or_worker_global_scope_from_global_object(*JS::HostABI::object_from_abi(global_object));
+    if (!global_scope)
+        return nullptr;
+    if (!enter) {
+        global_scope->set_in_error_reporting_mode(false);
+        return nullptr;
+    }
+    if (global_scope->is_in_error_reporting_mode())
+        return nullptr;
+    global_scope->set_in_error_reporting_mode(true);
+    return &global_scope->this_impl();
+}
+
 extern "C" void web_html_window_or_worker_global_scope_register_permission_status(JSObject* global_object, DOM::EventTarget* status);
 
 void web_html_window_or_worker_global_scope_register_permission_status(JSObject* global_object, DOM::EventTarget* status)
@@ -1546,15 +1459,15 @@ void web_html_window_or_worker_global_scope_register_permission_status(JSObject*
         global_scope->register_permission_status(*status);
 }
 
-extern "C" void web_html_window_or_worker_global_scope_run_steps_after_a_timeout(JSObject* global_object, u64 milliseconds, void* cell, void (*steps)(JSVM*, void*));
+extern "C" void web_html_window_or_worker_global_scope_run_steps_after_a_timeout(JSObject* global_object, u64 milliseconds, void* cell, void (*steps)(void*));
 
-void web_html_window_or_worker_global_scope_run_steps_after_a_timeout(JSObject* global_object, u64 milliseconds, void* cell, void (*steps)(JSVM*, void*))
+void web_html_window_or_worker_global_scope_run_steps_after_a_timeout(JSObject* global_object, u64 milliseconds, void* cell, void (*steps)(void*))
 {
     auto& global = *JS::HostABI::object_from_abi(global_object);
     auto* scope = window_or_worker_global_scope_from_global_object(global);
     VERIFY(scope);
-    scope->run_steps_after_a_timeout(milliseconds, GC::create_function(GC::Heap::the(), GC::captures(global, GC::Ref { *static_cast<GC::Cell*>(cell) }, steps), [](auto& global, auto& cell, auto& steps) {
-        steps(JS::HostABI::vm_to_abi(global.vm()), cell.ptr());
+    scope->run_steps_after_a_timeout(milliseconds, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *static_cast<GC::Cell*>(cell) }, steps), [](auto& cell, auto& steps) {
+        steps(cell.ptr());
     }));
 }
 

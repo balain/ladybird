@@ -7,8 +7,6 @@
 #include <LibCore/Timer.h>
 #include <LibGC/Function.h>
 #include <LibGC/Heap.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/Platform/Timer.h>
 
 namespace Web::Platform {
@@ -16,7 +14,7 @@ namespace Web::Platform {
 extern "C" {
 
 // Called by Bindings/Rust/src/platform/timer.rs.
-Timer* web_platform_timer_create_single_shot(u64 milliseconds, void* cell, void (*steps)(JSVM*, void*));
+Timer* web_platform_timer_create_single_shot(u64 milliseconds, void* cell, void (*steps)(void*));
 void web_platform_timer_stop(Timer*);
 }
 
@@ -40,7 +38,7 @@ void Timer::finalize()
     on_timeout = nullptr;
 }
 
-void Timer::visit_edges(JS::Cell::Visitor& visitor)
+void Timer::visit_edges(GC::Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(on_timeout);
@@ -49,15 +47,6 @@ void Timer::visit_edges(JS::Cell::Visitor& visitor)
 GC::Ref<Timer> Timer::create(GC::Heap& heap)
 {
     return heap.allocate<Timer>();
-}
-
-GC::Ref<Timer> Timer::create_repeating(GC::Heap& heap, AK::Duration interval, GC::Ptr<GC::Function<void()>> timeout_handler)
-{
-    auto timer = heap.allocate<Timer>();
-    timer->set_single_shot(false);
-    timer->set_interval(interval);
-    timer->on_timeout = move(timeout_handler);
-    return timer;
 }
 
 GC::Ref<Timer> Timer::create_single_shot(GC::Heap& heap, AK::Duration interval, GC::Ptr<GC::Function<void()>> timeout_handler)
@@ -124,11 +113,11 @@ void Timer::set_single_shot(bool single_shot)
     m_timer->set_single_shot(single_shot);
 }
 
-Timer* web_platform_timer_create_single_shot(u64 milliseconds, void* cell, void (*steps)(JSVM*, void*))
+Timer* web_platform_timer_create_single_shot(u64 milliseconds, void* cell, void (*steps)(void*))
 {
     // NB: The timer's captures, which the collector traces, keep the cell alive until the steps run or the timer stops.
     auto timeout_handler = GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *static_cast<GC::Cell*>(cell) }, steps), [](auto& cell, auto& steps) {
-        steps(JS::HostABI::vm_to_abi(JS::VM::the()), cell.ptr());
+        steps(cell.ptr());
     });
     auto timer = Timer::create_single_shot(GC::Heap::the(), AK::Duration::from_milliseconds(static_cast<i64>(milliseconds)), timeout_handler);
     timer->start();

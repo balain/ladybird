@@ -11,11 +11,12 @@
 //! prefixes resolved to. Evaluating one walks the program over the tree of the context node.
 //!
 //! NB: The node-sets of an evaluation hold their nodes in plain vectors. Every node an evaluation reaches is in the
-//!     tree of the context node, which the caller keeps alive and which nothing changes while the evaluation runs, or
-//!     is an Attr node of an element of that tree, which the element's NamedNodeMap keeps alive once it is made. So
-//!     the nodes stay alive and in place however the Attr nodes the evaluation makes allocate.
+//!     tree of the context node or of its document, which the caller keeps alive and which nothing changes while the
+//!     evaluation runs, or is an Attr node of an element of either tree, which the element's NamedNodeMap keeps alive
+//!     once it is made. So the nodes stay alive and in place however the Attr nodes the evaluation makes allocate.
 
 use core::cell::Cell;
+use core::cmp::Ordering;
 use core::ptr::NonNull;
 
 use ak::Utf16StringUnits;
@@ -33,7 +34,7 @@ use super::attr::ensure_attribute_node_at;
 use super::attributes::HTML_NAMESPACE;
 use super::attributes::synchronize_attribute;
 use super::hooks;
-use super::id_map::for_each_element_with_id;
+use super::id_map::get_an_element_by_id;
 use super::node::NodeCell;
 use super::node_core::DOCUMENT_IS_HTML_DOCUMENT;
 use super::node_core::NodeType;
@@ -41,6 +42,8 @@ use super::node_interface::text_content;
 use super::node_ref::NodeRef;
 use super::qualified_name::XML_NAMESPACE;
 use super::qualified_name::XMLNS_NAMESPACE;
+use super::queries::DOCUMENT_POSITION_DISCONNECTED;
+use super::queries::DOCUMENT_POSITION_FOLLOWING;
 use super::queries::DOCUMENT_POSITION_PRECEDING;
 use super::queries::compare_document_position;
 use super::queries::descendant_text_content;
@@ -120,12 +123,13 @@ pub enum Outcome {
     Boolean(bool),
     Number(f64),
     String(ak::Utf16String),
-    /// Nodes in document order, unless the result type is ANY_UNORDERED_NODE_TYPE, and `root`, the root of the tree
-    /// they were selected in, which changing invalidates an iterator over them. The nodes live in that tree, see the
-    /// module.
+    /// Nodes in document order, unless the result type is ANY_UNORDERED_NODE_TYPE, which live in the trees of
+    /// `context_root` and `searched_document`, see the module. An iterator over them watches both trees where id()
+    /// searched the document from a context node outside it.
     Nodes {
         nodes: Vec<NonNull<NodeCell>>,
-        root: NonNull<NodeCell>,
+        context_root: NonNull<NodeCell>,
+        searched_document: Option<NonNull<NodeCell>>,
     },
 }
 
@@ -315,6 +319,7 @@ impl Expression {
             main_thread,
             expression: self,
             had_type_error: false,
+            searched_document: false,
         };
         let value = evaluator.evaluate(
             self.program.root,
@@ -346,7 +351,6 @@ impl Expression {
             Value::Number(number) => Outcome::Number(number),
             Value::String(string) => Outcome::String(string),
             Value::NodeSet(mut set) => {
-                let root = root_of(context);
                 // OPTIMIZATION: A result that only ever gives out one node holds just that node, and one that may give
                 //               out any node of the set doesn't have the set sorted to pick it.
                 if result_type != ANY_UNORDERED_NODE_TYPE {
@@ -356,29 +360,28 @@ impl Expression {
                     set.nodes.truncate(1);
                 }
                 Outcome::Nodes {
-                    nodes: set.nodes.iter().map(|node| NonNull::from(node.cell())).collect(),
-                    root: NonNull::from(root.cell()),
+                    nodes: set.nodes.into_iter().map(|node| NonNull::from(node.cell())).collect(),
+                    context_root: NonNull::from(root_of(context).cell()),
+                    searched_document: evaluator
+                        .searched_document
+                        .then(|| NonNull::from(context.document().cell())),
                 }
             }
         })
     }
 }
 
-/// The DOM tree version and the character data version of the tree `root` heads, which an iterator over the nodes
-/// selected in that tree compares to tell whether the tree changed since.
+/// The version of the tree `root` heads, which moves whenever the tree changes.
 ///
 /// # Safety
 ///
 /// The node must be live, and the call must be made on the main thread.
-pub unsafe fn tree_versions(root: &NodeCell) -> (u64, u64) {
+pub unsafe fn version_of_tree(root: &NodeCell) -> u64 {
     // SAFETY: Guaranteed by the caller.
     let main_thread = unsafe { main_thread() };
     // SAFETY: The node is live.
     let root = unsafe { NodeRef::from_cell(root, &main_thread) };
-    (
-        tree_version::dom_tree_version(root),
-        tree_version::character_data_version(root),
-    )
+    tree_version::later_version(root)
 }
 
 /// The outcome of locating nodes with an XPath expression for WebDriver.
@@ -426,7 +429,8 @@ pub unsafe extern "C" fn rust_dom_xpath_locate_nodes(
     match expression.evaluate_with(&mut main_thread, context, ORDERED_NODE_SNAPSHOT_TYPE) {
         Ok(Outcome::Nodes { nodes, .. }) => {
             for node in nodes {
-                // SAFETY: The nodes of the outcome live in the tree of the context node, which the caller keeps alive.
+                // SAFETY: The nodes of the outcome live in the trees of the context node and of its document, which the
+                //         caller keeps alive.
                 result.push(unsafe { NodeRef::from_cell_unchecked(node) });
             }
             LocateNodesOutcome::Located
@@ -498,9 +502,19 @@ fn root_of(node: NodeRef) -> NodeRef {
     parent_of(node).map_or(node, NodeRef::root)
 }
 
-// Whether `a` comes before `b` in document order, where an element's attributes come after it and before its children.
-fn is_before(a: NodeRef, b: NodeRef) -> bool {
-    compare_document_position(b, a) & DOCUMENT_POSITION_PRECEDING != 0
+// The order of `a` and `b` in document order, where an element's attributes come after it and before its children.
+fn document_order(a: NodeRef, b: NodeRef) -> Ordering {
+    let position = compare_document_position(b, a);
+    if position & DOCUMENT_POSITION_DISCONNECTED != 0 {
+        return key(root_of(a)).cmp(&key(root_of(b)));
+    }
+    if position & DOCUMENT_POSITION_PRECEDING != 0 {
+        Ordering::Less
+    } else if position & DOCUMENT_POSITION_FOLLOWING != 0 {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    }
 }
 
 /// The node after this one in tree order, within the inclusive descendants of `stay_within` where one is given.
@@ -587,20 +601,6 @@ fn number_to_string(number: f64) -> ak::Utf16String {
     ak::Utf16String::from_ascii(&result)
 }
 
-fn units_length(units: Utf16StringUnits<'_>) -> usize {
-    match units {
-        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => units.len(),
-        Utf16StringUnits::Utf16(units) => units.len(),
-    }
-}
-
-fn code_unit_at(units: Utf16StringUnits<'_>, index: usize) -> u16 {
-    match units {
-        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => u16::from(units[index]),
-        Utf16StringUnits::Utf16(units) => units[index],
-    }
-}
-
 fn string_from_units(units: Utf16StringUnits<'_>) -> ak::Utf16String {
     match units {
         Utf16StringUnits::Ascii(units) => ak::Utf16String::from_ascii(units),
@@ -611,8 +611,8 @@ fn string_from_units(units: Utf16StringUnits<'_>) -> ak::Utf16String {
 
 /// The offset of the first occurrence of `needle` in `haystack`.
 fn find(haystack: Utf16StringUnits<'_>, needle: Utf16StringUnits<'_>) -> Option<usize> {
-    let haystack_length = units_length(haystack);
-    let needle_length = units_length(needle);
+    let haystack_length = haystack.len();
+    let needle_length = needle.len();
     if needle_length > haystack_length {
         return None;
     }
@@ -620,15 +620,15 @@ fn find(haystack: Utf16StringUnits<'_>, needle: Utf16StringUnits<'_>) -> Option<
         return Some(0);
     }
     // OPTIMIZATION: Only the offsets that hold the first code unit of the needle are compared in full.
-    let first_code_unit = code_unit_at(needle, 0);
+    let first_code_unit = needle.code_unit_at(0);
     (0..=haystack_length - needle_length).find(|&offset| {
-        code_unit_at(haystack, offset) == first_code_unit
+        haystack.code_unit_at(offset) == first_code_unit
             && units_equal(units_slice(haystack, offset, offset + needle_length), needle)
     })
 }
 
 fn find_code_unit(haystack: Utf16StringUnits<'_>, needle: u16) -> Option<usize> {
-    (0..units_length(haystack)).find(|&offset| code_unit_at(haystack, offset) == needle)
+    (0..haystack.len()).find(|&offset| haystack.code_unit_at(offset) == needle)
 }
 
 /// A string made of code units appended one at a time, kept one byte per code unit for as long as that holds them.
@@ -664,8 +664,8 @@ impl StringBuilder {
     }
 
     fn append(&mut self, units: Utf16StringUnits<'_>) {
-        for index in 0..units_length(units) {
-            self.append_code_unit(code_unit_at(units, index));
+        for index in 0..units.len() {
+            self.append_code_unit(units.code_unit_at(index));
         }
     }
 
@@ -681,16 +681,16 @@ impl StringBuilder {
 fn string_to_number(string: Utf16StringUnits<'_>) -> f64 {
     // Number ::= Digits ('.' Digits?)? | '.' Digits, with an optional minus sign before it and white space around it.
     // That is what a number is to Rust's parser too, once exponents and plus signs are out of the way.
-    let length = units_length(string);
+    let length = string.len();
     let start = (0..length)
-        .find(|&index| !is_xml_whitespace(code_unit_at(string, index)))
+        .find(|&index| !is_xml_whitespace(string.code_unit_at(index)))
         .unwrap_or(length);
     let end = (start..length)
-        .rfind(|&index| !is_xml_whitespace(code_unit_at(string, index)))
+        .rfind(|&index| !is_xml_whitespace(string.code_unit_at(index)))
         .map_or(start, |index| index + 1);
     let mut ascii = SmallVec::<[u8; 32]>::new();
     for index in start..end {
-        let code_unit = code_unit_at(string, index);
+        let code_unit = string.code_unit_at(index);
         if !matches!(code_unit, 0x30..=0x39 | 0x2E | 0x2D) {
             return f64::NAN;
         }
@@ -706,8 +706,8 @@ fn string_to_number(string: Utf16StringUnits<'_>) -> f64 {
 fn normalize_space(string: Utf16StringUnits<'_>) -> ak::Utf16String {
     let mut builder = StringBuilder::new();
     let mut pending_space = false;
-    for index in 0..units_length(string) {
-        let code_unit = code_unit_at(string, index);
+    for index in 0..string.len() {
+        let code_unit = string.code_unit_at(index);
         if is_xml_whitespace(code_unit) {
             pending_space = !builder.is_empty();
             continue;
@@ -913,22 +913,22 @@ fn for_each_attribute_node(main_thread: &mut MainThread<'_>, element: NodeRef, m
     }
 }
 
-// Unlike getElementById(), id() selects every element that has the id.
-fn for_each_element_with_id_in(root: NodeRef, id: Utf16StringUnits<'_>, mut callback: impl FnMut(NodeRef)) {
-    if root.node_type() == NodeType::DOCUMENT_NODE {
-        for_each_element_with_id(root, id, callback);
-        return;
-    }
-    let mut current = Some(root);
-    while let Some(node) = current {
-        if node
-            .element_core()
-            .and_then(|core| core.id())
-            .is_some_and(|element_id| units_equal(element_id.units(), id))
-        {
-            callback(node);
+// Appends the element that getElementById() gives in `root` for each white space separated word of `ids`.
+fn push_elements_with_ids(root: NodeRef, ids: Utf16StringUnits<'_>, elements: &mut Vec<NodeRef>) {
+    let length = ids.len();
+    let mut start = 0;
+    while start < length {
+        if is_xml_whitespace(ids.code_unit_at(start)) {
+            start += 1;
+            continue;
         }
-        current = node.next_in_subtree(root);
+        let end = (start..length)
+            .find(|&index| is_xml_whitespace(ids.code_unit_at(index)))
+            .unwrap_or(length);
+        if let Some(element) = get_an_element_by_id(root, units_slice(ids, start, end)) {
+            elements.push(element);
+        }
+        start = end;
     }
 }
 
@@ -1008,6 +1008,8 @@ struct Evaluator<'a, 'm> {
     expression: &'a Expression,
     /// Whether a value that isn't a node-set was used where only a node-set makes sense.
     had_type_error: bool,
+    /// Whether id() selected in the tree of the context node's document, which the context node is not in.
+    searched_document: bool,
 }
 
 impl Evaluator<'_, '_> {
@@ -1199,15 +1201,7 @@ impl Evaluator<'_, '_> {
         // comparison is only for sets small enough that walking the tree would cost more.
         const LARGEST_SET_TO_SORT_BY_COMPARING: usize = 16;
         if set.nodes.len() <= LARGEST_SET_TO_SORT_BY_COMPARING {
-            set.nodes.sort_unstable_by(|&a, &b| {
-                if is_before(a, b) {
-                    core::cmp::Ordering::Less
-                } else if is_before(b, a) {
-                    core::cmp::Ordering::Greater
-                } else {
-                    core::cmp::Ordering::Equal
-                }
-            });
+            set.nodes.sort_unstable_by(|&a, &b| document_order(a, b));
             return;
         }
 
@@ -1490,11 +1484,11 @@ impl Evaluator<'_, '_> {
                 let to = self.string_argument(arguments, 2, context);
                 let (source, from, to) = (source.as_units(), from.as_units(), to.as_units());
                 let mut builder = StringBuilder::new();
-                for index in 0..units_length(source) {
-                    let code_unit = code_unit_at(source, index);
+                for index in 0..source.len() {
+                    let code_unit = source.code_unit_at(index);
                     match find_code_unit(from, code_unit) {
                         None => builder.append_code_unit(code_unit),
-                        Some(offset) if offset < units_length(to) => builder.append_code_unit(code_unit_at(to, offset)),
+                        Some(offset) if offset < to.len() => builder.append_code_unit(to.code_unit_at(offset)),
                         Some(_) => {}
                     }
                 }
@@ -1539,34 +1533,24 @@ impl Evaluator<'_, '_> {
     fn function_id(&mut self, argument: &Value, context: &Context) -> Value {
         // The ids are the white space separated words of the argument, or of each node's string-value if it is a
         // node-set.
-        let lists: Vec<ak::Utf16String> = match argument {
-            Value::NodeSet(set) => set.nodes.iter().map(|&node| self.string_value(node)).collect(),
-            _ => vec![self.string_of(argument)],
-        };
-
         let mut result = NodeSet::new();
         result.is_in_document_order = false;
-        let root = root_of(context.node);
-        let mut seen = HashSet::new();
-        for ids in lists {
-            let normalized = normalize_space(ids.as_units());
-            let units = normalized.as_units();
-            let length = units_length(units);
-            let mut start = 0;
-            while start < length {
-                let end = (start..length)
-                    .find(|&index| code_unit_at(units, index) == u16::from(b' '))
-                    .unwrap_or(length);
-                if end > start {
-                    for_each_element_with_id_in(root, units_slice(units, start, end), |element| {
-                        if seen.insert(key(element)) {
-                            result.nodes.push(element);
-                        }
-                    });
-                }
-                start = end + 1;
-            }
+        let mut root = root_of(context.node);
+        if root.node_type() != NodeType::DOCUMENT_NODE && !root.is_shadow_root() {
+            root = context.node.document();
+            self.searched_document = true;
         }
+        if let Value::NodeSet(set) = argument {
+            for &node in &set.nodes {
+                let ids = self.string_value(node);
+                push_elements_with_ids(root, ids.as_units(), &mut result.nodes);
+            }
+        } else {
+            let ids = self.string_of(argument);
+            push_elements_with_ids(root, ids.as_units(), &mut result.nodes);
+        }
+        result.nodes.sort_unstable_by_key(|&node| key(node));
+        result.nodes.dedup();
         Value::NodeSet(result)
     }
 
@@ -1704,7 +1688,7 @@ fn first_in_document_order(set: &NodeSet) -> Option<NodeRef> {
     let mut first = *set.nodes.first()?;
     if !set.is_in_document_order {
         for &node in &set.nodes {
-            if is_before(node, first) {
+            if document_order(node, first).is_lt() {
                 first = node;
             }
         }
@@ -1735,13 +1719,13 @@ fn function_lang(language: &ak::Utf16String, context: &Context) -> bool {
         // hyphen.
         let value = xml_lang.value().units();
         let length = language.length_in_code_units();
-        if units_length(value) < length {
+        if value.len() < length {
             return false;
         }
         if !equals_ignoring_ascii_case(units_slice(value, 0, length), language.as_units()) {
             return false;
         }
-        return units_length(value) == length || code_unit_at(value, length) == u16::from(b'-');
+        return value.len() == length || value.code_unit_at(length) == u16::from(b'-');
     }
     false
 }

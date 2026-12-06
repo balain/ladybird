@@ -33,6 +33,7 @@ use crate::debugger::Debugger;
 use crate::embedding::hooks::Embedder;
 use crate::embedding::host::registry::HostClassRegistry;
 use crate::gc::class::{GcCell, define_cell};
+use crate::gc::embedder_cell::{EmbedderCell, EmbedderValue};
 use crate::gc::foreign::ForeignCellSlot;
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::gc_ref_cell::ref_cell_for_trace;
@@ -445,7 +446,7 @@ pub type HostResizeArrayBuffer = fn(&Vm, &ArrayBuffer, usize) -> ThrowCompletion
 pub type HostGrowSharedArrayBuffer = fn(&Vm, &ArrayBuffer, usize) -> ThrowCompletionOr<HandledByHost>;
 
 // 25.1.3.8 HostResizeArrayBuffer ( buffer, newByteLength ), https://tc39.es/ecma262/#sec-hostresizearraybuffer
-pub(crate) fn default_host_resize_array_buffer(
+pub fn default_host_resize_array_buffer(
     vm: &Vm,
     buffer: &ArrayBuffer,
     new_byte_length: usize,
@@ -474,11 +475,7 @@ pub(crate) fn default_host_resize_array_buffer(
 
 // 25.2.2.4 HostGrowSharedArrayBuffer ( buffer, newByteLength ), https://tc39.es/ecma262/#sec-hostgrowsharedarraybuffer
 #[allow(clippy::unnecessary_wraps, reason = "the hook's type lets other hosts throw")]
-pub(crate) fn default_host_grow_shared_array_buffer(
-    _: &Vm,
-    _: &ArrayBuffer,
-    _: usize,
-) -> ThrowCompletionOr<HandledByHost> {
+pub fn default_host_grow_shared_array_buffer(_: &Vm, _: &ArrayBuffer, _: usize) -> ThrowCompletionOr<HandledByHost> {
     // The host-defined abstract operation HostGrowSharedArrayBuffer takes arguments buffer (a SharedArrayBuffer)
     // and newByteLength (a non-negative integer) and returns either a normal completion containing either handled
     // or unhandled, or a throw completion. It gives the host an opportunity to perform implementation-defined
@@ -746,7 +743,7 @@ pub struct Vm {
     weak_containers: RefCell<Vec<WeakContainer>>,
     /// The finalization registries whose targets died in the collection in progress, which are handed to
     /// HostEnqueueFinalizationRegistryCleanupJob once it is over.
-    finalization_registries_with_dead_cells: GcRefCell<Vec<Gc<FinalizationRegistry>>>,
+    finalization_registries_with_dead_cells: GcRefCell<VecDeque<Gc<FinalizationRegistry>>>,
     host_resize_array_buffer: Cell<HostResizeArrayBuffer>,
     host_grow_shared_array_buffer: Cell<HostGrowSharedArrayBuffer>,
     host_load_imported_module: Cell<HostLoadImportedModule>,
@@ -778,6 +775,8 @@ pub struct Vm {
     options: VmOptions,
     embedder: Cell<Option<Embedder>>,
     agent: Cell<AgentRecord>,
+    /// The data of the surrounding agent that an embedder written in Rust keeps, which the VM keeps alive.
+    agent_data: ForeignCellSlot,
     /// How Error.prototype.stack writes its frames, and how Function.prototype.toString writes a built-in function:
     /// the embedder's choice, since scripts read both to tell engines apart.
     saved_execution_context_stacks: RefCell<Vec<SavedExecutionContextStack>>,
@@ -926,7 +925,7 @@ impl Vm {
             run_executable_depth: Cell::new(0),
             running_promise_jobs: Cell::new(false),
             weak_containers: RefCell::new(Vec::new()),
-            finalization_registries_with_dead_cells: GcRefCell::new(Vec::new()),
+            finalization_registries_with_dead_cells: GcRefCell::new(VecDeque::new()),
             host_resize_array_buffer: Cell::new(default_host_resize_array_buffer),
             host_grow_shared_array_buffer: Cell::new(default_host_grow_shared_array_buffer),
             host_load_imported_module: Cell::new(Vm::load_imported_module),
@@ -946,6 +945,7 @@ impl Vm {
             options,
             embedder: Cell::new(None),
             agent: Cell::new(AgentRecord::default()),
+            agent_data: ForeignCellSlot::empty(),
             saved_execution_context_stacks: RefCell::new(Vec::new()),
             host_classes: RefCell::new(HashMap::default()),
             jit: JitState::new(JitOptions::from_environment()),
@@ -961,6 +961,7 @@ impl Vm {
         vm.update_dispatch_tables();
         if options.become_thread_default_heap {
             libregex_rust::vm::set_interrupt_flag_of_this_thread(&raw const vm.interrupt_requested);
+            VM_OF_THIS_THREAD.set(storage.cast_const());
         }
         let context = storage.cast();
         // SAFETY: The VM stays at this address until it is dropped, and it destroys the heap before anything else.
@@ -1034,6 +1035,7 @@ impl Vm {
         }));
     }
 
+    #[inline]
     pub fn heap(&self) -> &Heap {
         self.heap.get().expect("the VM has a heap")
     }
@@ -1053,6 +1055,7 @@ impl Vm {
     }
 
     /// The Realm of the running execution context.
+    #[inline]
     pub fn current_realm(&self) -> Option<Gc<Realm>> {
         self.head.current_realm.get()
     }
@@ -1135,6 +1138,13 @@ impl Vm {
         self.interrupt_requested.load(Ordering::Relaxed)
     }
 
+    /// VM::finish_execution_generation(): performs ClearKeptObjects(), which an embedder does at the end of each
+    /// synchronous run of code, https://tc39.es/ecma262/#sec-clear-kept-objects
+    #[inline]
+    pub fn finish_execution_generation(&self) {
+        self.head.finish_execution_generation();
+    }
+
     /// What an interrupted VM throws.
     pub fn interrupt_exception(&self) -> Value {
         Value::from_symbol(
@@ -1172,6 +1182,7 @@ impl Vm {
         );
     }
 
+    #[inline]
     pub fn push_execution_context(&self, context: NonNull<ExecutionContext>) {
         // SAFETY: The caller passes a live context.
         let realm = unsafe { context.as_ref() }.realm();
@@ -1206,6 +1217,7 @@ impl Vm {
         self.head.current_realm.set(realm);
     }
 
+    #[inline]
     pub fn pop_execution_context(&self) -> NonNull<ExecutionContext> {
         let length = self
             .head
@@ -1240,6 +1252,7 @@ impl Vm {
 
     /// The context at `index` of the execution context stack and the context that was running when it was pushed, or
     /// None past the top of the stack.
+    #[inline]
     fn execution_context_stack_entry(
         &self,
         index: usize,
@@ -1471,6 +1484,7 @@ impl Vm {
         self.head.type_error_realm_override.trace(visitor);
         self.job_queues.trace(visitor);
         self.loaded_modules.trace(visitor);
+        self.agent_data.trace(visitor);
         self.finalization_registries_with_dead_cells.trace(visitor);
         if let Some(debugger) = debugger {
             debugger.trace(visitor);
@@ -1554,18 +1568,18 @@ impl Vm {
                     .enqueue_post_gc_task(enqueue_cleanup_jobs_of_finalization_registries_with_dead_cells, context);
             };
         }
-        finalization_registries.push(finalization_registry);
+        finalization_registries.push_back(finalization_registry);
     }
 
     fn enqueue_cleanup_jobs_of_finalization_registries_with_dead_cells(&self) {
         // NB: Each registry stays in the rooted list until it is handed to the host, which may allocate.
         loop {
-            let finalization_registry = {
-                let mut finalization_registries = self.finalization_registries_with_dead_cells.borrow_mut(self);
-                if finalization_registries.is_empty() {
-                    break;
-                }
-                finalization_registries.remove(0)
+            let Some(finalization_registry) = self
+                .finalization_registries_with_dead_cells
+                .borrow_mut(self)
+                .pop_front()
+            else {
+                break;
             };
             (self.host_enqueue_finalization_registry_cleanup_job.get())(self, finalization_registry);
         }
@@ -1636,6 +1650,22 @@ impl Vm {
 
     pub fn set_agent(&self, agent: AgentRecord) {
         self.agent.set(agent);
+    }
+
+    /// The data of the surrounding agent that an embedder written in Rust set, if it is a cell of the embedder's type.
+    #[inline]
+    pub fn agent_data<T: EmbedderValue>(&self) -> Option<Gc<EmbedderCell<T>>> {
+        let cell = self.agent_data.get()?;
+        // SAFETY: The slot only holds what set_agent_data() stores, which is a live cell of an embedder's type, and
+        //         the VM keeps the cell alive.
+        unsafe { T::CLASS.downcast(cell) }
+    }
+
+    /// Sets the data of the surrounding agent, a cell that the VM keeps alive from then on. A VM holds the data of one
+    /// embedder.
+    pub fn set_agent_data<T: EmbedderValue>(&self, data: Gc<EmbedderCell<T>>) {
+        // SAFETY: The cell is a live cell of the VM's heap.
+        unsafe { self.agent_data.set(Some(data.as_non_null().cast())) };
     }
 
     pub fn stack_frame_syntax(&self) -> StackFrameSyntax {
@@ -2454,6 +2484,17 @@ impl Vm {
         script_or_module
     }
 
+    /// The VM whose heap is the default heap of this thread, for an embedder that is called without being handed a
+    /// VM or a cell. The thread must have such a VM.
+    #[inline]
+    pub fn of_this_thread() -> &'static Vm {
+        let vm = VM_OF_THIS_THREAD.get();
+        assert!(!vm.is_null(), "the thread has a VM");
+        // SAFETY: The VM stays at this address until it is dropped, which clears the pointer, and nothing on the
+        //         thread runs past the drop of its VM.
+        unsafe { &*vm }
+    }
+
     /// The VM whose heap `cell` lives in.
     pub(crate) fn of_cell<T: GcCell>(cell: &T) -> &Vm {
         assert!(
@@ -2664,6 +2705,11 @@ impl Vm {
     }
 }
 
+thread_local! {
+    /// The VM whose heap is the default heap of this thread, if there is one.
+    static VM_OF_THIS_THREAD: Cell<*const Vm> = const { Cell::new(core::ptr::null()) };
+}
+
 impl Drop for Vm {
     fn drop(&mut self) {
         if let Some(agent) = self.async_wait_agent.get() {
@@ -2685,6 +2731,10 @@ impl Drop for Vm {
         self.jit.abandon_compile_jobs();
         // The heap's final collection destroys every cell, so it has to happen while the rest of the VM exists.
         drop(self.heap.take());
+        // NB: Only the VM that the thread's slot holds lets go of it.
+        if VM_OF_THIS_THREAD.get() == core::ptr::from_mut(self).cast_const() {
+            VM_OF_THIS_THREAD.set(core::ptr::null());
+        }
     }
 }
 

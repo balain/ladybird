@@ -54,12 +54,13 @@ pub(crate) mod cpp_class {
     pub(crate) enum EventTarget {}
     /// A Fetch::Infrastructure::FetchController.
     pub(crate) enum FetchController {}
+    /// A WebIDL::NativeCallbackSteps, a GC::Function<void(DOM::Event*)>.
+    pub(crate) enum NativeCallbackSteps {}
     /// A DOM::Node.
     pub(crate) enum Node {}
     /// A GC::Function<GC::Ref<WebIDL::Promise>()>, a Streams::PullAlgorithm or a Streams::FlushAlgorithm.
     pub(crate) enum PromiseAlgorithm {}
-    /// A GC::Function<GC::Ref<WebIDL::Promise>(JS::Value)>, a Streams::CancelAlgorithm, a Streams::TransformAlgorithm
-    /// or a Streams::WriteAlgorithm.
+    /// A GC::Function<GC::Ref<WebIDL::Promise>(JS::Value)>, a Streams::CancelAlgorithm or a Streams::TransformAlgorithm.
     pub(crate) enum PromiseAlgorithmWithArgument {}
     /// A Streams::ReadRequest.
     pub(crate) enum ReadRequest {}

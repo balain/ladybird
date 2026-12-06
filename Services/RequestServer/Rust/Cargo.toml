@@ -1,0 +1,60 @@
+# Copyright (c) 2026-present, the Ladybird developers.
+#
+# SPDX-License-Identifier: BSD-2-Clause
+
+[package]
+name = "requestserver_service"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+ak = { path = "../../../AK/Rust" }
+getrandom = "0.4"
+ladybird_allocator = { path = "../../../Libraries/RustAllocator", optional = true }
+libhttp_rust = { path = "../../../Libraries/LibHTTP/Rust", features = ["disk-cache"] }
+libc = "0.2"
+libdns_rust = { path = "../../../Libraries/LibDNS/Rust" }
+libipc_rust = { path = "../../../Libraries/LibIPC/Rust" }
+libwebsocket_rust = { path = "../../../Libraries/LibWebSocket/Rust" }
+liburl_rust = { path = "../../../Libraries/LibURL/Rust" }
+rustc-demangle = "0.1"
+serde_json = "1"
+socket2 = "0.6"
+tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync", "time"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Performance",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+# NB: The service leaves linking OpenSSL to the executable that it is linked into, and its unit tests are no such
+#     executable.
+libcrypto_rust = { path = "../../../Libraries/LibCrypto/Rust", features = ["link-openssl"] }
+# NB: The unit tests share memory with the C++ that they link, and so must share its allocator.
+ladybird_allocator = { path = "../../../Libraries/RustAllocator" }
+tokio = { version = "1", features = ["io-util"] }
+
+[features]
+default = []
+allocator = ["dep:ladybird_allocator"]
+# NB: These compile in the debug output that the debug macros of the same names turn on, see AK/Debug.h.in.
+curl-debug = []
+requestserver-debug = []
+wire-debug = []
+
+[lints]
+workspace = true

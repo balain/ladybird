@@ -11,8 +11,15 @@
 
 pub use libgc_api::capi::GC_PRIMITIVE_STORAGE_NULL_HANDLE;
 
+pub use crate::ast::FunctionKind;
 pub use crate::console_log_level::ConsoleLogLevel;
 pub use crate::embedding::abi_types::{completion_into_abi, object_from_abi, vm_from_abi};
+pub use crate::embedding::completion::log_exception_if_enabled;
+pub use crate::embedding::host::hook_arguments::{
+    append_to_sink_of_hook, get_cache_metadata_lent_to_hook, lookup_phase_lent_to_hook, property_descriptor_for_hook,
+    property_descriptor_lent_to_hook, property_key_lent_to_hook, set_cache_metadata_lent_to_hook,
+};
+pub use crate::embedding::host::host_array::HostArray;
 pub use crate::embedding::host::host_function::HostFunction;
 pub use crate::embedding::host::host_module::{HostModule, host_class_of as host_module_class_of};
 pub use crate::embedding::host::host_object::{
@@ -23,28 +30,38 @@ pub use crate::gc::defer_gc::DeferGc;
 pub use crate::gc::embedder_cell::{EmbedderCell, EmbedderClass, EmbedderValue};
 pub use crate::gc::foreign::ForeignCellSlot;
 pub use crate::gc::gc_ref_cell::{GcRefCell, GcRefMut, ref_cell_for_trace};
+pub use crate::gc::heap_function::HeapFunction;
 pub use crate::gc::root::{CellRoot, MarkedVec, Root};
 pub use crate::gc::shared_memory::{
     AsSharedMemory, NO_DESCRIPTOR, OwnedSharedMemory, RawDescriptor, borrowed_from_raw_descriptor, into_raw_descriptor,
     owned_from_raw_descriptor, raw_descriptor,
 };
 pub use crate::gc::weak::GcWeak;
-pub use crate::interpreter::vm::{TypeErrorRealmScope, Vm};
+pub use crate::interpreter::execution_context::OwnedExecutionContext;
+pub use crate::interpreter::vm::{
+    CompilationType, HandledByHost, TypeErrorRealmScope, Vm, default_host_grow_shared_array_buffer,
+    default_host_resize_array_buffer,
+};
 pub use crate::layout::cell::{CellHeader, CellKind, Gc};
-pub use crate::layout::function_object::FunctionObject;
+pub use crate::layout::environment::{Environment, GlobalEnvironment};
+pub use crate::layout::execution_context::{ExecutionContext, ScriptOrModule};
+pub use crate::layout::function_object::{EcmascriptFunctionObject, FunctionObject, SharedFunctionInstanceData};
 pub use crate::layout::host_class::{
-    JS_HOST_CLASS_FUNCTION, JS_HOST_CLASS_HAS_CONSTRUCTOR, JS_HOST_CLASS_MODULE,
+    JS_HOST_CLASS_ARRAY, JS_HOST_CLASS_FUNCTION, JS_HOST_CLASS_HAS_CONSTRUCTOR,
+    JS_HOST_CLASS_MAY_INTERFERE_WITH_INDEXED_PROPERTY_ACCESS, JS_HOST_CLASS_MODULE,
     JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE, JS_HOST_CLASS_OBJECT, JS_RESOLVED_BINDING_BINDING_NAME,
-    JS_RESOLVED_BINDING_NULL, JSCompletion, JSGetCacheMetadata, JSHostClass, JSHostFunctionHooks, JSHostModuleHooks,
-    JSHostObjectHooks, JSModule, JSObject, JSPromiseCapability, JSPropertyDescriptor, JSPropertyKey, JSResolvedBinding,
-    JSSetCacheMetadata, JSStringSink, JSVM, JSValue, JSValueSink,
+    JS_RESOLVED_BINDING_NULL, JSCompletion, JSGetCacheMetadata, JSHostArrayHooks, JSHostClass, JSHostFunctionHooks,
+    JSHostModuleHooks, JSHostObjectHooks, JSModule, JSObject, JSPromiseCapability, JSPropertyDescriptor, JSPropertyKey,
+    JSResolvedBinding, JSSetCacheMetadata, JSStringSink, JSVM, JSValue, JSValueSink,
 };
 pub use crate::layout::host_object::JS_HOST_OBJECT_WRAPPABLE_OFFSET;
 pub use crate::layout::value::Value;
 pub use crate::layout_forward::{RawNativeFunctionPointer, RawNativeFunctionResult};
+pub use crate::parser_error::ParserError;
 pub use crate::raw_native;
 pub use crate::runtime::abstract_operations::{
     CanonicalIndexMode, call, canonical_numeric_index_string, construct, get_function_realm, length_of_array_like,
+    new_object_environment,
 };
 pub use crate::runtime::agent::agent_can_suspend;
 pub use crate::runtime::array::Array;
@@ -67,26 +84,35 @@ pub use crate::runtime::environment::InitializeBindingHint;
 pub use crate::runtime::error::{Error, ErrorKind};
 pub use crate::runtime::error_data::CompactTraceback;
 pub use crate::runtime::error_types::ErrorType;
+pub use crate::runtime::finalization_registry::FinalizationRegistry;
+pub use crate::runtime::function_constructor::compile_dynamic_function;
 pub use crate::runtime::intrinsics::Intrinsics;
 pub use crate::runtime::iterator::{
     IteratorHint, IteratorRecord, create_iterator_result_object, get_iterator, get_iterator_from_method_impl,
     iterator_complete, iterator_next, iterator_step_value, iterator_to_list, iterator_value,
 };
+pub use crate::runtime::job_callback::JobCallback;
 pub use crate::runtime::json_object::JSONObject;
 pub use crate::runtime::map::Map;
 pub use crate::runtime::map_iterator::MapIterator;
-pub use crate::runtime::module::Module;
+pub use crate::runtime::module::{Module, finish_loading_imported_module};
 pub use crate::runtime::module_environment::ModuleEnvironment;
+pub use crate::runtime::module_loading::{ImportedModulePayload, ImportedModuleReferrer};
 pub use crate::runtime::module_request::ModuleRequest;
 pub use crate::runtime::native_function::{
     DirectGetterConfiguration, DirectGetterFunction, NativeFunction, RawNativeFunction,
 };
 pub use crate::runtime::number_object::NumberObject;
-pub use crate::runtime::object::{IntegrityLevel, Object, PropertyKind, ShouldThrowExceptions};
+pub use crate::runtime::object::{
+    CacheableGetPropertyMetadata, CacheableSetPropertyMetadata, IntegrityLevel, Object, PropertyKind,
+    PropertyLookupPhase, ShouldThrowExceptions,
+};
+pub use crate::runtime::object_environment::ObjectEnvironment;
 pub use crate::runtime::primitive_string::PrimitiveString;
 pub use crate::runtime::promise::{Promise, PromiseState, RejectionOperation, promise_resolve, safe_promise_resolve};
 pub use crate::runtime::promise_capability::{PromiseCapability, new_promise_capability};
 pub use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
+pub use crate::runtime::property_descriptor::PropertyDescriptor;
 pub use crate::runtime::property_key::PropertyKey;
 pub use crate::runtime::realm::Realm;
 pub use crate::runtime::regexp_object::{RegExpObject, regexp_create};
@@ -96,6 +122,7 @@ pub use crate::runtime::shared_backing_store::{
     SharedBackingStore, SharedByMessage, SharedStoreLifeline, SharedStorePin, duplicate_lifeline_from_raw_descriptor,
     lifeline_from_raw_descriptor, lifeline_into_raw_descriptor, release_stores_of_lost_messages,
 };
+pub use crate::runtime::source_text_module::SourceTextModule;
 pub use crate::runtime::string_object::StringObject;
 pub use crate::runtime::typed_array::{
     Kind as TypedArrayKind, TypedArrayBase, TypedArrayWithBufferWitness, create_typed_array,
@@ -103,7 +130,10 @@ pub use crate::runtime::typed_array::{
     typed_array_byte_length, typed_array_length,
 };
 pub use crate::runtime::value::{number_to_ascii_utf16_string, number_to_string, same_value};
+pub use crate::script::Script;
+pub use crate::terminal::escape_for_terminal;
 pub use crate::utf16::{
-    Utf16Display, Utf16StringBuilder, Utf16View, to_well_formed, utf16_formatted, utf16_string_external_memory_size,
+    Utf16Display, Utf16StringBuilder, Utf16View, to_well_formed, utf16_formatted, utf16_from_wtf8,
+    utf16_string_external_memory_size,
 };
 pub use libgc_api::{Trace, Visitor};

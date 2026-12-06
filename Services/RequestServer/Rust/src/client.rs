@@ -1,0 +1,750 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! A process that makes requests through the service, and what the UI process lets it make them for.
+
+use core::ffi::{c_char, c_int, c_long, c_void};
+use std::cell::{Cell, RefCell};
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
+
+use libipc_rust::transport::Transport;
+use libipc_rust::wire::{ByteString, EndpointMessage, Utf16String};
+
+use crate::aia::{add_fetched_aia_intermediates, mark_aia_url_failed};
+use crate::curl::Multi;
+use crate::curl_sys::*;
+use crate::debug::REQUESTSERVER_DEBUG;
+use crate::dns::Resolver;
+use crate::ipc_types::{
+    HTTP_Cookie_SameSiteContext, HTTP_Cookie_SameSiteStatus, HTTP_NetworkIsolationKey, RequestServer_SiteBinding,
+    request_client, request_server_control_client,
+};
+use crate::request::{
+    FetchParameters, Request, RequestRef, RequestType, build_curl_resolve_list, can_pin_host_in_curl_resolve_list,
+    port_or_default,
+};
+use crate::server::{Server, Transfer};
+use crate::tls;
+use crate::websocket::{OpenParameters, WebSocket};
+use crate::wire_log::BurstCounter;
+use libhttp_rust::header::Header;
+use libhttp_rust::proxy::Proxy;
+use liburl_rust::url::ExcludeFragment;
+use liburl_rust::{BasicParseOptions, Url};
+use libwebsocket_rust::{CloseStatusCode, Error as WebSocketError, ReadyState};
+
+pub fn post(transport: &Transport, message: impl EndpointMessage) {
+    match message.encode_message() {
+        Ok((bytes, attachments)) => {
+            // NB: Posting to a peer that is gone fails, which is noticed where its messages are read.
+            let _ = transport.post_message(bytes, attachments);
+        }
+        Err(error) => ak::warnln!("RequestServer: Could not encode a message: {error:?}"),
+    }
+}
+
+/// A WebSocket that a client asked for, while what it takes to open it is still being gathered.
+pub struct PendingWebSocket {
+    pub url: Url,
+    pub origin: Vec<u8>,
+    pub protocols: Vec<Vec<u8>>,
+    pub extensions: Vec<Vec<u8>>,
+    pub headers: Vec<Header>,
+    pub originating_page_id: u64,
+}
+
+const MAX_AIA_RESPONSE_SIZE: usize = 64 * 1024;
+const AIA_FETCH_TIMEOUT_IN_SECONDS: c_long = 10;
+
+/// A fetch of an intermediate certificate that a server left out of its chain.
+struct AiaFetch {
+    url: String,
+    /// What has arrived of the response, which libcurl appends to through a pointer.
+    body: Box<RefCell<Vec<u8>>>,
+    /// The requests that wait for the certificate.
+    request_ids: Vec<u64>,
+    resolve_list: *mut curl_slist,
+}
+
+unsafe extern "C" fn on_aia_body_received(
+    data: *mut c_char,
+    size: usize,
+    count: usize,
+    user_data: *mut c_void,
+) -> usize {
+    let length = size * count;
+    // SAFETY: libcurl passes the body that the easy handle was given, which the fetch keeps alive while the handle
+    //         is, and `length` bytes of the response.
+    let (body, bytes) = unsafe {
+        (
+            &*user_data.cast::<RefCell<Vec<u8>>>(),
+            ak::slice_from_raw_parts(data.cast::<u8>().cast_const(), length),
+        )
+    };
+    let mut body = body.borrow_mut();
+    if body.len() + length > MAX_AIA_RESPONSE_SIZE {
+        return 0;
+    }
+    body.extend_from_slice(bytes);
+    length
+}
+
+pub struct Client {
+    pub id: i32,
+    pub transport: Arc<Transport>,
+    /// Set once the client sends something a well-behaved client never would. Nothing it sent after that is handled.
+    pub has_misbehaved: Cell<bool>,
+    pub site_binding: RequestServer_SiteBinding,
+    pub is_private: bool,
+    /// The multi handle that the requests of the client run in.
+    pub multi: Rc<Multi>,
+    /// The multi handle that the WebSockets of the client connect in.
+    pub websocket_multi: Rc<Multi>,
+    pub resolver: Rc<Resolver>,
+    server: Weak<Server>,
+    this: Weak<Client>,
+
+    pub requests: RefCell<HashMap<u64, RequestRef>>,
+    /// Background revalidations of stored responses, which the client does not know about.
+    pub revalidation_requests: RefCell<HashMap<u64, RequestRef>>,
+    next_revalidation_request_id: Cell<u64>,
+    pub pending_known_hsts_host_lookups: RefCell<HashSet<u64>>,
+    /// Counts the requests that the client starts in one go, for the wire-activity logging.
+    pub request_bursts: BurstCounter,
+
+    pub websockets: RefCell<HashMap<u64, Rc<WebSocket>>>,
+    /// The WebSockets that are not open yet: they wait for their cookies, or for a host to be looked up.
+    pub pending_websockets: RefCell<HashSet<u64>>,
+    /// For each WebSocket that is waiting for its cookies, the ID of the cookie request and what to open it with.
+    pub websocket_cookie_requests: RefCell<HashMap<u64, (u64, PendingWebSocket)>>,
+
+    aia_fetches: RefCell<HashMap<*mut CURL, AiaFetch>>,
+    /// The requests waiting on each fetch, by URL, whose host is still being looked up.
+    pending_aia_lookups: RefCell<HashMap<String, Vec<u64>>>,
+
+    bound_top_level_sites: RefCell<HashSet<Utf16String>>,
+    /// The top-level site and the frame site of each binding that has a frame site.
+    bound_sites: RefCell<HashSet<(Utf16String, Utf16String)>>,
+    top_level_sites_without_cross_site_ancestor: RefCell<HashSet<Utf16String>>,
+    top_level_sites_with_same_site_requests: RefCell<HashSet<Utf16String>>,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        // NB: A request that another client adopted keeps the client that started it alive while its transfer runs,
+        //     so the UI process is only told that a client is gone once none of its transfers are left. The UI process
+        //     keeps the RequestServer of a site for as long as it has clients.
+        if let Some(server) = self.server.upgrade() {
+            server.post_to_control(request_server_control_client::messages::ClientDisconnected { client_id: self.id });
+        }
+    }
+}
+
+impl Client {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: i32,
+        transport: Transport,
+        site_binding: RequestServer_SiteBinding,
+        is_private: bool,
+        multi: Rc<Multi>,
+        websocket_multi: Rc<Multi>,
+        resolver: Rc<Resolver>,
+        server: Weak<Server>,
+    ) -> Rc<Self> {
+        Rc::new_cyclic(|this| Self {
+            id,
+            transport: Arc::new(transport),
+            has_misbehaved: Cell::new(false),
+            site_binding,
+            is_private,
+            multi,
+            websocket_multi,
+            resolver,
+            server,
+            this: this.clone(),
+            requests: RefCell::default(),
+            revalidation_requests: RefCell::default(),
+            next_revalidation_request_id: Cell::new(0),
+            pending_known_hsts_host_lookups: RefCell::default(),
+            request_bursts: BurstCounter::default(),
+            websockets: RefCell::default(),
+            pending_websockets: RefCell::default(),
+            websocket_cookie_requests: RefCell::default(),
+            aia_fetches: RefCell::default(),
+            pending_aia_lookups: RefCell::default(),
+            bound_top_level_sites: RefCell::default(),
+            bound_sites: RefCell::default(),
+            top_level_sites_without_cross_site_ancestor: RefCell::default(),
+            top_level_sites_with_same_site_requests: RefCell::default(),
+        })
+    }
+
+    pub fn post(&self, message: impl EndpointMessage) {
+        post(&self.transport, message);
+    }
+
+    /// Disconnects a client that sent something a well-behaved client never would.
+    pub fn did_misbehave(&self, message: &str) {
+        ak::warnln!(
+            "RequestServer: Client {} misbehaved ({message}), disconnecting.",
+            self.id
+        );
+        self.has_misbehaved.set(true);
+        self.transport.close();
+    }
+
+    /// Forgets a request that is done, unless it stays around for another client to adopt.
+    pub fn request_complete(&self, request: &Request) {
+        if request.transfer_lease().is_some() {
+            return;
+        }
+        self.remove_completed_request_later(request.request_id(), request.kind());
+    }
+
+    /// Starts a request that refreshes a stored response.
+    pub fn start_revalidation_request(&self, server: &Rc<Server>, mut parameters: FetchParameters) {
+        let Some(this) = self.this.upgrade() else {
+            return;
+        };
+        server.event_loop_watch.note_event_tick("ipc-start-revalidation");
+        let request_id = self.next_revalidation_request_id.get();
+        self.next_revalidation_request_id.set(request_id + 1);
+        parameters.request_id = request_id;
+
+        if REQUESTSERVER_DEBUG {
+            ak::dbgln!(
+                "RequestServer: start_revalidation_request({request_id}, {})",
+                parameters.url.as_str()
+            );
+        }
+
+        let request = Request::revalidate(server, &this, parameters);
+        // NB: A request that completes right away removes itself from a deferred task, which runs after this insert.
+        self.revalidation_requests.borrow_mut().insert(request_id, request);
+    }
+
+    // NB: The caller is usually in the middle of using the request, so it is removed from a deferred task.
+    pub fn remove_completed_request_later(&self, request_id: u64, kind: RequestType) {
+        let this = self.this.clone();
+        tokio::task::spawn_local(async move {
+            let Some(this) = this.upgrade() else {
+                return;
+            };
+            let request = {
+                let mut requests = if kind == RequestType::BackgroundRevalidation {
+                    this.revalidation_requests.borrow_mut()
+                } else {
+                    this.requests.borrow_mut()
+                };
+                let is_complete = requests
+                    .get(&request_id)
+                    .is_some_and(|request| request.borrow().is_complete());
+                is_complete.then(|| requests.remove(&request_id)).flatten()
+            };
+            drop(request);
+
+            if this.requests.borrow().is_empty()
+                && this.revalidation_requests.borrow().is_empty()
+                && let Some(server) = this.server.upgrade()
+            {
+                server.schedule_idle_memory_collection();
+            }
+        });
+    }
+
+    pub fn websocket_count(&self) -> usize {
+        self.pending_websockets.borrow().len() + self.websockets.borrow().len()
+    }
+
+    /// Tells the client that one of its WebSockets failed before it could be opened.
+    pub fn fail_websocket(&self, websocket_id: u64, error: WebSocketError) {
+        self.post(request_client::messages::WebsocketReadyStateChanged {
+            websocket_id,
+            ready_state: ReadyState::Closed as u32,
+        });
+        self.post(request_client::messages::WebsocketErrored {
+            websocket_id,
+            message: error as i32,
+        });
+        self.post(request_client::messages::WebsocketClosed {
+            websocket_id,
+            code: CloseStatusCode::AbnormalClosure as u16,
+            reason: ByteString(Vec::new()),
+            clean: false,
+        });
+    }
+
+    /// Takes a WebSocket out of those that are not open yet. Returns false if the client has closed it meanwhile.
+    fn take_pending_websocket(&self, websocket_id: u64) -> bool {
+        self.pending_websockets.borrow_mut().remove(&websocket_id)
+    }
+
+    fn fail_pending_websocket(&self, websocket_id: u64) {
+        if self.take_pending_websocket(websocket_id) {
+            self.fail_websocket(websocket_id, WebSocketError::CouldNotEstablishConnection);
+        }
+    }
+
+    /// Opens a WebSocket, once the hosts that it connects to are resolved.
+    pub fn connect_websocket(&self, server: &Rc<Server>, websocket_id: u64, pending: PendingWebSocket) {
+        let host = pending.url.serialized_host().unwrap_or_default().to_owned();
+        if !can_pin_host_in_curl_resolve_list(&host) {
+            return self.fail_pending_websocket(websocket_id);
+        }
+
+        let proxy = server
+            .proxy_configuration
+            .borrow()
+            .proxy_for(pending.url.scheme(), Some(&host))
+            .cloned();
+
+        let (this, server) = (self.this.clone(), server.clone());
+        tokio::task::spawn_local(async move {
+            let proxy_result = server.resolve_proxy_host(proxy.as_ref()).await;
+            let Some(client) = this.upgrade() else {
+                return;
+            };
+            if let Err(error) = proxy_result {
+                ak::warnln!("WebSocketConnect: Proxy lookup failed: {error}");
+                return client.fail_pending_websocket(websocket_id);
+            }
+
+            // Avoid leaking hostnames resolved by the proxy.
+            let mut resolve_entry = None;
+            if !proxy.as_ref().is_some_and(Proxy::resolves_hostnames) {
+                let resolver = client.resolver.clone();
+                drop(client);
+                let result = resolver.lookup(&host, server.lookup_options()).await;
+                let Some(client) = this.upgrade() else {
+                    return;
+                };
+                match result {
+                    Ok(result) if result.has_addresses() => {
+                        let addresses: Vec<String> = result.addresses().iter().map(ToString::to_string).collect();
+                        let port = port_or_default(&pending.url);
+                        resolve_entry = Some(build_curl_resolve_list(&addresses, &host, port));
+                    }
+                    Ok(_) => {
+                        ak::warnln!("WebSocketConnect: DNS lookup failed for '{host}'");
+                        return client.fail_pending_websocket(websocket_id);
+                    }
+                    Err(error) => {
+                        ak::warnln!("WebSocketConnect: DNS lookup failed: {error}");
+                        return client.fail_pending_websocket(websocket_id);
+                    }
+                }
+            }
+
+            let Some(client) = this.upgrade() else {
+                return;
+            };
+            // Don't connect the WebSocket if the client closed it before the lookups completed.
+            if !client.take_pending_websocket(websocket_id) {
+                return;
+            }
+            let websocket = WebSocket::open(
+                &server,
+                &client,
+                websocket_id,
+                OpenParameters {
+                    url: pending.url,
+                    origin: pending.origin,
+                    protocols: pending.protocols,
+                    extensions: pending.extensions,
+                    headers: pending.headers,
+                    originating_page_id: pending.originating_page_id,
+                    proxy,
+                    resolve_entry,
+                },
+            );
+            client.websockets.borrow_mut().insert(websocket_id, websocket);
+        });
+    }
+
+    /// Continues to open a WebSocket with the cookies that the UI process has for it. Returns false if the UI process
+    /// answered something that it was not asked.
+    pub fn websocket_retrieved_http_cookie(
+        &self,
+        server: &Rc<Server>,
+        websocket_id: u64,
+        cookie_request_id: u64,
+        cookie: &[u8],
+    ) -> bool {
+        // The client may have closed the WebSocket while its cookies were being retrieved.
+        let mut cookie_requests = self.websocket_cookie_requests.borrow_mut();
+        let Entry::Occupied(cookie_request) = cookie_requests.entry(websocket_id) else {
+            return true;
+        };
+        if cookie_request.get().0 != cookie_request_id {
+            return false;
+        }
+        let (_, mut pending) = cookie_request.remove();
+        drop(cookie_requests);
+
+        // Sent as UTF-8, like the Cookie header of a fetch.
+        if !cookie.is_empty() {
+            pending.headers.push(Header::new(b"Cookie", cookie));
+        }
+        self.connect_websocket(server, websocket_id, pending);
+        true
+    }
+
+    // NB: The caller is in the middle of using the WebSocket, so it is removed from a deferred task.
+    pub fn remove_websocket_later(&self, websocket_id: u64) {
+        let this = self.this.clone();
+        tokio::task::spawn_local(async move {
+            if let Some(this) = this.upgrade() {
+                let websocket = this.websockets.borrow_mut().remove(&websocket_id);
+                drop(websocket);
+            }
+        });
+    }
+
+    /// Fetches the intermediate certificate at a URL, and retries the request once the fetch is over, however it ends.
+    pub fn fetch_aia_intermediate(&self, server: &Rc<Server>, url: String, for_request_id: u64) {
+        if let Some(in_flight) = self
+            .aia_fetches
+            .borrow_mut()
+            .values_mut()
+            .find(|in_flight| in_flight.url == url)
+        {
+            in_flight.request_ids.push(for_request_id);
+            return;
+        }
+
+        // The lookup below takes a while, during which there is no fetch yet. This is what stops a second request for
+        // the same URL from starting a duplicate lookup in the meantime.
+        {
+            let mut pending_aia_lookups = self.pending_aia_lookups.borrow_mut();
+            if let Some(pending) = pending_aia_lookups.get_mut(&url) {
+                pending.push(for_request_id);
+                return;
+            }
+            pending_aia_lookups.insert(url.clone(), vec![for_request_id]);
+        }
+
+        let (this, server) = (self.this.clone(), server.clone());
+        tokio::task::spawn_local(async move {
+            let prepared = Self::prepare_aia_fetch(&this, &server, &url).await;
+            let Some(this) = this.upgrade() else {
+                return;
+            };
+            match prepared {
+                Some((fetch_url, proxy, resolve_entry)) => {
+                    this.start_aia_fetch(&server, url, &fetch_url, proxy.as_ref(), resolve_entry);
+                }
+                None => this.abandon_aia_lookup(&url),
+            }
+        });
+    }
+
+    /// Resolves the hosts that a fetch of an intermediate certificate connects to. Returns the URL to fetch, the proxy
+    /// to fetch it through and the CURLOPT_RESOLVE entry for the URL's host, or `None` if it cannot be fetched.
+    async fn prepare_aia_fetch(
+        this: &Weak<Self>,
+        server: &Rc<Server>,
+        url: &str,
+    ) -> Option<(String, Option<Proxy>, Option<String>)> {
+        let parsed = liburl_rust::basic_parse(url, BasicParseOptions::new())?;
+        let host = parsed
+            .serialized_host()
+            .filter(|host| can_pin_host_in_curl_resolve_list(host))?
+            .to_owned();
+        if parsed.includes_credentials() {
+            return None;
+        }
+        let port = port_or_default(&parsed);
+        // Curl gets the same serialization the host and port above came from, so it cannot parse the authority
+        // differently.
+        let fetch_url = parsed.serialize(ExcludeFragment::No).to_owned();
+
+        let proxy = server
+            .proxy_configuration
+            .borrow()
+            .proxy_for(parsed.scheme(), Some(&host))
+            .cloned();
+        if let Err(error) = server.resolve_proxy_host(proxy.as_ref()).await {
+            if REQUESTSERVER_DEBUG {
+                ak::dbgln!("AIA: Proxy lookup failed for {url}: {error}");
+            }
+            return None;
+        }
+
+        // Avoid leaking hostnames resolved by the proxy.
+        if proxy.as_ref().is_some_and(Proxy::resolves_hostnames) {
+            return Some((fetch_url, proxy, None));
+        }
+
+        // Resolve through our own resolver rather than letting curl do it, so the fetch honors the same DNS
+        // configuration as every other request this process makes.
+        let resolver = this.upgrade()?.resolver.clone();
+        let result = match resolver.lookup(&host, server.lookup_options()).await {
+            Ok(result) => result,
+            Err(error) => {
+                if REQUESTSERVER_DEBUG {
+                    ak::dbgln!("AIA: DNS lookup failed for {url}: {error}");
+                }
+                return None;
+            }
+        };
+        if !result.has_addresses() {
+            if REQUESTSERVER_DEBUG {
+                ak::dbgln!("AIA: DNS lookup returned no addresses for {url}");
+            }
+            return None;
+        }
+        let addresses: Vec<String> = result.addresses().iter().map(ToString::to_string).collect();
+        Some((fetch_url, proxy, Some(build_curl_resolve_list(&addresses, &host, port))))
+    }
+
+    fn retry_requests_after_aia(&self, request_ids: &[u64]) {
+        for request_id in request_ids {
+            let request = self.requests.borrow().get(request_id).cloned();
+            if let Some(request) = request {
+                request.borrow_mut().retry_after_aia();
+            }
+        }
+    }
+
+    /// Nothing will arrive to wake the waiting requests, so release them to retry without the intermediate.
+    fn abandon_aia_lookup(&self, url: &str) {
+        let waiting = self.pending_aia_lookups.borrow_mut().remove(url);
+        if let Some(waiting) = waiting {
+            self.retry_requests_after_aia(&waiting);
+        }
+    }
+
+    fn start_aia_fetch(
+        &self,
+        server: &Rc<Server>,
+        url: String,
+        fetch_url: &str,
+        proxy: Option<&Proxy>,
+        resolve_entry: Option<String>,
+    ) {
+        let Some(waiting) = self
+            .pending_aia_lookups
+            .borrow_mut()
+            .remove(&url)
+            .filter(|waiting| !waiting.is_empty())
+        else {
+            return;
+        };
+
+        let Ok(fetch_url) = CString::new(fetch_url) else {
+            return self.retry_requests_after_aia(&waiting);
+        };
+        // SAFETY: libcurl was initialized before the service started.
+        let easy = unsafe { curl_easy_init() };
+        if easy.is_null() {
+            return self.retry_requests_after_aia(&waiting);
+        }
+
+        let mut fetch = AiaFetch {
+            url,
+            body: Box::default(),
+            request_ids: waiting,
+            resolve_list: std::ptr::null_mut(),
+        };
+
+        let proxy_url = CString::new(proxy.map(Proxy::to_curl_url).unwrap_or_default()).unwrap_or_default();
+        for entry in [resolve_entry, server.curl_resolve_entry_for_proxy(proxy)]
+            .into_iter()
+            .flatten()
+        {
+            if let Ok(entry) = CString::new(entry) {
+                // SAFETY: libcurl copies the string, and returns the list with it appended.
+                let appended_list = unsafe { curl_slist_append(fetch.resolve_list, entry.as_ptr()) };
+                if !appended_list.is_null() {
+                    fetch.resolve_list = appended_list;
+                }
+            }
+        }
+
+        let on_body_received: curl_write_callback = on_aia_body_received;
+        // SAFETY: The easy handle is alive. Each option takes what it is given: a string, which libcurl copies, a long,
+        //         an offset, a callback, a pointer for the callback, which the fetch keeps alive for as long as the
+        //         handle, or a list, which the fetch frees after the handle.
+        unsafe {
+            curl_easy_setopt(easy, CURLOPT_URL, fetch_url.as_ptr());
+            curl_easy_setopt(easy, CURLOPT_PROTOCOLS_STR, c"http".as_ptr());
+            // curl would resolve a redirect's host itself, bypassing our resolver.
+            curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, c_long::from(0));
+            curl_easy_setopt(easy, CURLOPT_TIMEOUT, AIA_FETCH_TIMEOUT_IN_SECONDS);
+            curl_easy_setopt(easy, CURLOPT_MAXFILESIZE_LARGE, MAX_AIA_RESPONSE_SIZE as curl_off_t);
+            curl_easy_setopt(easy, CURLOPT_NOSIGNAL, c_long::from(1));
+            curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, on_body_received);
+            curl_easy_setopt(easy, CURLOPT_WRITEDATA, &raw const *fetch.body);
+            curl_easy_setopt(easy, CURLOPT_PROXY, proxy_url.as_ptr());
+            if !fetch.resolve_list.is_null() {
+                curl_easy_setopt(easy, CURLOPT_RESOLVE, fetch.resolve_list);
+            }
+        }
+        // SAFETY: The easy handle is alive.
+        let result = unsafe { tls::configure_tls_handshake(easy) };
+        if result != CURLE_OK {
+            ak::warnln!("RequestServer: AIA fetch failed to configure its TLS handshake: {result}");
+        }
+
+        self.aia_fetches.borrow_mut().insert(easy, fetch);
+        server.register_transfer(easy, Transfer::AiaFetch(self.this.clone()));
+        self.multi.add(easy);
+    }
+
+    /// Frees what a fetch of an intermediate certificate holds in libcurl.
+    fn free_aia_fetch(&self, server: &Server, easy: *mut CURL, fetch: &AiaFetch) {
+        server.unregister_transfer(easy);
+        self.multi.remove(easy);
+        // SAFETY: The handle is alive and in no multi handle, and nothing uses it after this. curl only reads the
+        //         resolve list while the handle is attached, so the list outlives the handle and is freed after it.
+        unsafe {
+            curl_easy_cleanup(easy);
+            if !fetch.resolve_list.is_null() {
+                curl_slist_free_all(fetch.resolve_list);
+            }
+        }
+    }
+
+    pub fn complete_aia_fetch(&self, server: &Server, easy: *mut CURL, result_code: c_int) {
+        let mut response_code: c_long = 0;
+        // SAFETY: The easy handle is alive, and the info is written as a long.
+        unsafe { curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &raw mut response_code) };
+
+        let Some(fetch) = self.aia_fetches.borrow_mut().remove(&easy) else {
+            return;
+        };
+        self.free_aia_fetch(server, easy, &fetch);
+
+        let mut added = false;
+        if result_code == CURLE_OK && response_code == 200 {
+            let collectors: Vec<_> = fetch
+                .request_ids
+                .iter()
+                .filter_map(|request_id| {
+                    let request = self.requests.borrow().get(request_id).cloned()?;
+                    request.borrow().aia_collector().cloned()
+                })
+                .collect();
+            added = add_fetched_aia_intermediates(&fetch.body.borrow(), &collectors);
+        }
+        if !added {
+            if REQUESTSERVER_DEBUG {
+                ak::dbgln!(
+                    "AIA: intermediate fetch from {} failed (curl={result_code}, status={response_code})",
+                    fetch.url
+                );
+            }
+            mark_aia_url_failed(self.is_private, fetch.url.clone());
+        }
+
+        self.retry_requests_after_aia(&fetch.request_ids);
+    }
+
+    /// Gives up on the fetches of intermediate certificates, which nothing waits for once the client is gone.
+    pub fn cancel_aia_fetches(&self, server: &Server) {
+        let fetches = std::mem::take(&mut *self.aia_fetches.borrow_mut());
+        for (easy, fetch) in &fetches {
+            self.free_aia_fetch(server, *easy, fetch);
+        }
+        self.pending_aia_lookups.borrow_mut().clear();
+    }
+
+    pub fn bind_to_site(
+        &self,
+        top_level_site: Utf16String,
+        frame_site: Option<Utf16String>,
+        may_be_without_cross_site_ancestor: bool,
+        may_be_same_site: bool,
+    ) {
+        if let Some(frame_site) = frame_site {
+            self.bound_sites
+                .borrow_mut()
+                .insert((top_level_site.clone(), frame_site));
+        }
+        if may_be_without_cross_site_ancestor {
+            self.top_level_sites_without_cross_site_ancestor
+                .borrow_mut()
+                .insert(top_level_site.clone());
+        }
+        if may_be_same_site {
+            self.top_level_sites_with_same_site_requests
+                .borrow_mut()
+                .insert(top_level_site.clone());
+        }
+        self.bound_top_level_sites.borrow_mut().insert(top_level_site);
+    }
+
+    // A request without a cross-site ancestor uses the unpartitioned cookies of its top-level site, and a same-site
+    // request gets its SameSite=Strict and SameSite=Lax cookies. So a client may not claim either on its own word. The
+    // UI process grants them with the binding of a process that hosts, or is about to host, a document under the
+    // top-level site that has no cross-site ancestor, or whose site for cookies is the top-level site:
+    // - A top-level document, and a subframe whose ancestors are all of the top-level site, have both.
+    // - A document of another site, or with an opaque origin, always has a cross-site ancestor, and so has every
+    //   document below it. So has its process, unless it hosts another document that has none.
+    // - A document of another site has a null site for cookies, and so has every document below it. A document
+    //   sandboxed into an opaque origin keeps the site of its URL for this, so a sandboxed frame of the top-level site
+    //   can make same-site requests with a cross-site ancestor.
+    // - A top-level document with an opaque origin, such as one sandboxed by a CSP header, has no top-level site. Its
+    //   requests carry no network isolation key, so they get no cookies at all.
+    // - A worker is bound to the sites of its owner's process, grants included.
+    // - Navigation requests come from the UI process, which grants its own navigation clients both.
+    // A request that its client's bindings do not grant is made as one with a cross-site ancestor, or as a cross-site
+    // one that navigates no top-level traversable.
+    pub fn restrict_to_the_grants_of_its_bindings(
+        &self,
+        key: &mut HTTP_NetworkIsolationKey,
+        same_site_context: &mut HTTP_Cookie_SameSiteContext,
+    ) {
+        if self.site_binding == RequestServer_SiteBinding::Unrestricted {
+            return;
+        }
+        if !self
+            .top_level_sites_without_cross_site_ancestor
+            .borrow()
+            .contains(&key.top_level_site)
+        {
+            key.has_cross_site_ancestor = true;
+        }
+        if !self
+            .top_level_sites_with_same_site_requests
+            .borrow()
+            .contains(&key.top_level_site)
+        {
+            same_site_context.status = HTTP_Cookie_SameSiteStatus::CrossSite;
+            same_site_context.is_top_level_navigation = false;
+        }
+    }
+
+    // A bound client may use only the network isolation keys of the documents that the UI process has its process host,
+    // so a compromised process cannot reach the cache entries of another site.
+    pub fn may_use_network_isolation_key(
+        &self,
+        key: &HTTP_NetworkIsolationKey,
+        process_top_level_site: Option<&Utf16String>,
+    ) -> bool {
+        if self.site_binding == RequestServer_SiteBinding::Unrestricted {
+            return true;
+        }
+
+        // A site's RequestServer makes no requests under any other top-level site.
+        if process_top_level_site.is_some_and(|site| key.top_level_site != *site) {
+            return false;
+        }
+
+        match &key.frame_site {
+            None => self.bound_top_level_sites.borrow().contains(&key.top_level_site),
+            Some(frame_site) => self
+                .bound_sites
+                .borrow()
+                .contains(&(key.top_level_site.clone(), frame_site.clone())),
+        }
+    }
+}

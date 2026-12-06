@@ -10,8 +10,9 @@
 #include <AK/IntrusiveList.h>
 #include <AK/RefCounted.h>
 #include <AK/kmalloc.h>
+#include <LibGC/Cell.h>
 #include <LibGC/CellAllocator.h>
-#include <LibJS/Heap/Cell.h>
+#include <LibGC/Weak.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 
@@ -21,8 +22,8 @@ struct UniqueTaskSource;
 
 AK_TYPEDEF_DISTINCT_NUMERIC_GENERAL(u64, TaskID, Comparison);
 
-class Task final : public JS::Cell {
-    GC_CELL(Task, JS::Cell);
+class Task final : public GC::Cell {
+    GC_CELL(Task, GC::Cell);
     GC_DECLARE_ALLOCATOR(Task);
 
 public:
@@ -134,6 +135,9 @@ public:
     static GC::Ref<Task> create_following_element(Source, DOM::Element&, GC::Ref<GC::Function<void()>> steps, Retention);
 
     virtual ~Task() override;
+
+    // NB: A new id, which a microtask gets as well when it's asked for one.
+    [[nodiscard]] static TaskID allocate_id();
 
     [[nodiscard]] TaskID id() const { return m_id; }
     Source source() const { return m_source; }

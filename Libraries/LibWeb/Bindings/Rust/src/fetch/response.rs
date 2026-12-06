@@ -239,7 +239,7 @@ impl Response {
 
         // 1. Let bytes the result of running serialize a JavaScript value to JSON bytes on data.
         // 2. Let body be the result of extracting bytes.
-        let body = extract_json_body(cx.realm(), data)?;
+        let body = extract_json_body(vm, cx.realm(), data)?;
 
         // 3. Let responseObject be the result of creating a Response object, given a new response, "response", and
         //    the current realm.
@@ -392,7 +392,8 @@ impl Response {
 ///
 /// `response` must be a live response.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_fetch_response_create(vm: &Vm, response: *mut c_void, guard: u8) -> *mut c_void {
+pub unsafe extern "C" fn web_rust_fetch_response_create(response: *mut c_void, guard: u8) -> *mut c_void {
+    let vm = Vm::of_this_thread();
     // SAFETY: The caller passes a live response.
     let response = unsafe { CppResponseView::from_raw(response) };
     cell_into_abi(Response::create(vm, response, Guard::from_abi(guard)))

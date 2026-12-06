@@ -8,6 +8,7 @@
 
 #include <AK/AnyOf.h>
 #include <AK/Random.h>
+#include <LibCore/EventLoop.h>
 #include <LibCore/StatsLog.h>
 #include <LibFetch/Fetch/Fetching/Checks.h>
 #include <LibHTTP/HeaderList.h>
@@ -200,6 +201,13 @@ void CanonicalNavigable::begin_navigation(Web::HTML::PreparedNavigationDescripto
     auto const& url = navigation.url;
     auto user_involvement = navigation.user_involvement;
     auto const& navigation_id = navigation.navigation_id;
+
+    // AD-HOC: Step 8 continues these steps given navigable's active window, which no page holds while the navigable is
+    //         handed to another page. They continue against the document activated next.
+    if (m_handoff.has_value()) {
+        m_handoff->waiting_navigations.append({ move(navigation), move(source_page) });
+        return;
+    }
 
     // 9. If navigable's active document's unload counter is greater than 0, then invoke WebDriver BiDi navigation failed
     //    with navigable and a WebDriver BiDi navigation status whose id is navigationId, status is "canceled", and url
@@ -1366,7 +1374,7 @@ void CanonicalNavigable::set_hosted_state(Web::HTML::HostedNavigableState state)
     m_hosted_state = move(state);
 }
 
-// The lost document neither paints into its container nor delays its load event.
+// The lost document neither paints into its container, nor sizes it, nor delays its load event.
 void CanonicalNavigable::did_lose_active_document()
 {
     active_document().set_host(nullptr);
@@ -1374,6 +1382,7 @@ void CanonicalNavigable::did_lose_active_document()
         return;
     m_hosted_state->compositor_context_id = {};
     m_hosted_state->delays_the_load_event_of_its_container = false;
+    m_hosted_state->natural_size_of_active_document = {};
 }
 
 void CanonicalNavigable::update_container_state(Web::HTML::ReplicatedContainerState state)
@@ -1460,6 +1469,7 @@ Optional<Web::HTML::ReplicatedNavigableState> CanonicalNavigable::replicated_sta
         .container = hosted_state.container,
         .delays_the_load_event_of_its_container = hosted_state.delays_the_load_event_of_its_container,
         .compositor_context_id = hosted_state.compositor_context_id,
+        .natural_size_of_active_document = hosted_state.natural_size_of_active_document,
     };
 }
 
@@ -1777,7 +1787,7 @@ void CanonicalNavigable::set_the_ongoing_navigation(OngoingNavigation value)
     top_level_traversable().ongoing_navigation_changed(*this);
 
     if (superseded_navigation && superseded_navigation->ends_when_superseded())
-        end_navigation(*superseded_navigation);
+        cancel_uncommitted_navigation(*superseded_navigation);
 }
 
 void CanonicalNavigable::set_ongoing_navigation(CanonicalNavigation::Start navigation)
@@ -1889,7 +1899,7 @@ void CanonicalNavigable::cancel_navigation_for_client(WebContentClient& client)
             canceled_navigations.append(navigation);
     }
     for (auto const& navigation : canceled_navigations)
-        end_navigation(*navigation);
+        cancel_uncommitted_navigation(*navigation);
 }
 
 // The history operation finalizing a navigation is over.
@@ -1901,16 +1911,70 @@ void CanonicalNavigable::did_finish_finalizing_navigation(Utf16String const& nav
     end_navigation(*navigation);
 }
 
+void CanonicalNavigable::begin_handoff(Web::HTML::CrossProcessId operation_id)
+{
+    // NB: Navigations still waiting on a handoff that is over wait on this one, behind no others.
+    Vector<WaitingNavigation> waiting_navigations;
+    if (m_handoff.has_value()) {
+        VERIFY(m_handoff->is_over);
+        waiting_navigations = move(m_handoff->waiting_navigations);
+    }
+    m_handoff = Handoff { .operation_id = operation_id, .is_over = false, .waiting_navigations = move(waiting_navigations) };
+}
+
+// The history job handing the navigable over ended, just before the page it was handed to activates its document, if
+// it does. The waiting navigations continue in arrival order, behind any arriving until then, once that is handled.
+void CanonicalNavigable::end_handoff(Web::HTML::CrossProcessId operation_id)
+{
+    if (!m_handoff.has_value() || m_handoff->operation_id != operation_id || m_handoff->is_over)
+        return;
+    m_handoff->is_over = true;
+
+    Core::deferred_invoke([weak_this = make_weak_ptr(), operation_id] {
+        if (!weak_this || !weak_this->m_handoff.has_value() || weak_this->m_handoff->operation_id != operation_id)
+            return;
+        auto handoff = weak_this->m_handoff.release_value();
+        for (auto& waiting : handoff.waiting_navigations) {
+            if (!weak_this)
+                return;
+            weak_this->begin_navigation(move(waiting.navigation), move(waiting.source_page));
+        }
+        if (weak_this)
+            weak_this->top_level_traversable().run_webdriver_commands_waiting_for_a_document();
+    });
+}
+
+void CanonicalNavigable::cancel_navigations_waiting_for_handoff()
+{
+    if (!m_handoff.has_value())
+        return;
+    auto waiting_navigations = move(m_handoff->waiting_navigations);
+    auto* webdriver_bidi = WebDriverBiDi::the();
+    if (!webdriver_bidi)
+        return;
+    for (auto const& waiting : waiting_navigations)
+        webdriver_bidi->navigation_failed(*this, { .id = waiting.navigation.navigation_id, .status = WebDriverBiDi::NavigationStatusType::Canceled, .url = waiting.navigation.url });
+}
+
+void CanonicalNavigable::cancel_uncommitted_navigation(CanonicalNavigation& navigation)
+{
+    VERIFY(!navigation.is_finalizing());
+
+    // AD-HOC: A navigation canceled before its document is populated is reported as failed, as navigate's own exits are.
+    auto loader = navigation.loader();
+    auto* webdriver_bidi = WebDriverBiDi::the();
+    if (webdriver_bidi && !(loader && loader->has_reported_navigation_failed()))
+        webdriver_bidi->navigation_failed(*this, { .id = navigation.navigation_id, .status = WebDriverBiDi::NavigationStatusType::Canceled, .url = navigation.url });
+    end_navigation(navigation);
+}
+
 void CanonicalNavigable::did_cancel_navigation(Utf16String navigation_id)
 {
     auto navigation = navigation_with_id(navigation_id);
     auto canceled_uncommitted_navigation = navigation && !navigation->is_finalizing();
     auto is_tracked_load = tracked_load_navigation_id() == navigation_id;
     if (canceled_uncommitted_navigation) {
-        // AD-HOC: A navigation canceled before its document is populated is reported as failed, as navigate's own exits are.
-        if (auto* webdriver_bidi = WebDriverBiDi::the())
-            webdriver_bidi->navigation_failed(*this, { .id = navigation_id, .status = WebDriverBiDi::NavigationStatusType::Canceled, .url = navigation->url });
-        end_navigation(*navigation);
+        cancel_uncommitted_navigation(*navigation);
     } else if (is_tracked_load) {
         clear_active_document_load();
     }

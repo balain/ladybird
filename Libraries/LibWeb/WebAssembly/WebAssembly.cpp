@@ -5,27 +5,19 @@
  */
 
 #include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/ArrayBuffer.h>
-#include <LibJS/Runtime/Error.h>
 #include <LibJS/Runtime/HostModule.h>
 #include <LibJS/Runtime/Realm.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
-#include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/WebAssembly/WebAssembly.h>
 
 extern "C" {
 
 // The entry points of the WebAssembly JavaScript Interface, in Libraries/LibWeb/Bindings/Rust/src/web_assembly.
-void* web_rust_web_assembly_create_compile_error(JSVM*, void* realm, FlatPtr message);
-JSCompletion web_rust_web_assembly_host_resize_array_buffer(JSVM*, JSObject* buffer, size_t new_length, bool* handled);
-JSCompletion web_rust_web_assembly_host_grow_shared_array_buffer(JSVM*, JSObject* buffer, size_t new_length, bool* handled);
-JSCompletion web_rust_web_assembly_parse_a_webassembly_module(JSVM*, void* realm, u8 const* bytes, size_t length, u8 const* filename, size_t filename_length, void* host_defined, JSModule** module_record);
+JSCompletion web_rust_web_assembly_parse_a_webassembly_module(void* realm, u8 const* bytes, size_t length, u8 const* filename, size_t filename_length, void* host_defined, JSModule** module_record);
 
 // What the WebAssembly JavaScript Interface asks of LibWeb, declared on the Rust side in
 // Libraries/LibWeb/Bindings/Rust/src/web_assembly.
-JSCompletion web_bindings_ensure_csp_does_not_block_wasm_byte_compilation(void* realm);
 bool web_bindings_current_agent_cluster(u64* agent_cluster);
 bool web_bindings_agent_cluster_of_realm(void* realm, u64* agent_cluster);
 }
@@ -34,36 +26,10 @@ namespace Web::WebAssembly {
 
 using namespace JS::HostABI;
 
-GC::Ref<JS::Object> create_compile_error(JS::Realm& realm, Utf16String const& message)
-{
-    auto* error = web_rust_web_assembly_create_compile_error(vm_to_abi(realm.vm()), &realm, message.raw_identity());
-    return *object_from_abi(static_cast<JSObject*>(error));
-}
-
-static JS::ThrowCompletionOr<JS::HandledByHost> handled_by_host(JSCompletion completion, bool handled)
-{
-    TRY(completion_from_abi<void>(completion));
-    return handled ? JS::HandledByHost::Handled : JS::HandledByHost::Unhandled;
-}
-
-JS::ThrowCompletionOr<JS::HandledByHost> host_resize_array_buffer(JS::VM& vm, JS::ArrayBuffer& buffer, size_t new_length)
-{
-    bool handled = false;
-    auto completion = web_rust_web_assembly_host_resize_array_buffer(vm_to_abi(vm), object_to_abi(&buffer), new_length, &handled);
-    return handled_by_host(completion, handled);
-}
-
-JS::ThrowCompletionOr<JS::HandledByHost> host_grow_shared_array_buffer(JS::VM& vm, JS::ArrayBuffer& buffer, size_t new_length)
-{
-    bool handled = false;
-    auto completion = web_rust_web_assembly_host_grow_shared_array_buffer(vm_to_abi(vm), object_to_abi(&buffer), new_length, &handled);
-    return handled_by_host(completion, handled);
-}
-
 JS::ThrowCompletionOr<GC::Ref<JS::HostModule>> parse_a_webassembly_module(ReadonlyBytes bytes, JS::Realm& realm, StringView filename, GC::Ptr<GC::Cell> host_defined)
 {
     JSModule* module_record = nullptr;
-    auto completion = web_rust_web_assembly_parse_a_webassembly_module(vm_to_abi(realm.vm()), &realm, bytes.data(), bytes.size(),
+    auto completion = web_rust_web_assembly_parse_a_webassembly_module(&realm, bytes.data(), bytes.size(),
         reinterpret_cast<u8 const*>(filename.characters_without_null_termination()), filename.length(), host_defined.ptr(), &module_record);
     TRY(completion_from_abi<void>(completion));
     return static_cast<JS::HostModule&>(*module_from_abi(module_record));
@@ -72,11 +38,6 @@ JS::ThrowCompletionOr<GC::Ref<JS::HostModule>> parse_a_webassembly_module(Readon
 }
 
 extern "C" {
-
-JSCompletion web_bindings_ensure_csp_does_not_block_wasm_byte_compilation(void* realm)
-{
-    return JS::HostABI::completion_to_abi(Web::ContentSecurityPolicy::ensure_csp_does_not_block_wasm_byte_compilation(*static_cast<JS::Realm*>(realm)));
-}
 
 static bool write_agent_cluster(Optional<u64> agent_cluster_id, u64* agent_cluster)
 {

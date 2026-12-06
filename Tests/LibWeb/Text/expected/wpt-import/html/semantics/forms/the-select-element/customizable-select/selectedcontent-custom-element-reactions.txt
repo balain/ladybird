@@ -1,0 +1,12 @@
+Harness status: OK
+
+Found 6 tests
+
+4 Pass
+2 Fail
+Pass	The parser's clone of a custom element is upgraded and connected before the next script runs
+Pass	selectedIndex runs the reactions of the new and the old clone before returning
+Pass	setAttribute() of selected runs the reactions of the new and the old clone before returning
+Fail	reset() runs the reactions of the new and the old clone before returning
+Fail	Removing the selected option updates selectedcontent and runs the clones' reactions after remove() returns
+Pass	Changing the selection from a clone's connectedCallback runs the nested reactions before the nested call returns

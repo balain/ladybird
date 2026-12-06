@@ -400,8 +400,6 @@ public:
         return identity;
     }
 
-    bool preserve_selection_offsets_during_identical_character_data_replacement() const { return m_document_core.flags & RustFFI::DOCUMENT_PRESERVES_SELECTION_OFFSETS_DURING_IDENTICAL_REPLACEMENT; }
-
     WebIDL::ExceptionOr<void> populate_with_html_head_and_body();
 
     GC::Ptr<Selection::Selection> get_selection() const;
@@ -611,6 +609,7 @@ public:
     // where `blocker` is none and the layout is not up to date. The next layout update takes it in. Answers whether the
     // round flies.
     bool let_layout_fly(Layout::RustFFI::FfiFlightBlocker blocker);
+    void hand_svg_root_natural_size_to_container(Layout::BegunRead const&);
     // Takes in the layout round that flew, as the frame it flew in left the document, and answers whether that laid the
     // document out: no other round runs, so what was written since the round flew is the next layout update's.
     bool take_flown_layout_in();
@@ -951,6 +950,7 @@ public:
     ReadonlySpan<GC::Ref<Range>> text_fragment_ranges() const { return m_text_fragment_ranges; }
     void dismiss_text_fragment_indication();
     bool pending_text_directive_scroll_allowed() const { return m_pending_text_directive_scroll_allowed; }
+    void scroll_to_the_element_fragment_again_if_nothing_scrolled_since();
     bool check_if_a_text_directive_can_be_scrolled(Optional<URL::Origin> const&, Optional<HTML::UserNavigationInvolvement>);
     bool text_directive_user_activation() const { return m_text_directive_user_activation; }
     void set_text_directive_user_activation(bool value) { m_text_directive_user_activation = value; }
@@ -1033,6 +1033,11 @@ public:
 
     u32 increment_video_frame_request_callback_identifier() { return ++m_video_frame_request_callback_identifier; }
     void run_the_video_frame_request_callbacks(double now);
+
+    // Has the next rendering update of the document take frame `generation` of the animation of `marquee`.
+    void schedule_marquee_frame(GC::Ref<Element> marquee, u64 generation);
+    void cancel_marquee_frame(Element const& marquee);
+    void run_marquee_frames(double now);
     void release_video_frames_held_for_callbacks();
 
     void evaluate_media_queries_and_report_changes();
@@ -1083,6 +1088,8 @@ public:
 
     bool has_completed_style_update() const { return m_has_completed_style_update; }
     bool has_dirty_style_attributes() const { return !m_elements_with_dirty_style_attributes.is_empty() || !m_elements_with_dirty_svg_presentation_attribute_style.is_empty(); }
+    // Whether a style update would synchronize any dirty style or SVG presentation attributes.
+    bool has_dirty_style_attributes_to_report() const;
     // Whether a style update would report the style attributes it left out while nothing read them.
     bool has_unreported_style_attributes_to_report() const;
     // Whether a tree scope's counter styles may have moved since a style update last settled every scope's.
@@ -1356,7 +1363,6 @@ public:
     void make_unsalvageable(Utf16View reason);
 
     HTML::ListOfAvailableImages& list_of_available_images();
-    HTML::ListOfAvailableImages const& list_of_available_images() const;
 
     // https://html.spec.whatwg.org/multipage/links.html#map-of-preloaded-resources
     HashMap<HTML::PreloadKey, GC::Ref<HTML::PreloadEntry>>& map_of_preloaded_resources() { return m_map_of_preloaded_resources; }
@@ -1514,6 +1520,9 @@ public:
     void set_image_map_areas_need_publication() { m_image_map_areas_need_publication = true; }
     [[nodiscard]] bool take_image_map_areas_need_publication() { return exchange(m_image_map_areas_need_publication, false); }
     void note_svg_paint_resources_changed();
+    // Whether the DOM's SVG paint resources are as the frame being painted saw them: as they were when its layout flew,
+    // for a frame that flew.
+    bool svg_paint_resources_are_as_painted_frame_saw_them() const;
     void register_svg_pattern_element(Badge<SVG::SVGPatternElement>, SVG::SVGPatternElement&);
     void unregister_svg_pattern_element(Badge<SVG::SVGPatternElement>, SVG::SVGPatternElement&);
     void republish_svg_patterns_inheriting_from(Utf16FlyString const& id);
@@ -1529,6 +1538,7 @@ public:
 
     void schedule_list_item_renumber(Element& list_owner);
     void did_render_list_item_counter_value(Element&);
+    void did_leave_list_item_counters_stale(Element&);
 
     void schedule_scroll_container_resnap() { m_needs_scroll_container_resnap = true; }
     void cancel_scheduled_scroll_container_resnap() { m_needs_scroll_container_resnap = false; }
@@ -1918,7 +1928,7 @@ private:
     void set_aside_effects_needing_animated_style_update();
     void restore_effects_needing_animated_style_update();
 
-    GC::Ref<WebIDL::ObservableArray> adopted_style_sheets() const;
+    GC::Ref<GC::ForeignCell> adopted_style_sheets() const;
 
     void set_needs_repaint(InvalidateDisplayList = InvalidateDisplayList::PaintCommandsAndHitTestList);
     void request_frame_for_pending_repaint();
@@ -2048,6 +2058,12 @@ private:
 
     // https://wicg.github.io/video-rvfc/#video-frame-request-callback-identifier
     u32 m_video_frame_request_callback_identifier { 0 };
+
+    struct PendingMarqueeFrame {
+        GC::Ref<Element> marquee;
+        u64 generation { 0 };
+    };
+    Vector<PendingMarqueeFrame> m_pending_marquee_frames;
     bool m_active_parser_was_aborted { false };
 
     bool m_has_been_destroyed { false };
@@ -2230,6 +2246,8 @@ private:
     bool m_needs_animated_style_update { false };
     bool m_cursor_may_be_stale { false };
     bool m_reads_layout_as_it_flew { false };
+    u64 m_svg_paint_resource_changes { 0 };
+    u64 m_svg_paint_resource_changes_when_layout_flew { 0 };
     bool m_is_updating_animated_style { false };
     bool m_has_throttled_animation_style_update { false };
     bool m_needs_throttled_animation_style_update_check { false };
@@ -2495,7 +2513,7 @@ private:
 
     mutable StyleUpdateStatistics m_style_update_statistics;
 
-    mutable GC::Ptr<WebIDL::ObservableArray> m_adopted_style_sheets;
+    mutable GC::Ptr<GC::ForeignCell> m_adopted_style_sheets;
 
     // Document should not visit ShadowRoot list to avoid leaks.
     // It's responsibility of object that allocated ShadowRoot to keep it alive.
@@ -2519,6 +2537,11 @@ private:
 
     u64 m_form_controls_version { 0 };
     mutable Vector<GC::Weak<HTML::HTMLLabelElement>> m_label_elements;
+
+    // The element the fragment last scrolled into view while the document loaded, and the viewport's scroll offset that
+    // scroll left, so that the load can correct a layout shift above the element.
+    GC::Weak<Element> m_element_fragment_scrolled_to_while_loading;
+    Optional<CSSPixelPoint> m_viewport_scroll_offset_after_element_fragment_scroll;
     mutable u64 m_label_elements_dom_tree_version { NumericLimits<u64>::max() };
     u64 m_option_selectedness_version { 0 };
 

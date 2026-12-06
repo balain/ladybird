@@ -6,11 +6,6 @@
  */
 
 #include <LibGC/Heap.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/Array.h>
-#include <LibJS/Runtime/NativeFunction.h>
-#include <LibJS/Runtime/VM.h>
-#include <LibJS/Runtime/ValueInlines.h>
 #include <LibWeb/CSS/Length.h>
 #include <LibWeb/CSS/PercentageOr.h>
 #include <LibWeb/DOM/Document.h>
@@ -49,13 +44,14 @@ struct TargetGeometry {
 
 extern "C" {
 // Defined in Bindings/Rust/src/intersection_observer.
-void* web_intersection_observer_create_internal(JSVM*, void* document, void* callback, size_t root_margin, size_t scroll_margin);
-void web_intersection_observer_observe(JSVM*, void* observer, void* target);
+void* web_intersection_observer_create_internal(void* document, void* callback, size_t root_margin, size_t scroll_margin);
+void web_intersection_observer_observe(void* observer, void* target);
 void web_intersection_observer_unobserve(void* observer, void* target);
 bool web_intersection_observer_target_is_intersecting(void* observer, void* target);
-DOM::Element* web_intersection_observer_entry_of_wrapper(JS::Object*, bool* is_intersecting);
+void* web_intersection_observer_create_lazy_load_callback(DOM::Document&, HTML::EnvironmentSettingsObject&);
 
 // Called by Bindings/Rust/src/intersection_observer.
+void web_dom_document_process_lazy_load_intersection_observer_entry(DOM::Document*, DOM::Element*, bool is_intersecting);
 bool web_intersection_observer_parse_a_margin(size_t margin_string, Margin* margins);
 size_t web_intersection_observer_serialize_margins(Margin const* margins);
 DOM::Document* web_intersection_observer_implicit_root_document(DOM::Document* associated_document);
@@ -68,20 +64,15 @@ GC::ForeignCell* web_dom_element_intersection_observer_registrations(DOM::Elemen
 void web_dom_element_set_intersection_observer_registrations(DOM::Element*, GC::ForeignCell*);
 }
 
-static JSVM* vm_to_abi()
-{
-    return JS::HostABI::vm_to_abi(JS::VM::the());
-}
-
 GC::Ref<IntersectionObserver> IntersectionObserver::create_internal(DOM::Document& document, GC::Ref<WebIDL::CallbackType> callback, Utf16String root_margin, Utf16String scroll_margin)
 {
-    auto* observer = web_intersection_observer_create_internal(vm_to_abi(), static_cast<GC::Cell*>(&document), callback.ptr(), move(root_margin).into_raw(), move(scroll_margin).into_raw());
+    auto* observer = web_intersection_observer_create_internal(static_cast<GC::Cell*>(&document), callback.ptr(), move(root_margin).into_raw(), move(scroll_margin).into_raw());
     return GC::Ref { *static_cast<IntersectionObserver*>(observer) };
 }
 
 void IntersectionObserver::observe(DOM::Element& target)
 {
-    web_intersection_observer_observe(vm_to_abi(), this, static_cast<GC::Cell*>(&target));
+    web_intersection_observer_observe(this, static_cast<GC::Cell*>(&target));
 }
 
 void IntersectionObserver::unobserve(DOM::Element& target)
@@ -96,23 +87,12 @@ bool IntersectionObserver::target_is_intersecting(DOM::Element& target) const
 
 GC::Ref<WebIDL::CallbackType> create_lazy_load_intersection_observer_callback(DOM::Document& document)
 {
-    auto& realm = document.relevant_settings_object().realm();
-    auto callback = JS::NativeFunction::create(realm, Utf16FlyString {}, GC::create_function(GC::Heap::the(), GC::captures(document), [](DOM::Document& document, JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
-        auto& entries = as<JS::Array>(vm.argument(0).as_object());
-        auto entries_length = MUST(MUST(entries.get(vm.names.length)).to_length(vm));
+    return *static_cast<WebIDL::CallbackType*>(web_intersection_observer_create_lazy_load_callback(document, document.relevant_settings_object()));
+}
 
-        for (size_t i = 0; i < entries_length; ++i) {
-            auto property_key = JS::PropertyKey { i };
-            auto& entry_object = entries.get_without_side_effects(property_key).as_object();
-            bool is_intersecting = false;
-            auto* target = web_intersection_observer_entry_of_wrapper(&entry_object, &is_intersecting);
-            VERIFY(target);
-            document.process_lazy_load_intersection_observer_entry(*target, is_intersecting);
-        }
-        return JS::js_undefined();
-    }));
-
-    return GC::Heap::the().allocate<WebIDL::CallbackType>(callback, realm);
+void web_dom_document_process_lazy_load_intersection_observer_entry(DOM::Document* document, DOM::Element* target, bool is_intersecting)
+{
+    document->process_lazy_load_intersection_observer_entry(*target, is_intersecting);
 }
 
 static CSS::LengthPercentage length_percentage_from_margin(Margin const& margin)

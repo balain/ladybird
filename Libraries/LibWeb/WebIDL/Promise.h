@@ -29,12 +29,8 @@ WEB_API GC::Ref<Promise> create_promise_for(HTML::Window const&);
 WEB_API GC::Ref<Promise> create_resolved_promise(JS::Realm&, JS::Value);
 WEB_API GC::Ref<Promise> create_resolved_promise_for(JS::Object const&, JS::Value);
 WEB_API GC::Ref<Promise> create_resolved_promise_for(DOM::Node const&, JS::Value);
-WEB_API GC::Ref<Promise> create_resolved_promise_for(HTML::Window const&, JS::Value);
 WEB_API GC::Ref<Promise> create_rejected_promise(JS::Realm&, JS::Value);
 WEB_API GC::Ref<Promise> create_rejected_promise(JS::Realm&, GC::Ref<DOMException>);
-WEB_API GC::Ref<Promise> create_rejected_promise_for(HTML::EnvironmentSettingsObject&, JS::Value);
-WEB_API GC::Ref<Promise> create_rejected_promise_for(HTML::EnvironmentSettingsObject&, GC::Ref<DOMException>);
-WEB_API GC::Ref<Promise> create_rejected_promise_for(JS::Object const&, JS::Value);
 WEB_API GC::Ref<Promise> create_rejected_promise_for(JS::Object const&, GC::Ref<DOMException>);
 WEB_API JS::Realm& promise_realm(Promise const&);
 WEB_API void resolve_promise(JS::Realm&, Promise const&, JS::Value = JS::js_undefined());
@@ -47,7 +43,8 @@ WEB_API GC::Ref<Promise> react_to_promise(Promise const&, GC::Ptr<ReactionSteps>
 WEB_API GC::Ref<Promise> upon_fulfillment(Promise const&, GC::Ref<ReactionSteps>);
 WEB_API GC::Ref<Promise> upon_rejection(Promise const&, GC::Ref<ReactionSteps>);
 WEB_API void mark_promise_as_handled(Promise const&);
-WEB_API void wait_for_all(JS::Realm&, ReadonlySpan<GC::Ref<Promise>> promises, GC::Ref<GC::Function<void(Vector<JS::Value> const&)>> success_steps, GC::Ref<GC::Function<void(JS::Value)>> failure_steps);
+// NB: The success steps and the failure steps of C++ take neither the results nor the reason.
+WEB_API void wait_for_all(JS::Realm&, ReadonlySpan<GC::Ref<Promise>> promises, GC::Ref<GC::Function<void()>> success_steps, GC::Ref<GC::Function<void()>> failure_steps);
 WEB_API GC::Ref<Promise> get_promise_for_wait_for_all(JS::Realm&, ReadonlySpan<GC::Ref<Promise>> promises);
 
 // Non-spec, convenience methods.

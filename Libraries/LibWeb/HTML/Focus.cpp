@@ -35,15 +35,14 @@ namespace Web::HTML {
 // https://html.spec.whatwg.org/multipage/interaction.html#fire-a-focus-event
 static void fire_a_focus_event(GC::Ptr<DOM::EventTarget> focus_event_target, GC::Ptr<DOM::EventTarget> related_focus_target, Utf16FlyString const& event_name, bool bubbles)
 {
-    // To fire a focus event named e at an element t with a given related target r, fire an event named e at t, using FocusEvent,
-    // with the relatedTarget attribute initialized to r, the view attribute initialized to t's node document's relevant global
-    // object, and the composed flag set.
+    // To fire a focus event named e at an element or a Window object target given a related target relatedTarget:
     UIEvents::UIEventInit focus_event_init {};
     // AD-HOC: support bubbling focus events, used for focusin & focusout.
     //         See: https://github.com/whatwg/html/issues/3514
     focus_event_init.bubbles = bubbles;
     focus_event_init.composed = true;
 
+    // 1. Let view be target if target is a Window object; otherwise target's node document's relevant global object.
     auto& realm = [&]() -> JS::Realm& {
         if (auto* node = as_if<DOM::Node>(focus_event_target.ptr()))
             return node->document().relevant_settings_object().realm();
@@ -55,6 +54,8 @@ static void fire_a_focus_event(GC::Ptr<DOM::EventTarget> focus_event_target, GC:
     auto& global_object = realm.global_object();
     focus_event_init.view = relevant_window(global_object).window();
 
+    // 2. Fire an event named e at target, using FocusEvent, with the relatedTarget attribute initialized to
+    //    relatedTarget, the view attribute initialized to view, and the composed flag set.
     auto focus_event = UIEvents::create_focus_event(event_name, focus_event_init, related_focus_target, HighResolutionTime::current_high_resolution_time(global_object));
     focus_event_target->dispatch_event(focus_event);
 }
@@ -756,19 +757,10 @@ void run_unfocusing_steps(GC::Ptr<DOM::Node> old_focus_target)
     if (it == old_chain.end())
         return;
 
-    // 6. If old focus target is not a focusable area, then return.
-    //
-    // The currently focused area, and each Document's designated focused area in its focus chain,
-    // remain focused until the focus update steps run, even if they are no longer eligible to be
-    // focused again.
-    auto old_focus_target_is_designated_focused_area = old_focus_target->document().focused_area().ptr() == old_focus_target.ptr();
-    if (!old_focus_target_is_designated_focused_area && old_focus_target != currently_focused_area && !old_focus_target->is_focusable())
-        return;
-
-    // 7. Let topDocument be old chain's last entry.
+    // 6. Let topDocument be old chain's last entry.
     auto& top_document = as<DOM::Document>(*old_chain.last());
 
-    // 8. If topDocument's node navigable has system focus, then run the focusing steps for topDocument's viewport.
+    // 7. If topDocument's node navigable has system focus, then run the focusing steps for topDocument's viewport.
     if (top_document.navigable()->is_focused()) {
 
         // AD-HOC: Remove top_document from old_chain so step 1 in run_focus_update_steps doesn't cancel the blur.

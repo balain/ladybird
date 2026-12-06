@@ -21,7 +21,6 @@
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibFetch/Loader/GeneratedPagesLoader.h>
 #include <LibGC/RootVector.h>
-#include <LibJS/Runtime/NativeFunction.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/FontComputer.h>
 #include <LibWeb/CSS/PropertyID.h>
@@ -121,77 +120,15 @@
 #include <LibWebCommon/HTML/PolicyContainers.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
 #include <LibWebCommon/Infra/Strings.h>
-#include <LibWebCommon/Loader/DownloadFilename.h>
 #include <LibWebCommon/WebView/Utilities.h>
 
 #include <AK/Debug.h>
-#include <AK/LexicalPath.h>
 #include <AK/StdLibExtras.h>
 #include <AK/StringBuilder.h>
-#include <LibHTTP/ContentDisposition.h>
 
 namespace Web::HTML {
 
 GC_DEFINE_ALLOCATOR(LocalNavigable);
-
-void LocalNavigable::start_download_for_response(GC::Ref<Fetch::Infrastructure::ResponseView> response, URL::URL const& download_url, ByteString suggested_filename, GC::Ptr<Fetch::Infrastructure::FetchController> fetch_controller)
-{
-    auto active_window = this->active_window();
-    if (!active_window) {
-        response->release_request_transfer_lease();
-        return;
-    }
-    auto& realm = active_window->principal_realm();
-
-    auto download_id = page().client().page_did_start_download(download_url, suggested_filename, response_content_length(*response->header_list()));
-    if (!download_id.has_value()) {
-        if (fetch_controller)
-            fetch_controller->stop_fetch();
-        return;
-    }
-
-    if (fetch_controller)
-        page().client().page_did_register_download_controller(*download_id, *fetch_controller);
-
-    auto process_body_chunk = GC::create_function(realm.heap(), GC::captures(GC::Ref { *this }, *download_id), [](auto& navigable, auto& download_id, ByteBuffer data) {
-        if (navigable->page().client().page_is_download_canceled(download_id))
-            return;
-
-        navigable->page().client().page_did_receive_download_data(download_id, move(data));
-    });
-
-    auto process_end_of_body = GC::create_function(realm.heap(), GC::captures(GC::Ref { *this }, *download_id), [](auto& navigable, auto& download_id) {
-        if (navigable->page().client().page_is_download_canceled(download_id))
-            return;
-
-        navigable->page().client().page_did_finish_download(download_id);
-    });
-
-    auto process_body_error = GC::create_function(realm.heap(), GC::captures(GC::Ref { *this }, *download_id), [](auto& navigable, auto& download_id, JS::Value) {
-        if (navigable->page().client().page_is_download_canceled(download_id))
-            return;
-
-        navigable->page().client().page_did_fail_download(download_id, "Unable to read downloaded file"_string);
-    });
-
-    // https://fetch.spec.whatwg.org/#body-incrementally-read
-    auto reader = response->body()->incrementally_read(process_body_chunk, process_end_of_body, process_body_error, GC::Ref { realm.global_object() });
-    page().client().page_did_register_download_reader(*download_id, reader);
-    if (response->network_transport().has_value())
-        response->resume_body_delivery();
-}
-
-// https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download
-void LocalNavigable::handle_as_a_download(GC::Ref<Fetch::Infrastructure::ResponseView> response, URL::URL const& fallback_url, GC::Ptr<Fetch::Infrastructure::FetchController> fetch_controller, Optional<ByteString> proposed_filename, Optional<URL::Origin> interface_origin)
-{
-    if (!response->body())
-        return;
-
-    auto download_url = response->url().value_or(fallback_url);
-    auto suggested_filename = suggested_download_filename(download_url, *response->header_list(), proposed_filename, interface_origin);
-
-    start_download_for_response(response, download_url, move(suggested_filename), fetch_controller);
-}
 
 // AD-HOC: Stopping the network transport of an adopted body is an implementation hook for tearing down a network body
 //         when no spec consumer remains.
@@ -1066,6 +1003,7 @@ ReplicatedNavigableState LocalNavigable::replicated_state() const
         .container = container_state(),
         .delays_the_load_event_of_its_container = delays_the_load_event_of_its_container(),
         .compositor_context_id = has_compositor_context() ? Optional<Web::CompositorContextId> { compositor_context().id() } : Optional<Web::CompositorContextId> {},
+        .natural_size_of_active_document = m_natural_size_of_active_document,
     };
 }
 
@@ -1137,6 +1075,7 @@ HostedNavigableState LocalNavigable::hosted_state() const
         .container = container_state(),
         .delays_the_load_event_of_its_container = delays_the_load_event_of_its_container(),
         .compositor_context_id = has_compositor_context() ? Optional<Web::CompositorContextId> { compositor_context().id() } : Optional<Web::CompositorContextId> {},
+        .natural_size_of_active_document = m_natural_size_of_active_document,
     };
 }
 
@@ -1157,6 +1096,12 @@ void LocalNavigable::report_state_to_remote_container()
     // A navigable destroyed while its navigation was in flight has no document left to report the state of.
     if (is_local_root() && parent() && m_active_document)
         report_hosted_state();
+}
+
+void LocalNavigable::set_natural_size_of_active_document_for_remote_container(CSS::SizeWithAspectRatio const& size)
+{
+    m_natural_size_of_active_document = size;
+    report_state_to_remote_container();
 }
 
 Optional<UniqueNodeID> LocalNavigable::active_document_id() const
@@ -1182,6 +1127,8 @@ void LocalNavigable::set_active_document(GC::Ptr<DOM::Document> document)
         forget_input_method_composition_session();
         m_active_document->set_navigable(nullptr);
     }
+    if (m_active_document != document)
+        m_natural_size_of_active_document = {};
     m_active_document = document;
     DOM::Document::invalidate_full_activity();
     if (document)
@@ -1749,26 +1696,21 @@ static void add_go_back_listener(DOM::Document& document)
     auto button = document.get_element_by_id("go-back"_utf16);
     if (!button)
         return;
-    auto& realm = document.relevant_settings_object().realm();
-    auto function = JS::NativeFunction::create(
-        realm, GC::create_function(GC::Heap::the(), GC::captures(document), [](DOM::Document& document, JS::VM&) -> JS::ThrowCompletionOr<JS::Value> {
-            auto navigable = document.navigable();
-            if (!navigable || !navigable->active_document_is(document))
-                return JS::js_undefined();
-            if (document.history()->index() > 0) {
-                document.page().history_executor().traverse_the_history_by_delta(-1, document);
-                return JS::js_undefined();
-            }
-            MUST(navigable->navigate({
-                .url = URL::about_blank(),
-                .source_document = document,
-                .history_handling = Bindings::NavigationHistoryBehavior::Replace,
-                .user_involvement = UserNavigationInvolvement::Activation,
-            }));
-            return JS::js_undefined();
-        }),
-        0, Utf16FlyString {}, &realm);
-    auto callback = GC::Heap::the().allocate<WebIDL::CallbackType>(*function, realm);
+    auto callback = WebIDL::create_native_callback(document.relevant_settings_object(), GC::create_function(GC::Heap::the(), GC::captures(document), [](DOM::Document& document, DOM::Event*) {
+        auto navigable = document.navigable();
+        if (!navigable || !navigable->active_document_is(document))
+            return;
+        if (document.history()->index() > 0) {
+            document.page().history_executor().traverse_the_history_by_delta(-1, document);
+            return;
+        }
+        MUST(navigable->navigate({
+            .url = URL::about_blank(),
+            .source_document = document,
+            .history_handling = Bindings::NavigationHistoryBehavior::Replace,
+            .user_involvement = UserNavigationInvolvement::Activation,
+        }));
+    }));
     button->add_event_listener("click"_utf16_fly_string, DOM::IDLEventListener::create(*callback), {});
 }
 
@@ -1997,7 +1939,6 @@ void LocalNavigable::begin_navigation(PreparedNavigation navigation)
     auto initial_insertion = navigation.initial_insertion;
     auto api_method_tracker = navigation.api_method_tracker;
     auto& active_document = *this->active_document();
-    auto& vm = this->vm();
     auto csp_navigation_type = navigation.csp_navigation_type;
     auto source_snapshot_params = navigation.source_snapshot_params;
     auto initiator_origin_snapshot = navigation.initiator_origin_snapshot;
@@ -2142,7 +2083,7 @@ void LocalNavigable::begin_navigation(PreparedNavigation navigation)
 
         // 3. Let navigationAPIStateForFiring be navigationAPIState if navigationAPIState is not null;
         //    otherwise, StructuredSerializeForStorage(undefined).
-        auto navigation_api_state_for_firing = navigation_api_state.value_or(MUST(structured_serialize_for_storage(vm, JS::js_undefined())));
+        auto navigation_api_state_for_firing = navigation_api_state.value_or(MUST(structured_serialize_for_storage(JS::js_undefined())));
 
         // 4. Let continue be the result of firing a push/replace/reload navigate event at navigation
         //    with navigationType set to historyHandling, isSameDocument set to false, userInvolvement set to userInvolvement,
@@ -2444,40 +2385,38 @@ void LocalNavigable::navigate_to_a_fragment(URL::URL const& url, HistoryHandling
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#evaluate-a-javascript:-url
 GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const& url, URL::Origin const& new_document_origin, Utf16String navigation_id)
 {
-    auto& vm = this->vm();
     VERIFY(active_window());
     auto& realm = active_window()->principal_realm();
 
-    // 1. Let urlString be the result of running the URL serializer on url.
+    // 1. Let encodedScriptSource be the result of running the URL serializer on url with exclude scheme set to true.
+    // NB: LibURL has no exclude scheme option, so this removes the leading "javascript:" from the serialization.
     auto url_string = url.serialize();
-
-    // 2. Let encodedScriptSource be the result of removing the leading "javascript:" from urlString.
     auto encoded_script_source = url_string.bytes_as_string_view().substring_view(11);
 
-    // 3. Let scriptSource be the UTF-8 decoding of the percent-decoding of encodedScriptSource.
+    // 2. Let scriptSource be the UTF-8 decoding of the percent-decoding of encodedScriptSource.
     auto percent_decoded_script_source = URL::percent_decode(encoded_script_source);
     auto script_source = Utf16String::from_utf8_with_replacement_character(percent_decoded_script_source.view());
 
-    // 4. Let settings be targetNavigable's active document's relevant settings object.
+    // 3. Let settings be targetNavigable's active document's relevant settings object.
     auto& settings = active_document()->relevant_settings_object();
 
-    // 5. Let baseURL be settings's API base URL.
+    // 4. Let baseURL be settings's API base URL.
     auto base_url = settings.api_base_url();
 
-    // 6. Let script be the result of creating a classic script given scriptSource, settings, baseURL, and the default classic script fetch options.
+    // 5. Let script be the result of creating a classic script given scriptSource, settings, baseURL, and the default classic script fetch options.
     auto script = HTML::ClassicScript::create("(javascript url)", script_source, settings, base_url);
 
-    // 7. Let evaluationStatus be the result of running the classic script script.
+    // 6. Let evaluationStatus be the result of running the classic script script.
     auto evaluation_status = script->run();
 
-    // 8. Let result be null.
+    // 7. Let result be null.
     Optional<Utf16View> result;
 
-    // 9. If evaluationStatus is a normal completion, and evaluationStatus.[[Value]] is a String, then set result to evaluationStatus.[[Value]].
+    // 8. If evaluationStatus is a normal completion, and evaluationStatus.[[Value]] is a String, then set result to evaluationStatus.[[Value]].
     if (evaluation_status.type() == JS::Completion::Type::Normal && evaluation_status.value().is_string()) {
         result = evaluation_status.value().as_string().utf16_string_view();
     } else {
-        // 10. Otherwise, return null.
+        // 9. Otherwise, return null.
         return nullptr;
     }
 
@@ -2487,7 +2426,7 @@ GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const&
     if (!ongoing_navigation().has<Empty>())
         return nullptr;
 
-    // 11. Let response be a new response with
+    // 10. Let response be a new response with
     //     URL: targetNavigable's active document's URL
     //     header list: «(`Content-Type`, `text/html;charset=utf-8`)»
     //     body: the UTF-8 encoding of result, as a body
@@ -2497,26 +2436,26 @@ GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const&
     response->header_list()->append({ "Content-Type"sv, "text/html;charset=utf-8"sv });
     response->set_body(Fetch::Infrastructure::byte_sequence_as_response_body(result_utf8.bytes()));
 
-    // 12. Let policyContainer be targetNavigable's active document's policy container.
+    // 11. Let policyContainer be targetNavigable's active document's policy container.
     auto const& policy_container = active_document()->policy_container();
 
     // AD-HOC: Get the target snapshot params. This is missing from the spec, see https://github.com/whatwg/html/issues/12563
     auto target_snapshot_params = snapshot_target_snapshot_params(*this);
 
-    // 13. Let finalSandboxFlags be policyContainer's CSP list's CSP-derived sandboxing flags.
+    // 12. Let finalSandboxFlags be policyContainer's CSP list's CSP-derived sandboxing flags.
     // AD-HOC: Include targetSnapshotParams's sandboxing flags, as every other navigation does.
     auto final_sandbox_flags = target_snapshot_params.sandboxing_flags | policy_container->csp_list.csp_derived_sandboxing_flags();
 
-    // 14. Let coop be targetNavigable's active document's opener policy.
+    // 13. Let coop be targetNavigable's active document's opener policy.
     auto const& coop = active_document()->opener_policy();
 
-    // 15. Let coopEnforcementResult be a new opener policy enforcement result with
+    // 14. Let coopEnforcementResult be a new opener policy enforcement result with
     //     url: url
     //     origin: newDocumentOrigin
     //     opener policy: coop
     // NB: This navigation stays in the active browsing context. The Hub records the result for its canonical document.
 
-    // 16. Let navigationParams be a new navigation params, with
+    // 15. Let navigationParams be a new navigation params, with
     //     id: navigationId
     //     navigable: targetNavigable
     //     request: null
@@ -2568,7 +2507,7 @@ GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const&
         .referrer = {},
         .navigation_cache_mode = {},
     };
-    auto navigation_params = vm.heap().allocate<NavigationParams>(
+    auto navigation_params = heap().allocate<NavigationParams>(
         navigation_id,
         this,
         move(initialization),
@@ -2580,7 +2519,7 @@ GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const&
     if (reuse_window)
         navigation_params->window_to_reuse = active_window();
 
-    // 17. Return the result of loading an HTML document given navigationParams.
+    // 16. Return the result of loading an HTML document given navigationParams.
     return load_document(navigation_params, DocumentLoadingAlgorithm::HTML, MimeSniff::MimeType::create("text"_string, "html"_string));
 }
 
@@ -2700,7 +2639,7 @@ void LocalNavigable::navigate_to_a_javascript_url(NonnullRefPtr<Fetch::Infrastru
     history_entry->set_url(entry_to_replace->url());
     history_entry->set_document_state(document_state);
 
-    // 13. Append session history traversal steps to targetNavigable's traversable to finalize a cross-document navigation with targetNavigable, historyHandling, userInvolvement, and historyEntry.
+    // 13. Append session history traversal steps to targetNavigable's traversable navigable to finalize a cross-document navigation with targetNavigable, historyHandling, userInvolvement, and historyEntry.
     // NB: The navigation ID lets the UI process match this to the navigation it admitted. It is not compared with the
     //     ongoing navigation, which step 3 set to null.
     finalize_a_cross_document_navigation(*this, user_involvement, history_entry, new_document, navigation_id, true);
@@ -6424,10 +6363,8 @@ GC::Ref<WebIDL::Promise> LocalNavigable::perform_a_scroll_of_the_viewport(CSSPix
     // 18. Resolve scrollPromise when both scrollPromise1 and scrollPromise2 have settled.
     auto& realm = HTML::relevant_realm(*doc);
     TemporaryExecutionContext execution_context_for_promise_reactions { realm, TemporaryExecutionContext::CallbacksEnabled::Yes };
-    WebIDL::wait_for_all(
-        realm, { { layout_viewport_scroll.promise, visual_viewport_scroll.promise } },
-        GC::create_function(realm.heap(), GC::captures(scroll_promise), [](auto& scroll_promise, Vector<JS::Value> const&) { WebIDL::resolve_promise(scroll_promise); }),
-        GC::create_function(realm.heap(), GC::captures(scroll_promise), [](auto& scroll_promise, JS::Value) { WebIDL::resolve_promise(scroll_promise); }));
+    auto resolve_scroll_promise = GC::create_function(realm.heap(), GC::captures(scroll_promise), [](auto& scroll_promise) { WebIDL::resolve_promise(scroll_promise); });
+    WebIDL::wait_for_all(realm, { { layout_viewport_scroll.promise, visual_viewport_scroll.promise } }, resolve_scroll_promise, resolve_scroll_promise);
     return scroll_promise;
 }
 

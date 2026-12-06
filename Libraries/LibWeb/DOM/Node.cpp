@@ -17,7 +17,6 @@
 #include <LibGC/Heap.h>
 #include <LibGC/HeapRegion.h>
 #include <LibGC/RootVector.h>
-#include <LibJS/HostClassBuilder.h>
 #include <LibJS/Runtime/ExternalMemory.h>
 #include <LibUnicode/CharacterTypes.h>
 #include <LibWeb/Animations/RecordHandles.h>
@@ -652,6 +651,27 @@ static void pin_bound_box_style_records_for_detachment(Node& node)
     });
 }
 
+// NB: The items a list holds are those below it in the flat tree, which layout builds lists from: those in the shadow
+//     tree of a host, and those assigned to a slot that has assigned nodes, in place of its own children.
+static bool flat_tree_descendants_hold_list_item(Element const& parent)
+{
+    auto holds_list_item = [](Node const& node) {
+        auto const* element = as_if<Element>(node);
+        if (!element)
+            return false;
+        auto style = element->computed_style();
+        return element->is_html_li_element() || (style && style->display().is_list_item()) || flat_tree_descendants_hold_list_item(*element);
+    };
+    if (auto const* slot = as_if<HTML::HTMLSlotElement>(parent); slot && !HTML::assigned_nodes_internal(*slot).is_empty())
+        return any_of(HTML::assigned_nodes_internal(*slot), [&](auto const& node) { return holds_list_item(*node); });
+    ParentNode const& children_parent = parent.shadow_root() ? static_cast<ParentNode const&>(*parent.shadow_root()) : parent;
+    for (auto const* child = children_parent.first_child(); child; child = child->next_sibling()) {
+        if (holds_list_item(*child))
+            return true;
+    }
+    return false;
+}
+
 bool Node::schedule_list_item_renumber_for_removal()
 {
     auto* element = as_if<Element>(*this);
@@ -667,19 +687,14 @@ bool Node::schedule_list_item_renumber_for_removal()
     }
     // An element in a list that holds list items renumbers the list as removing each of them would.
     bool is_in_list = false;
-    for (auto ancestor = parent_element(); ancestor && !is_in_list; ancestor = ancestor->parent_element())
+    for (auto ancestor = flat_tree_parent_element(); ancestor && !is_in_list; ancestor = ancestor->flat_tree_parent_element())
         is_in_list = ancestor->is_html_ol_ul_menu_element();
     if (!is_in_list)
         return false;
-    bool holds_list_item = false;
-    element->for_each_in_subtree_of_type<Element>([&](Element const& descendant) {
-        auto descendant_style = descendant.computed_style();
-        holds_list_item = descendant.is_html_li_element() || (descendant_style && descendant_style->display().is_list_item());
-        return holds_list_item ? TraversalDecision::Break : TraversalDecision::Continue;
-    });
-    if (holds_list_item)
-        element->schedule_list_item_renumber_for_list_owner();
-    return holds_list_item;
+    if (!flat_tree_descendants_hold_list_item(*element))
+        return false;
+    element->schedule_list_item_renumber_for_list_owner();
+    return true;
 }
 
 void Node::report_removal_to_style_engine(Node& parent)
@@ -2090,13 +2105,6 @@ bool Node::in_a_document_tree() const
     return root().is_document();
 }
 
-// https://dom.spec.whatwg.org/#dom-node-getrootnode
-GC::Ref<Node> Node::get_root_node(RootNodeComposed composed)
-{
-    // NB: libweb_rust runs the method steps, see Rust/src/dom/node_interface.rs.
-    return const_cast<Node&>(*RustFFI::rust_dom_get_root_node(this, composed == RootNodeComposed::Yes));
-}
-
 Utf16String Node::debug_description() const
 {
     Utf16StringBuilder builder;
@@ -2435,8 +2443,8 @@ static_assert(IsTriviallyCopyable<GC::Ptr<Node>> && sizeof(GC::Ptr<Node>) == siz
 // and the steps whose state C++ keeps.
 extern "C" {
 // Defined in Bindings/Rust/src/dom/mutation_observer.rs.
-void web_mutation_observer_enqueue_records(JSVM*, size_t type, void* target, RustFFI::MutationRecordFacts const*, void* added_nodes, void* removed_nodes, void* previous_sibling, void* next_sibling, ReadonlySpan<RustFFI::InterestedObserver> interested_observers);
-void web_mutation_observer_append_to_transient_node_set(JSVM*, MutationObserver* observer, void* node);
+void web_mutation_observer_enqueue_records(size_t type, void* target, RustFFI::MutationRecordFacts const*, void* added_nodes, void* removed_nodes, void* previous_sibling, void* next_sibling, ReadonlySpan<RustFFI::InterestedObserver> interested_observers);
+void web_mutation_observer_append_to_transient_node_set(MutationObserver* observer, void* node);
 }
 
 class RustDOMHooks {
@@ -2642,8 +2650,12 @@ public:
             facts.holds_a_propagating_state_source = CSS::Invalidation::holds_a_propagating_state_source(*node);
         } else {
             // NB: Every child has the same list owner, so the first child that renumbers it answers for all of them.
-            if (!children_removal->list_owner_renumber_scheduled)
-                children_removal->list_owner_renumber_scheduled = node->schedule_list_item_renumber_for_removal();
+            //     The children of a shadow host are in the lists of the slots they are assigned to, which can differ.
+            if (!children_removal->list_owner_renumber_scheduled) {
+                auto renumbered = node->schedule_list_item_renumber_for_removal();
+                auto* parent_element = as_if<Element>(parent);
+                children_removal->list_owner_renumber_scheduled = renumbered && !(parent_element && parent_element->is_shadow_host());
+            }
             facts.holds_a_propagating_state_source = children_removal->a_child_holds_a_propagating_state_source && CSS::Invalidation::holds_a_propagating_state_source(*node);
         }
 
@@ -2995,7 +3007,7 @@ public:
         //       set to nextSibling.
         //    2. Enqueue record to observer’s record queue.
         // NB: Rust makes the records, see Bindings/Rust/src/dom/mutation_observer.rs.
-        web_mutation_observer_enqueue_records(JS::HostABI::vm_to_abi(JS::VM::the()), mutation_record_type(facts->record_type).raw_identity(), static_cast<GC::Cell*>(target), facts, static_cast<GC::Cell*>(added_nodes_list.ptr()), static_cast<GC::Cell*>(removed_nodes_list.ptr()), static_cast<GC::Cell*>(previous_sibling), static_cast<GC::Cell*>(next_sibling), interested_observers);
+        web_mutation_observer_enqueue_records(mutation_record_type(facts->record_type).raw_identity(), static_cast<GC::Cell*>(target), facts, static_cast<GC::Cell*>(added_nodes_list.ptr()), static_cast<GC::Cell*>(removed_nodes_list.ptr()), static_cast<GC::Cell*>(previous_sibling), static_cast<GC::Cell*>(next_sibling), interested_observers);
 
         for (auto const& interested_observer : interested_observers) {
             auto& observer = *static_cast<MutationObserver*>(const_cast<void*>(interested_observer.observer));
@@ -3015,7 +3027,7 @@ public:
         auto& observer = *static_cast<MutationObserver*>(const_cast<void*>(observer_pointer));
 
         // 6. Append a weak reference to node to observer’s transient node set.
-        web_mutation_observer_append_to_transient_node_set(JS::HostABI::vm_to_abi(JS::VM::the()), &observer, static_cast<GC::Cell*>(node));
+        web_mutation_observer_append_to_transient_node_set(&observer, static_cast<GC::Cell*>(node));
 
         // 7. Append observer to the surrounding agent’s pending mutation observers.
         auto& surrounding_agent = HTML::relevant_similar_origin_window_agent(*node);
@@ -3898,6 +3910,69 @@ public:
         return as<Element>(*element).get_bounding_client_rect().to_type<double>().contains(x, y);
     }
 
+    static double marquee_step(Node* marquee, RustFFI::MarqueeStep step, double value, u64 generation)
+    {
+        auto& element = as<HTML::HTMLElement>(*marquee);
+        auto& document = element.document();
+        // The internal shadow tree holds its style, then the container, which holds the mover.
+        auto container = [&] -> Element& { return as<Element>(*element.shadow_root()->first_child()->next_sibling()); };
+        auto mover = [&] -> Element& { return as<Element>(*container().first_child()); };
+        switch (step) {
+        case RustFFI::MarqueeStep::CreateShadowTree: {
+            auto shadow_root = ShadowRoot::create(document, element, ShadowRootMode::Closed);
+            shadow_root->set_user_agent_internal(true);
+            element.set_shadow_root(shadow_root);
+
+            // The container fills the content area, and a mover that runs horizontally is as wide as its contents
+            // laid out on one line.
+            auto style = MUST(create_element(document, HTML::TagNames::style, Namespace::HTML));
+            MUST(style->append_child(Text::create(document, R"~~~(
+        :host > div {
+            width: 100%;
+            height: 100%;
+        }
+        :host(:not([direction="up" i], [direction="down" i])) > div > div {
+            width: max-content;
+        }
+    )~~~"_utf16)));
+            MUST(shadow_root->append_child(style));
+
+            auto container = MUST(create_element(document, HTML::TagNames::div, Namespace::HTML));
+            auto mover = MUST(create_element(document, HTML::TagNames::div, Namespace::HTML));
+            MUST(mover->append_child(MUST(create_element(document, HTML::TagNames::slot, Namespace::HTML))));
+            MUST(container->append_child(mover));
+            MUST(shadow_root->append_child(container));
+            return 0;
+        }
+        // The sizes leave out transforms, as the translation of the mover does.
+        case RustFFI::MarqueeStep::ContainerWidth:
+            return as<HTML::HTMLElement>(container()).offset_width();
+        case RustFFI::MarqueeStep::ContainerHeight:
+            return as<HTML::HTMLElement>(container()).offset_height();
+        case RustFFI::MarqueeStep::MoverWidth:
+            return as<HTML::HTMLElement>(mover()).offset_width();
+        case RustFFI::MarqueeStep::MoverHeight:
+            return as<HTML::HTMLElement>(mover()).offset_height();
+        case RustFFI::MarqueeStep::MoveHorizontally:
+            mover().set_attribute_value(HTML::AttributeNames::style, Utf16String::formatted("translate: {}px", value));
+            return 0;
+        case RustFFI::MarqueeStep::MoveVertically:
+            mover().set_attribute_value(HTML::AttributeNames::style, Utf16String::formatted("translate: 0 {}px", value));
+            return 0;
+        case RustFFI::MarqueeStep::ResetPosition:
+            if (element.shadow_root())
+                mover().remove_attribute(HTML::AttributeNames::style);
+            return 0;
+        case RustFFI::MarqueeStep::ScheduleFrame:
+            document.schedule_marquee_frame(element, generation);
+            return 0;
+        case RustFFI::MarqueeStep::CancelFrame:
+            document.cancel_marquee_frame(element);
+            return 0;
+        }
+        VERIFY_NOT_REACHED();
+    }
+
     static Node* details_step(Node* details, RustFFI::DetailsStep step, bool flag)
     {
         auto& element = as<HTML::HTMLElement>(*details);
@@ -4327,6 +4402,7 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .top_layer_step = RustDOMHooks::top_layer_step,
         .bounding_client_rect_contains = RustDOMHooks::bounding_client_rect_contains,
         .details_step = RustDOMHooks::details_step,
+        .marquee_step = RustDOMHooks::marquee_step,
         .queue_toggle_event_task = RustDOMHooks::queue_toggle_event_task,
         .remove_task = RustDOMHooks::remove_task,
         .option_step = RustDOMHooks::option_step,

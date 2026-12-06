@@ -52,7 +52,6 @@ struct CSSStyleSheetOptions {
     bool disabled { false };
 };
 
-WEB_API StyleSheetState* css_style_sheet_from_value(JS::Value);
 WEB_API JS::Value css_style_sheet(JS::Realm&, StyleSheetState&);
 WEB_API GC::Ref<JS::SyntheticModule> create_css_style_sheet_default_export_module(JS::Realm&, StyleSheetState&, StringView filename);
 
@@ -78,7 +77,6 @@ public:
     void visit_edges(GC::Cell::Visitor&);
     size_t external_memory_size() const;
 
-    GC::Ptr<CSSRule const> owner_rule() const;
     GC::Ptr<CSSRule> owner_rule();
     StyleSheetImport* owner_import() const { return m_owner_import.ptr(); }
     void set_owner_import(RefPtr<StyleSheetImport>);

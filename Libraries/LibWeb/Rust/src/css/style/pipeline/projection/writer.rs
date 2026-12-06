@@ -71,9 +71,9 @@ pub(in crate::css::style) struct ProjectionWriter {
     shadows: ShadowColumn,
     /// The elements' inline declarations.
     inline_declarations: InlineDeclarationColumn,
-    /// Whether the inline declarations of an element were written since the last publication, which the rows written do
+    /// The elements whose inline declarations were written since the last publication, which the rows written do
     /// not list: what a transaction takes of them the host says beside its rows.
-    inline_declarations_written: bool,
+    inline_declarations_written: Vec<StyleNodeID>,
     /// The rows as the host last published them.
     published: ColumnSnapshot<Row, ROWS_PER_CHUNK>,
     /// One past the greatest element slot written.
@@ -178,18 +178,28 @@ impl ProjectionWriter {
         !self.written.nodes.is_empty()
             || self.catalogs_written
             || self.host_facts_written
-            || self.inline_declarations_written
+            || !self.inline_declarations_written.is_empty()
     }
 
     /// Whether the unpublished writes in this writer may affect any element in `chain` (an element and its
     /// ancestors up to the document root), assuming the document has no `:has()` relational selectors.
     #[must_use]
     pub(in crate::css::style) fn unpublished_writes_may_affect_chain(&self, chain: &[u32]) -> bool {
-        if self.catalogs_written || self.host_facts_written || self.inline_declarations_written {
+        if self.catalogs_written || self.host_facts_written {
+            return true;
+        }
+        if self
+            .inline_declarations_written
+            .iter()
+            .any(|node| chain.contains(&(node.element_slot() as u32)))
+        {
             return true;
         }
         for &node in &self.written.nodes {
             let slot = node.element_slot();
+            if self.published.get(slot) == self.rows.get(slot) && self.shadows.get(slot).is_none_or(Option::is_none) {
+                continue;
+            }
             if chain.contains(&(slot as u32)) {
                 return true;
             }
@@ -230,7 +240,7 @@ impl ProjectionWriter {
         let rows = self.rows.publish();
         self.catalogs_written = false;
         self.host_facts_written = false;
-        self.inline_declarations_written = false;
+        self.inline_declarations_written.clear();
         let counts = WRITE_COUNTERS
             .into_iter()
             .filter_map(|counter| {
@@ -293,6 +303,10 @@ impl ProjectionWriter {
 
     fn row(&self, node: StyleNodeID) -> Option<&Row> {
         self.rows.get(node.element_slot())
+    }
+
+    pub(in crate::css::style) fn is_live(&self, node: StyleNodeID) -> bool {
+        self.row(node).is_some_and(|row| row.live())
     }
 
     fn note_written(&mut self, node: StyleNodeID, slot: usize) {
@@ -452,6 +466,14 @@ impl ProjectionWriter {
         });
     }
 
+    /// Whether the inline declarations currently stored in the projection for `node` declare any custom properties.
+    pub(in crate::css::style) fn inline_declarations_has_custom_properties(&self, node: StyleNodeID) -> bool {
+        self.inline_declarations
+            .get(node.element_slot())
+            .and_then(InlineDeclarations::block)
+            .is_some_and(|block| !block.custom_properties().is_empty())
+    }
+
     /// Have the inline declarations of `node` be `block`, answering those it held. The render owner reads them from the
     /// next publication on.
     pub(in crate::css::style) fn write_inline_declarations(
@@ -469,7 +491,9 @@ impl ProjectionWriter {
             return None;
         }
         self.inline_declarations.grow_to(slot + 1);
-        self.inline_declarations_written = true;
+        if self.inline_declarations_written.last() != Some(&node) {
+            self.inline_declarations_written.push(node);
+        }
         self.inline_declarations
             .replace(slot, InlineDeclarations::new(block))
             .and_then(InlineDeclarations::into_block)

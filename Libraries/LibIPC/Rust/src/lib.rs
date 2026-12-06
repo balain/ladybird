@@ -36,7 +36,7 @@ mod handle_broker;
 #[cfg(all(unix, not(target_vendor = "apple")))]
 mod poller;
 mod receive_queue;
-#[cfg(all(unix, not(target_vendor = "apple")))]
+#[cfg(unix)]
 mod shared_memory;
 #[cfg(all(unix, not(target_vendor = "apple")))]
 mod socket;
@@ -74,6 +74,10 @@ pub mod mach;
 pub mod mach_bootstrap;
 
 pub use attachment::Attachment;
+#[cfg(unix)]
+pub use shared_memory::create_anonymous_file;
+#[cfg(windows)]
+pub use windows_section::{copy_payload_from_section, copy_payload_to_section};
 pub use wire::{
     Decode, DecodeError, Decoder, DispatchError, Encode, EncodeError, EncodedMessage, Encoder, EndpointMessage,
     Misbehavior,

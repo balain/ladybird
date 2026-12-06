@@ -10,7 +10,6 @@
 #include <AK/Utf16FlyString.h>
 #include <AK/Vector.h>
 #include <LibGC/RootVector.h>
-#include <LibJS/Forward.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/DOM/DOMEventListener.h>
 #include <LibWeb/DOM/RustFFI.h>
@@ -30,6 +29,15 @@ inline u16 event_type_summary_bit(Utf16FlyString const& type)
 {
     return static_cast<u16>(1u << ((static_cast<u64>(type.raw_identity()) * 0x9E3779B97F4A7C15ull) >> 60));
 }
+
+// An event handler whose value is an internal raw uncompiled handler, which the Rust bindings compile as they get its
+// current value: the event target whose event handler map has it, the handler, and its name, as the raw word of the
+// key of the map. Bindings/Rust/src/dom/event_handlers.rs defines the same layout.
+struct UncompiledEventHandler {
+    GC::Ptr<EventTarget> event_target;
+    GC::Ptr<HTML::EventHandler> event_handler;
+    FlatPtr name { 0 };
+};
 
 class WEB_API EventTarget : public Bindings::GCAllocatedWrappable {
     WEB_WRAPPABLE(EventTarget, Bindings::GCAllocatedWrappable);
@@ -81,7 +89,9 @@ public:
     virtual void legacy_cancelled_activation_behavior() { }
     virtual void legacy_cancelled_activation_behavior_was_not_called() { }
 
-    WebIDL::CallbackType* event_handler_attribute(Utf16FlyString const& name);
+    // Steps 1 to 3 of the getter of an event handler IDL attribute, up to getting the current value of the event
+    // handler, see event_handler_value().
+    WebIDL::CallbackType* event_handler_attribute(Utf16FlyString const& name, UncompiledEventHandler&);
     void set_event_handler_attribute(Utf16FlyString const& name, GC::Ptr<WebIDL::CallbackType>);
 
     bool has_event_listener(Utf16FlyString const& type) const;
@@ -95,6 +105,12 @@ public:
     void element_event_handler_attribute_changed(Utf16FlyString const& local_name, Optional<Utf16String> const& value);
 
     bool may_have_event_listener(u16 types) const { return ((m_event_target_core.capture_listener_types | m_event_target_core.bubble_listener_types) & types) != 0; }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#getting-the-current-value-of-the-event-handler
+    // NB: The Rust bindings compile an event handler whose value is an internal raw uncompiled handler, see
+    //     Bindings/Rust/src/dom/event_handlers.rs. For such a handler, this returns null and writes the handler to
+    //     uncompiled_handler, for the bindings to get its current value from.
+    WebIDL::CallbackType* event_handler_value(Utf16FlyString const& name, UncompiledEventHandler& uncompiled_handler);
 
 protected:
     EventTarget();
@@ -143,10 +159,8 @@ private:
     };
     OwnPtr<Data> m_data;
 
-    WebIDL::CallbackType* get_current_value_of_event_handler(Utf16FlyString const& name);
     void activate_event_handler(Utf16FlyString const& name, HTML::EventHandler& event_handler);
     void deactivate_event_handler(Utf16FlyString const& name);
-    JS::ThrowCompletionOr<void> process_event_handler_for_event(Utf16FlyString const& name, Event& event);
 };
 
 bool is_window_reflecting_body_element_event_handler(Utf16FlyString const& name);

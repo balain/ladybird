@@ -429,7 +429,6 @@ struct ParsingParams;
 
 namespace Web::DOM {
 
-class AbortController;
 class AbortSignal;
 class AbstractElement;
 class AbstractRange;
@@ -799,7 +798,6 @@ struct PreparedNavigation;
 struct PaintConfig;
 struct PolicyContainer;
 struct SourceSnapshotParams;
-struct ToggleTaskTracker;
 
 }
 
@@ -1125,11 +1123,8 @@ class WebGLRenderingContextBase;
 
 namespace Web::WebIDL {
 
-class ArrayBufferView;
-class BufferSource;
 class CallbackType;
 class DOMException;
-class ObservableArray;
 
 template<typename ValueType>
 class ExceptionOr;

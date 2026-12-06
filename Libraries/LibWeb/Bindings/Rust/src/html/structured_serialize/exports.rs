@@ -66,14 +66,14 @@ fn structured_serialize_in_current_realm<'vm>(
 ///
 /// # Safety
 ///
-/// The pointers must be the VM and a record that C++ lends. The value must be live.
+/// The pointer must be a record that C++ lends. The value must be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_structured_serialize(
-    vm: &Vm,
     value: Value,
     allow_shared_array_buffers: u8,
     record: *mut c_void,
 ) -> RawNativeFunctionResult {
+    let vm = Vm::of_this_thread();
     // SAFETY: The caller passes a live value, and lends the record.
     let record = unsafe { IPCSerializationRecord::from_raw(record) };
     let serialized = StructuredSerializeWriter::new(vm, SerializationType::Ipc);
@@ -94,13 +94,13 @@ pub unsafe extern "C" fn web_rust_structured_serialize(
 ///
 /// # Safety
 ///
-/// The pointers must be the VM and a record that C++ lends. The value must be live.
+/// The pointer must be a record that C++ lends. The value must be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_structured_serialize_for_storage(
-    vm: &Vm,
     value: Value,
     record: *mut c_void,
 ) -> RawNativeFunctionResult {
+    let vm = Vm::of_this_thread();
     // SAFETY: The caller passes a live value, and lends the record.
     let record = unsafe { StorageSerializationRecord::from_raw(record) };
     let serialized = StructuredSerializeWriter::new(vm, SerializationType::Storage);
@@ -121,13 +121,14 @@ pub unsafe extern "C" fn web_rust_structured_serialize_for_storage(
 ///
 /// # Safety
 ///
-/// The pointers must be the VM, a live realm, and a record that C++ lends.
+/// The pointers must be a live realm and a record that C++ lends.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_structured_deserialize(
-    vm: &Vm,
     target_realm: Gc<Realm>,
     record: *const c_void,
 ) -> RawNativeFunctionResult {
+    // SAFETY: The caller passes a live realm.
+    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(target_realm.as_ptr().cast()) };
     let cx = CallContext::new(vm, target_realm);
     // SAFETY: The caller lends the record.
     let record = unsafe { ReceivedIPCSerializationRecord::from_raw(record) };
@@ -140,10 +141,11 @@ pub unsafe extern "C" fn web_rust_structured_deserialize(
 /// for bytes after its value.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_structured_deserialize_for_storage(
-    vm: &Vm,
     target_realm: Gc<Realm>,
     data: ak::Span<'_, u8>,
 ) -> RawNativeFunctionResult {
+    // SAFETY: The caller passes a live realm.
+    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(target_realm.as_ptr().cast()) };
     let cx = CallContext::new(vm, target_realm);
     let result = StructuredSerializeReader::new_storage(target_realm, data.as_slice()).and_then(|serialized| {
         let memory = DeserializationMemory::new(vm);
@@ -156,16 +158,17 @@ pub extern "C" fn web_rust_structured_deserialize_for_storage(
 ///
 /// # Safety
 ///
-/// The pointers must be the VM, a live realm, and `count` live objects. The value must be live.
+/// The pointers must be a live realm and `count` live objects. The value must be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_structured_serialize_with_transfer(
-    vm: &Vm,
     realm: Gc<Realm>,
     value: Value,
     transfer_list: *const *mut c_void,
     count: usize,
     out_record: &mut *mut c_void,
 ) -> RawNativeFunctionResult {
+    // SAFETY: The caller passes a live realm.
+    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
     let cx = CallContext::new(vm, realm);
     let transfer_list_values = MarkedVec::with_capacity(vm, count);
     for index in 0..count {
@@ -189,14 +192,15 @@ pub unsafe extern "C" fn web_rust_structured_serialize_with_transfer(
 ///
 /// # Safety
 ///
-/// The pointers must be the VM, a live realm, and a record and a list that C++ lends.
+/// The pointers must be a live realm, and a record and a list that C++ lends.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_structured_deserialize_with_transfer(
-    vm: &Vm,
     target_realm: Gc<Realm>,
     record: *mut c_void,
     transferred_values: *mut c_void,
 ) -> RawNativeFunctionResult {
+    // SAFETY: The caller passes a live realm.
+    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(target_realm.as_ptr().cast()) };
     let cx = CallContext::new(vm, target_realm);
     // SAFETY: The caller lends the record and the list.
     let (record, transferred_values) = unsafe {

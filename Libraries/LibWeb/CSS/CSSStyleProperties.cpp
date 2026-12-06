@@ -7,7 +7,6 @@
 
 #include <AK/QuickSort.h>
 #include <AK/Utf16StringBuilder.h>
-#include <LibJS/HostClassBuilder.h>
 #include <LibJS/Runtime/ExternalMemory.h>
 #include <LibWeb/CSS/CSSRule.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
@@ -96,11 +95,11 @@ CSSStyleProperties::CSSStyleProperties(Computed computed, Readonly readonly, Rus
 
 CSSStyleProperties::~CSSStyleProperties() = default;
 
-extern "C" void web_css_style_properties_create(void* vm, void* declaration);
+extern "C" void web_css_style_properties_create(void* declaration);
 
 void CSSStyleProperties::create_owner()
 {
-    web_css_style_properties_create(JS::HostABI::vm_to_abi(JS::VM::the()), static_cast<GC::Cell*>(this));
+    web_css_style_properties_create(static_cast<GC::Cell*>(this));
 }
 
 size_t CSSStyleProperties::external_memory_size() const
@@ -125,11 +124,33 @@ static bool element_exposes_computed_style(DOM::Element const& element)
     return true;
 }
 
+static void update_style_for_computed_style_read(DOM::AbstractElement const& abstract_element)
+{
+    auto needs_display_none_style_update = [&] {
+        auto const& current_style = abstract_element.pseudo_element().has_value()
+            ? abstract_element.element().installed_style()
+            : abstract_element.installed_style();
+        if (!current_style)
+            return true;
+        if (has_flag(current_style.dependency_flags(), StyleRecordDependencyFlag::InDisplayNoneSubtree))
+            return true;
+        return !abstract_element.document().layout_is_up_to_date()
+            && abstract_element.element().has_inclusive_ancestor_with_display_none_ignoring_animations();
+    };
+    if (needs_display_none_style_update()) {
+        abstract_element.document().update_style_for_element(abstract_element);
+    } else {
+        abstract_element.document().update_style_for_element(abstract_element, DOM::Document::StyleUpdateMode::OnlyIfNeeded);
+        if (needs_display_none_style_update())
+            abstract_element.document().update_style_for_element(abstract_element);
+    }
+}
+
 Vector<Utf16FlyString> const& CSSStyleProperties::computed_custom_property_names() const
 {
     auto const& element = *owner_node();
     auto& document = element.document();
-    document.update_style_for_element(element);
+    update_style_for_computed_style_read(element);
     auto data = element.custom_property_data();
     auto registration_generation = document.custom_property_registration_generation();
     if (m_cached_computed_custom_property_document.ptr().ptr() == &document
@@ -210,7 +231,7 @@ Optional<StyleProperty const&> CSSStyleProperties::custom_property(Utf16FlyStrin
         auto& element = owner_node()->element();
         auto pseudo_element = owner_node()->pseudo_element();
 
-        element.document().update_style_for_element(*owner_node());
+        update_style_for_computed_style_read(*owner_node());
 
         auto data = element.custom_property_data(pseudo_element);
         if (!data)
@@ -344,6 +365,10 @@ Utf16String CSSStyleProperties::get_property_value(Utf16FlyString const& propert
 // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-getpropertypriority
 Utf16String CSSStyleProperties::get_property_priority(Utf16FlyString const& property_name) const
 {
+    // Computed style declarations never have the !important flag set.
+    if (is_computed())
+        return {};
+
     auto property = PropertyNameAndID::from_name(property_name);
     if (!property.has_value())
         return {};
@@ -554,13 +579,6 @@ static void ensure_pseudo_element_style_for_cssom(Layout::BegunRead const& read,
     install_engine_pseudo_element_style(read, abstract_element);
 }
 
-static bool is_min_or_max_size_property(PropertyID property_id)
-{
-    return first_is_one_of(property_id,
-        PropertyID::MaxBlockSize, PropertyID::MaxHeight, PropertyID::MaxInlineSize, PropertyID::MaxWidth,
-        PropertyID::MinBlockSize, PropertyID::MinHeight, PropertyID::MinInlineSize, PropertyID::MinWidth);
-}
-
 static bool min_or_max_size_holds_anchor_function(ComputedValues const& style, PropertyID property_id)
 {
     // NB: computed_style_value() maps a logical alias to its physical property.
@@ -587,58 +605,196 @@ static bool element_generates_no_box(DOM::AbstractElement abstract_element, Comp
     return installed_style && has_flag(installed_style.dependency_flags(), StyleRecordDependencyFlag::InDisplayNoneSubtree);
 }
 
+// https://svgwg.org/svg2-draft/geometry.html#Sizing
+// The CSS width and height properties are used for sizing some SVG elements. Specifically, they are used to size
+// ‘rect’, ‘svg’, ‘image’ and ‘foreignObject’.
+static bool svg_sizing_properties_apply(DOM::Element const& element)
+{
+    if (!element.is_svg_element())
+        return true;
+    return element.local_name().is_one_of(SVG::TagNames::rect, SVG::TagNames::svg, SVG::TagNames::image, SVG::TagNames::foreignObject);
+}
+
+static bool style_value_is_absolute_length(StyleValue const& value, Optional<double>* raw_px = nullptr)
+{
+    if (!value.is_length())
+        return false;
+    auto const& length = value.as_length().length();
+    if (!length.is_absolute())
+        return false;
+    auto px = length.raw_value();
+    if (!isfinite(px) || px < CSSPixels::min_integer_value || px > CSSPixels::max_integer_value)
+        return false;
+    if (raw_px)
+        *raw_px = px;
+    return true;
+}
+
+// Determines whether reading the resolved value of `property_id` on `abstract_element` requires
+// up-to-date layout given its settled computed style.
+static bool property_needs_layout_for_resolved_value(DOM::AbstractElement abstract_element, ComputedValues const& style, PropertyID property_id)
+{
+    if (element_generates_no_box(abstract_element, style))
+        return false;
+
+    switch (property_id) {
+    case PropertyID::Width:
+    case PropertyID::Height:
+    case PropertyID::InlineSize:
+    case PropertyID::BlockSize:
+        return svg_sizing_properties_apply(abstract_element.element());
+
+    case PropertyID::Top:
+    case PropertyID::Right:
+    case PropertyID::Bottom:
+    case PropertyID::Left:
+    case PropertyID::InsetBlockStart:
+    case PropertyID::InsetBlockEnd:
+    case PropertyID::InsetInlineStart:
+    case PropertyID::InsetInlineEnd: {
+        if (style.position() == Positioning::Static)
+            return false;
+        if (first_is_one_of(style.position(), Positioning::Absolute, Positioning::Fixed)) {
+            auto fallbacks = style.computed_style_value(PropertyID::PositionTryFallbacks);
+            if (!fallbacks || !fallbacks->is_keyword() || fallbacks->to_keyword() != Keyword::None)
+                return true;
+        }
+        auto value = style.computed_style_value(property_id);
+        return !value || !style_value_is_absolute_length(*value);
+    }
+
+    case PropertyID::MarginTop:
+    case PropertyID::MarginRight:
+    case PropertyID::MarginBottom:
+    case PropertyID::MarginLeft:
+    case PropertyID::MarginBlockStart:
+    case PropertyID::MarginBlockEnd:
+    case PropertyID::MarginInlineStart:
+    case PropertyID::MarginInlineEnd: {
+        if (!style.display().is_block_outside())
+            return true;
+        if (first_is_one_of(style.position(), Positioning::Absolute, Positioning::Fixed))
+            return true;
+        if (auto parent = abstract_element.element_to_inherit_style_from(); parent.has_value()) {
+            auto parent_style = parent->computed_style();
+            if (!parent_style || parent_style->display().is_flex_inside() || parent_style->display().is_grid_inside())
+                return true;
+        }
+        auto value = style.computed_style_value(property_id);
+        return !value || !style_value_is_absolute_length(*value);
+    }
+
+    case PropertyID::PaddingTop:
+    case PropertyID::PaddingRight:
+    case PropertyID::PaddingBottom:
+    case PropertyID::PaddingLeft:
+    case PropertyID::PaddingBlockStart:
+    case PropertyID::PaddingBlockEnd:
+    case PropertyID::PaddingInlineStart:
+    case PropertyID::PaddingInlineEnd: {
+        auto display = style.display();
+        if (!display.is_internal() && !display.is_table_inside()) {
+            auto value = style.computed_style_value(property_id);
+            if (value && style_value_is_absolute_length(*value))
+                return false;
+        }
+        return true;
+    }
+
+    case PropertyID::Transform: {
+        auto const* transform = static_cast<ComputedValues::TransformValues const*>(style.style_group_payload(StyleGroupIndex::TransformValues));
+        return transform && transform->has_transformations();
+    }
+
+    case PropertyID::TransformOrigin:
+    case PropertyID::PerspectiveOrigin:
+        return true;
+
+    case PropertyID::GridTemplateColumns:
+    case PropertyID::GridTemplateRows:
+        return style.display().is_grid_inside();
+
+    case PropertyID::MaxBlockSize:
+    case PropertyID::MaxHeight:
+    case PropertyID::MaxInlineSize:
+    case PropertyID::MaxWidth:
+    case PropertyID::MinBlockSize:
+    case PropertyID::MinHeight:
+    case PropertyID::MinInlineSize:
+    case PropertyID::MinWidth:
+        return min_or_max_size_holds_anchor_function(style, property_id);
+
+    default:
+        return false;
+    }
+}
+
+bool CSSStyleProperties::has_valid_cached_transient_pseudo_style(DOM::AbstractElement abstract_element) const
+{
+    if (!m_has_cached_transient_pseudo_style || !abstract_element.pseudo_element().has_value())
+        return false;
+    auto originating_record = abstract_element.element().installed_style().record().value();
+    if (originating_record == 0 || originating_record != m_cached_transient_pseudo_originating_record)
+        return false;
+    return abstract_element.document().style_computer().style_change_generation() == m_cached_transient_pseudo_style_generation;
+}
+
 // Brings style (and, when the property needs it, layout) up to date for computed-style property
 // access, and returns the layout node to read used values from (may be null). An empty Optional
 // means the element cannot expose computed style at all (disconnected, or no browsing context).
-static Optional<Layout::NodeWithStyle*> prepare_computed_style_and_layout_for_property(DOM::AbstractElement abstract_element, PropertyID property_id)
+static Optional<Layout::NodeWithStyle*> prepare_computed_style_and_layout_for_property(DOM::AbstractElement abstract_element, PropertyID property_id, CSSStyleProperties const* style_properties = nullptr)
 {
     if (!element_exposes_computed_style(abstract_element.element()))
         return {};
 
     Layout::ForcedReadScope read { abstract_element.document() };
 
-    // NB: We grab the layout node before deciding whether update_layout() is needed.
-    //     For properties that don't need layout or a layout node (the else branch below),
-    //     we skip update_layout() entirely and use whatever layout node already exists.
-    //     For the other paths, we call update_layout() and re-fetch below.
     Layout::NodeWithStyle* layout_node = abstract_element.unsafe_layout_node(read);
 
-    // Determine what work is needed for this property:
-    // 1. Properties that need layout computation (used values) - always run update_layout()
-    // 2. Properties that need a layout node for special resolution - ensure layout node exists
-    // 3. Everything else - just update_style() and return computed value
-    bool const needs_layout = property_needs_layout_for_getcomputedstyle(property_id);
-    bool const needs_layout_node = property_needs_layout_node_for_resolved_value(property_id);
+    // Ensure styles are up to date first so we can decide whether this property's computed value
+    // actually depends on layout. update_layout()/update_style() skip display:none subtrees, so
+    // the leaf and its inheritance ancestors may still be stale at this point.
+    // NB: Only the style record's presence and its display:none-subtree bit matter here, so probe
+    //     those directly instead of materializing a full style record view. For a synthetic
+    //     pseudo-element without a durable style record, probe the originating element's style.
+    // NB: An element moved below a display:none element holds the record it had where it stood, and
+    //     its box until layout next runs.
+    auto needs_display_none_style_update = [&](Layout::NodeWithStyle* current_layout_node) {
+        auto const& current_style = abstract_element.pseudo_element().has_value()
+            ? abstract_element.element().installed_style()
+            : abstract_element.installed_style();
+        if (!current_style)
+            return true;
+        if (!current_layout_node && has_flag(current_style.dependency_flags(), StyleRecordDependencyFlag::InDisplayNoneSubtree))
+            return true;
+        return (!current_layout_node || !abstract_element.document().layout_is_up_to_date())
+            && abstract_element.element().has_inclusive_ancestor_with_display_none_ignoring_animations();
+    };
+    if (needs_display_none_style_update(layout_node)) {
+        abstract_element.document().update_style_for_element(abstract_element);
+    } else {
+        abstract_element.document().update_style_for_element(abstract_element, DOM::Document::StyleUpdateMode::OnlyIfNeeded);
+        if (needs_display_none_style_update(layout_node))
+            abstract_element.document().update_style_for_element(abstract_element);
+    }
 
-    if (needs_layout || needs_layout_node) {
-        // Properties that need layout computation or layout node for special resolution
-        // always need update_layout() to ensure both style and layout tree are up to date.
+    if (!style_properties || !style_properties->has_valid_cached_transient_pseudo_style(abstract_element))
+        ensure_pseudo_element_style_for_cssom(read, abstract_element);
+
+    auto property_needs_layout = [&] {
+        auto computed_style = abstract_element.computed_style();
+        return computed_style && property_needs_layout_for_resolved_value(abstract_element, *computed_style, property_id);
+    };
+    bool needs_layout = property_needs_layout();
+
+    if (needs_layout) {
         abstract_element.document().update_layout_if_needed_for_node(abstract_element.element(), DOM::UpdateLayoutReason::ResolvedCSSStyleDeclarationProperty);
         layout_node = abstract_element.layout_node(read);
-    }
-    // Ensure styles are up to date. update_layout()/update_style() skip display:none subtrees,
-    // so the leaf and its inheritance ancestors may still be stale at this point.
-    // NB: Only the style record's presence and its display:none-subtree bit matter here, so probe
-    //     those directly instead of materializing a full style record view.
-    auto const& style = abstract_element.installed_style();
-    // NB: An element moved below a display:none element holds the record it had where it stood, and its box until
-    //     layout next runs.
-    bool const style_is_in_display_none_subtree = style
-        && ((!layout_node && has_flag(style.dependency_flags(), StyleRecordDependencyFlag::InDisplayNoneSubtree))
-            || ((!layout_node || !abstract_element.document().layout_is_up_to_date())
-                && abstract_element.element().has_inclusive_ancestor_with_display_none_ignoring_animations()));
-    if (!style || style_is_in_display_none_subtree)
-        abstract_element.document().update_style_for_element(abstract_element);
-    else
-        abstract_element.document().update_style_for_element(abstract_element, DOM::Document::StyleUpdateMode::OnlyIfNeeded);
-    ensure_pseudo_element_style_for_cssom(read, abstract_element);
-
-    // NB: Only layout resolves the anchor-size() functions of a min or max sizing property against an anchor box.
-    if (!needs_layout && !needs_layout_node && is_min_or_max_size_property(property_id)) {
-        if (auto style = abstract_element.computed_style(); style && min_or_max_size_holds_anchor_function(*style, property_id)) {
-            abstract_element.document().update_layout_if_needed_for_node(abstract_element.element(), DOM::UpdateLayoutReason::ResolvedCSSStyleDeclarationProperty);
-            layout_node = abstract_element.layout_node(read);
-        }
+        if (needs_display_none_style_update(layout_node))
+            abstract_element.document().update_style_for_element(abstract_element);
+        else
+            abstract_element.document().update_style_for_element(abstract_element, DOM::Document::StyleUpdateMode::OnlyIfNeeded);
+        ensure_pseudo_element_style_for_cssom(read, abstract_element);
     }
 
     // Container queries and container-relative units need layout to resolve. Avoid forcing layout for every
@@ -656,12 +812,24 @@ static Optional<Layout::NodeWithStyle*> prepare_computed_style_and_layout_for_pr
         layout_node = abstract_element.layout_node(read);
         // NB: The style update of the layout skips display:none subtrees, so a style read below one is answered
         //     again against the container sizes the layout settled.
-        if (auto const& settled_style = abstract_element.installed_style(); !layout_node && settled_style
-            && has_flag(settled_style.dependency_flags(), StyleRecordDependencyFlag::InDisplayNoneSubtree))
+        if (!layout_node && needs_display_none_style_update(layout_node))
             abstract_element.document().update_style_for_element(abstract_element);
         // A synthetic pseudo which is not rendered is not part of the layout-driven pseudo
         // recomputation above. Refresh its CSSOM-only style against the settled container size.
         ensure_pseudo_element_style_for_cssom(read, abstract_element);
+        // NB: The settled container sizes may change the style, and with it whether the property needs layout. The
+        //     layout just ran, so its layout node is current.
+        needs_layout = property_needs_layout();
+    }
+
+    // When this property does not depend on layout, do not return a potentially stale layout node:
+    // the boxless resolved-value path reads directly from the element's settled ComputedValues.
+    if (!needs_layout)
+        return nullptr;
+
+    if (layout_node) {
+        if (auto computed_style = abstract_element.computed_style(); computed_style && element_generates_no_box(abstract_element, *computed_style))
+            layout_node = nullptr;
     }
 
     if (auto pseudo_element = abstract_element.pseudo_element(); layout_node && pseudo_element.has_value()) {
@@ -721,7 +889,7 @@ Optional<StyleProperty> CSSStyleProperties::get_direct_property(PropertyNameAndI
         auto abstract_element = *owner_node();
         Layout::ForcedReadScope read { abstract_element.document() };
 
-        auto maybe_layout_node = prepare_computed_style_and_layout_for_property(abstract_element, property_id);
+        auto maybe_layout_node = prepare_computed_style_and_layout_for_property(abstract_element, property_id, this);
         if (!maybe_layout_node.has_value())
             return {};
         auto* layout_node = *maybe_layout_node;
@@ -762,17 +930,31 @@ Optional<StyleProperty> CSSStyleProperties::get_direct_property(PropertyNameAndI
             auto style_record = abstract_element.computed_style();
             RefPtr<ComputedValues const> transient_style;
             if (!style_record) {
-                // A pseudo-element without a box has no durable style: a synthetic one without matching rules, one no
-                // element in the shadow tree backs, or a named view transition one. The style engine derives the one
-                // it would have for this read alone; a read it answers with none has no value.
-                auto& style_computer = abstract_element.document().style_computer();
-                if (auto pseudo_element = abstract_element.pseudo_element(); pseudo_element.has_value()) {
-                    auto highlight_name = abstract_element.is_custom_highlight() ? style_computer.style_engine().intern_atom(abstract_element.highlight_name()) : StyleAtomID {};
-                    if (auto demanded_pseudo_element = StyleEngine::demanded_pseudo_element(*pseudo_element); demanded_pseudo_element.has_value())
-                        transient_style = style_computer.engine_transient_pseudo_element_style(read, abstract_element.element(), *demanded_pseudo_element, highlight_name);
+                if (has_valid_cached_transient_pseudo_style(abstract_element)) {
+                    transient_style = m_cached_transient_pseudo_style;
+                } else {
+                    // A pseudo-element without a box has no durable style: a synthetic one without matching rules, one no
+                    // element in the shadow tree backs, or a named view transition one. The style engine derives the one
+                    // it would have for this read alone; a read it answers with none has no value.
+                    auto& style_computer = abstract_element.document().style_computer();
+                    if (auto pseudo_element = abstract_element.pseudo_element(); pseudo_element.has_value()) {
+                        auto highlight_name = abstract_element.is_custom_highlight() ? style_computer.style_engine().intern_atom(abstract_element.highlight_name()) : StyleAtomID {};
+                        if (auto demanded_pseudo_element = StyleEngine::demanded_pseudo_element(*pseudo_element); demanded_pseudo_element.has_value())
+                            transient_style = style_computer.engine_transient_pseudo_element_style(read, abstract_element.element(), *demanded_pseudo_element, highlight_name);
+                        auto originating_record = abstract_element.element().installed_style().record().value();
+                        if (originating_record != 0) {
+                            m_cached_transient_pseudo_style = transient_style;
+                            m_cached_transient_pseudo_originating_record = originating_record;
+                            m_cached_transient_pseudo_style_generation = style_computer.style_change_generation();
+                            m_has_cached_transient_pseudo_style = true;
+                        }
+                    }
                 }
                 if (!transient_style)
                     return {};
+            } else if (m_has_cached_transient_pseudo_style) {
+                m_has_cached_transient_pseudo_style = false;
+                m_cached_transient_pseudo_style = nullptr;
             }
             auto const* computed_values = style_record ? &*style_record : transient_style.ptr();
             VERIFY(computed_values);
@@ -873,7 +1055,7 @@ Optional<Utf16String> CSSStyleProperties::serialized_computed_value_from_stored_
         return {};
     auto abstract_element = *owner_node();
 
-    auto maybe_layout_node = prepare_computed_style_and_layout_for_property(abstract_element, property_id);
+    auto maybe_layout_node = prepare_computed_style_and_layout_for_property(abstract_element, property_id, this);
     if (!maybe_layout_node.has_value())
         return {};
     auto* layout_node = *maybe_layout_node;
@@ -888,8 +1070,11 @@ Optional<Utf16String> CSSStyleProperties::serialized_computed_value_from_stored_
 
     // letter-spacing: a used value of zero resolves to `normal`; leave that to the value path.
     // https://drafts.csswg.org/css-text-4/#letter-spacing-property
-    if (property_id == PropertyID::LetterSpacing && layout_node && layout_node->letter_spacing() == 0)
-        return {};
+    if (property_id == PropertyID::LetterSpacing) {
+        auto const* inherited_text = static_cast<ComputedValues::InheritedTextValues const*>(style->style_group_payload(StyleGroupIndex::InheritedTextValues));
+        if (!inherited_text || inherited_text->letter_spacing_value() == 0)
+            return {};
+    }
 
     // grid-template-columns/rows: with a laid-out grid box, the resolved value reflects the used
     // track sizes rather than the computed track definitions.
@@ -905,16 +1090,6 @@ Optional<Utf16String> CSSStyleProperties::serialized_computed_value_from_stored_
     if (!handle)
         return {};
     return serialize_style_value_handle(*handle, SerializationMode::ResolvedValue);
-}
-
-// https://svgwg.org/svg2-draft/geometry.html#Sizing
-// The CSS width and height properties are used for sizing some SVG elements. Specifically, they are used to size
-// ‘rect’, ‘svg’, ‘image’ and ‘foreignObject’.
-static bool svg_sizing_properties_apply(DOM::Element const& element)
-{
-    if (!element.is_svg_element())
-        return true;
-    return element.local_name().is_one_of(SVG::TagNames::rect, SVG::TagNames::svg, SVG::TagNames::image, SVG::TagNames::foreignObject);
 }
 
 RefPtr<StyleValue const> CSSStyleProperties::style_value_for_computed_property(Layout::NodeWithStyle const& layout_node, PropertyID property_id) const

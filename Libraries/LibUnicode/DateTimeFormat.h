@@ -24,8 +24,6 @@ enum class DateTimeStyle {
     Medium,
     Short,
 };
-DateTimeStyle date_time_style_from_string(Utf16View);
-Utf16String date_time_style_to_string(DateTimeStyle);
 
 enum class Weekday {
     Sunday,
@@ -43,8 +41,6 @@ enum class HourCycle {
     H23,
     H24,
 };
-HourCycle hour_cycle_from_string(Utf16View hour_cycle);
-Utf16String hour_cycle_to_string(HourCycle hour_cycle);
 Optional<HourCycle> default_hour_cycle(Utf16View locale);
 
 enum class CalendarPatternStyle {
@@ -58,63 +54,10 @@ enum class CalendarPatternStyle {
     ShortGeneric,
     LongGeneric,
 };
-CalendarPatternStyle calendar_pattern_style_from_string(Utf16View style);
-Utf16String calendar_pattern_style_to_string(CalendarPatternStyle style);
 
 struct CalendarPattern {
-    enum class Field {
-        Era,
-        Year,
-        Month,
-        Weekday,
-        Day,
-        DayPeriod,
-        Hour,
-        Minute,
-        Second,
-        FractionalSecondDigits,
-        TimeZoneName,
-    };
-
     static CalendarPattern create_from_pattern(String);
     String to_pattern() const;
-
-    template<typename Callback>
-    void for_each_calendar_field_zipped_with(CalendarPattern& other, ReadonlySpan<Field> filter, Callback&& callback) const
-    {
-        auto invoke_callback_for_field = [&](auto field) {
-            switch (field) {
-            case Field::Era:
-                return callback(era, other.era);
-            case Field::Year:
-                return callback(year, other.year);
-            case Field::Month:
-                return callback(month, other.month);
-            case Field::Weekday:
-                return callback(weekday, other.weekday);
-            case Field::Day:
-                return callback(day, other.day);
-            case Field::DayPeriod:
-                return callback(day_period, other.day_period);
-            case Field::Hour:
-                return callback(hour, other.hour);
-            case Field::Minute:
-                return callback(minute, other.minute);
-            case Field::Second:
-                return callback(second, other.second);
-            case Field::FractionalSecondDigits:
-                return callback(fractional_second_digits, other.fractional_second_digits);
-            case Field::TimeZoneName:
-                return callback(time_zone_name, other.time_zone_name);
-            }
-            VERIFY_NOT_REACHED();
-        };
-
-        for (auto field : filter) {
-            if (invoke_callback_for_field(field) == IterationDecision::Break)
-                break;
-        }
-    }
 
     Optional<HourCycle> hour_cycle;
     Optional<bool> hour12;

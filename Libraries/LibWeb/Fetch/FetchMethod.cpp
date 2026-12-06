@@ -11,7 +11,6 @@
 #include <LibFetch/Fetch/Fetching/RefCountedFlag.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Responses.h>
-#include <LibJS/HostClassBuilder.h>
 #include <LibJS/Runtime/PromiseCapability.h>
 #include <LibJS/Runtime/Realm.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
@@ -40,11 +39,11 @@ void web_fetch_fetch(void* realm, WebIDL::Promise*, Request*);
 
 static void abort_fetch(WebIDL::Promise const&, GC::Ref<Request>, GC::Ptr<Response>, JS::Value error);
 
-struct ResponseObjectHolder final : public JS::Cell {
-    GC_CELL(ResponseObjectHolder, JS::Cell);
+struct ResponseObjectHolder final : public GC::Cell {
+    GC_CELL(ResponseObjectHolder, GC::Cell);
     GC_DECLARE_ALLOCATOR(ResponseObjectHolder);
 
-    virtual void visit_edges(JS::Cell::Visitor& visitor) override
+    virtual void visit_edges(GC::Cell::Visitor& visitor) override
     {
         Base::visit_edges(visitor);
         visitor.visit(response_object);
@@ -68,7 +67,7 @@ static JS::Value deserialize_serialized_abort_reason(JS::Realm& realm, Infrastru
     // 3. If abortReason is non-null, then set deserializedError to StructuredDeserialize(abortReason, realm).
     //    If that threw an exception or returned undefined, then set deserializedError to fallbackError.
     if (controller.serialized_abort_reason().has_value()) {
-        auto deserialized_error_or_exception = HTML::structured_deserialize(realm.vm(), controller.serialized_abort_reason().value(), realm);
+        auto deserialized_error_or_exception = HTML::structured_deserialize(controller.serialized_abort_reason().value(), realm);
         if (!deserialized_error_or_exception.is_exception() && !deserialized_error_or_exception.value().is_undefined())
             deserialized_error = deserialized_error_or_exception.value();
     }

@@ -11,20 +11,24 @@
 //! WindowOrWorkerGlobalScope, https://html.spec.whatwg.org/multipage/webappapis.html#windoworworkerglobalscope
 
 use core::ffi::c_void;
+use core::ptr::NonNull;
 
 use ak::{Utf16String, Utf16StringUnits};
-use libjs_rust::api::{Gc, MarkedVec, Object, RawNativeFunctionResult, Trace, Value, Vm};
-use libweb_rust::dom::bindings as dom_bindings;
+use libjs_rust::api::{Gc, JSObject, MarkedVec, Object, Trace, Value, Vm, object_from_abi};
+use libweb_rust::dom::bindings::{self as dom_bindings, HookException};
 
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::conversions::{ByteString, UsvString};
 use crate::bindings::dom_event_target::DomEventTarget;
+use crate::bindings::dom_node::hook_exception;
 use crate::bindings::interface::{Ref, cell_from_abi, cell_into_abi};
 use crate::bindings::promise::WebIdlPromise;
 use crate::bindings::promise::{pending_steps, run_pending_steps};
 use crate::bindings::{CallContext, WebIdlResult};
 use crate::fetch::request::{RequestInfo, RequestInit, fetch_steps};
+use crate::html::exception_reporting::{OmitError, report_an_exception};
 use crate::html::message_port::StructuredSerializeOptions;
+use crate::html::microtask_queue;
 use crate::html::structured_serialize::transfer_record::TransferRecord;
 use crate::html::structured_serialize::{structured_deserialize_with_transfer, structured_serialize_with_transfer};
 use crate::trusted_types::trusted_script::TrustedScript;
@@ -35,7 +39,7 @@ unsafe extern "C" {
         global_object: *mut c_void,
         milliseconds: u64,
         cell: *mut c_void,
-        steps: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        steps: unsafe extern "C" fn(*mut c_void),
     );
     fn web_html_window_or_worker_global_scope_trusted_types(global_object: *mut c_void) -> *mut c_void;
 }
@@ -160,37 +164,45 @@ enum TimerHandlerKind {
 
 unsafe extern "C" {
     fn web_html_global_scope_object(
+        exception: *mut HookException,
         global_scope: *mut c_void,
         is_window: bool,
         realm: *mut c_void,
         which: GlobalScopeObject,
-    ) -> RawNativeFunctionResult;
+        result: *mut Value,
+    ) -> bool;
     fn web_html_global_scope_string(global_scope: *mut c_void, is_window: bool, which: GlobalScopeString) -> usize;
     fn web_html_global_scope_boolean(global_scope: *mut c_void, is_window: bool, which: GlobalScopeBoolean) -> bool;
     fn web_html_global_scope_request_animation_frame(
+        exception: *mut HookException,
         global_scope: *mut c_void,
         is_window: bool,
         callback: *mut c_void,
-    ) -> RawNativeFunctionResult;
+        handle: *mut u32,
+    ) -> bool;
     fn web_html_global_scope_cancel_animation_frame(
+        exception: *mut HookException,
         global_scope: *mut c_void,
         is_window: bool,
         handle: u32,
-    ) -> RawNativeFunctionResult;
-    fn web_html_global_scope_report_error(global_scope: *mut c_void, is_window: bool, error: u64);
+    ) -> bool;
+    fn web_html_global_scope_relevant_global_object(global_scope: *mut c_void, is_window: bool) -> *mut JSObject;
     fn web_html_global_scope_btoa(
+        exception: *mut HookException,
         global_scope: *mut c_void,
         is_window: bool,
         data: usize,
         result: *mut usize,
-    ) -> RawNativeFunctionResult;
+    ) -> bool;
     fn web_html_global_scope_atob(
+        exception: *mut HookException,
         global_scope: *mut c_void,
         is_window: bool,
         data: usize,
         result: *mut usize,
-    ) -> RawNativeFunctionResult;
+    ) -> bool;
     fn web_html_global_scope_set_timer(
+        exception: *mut HookException,
         global_scope: *mut c_void,
         is_window: bool,
         kind: TimerHandlerKind,
@@ -201,9 +213,8 @@ unsafe extern "C" {
         argument_count: usize,
         repeat: bool,
         id: *mut i32,
-    ) -> RawNativeFunctionResult;
+    ) -> bool;
     fn web_html_global_scope_clear_timer(global_scope: *mut c_void, is_window: bool, id: i32, repeat: bool);
-    fn web_html_global_scope_queue_microtask(global_scope: *mut c_void, is_window: bool, callback: *mut c_void);
 }
 
 /// The global scope that a binding runs on, as LibWeb's exports for the bindings take it: the start of its cell.
@@ -228,9 +239,23 @@ pub(crate) fn global_scope_object(
     which: GlobalScopeObject,
 ) -> WebIdlResult<Value> {
     let (global_scope, is_window) = window_or_worker(this);
-    // SAFETY: The global scope and the realm are live.
-    let result = unsafe { web_html_global_scope_object(global_scope, is_window, cx.realm().as_ptr().cast(), which) };
-    Ok(result.into_completion()?)
+    let mut exception = HookException::new();
+    let mut object = Value::UNDEFINED;
+    // SAFETY: The slot holds no exception, and the global scope and the realm are live.
+    let completed = unsafe {
+        web_html_global_scope_object(
+            &raw mut exception,
+            global_scope,
+            is_window,
+            cx.realm().as_ptr().cast(),
+            which,
+            &raw mut object,
+        )
+    };
+    if !completed {
+        return Err(hook_exception(cx.vm(), &mut exception));
+    }
+    Ok(object)
 }
 
 /// The string of the global scope.
@@ -248,8 +273,10 @@ pub(crate) fn global_scope_boolean(this: &DomEventTarget, which: GlobalScopeBool
 }
 
 /// An owned string that LibWeb wrote, once the call that wrote it completed normally.
-fn string_result(result: RawNativeFunctionResult, string: usize) -> WebIdlResult<Utf16String> {
-    result.into_completion()?;
+fn string_result(vm: &Vm, completed: bool, exception: &mut HookException, string: usize) -> WebIdlResult<Utf16String> {
+    if !completed {
+        return Err(hook_exception(vm, exception));
+    }
     // SAFETY: LibWeb wrote an owned string where the call completed normally.
     Ok(unsafe { Utf16String::from_raw_owned(string) })
 }
@@ -274,29 +301,49 @@ pub(crate) fn cross_origin_isolated(this: &DomEventTarget, _: &mut CallContext) 
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#dom-reporterror
-pub(crate) fn report_error(this: &DomEventTarget, _: &mut CallContext, e: Value) -> WebIdlResult<()> {
+pub(crate) fn report_error(this: &DomEventTarget, cx: &mut CallContext, e: Value) -> WebIdlResult<()> {
     let (global_scope, is_window) = window_or_worker(this);
-    // SAFETY: The global scope and the value are live.
-    unsafe { web_html_global_scope_report_error(global_scope, is_window, e.to_raw()) };
+    // SAFETY: The global scope is live, and LibWeb returns its live relevant global object.
+    let global = unsafe { object_from_abi(web_html_global_scope_relevant_global_object(global_scope, is_window)) };
+    // The reportError(e) method steps are to report an exception e for this.
+    report_an_exception(cx.vm(), global, e, None, OmitError::No, None);
     Ok(())
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#dom-btoa
-pub(crate) fn btoa(this: &DomEventTarget, _: &mut CallContext, data: Utf16String) -> WebIdlResult<Utf16String> {
+pub(crate) fn btoa(this: &DomEventTarget, cx: &mut CallContext, data: Utf16String) -> WebIdlResult<Utf16String> {
     let (global_scope, is_window) = window_or_worker(this);
+    let mut exception = HookException::new();
     let mut string = 0;
-    // SAFETY: The global scope is live, and the data is lent for the call.
-    let result = unsafe { web_html_global_scope_btoa(global_scope, is_window, data.raw_identity(), &raw mut string) };
-    string_result(result, string)
+    // SAFETY: The slot holds no exception, the global scope is live, and the data is lent for the call.
+    let completed = unsafe {
+        web_html_global_scope_btoa(
+            &raw mut exception,
+            global_scope,
+            is_window,
+            data.raw_identity(),
+            &raw mut string,
+        )
+    };
+    string_result(cx.vm(), completed, &mut exception, string)
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#dom-atob
-pub(crate) fn atob(this: &DomEventTarget, _: &mut CallContext, data: Utf16String) -> WebIdlResult<ByteString> {
+pub(crate) fn atob(this: &DomEventTarget, cx: &mut CallContext, data: Utf16String) -> WebIdlResult<ByteString> {
     let (global_scope, is_window) = window_or_worker(this);
+    let mut exception = HookException::new();
     let mut string = 0;
-    // SAFETY: The global scope is live, and the data is lent for the call.
-    let result = unsafe { web_html_global_scope_atob(global_scope, is_window, data.raw_identity(), &raw mut string) };
-    let decoded = string_result(result, string)?;
+    // SAFETY: The slot holds no exception, the global scope is live, and the data is lent for the call.
+    let completed = unsafe {
+        web_html_global_scope_atob(
+            &raw mut exception,
+            global_scope,
+            is_window,
+            data.raw_identity(),
+            &raw mut string,
+        )
+    };
+    let decoded = string_result(cx.vm(), completed, &mut exception, string)?;
     // NB: LibWeb returns the decoded bytes as the code units of the string.
     let bytes = match decoded.as_units() {
         Utf16StringUnits::Ascii(bytes) | Utf16StringUnits::Latin1(bytes) => bytes.to_vec(),
@@ -309,6 +356,7 @@ pub(crate) fn atob(this: &DomEventTarget, _: &mut CallContext, data: Utf16String
 /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-initialisation-steps
 fn set_timer(
     this: &DomEventTarget,
+    cx: &CallContext,
     handler: TimerHandler,
     timeout: i32,
     arguments: &MarkedVec<'_, Value>,
@@ -321,10 +369,13 @@ fn set_timer(
         TimerHandler::TrustedScript(script) => (TimerHandlerKind::TrustedScript, 0, cell_into_abi(*script)),
     };
     let arguments = arguments.values();
+    let mut exception = HookException::new();
     let mut id = 0;
-    // SAFETY: The global scope, the handler and the arguments are live, and the string is lent for the call.
-    let result = unsafe {
+    // SAFETY: The slot holds no exception, the global scope, the handler and the arguments are live, and the string is
+    //         lent for the call.
+    let completed = unsafe {
         web_html_global_scope_set_timer(
+            &raw mut exception,
             global_scope,
             is_window,
             kind,
@@ -337,30 +388,32 @@ fn set_timer(
             &raw mut id,
         )
     };
-    result.into_completion()?;
+    if !completed {
+        return Err(hook_exception(cx.vm(), &mut exception));
+    }
     Ok(id)
 }
 
 /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-settimeout
 pub(crate) fn set_timeout(
     this: &DomEventTarget,
-    _: &mut CallContext,
+    cx: &mut CallContext,
     handler: TimerHandler,
     timeout: i32,
     arguments: MarkedVec<'_, Value>,
 ) -> WebIdlResult<i32> {
-    set_timer(this, handler, timeout, &arguments, false)
+    set_timer(this, cx, handler, timeout, &arguments, false)
 }
 
 /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-setinterval
 pub(crate) fn set_interval(
     this: &DomEventTarget,
-    _: &mut CallContext,
+    cx: &mut CallContext,
     handler: TimerHandler,
     timeout: i32,
     arguments: MarkedVec<'_, Value>,
 ) -> WebIdlResult<i32> {
-    set_timer(this, handler, timeout, &arguments, true)
+    set_timer(this, cx, handler, timeout, &arguments, true)
 }
 
 /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-cleartimeout
@@ -382,12 +435,17 @@ pub(crate) fn clear_interval(this: &DomEventTarget, _: &mut CallContext, id: i32
 /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-queuemicrotask
 pub(crate) fn queue_microtask(
     this: &DomEventTarget,
-    _: &mut CallContext,
+    cx: &mut CallContext,
     callback: CallbackFunction,
 ) -> WebIdlResult<()> {
-    let (global_scope, is_window) = window_or_worker(this);
-    // SAFETY: The global scope and the callback are live.
-    unsafe { web_html_global_scope_queue_microtask(global_scope, is_window, callback.as_ptr()) };
+    // NB: The realm of the global object, which is that of its wrapper in the main world.
+    // SAFETY: The global scope is a live Bindings::GCAllocatedWrappable.
+    let wrapper = unsafe { dom_bindings::wrappable_main_world_wrapper(NonNull::from(this.cell()).cast()) };
+    // SAFETY: The weak reference holds a live wrapper.
+    let global_realm = wrapper.map_or(cx.realm(), |wrapper| unsafe {
+        Gc::<Object>::from_non_null(wrapper.cast()).shape().realm()
+    });
+    microtask_queue::queue_microtask(cx.vm(), global_realm, callback);
     Ok(())
 }
 
@@ -439,20 +497,35 @@ pub(crate) fn fetch(
 /// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#dom-animationframeprovider-requestanimationframe
 pub(crate) fn request_animation_frame(
     this: &DomEventTarget,
-    _: &mut CallContext,
+    cx: &mut CallContext,
     callback: CallbackFunction,
 ) -> WebIdlResult<u32> {
     let (global_scope, is_window) = window_or_worker(this);
-    // SAFETY: The global scope and the callback are live.
-    let handle = unsafe { web_html_global_scope_request_animation_frame(global_scope, is_window, callback.as_ptr()) };
-    let handle = handle.into_completion()?;
-    Ok(handle.as_f64() as u32)
+    let mut exception = HookException::new();
+    let mut handle = 0;
+    // SAFETY: The slot holds no exception, and the global scope and the callback are live.
+    let completed = unsafe {
+        web_html_global_scope_request_animation_frame(
+            &raw mut exception,
+            global_scope,
+            is_window,
+            callback.as_ptr(),
+            &raw mut handle,
+        )
+    };
+    if !completed {
+        return Err(hook_exception(cx.vm(), &mut exception));
+    }
+    Ok(handle)
 }
 
 /// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#animationframeprovider-cancelanimationframe
-pub(crate) fn cancel_animation_frame(this: &DomEventTarget, _: &mut CallContext, handle: u32) -> WebIdlResult<()> {
+pub(crate) fn cancel_animation_frame(this: &DomEventTarget, cx: &mut CallContext, handle: u32) -> WebIdlResult<()> {
     let (global_scope, is_window) = window_or_worker(this);
-    // SAFETY: The global scope is live.
-    unsafe { web_html_global_scope_cancel_animation_frame(global_scope, is_window, handle) }.into_completion()?;
+    let mut exception = HookException::new();
+    // SAFETY: The slot holds no exception, and the global scope is live.
+    if !unsafe { web_html_global_scope_cancel_animation_frame(&raw mut exception, global_scope, is_window, handle) } {
+        return Err(hook_exception(cx.vm(), &mut exception));
+    }
     Ok(())
 }

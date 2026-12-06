@@ -139,8 +139,8 @@ struct MediaSessionState;
 
 }
 
-class WEB_API Page final : public JS::Cell {
-    GC_CELL(Page, JS::Cell);
+class WEB_API Page final : public GC::Cell {
+    GC_CELL(Page, GC::Cell);
     GC_DECLARE_ALLOCATOR(Page);
 
 public:
@@ -534,6 +534,7 @@ public:
     void toggle_media_fullscreen_state();
     void toggle_media_picture_in_picture_state();
     void toggle_media_controls_state();
+    void set_media_playback_rate(double);
     void set_picture_in_picture_window_controls_in_use(bool);
 
     Optional<Utf16String> const& user_style() const { return m_user_style_sheet_source; }
@@ -849,8 +850,8 @@ private:
     Vector<Function<void()>> m_waiting_for_compositor_reconnection;
 };
 
-class WEB_API PageClient : public JS::Cell {
-    GC_CELL(PageClient, JS::Cell);
+class WEB_API PageClient : public GC::Cell {
+    GC_CELL(PageClient, GC::Cell);
 
 public:
     virtual PageId id() const = 0;
@@ -945,19 +946,7 @@ public:
     virtual void page_did_change_active_document_in_top_level_browsing_context(Web::DOM::Document&) { }
     virtual void page_did_change_active_document_in_child_navigable(Web::DOM::Document&) { }
     virtual void page_did_finish_loading(HTML::CrossProcessId, HTML::CrossProcessId) { }
-    virtual Optional<u64> page_did_start_download(URL::URL const&, ByteString const& suggested_filename, Optional<u64> total_size)
-    {
-        (void)suggested_filename;
-        (void)total_size;
-        return {};
-    }
-    virtual void page_did_receive_download_data([[maybe_unused]] u64 download_id, [[maybe_unused]] ByteBuffer data) { }
-    virtual void page_did_finish_download([[maybe_unused]] u64 download_id) { }
-    virtual void page_did_fail_download([[maybe_unused]] u64 download_id, [[maybe_unused]] String const& error) { }
-    virtual void page_did_register_download_controller([[maybe_unused]] u64 download_id, [[maybe_unused]] GC::Ref<Fetch::Infrastructure::FetchController>) { }
-    virtual void page_did_register_download_reader([[maybe_unused]] u64 download_id, [[maybe_unused]] GC::Ref<Streams::ReadableStreamDefaultReader>) { }
-    virtual void page_did_unregister_download([[maybe_unused]] u64 download_id) { }
-    virtual bool page_is_download_canceled([[maybe_unused]] u64 download_id) const { return false; }
+    virtual void page_did_request_hyperlink_download(HTML::SerializedEnvironmentSettingsObject const&, URL::URL const&, Optional<ByteString> const&, ReferrerPolicy::ReferrerPolicy) { }
     // The node an assistive technology should treat as focused: the focused element, or the document element once
     // nothing in the document is focused.
     virtual void page_did_change_accessibility_focus(Web::UniqueNodeID) { }

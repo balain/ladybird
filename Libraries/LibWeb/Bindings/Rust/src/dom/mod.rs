@@ -13,6 +13,8 @@ pub(crate) mod abort_signal;
 #[cfg(not(test))]
 pub(crate) mod abstract_range;
 #[cfg(not(test))]
+pub(crate) mod adopted_style_sheets;
+#[cfg(not(test))]
 pub(crate) mod attr;
 #[cfg(not(test))]
 pub(crate) mod caret_position;
@@ -37,6 +39,12 @@ pub(crate) mod dom_token_list;
 #[cfg(not(test))]
 pub(crate) mod element;
 pub(crate) mod event;
+#[cfg(not(test))]
+pub(crate) mod event_handler_processing;
+#[cfg(not(test))]
+pub(crate) mod event_handlers;
+#[cfg(not(test))]
+pub(crate) mod event_listener_invocation;
 #[cfg(not(test))]
 pub(crate) mod event_target;
 #[cfg(not(test))]

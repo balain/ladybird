@@ -6,8 +6,6 @@
  */
 
 #include <LibGC/Heap.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibMedia/MediaSourceExtensions/ISOBMFFByteStreamParser.h>
 #include <LibMedia/MediaSourceExtensions/WebMByteStreamParser.h>
 #include <LibMediaClient/Client.h>
@@ -36,13 +34,13 @@ extern "C" {
 // Defined in Bindings/Rust/src/media_source_extensions/media_source.rs.
 bool web_rust_media_source_ready_state_is_closed(MediaSource const*);
 void web_rust_media_source_set_has_ever_been_attached(MediaSource*);
-void web_rust_media_source_set_assigned_to_media_element(JSVM*, MediaSource*, HTML::HTMLMediaElement*);
-void web_rust_media_source_set_ready_state_to_open_and_fire_sourceopen_event(JSVM*, MediaSource*);
-void web_rust_media_source_detach_from_media_element(JSVM*, MediaSource*);
+void web_rust_media_source_set_assigned_to_media_element(MediaSource*, HTML::HTMLMediaElement*);
+void web_rust_media_source_set_ready_state_to_open_and_fire_sourceopen_event(MediaSource*);
+void web_rust_media_source_detach_from_media_element(MediaSource*);
 
 // Declared in Bindings/Rust/src/media_source_extensions/media_source.rs.
 bool web_media_source_is_type_supported(FlatPtr type);
-void web_media_source_queue_a_media_source_task(HTML::HTMLMediaElement*, GC::Cell*, void (*steps)(JSVM*, void*));
+void web_media_source_queue_a_media_source_task(HTML::HTMLMediaElement*, GC::Cell*, void (*steps)(void*));
 void web_media_source_set_live_seekable_range(HTML::HTMLMediaElement&, bool has_range, double start, double end);
 void web_media_source_run_media_element_duration_change(HTML::HTMLMediaElement&, double new_duration);
 bool web_media_source_media_element_has_error(HTML::HTMLMediaElement&);
@@ -53,11 +51,6 @@ void web_media_source_media_element_add_track(HTML::HTMLMediaElement&, TrackList
 void web_media_source_media_element_remove_track(HTML::HTMLMediaElement&, TrackListKind, void* track);
 void web_media_source_queue_media_element_track_event(HTML::HTMLMediaElement&, TrackListKind, bool added, void* track);
 MediaSource* web_media_source_attached_media_source(HTML::HTMLMediaElement&);
-}
-
-static JSVM* vm_abi()
-{
-    return JS::HostABI::vm_to_abi(JS::VM::the());
 }
 
 bool MediaSource::ready_state_is_closed() const
@@ -72,20 +65,20 @@ void MediaSource::set_has_ever_been_attached()
 
 void MediaSource::set_assigned_to_media_element(HTML::HTMLMediaElement& media_element)
 {
-    web_rust_media_source_set_assigned_to_media_element(vm_abi(), this, &media_element);
+    web_rust_media_source_set_assigned_to_media_element(this, &media_element);
 }
 
 void MediaSource::set_ready_state_to_open_and_fire_sourceopen_event()
 {
-    web_rust_media_source_set_ready_state_to_open_and_fire_sourceopen_event(vm_abi(), this);
+    web_rust_media_source_set_ready_state_to_open_and_fire_sourceopen_event(this);
 }
 
 void MediaSource::detach_from_media_element()
 {
-    web_rust_media_source_detach_from_media_element(vm_abi(), this);
+    web_rust_media_source_detach_from_media_element(this);
 }
 
-void web_media_source_queue_a_media_source_task(HTML::HTMLMediaElement* media_element, GC::Cell* cell, void (*steps)(JSVM*, void*))
+void web_media_source_queue_a_media_source_task(HTML::HTMLMediaElement* media_element, GC::Cell* cell, void (*steps)(void*))
 {
     GC::Ptr<DOM::Document> document = nullptr;
     if (media_element)
@@ -93,7 +86,7 @@ void web_media_source_queue_a_media_source_task(HTML::HTMLMediaElement* media_el
 
     // NB: The task's captures, which the collector traces, keep the cell alive until the steps run.
     HTML::queue_a_task(HTML::Task::Source::Unspecified, HTML::current_event_loop(), document, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *cell }, steps), [](auto& cell, auto& steps) {
-        steps(vm_abi(), cell.ptr());
+        steps(cell.ptr());
     }));
 }
 

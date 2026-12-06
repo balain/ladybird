@@ -6,7 +6,7 @@
 
 #pragma once
 
-#include <LibJS/Heap/Cell.h>
+#include <LibGC/Cell.h>
 #include <LibURL/URL.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/Scripting/ImportMap.h>
@@ -15,14 +15,14 @@
 namespace Web::HTML {
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#import-map-parse-result
-class ImportMapParseResult : public JS::Cell {
-    GC_CELL(ImportMapParseResult, JS::Cell);
+class ImportMapParseResult : public GC::Cell {
+    GC_CELL(ImportMapParseResult, GC::Cell);
     GC_DECLARE_ALLOCATOR(ImportMapParseResult);
 
 public:
     virtual ~ImportMapParseResult() override;
 
-    static GC::Ref<ImportMapParseResult> parse(JS::Realm&, Utf16View input, URL::URL base_url);
+    static GC::Ref<ImportMapParseResult> parse(EnvironmentSettingsObject&, Utf16String const& input, URL::URL const& base_url);
 
     [[nodiscard]] Optional<ImportMap> const& import_map() const { return m_import_map; }
     void set_import_map(ImportMap const& value) { m_import_map = value; }

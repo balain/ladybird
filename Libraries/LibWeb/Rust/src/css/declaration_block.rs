@@ -784,12 +784,16 @@ impl DeclarationBlockBuilder {
         //    if important flag is set to declarations.
         // AD-HOC: A shorthand written with an arbitrary substitution function comes before the longhands pending it,
         //         where it serializes for them.
-        let position = self
-            .properties
-            .iter()
-            .position(|property| shorthand_has_leaf_longhand(declaration.property_id, property.property_id))
-            .unwrap_or(self.properties.len());
-        self.properties.insert(position, declaration);
+        if property_is_shorthand(declaration.property_id) {
+            let position = self
+                .properties
+                .iter()
+                .position(|property| shorthand_has_leaf_longhand(declaration.property_id, property.property_id))
+                .unwrap_or(self.properties.len());
+            self.properties.insert(position, declaration);
+        } else {
+            self.properties.push(declaration);
+        }
         // 3. Return true
         true
     }
@@ -803,8 +807,308 @@ pub struct FfiDeclaredProperty<'a> {
     pub name: FfiUtf16View<'a>,
 }
 
+const PROPERTY_BITSET_WORDS: usize = 10;
+
+struct MutableDeclarationBlock {
+    builder: DeclarationBlockBuilder,
+    present_properties: [u64; PROPERTY_BITSET_WORDS],
+    has_shorthand: bool,
+    declares_transitions: bool,
+    reads_attributes: bool,
+}
+
+impl MutableDeclarationBlock {
+    fn from_shared(data: &SharedDeclarationBlock) -> Self {
+        let builder = data.to_builder();
+        let mut present_properties = [0u64; PROPERTY_BITSET_WORDS];
+        let mut has_shorthand = false;
+        for property in &builder.properties {
+            Self::set_bit(&mut present_properties, property.property_id);
+            if property_is_shorthand(property.property_id) {
+                has_shorthand = true;
+            }
+        }
+        Self {
+            builder,
+            present_properties,
+            has_shorthand,
+            declares_transitions: data.declares_transitions(),
+            reads_attributes: data.reads_attributes(),
+        }
+    }
+
+    #[inline]
+    fn has_bit(bits: &[u64; PROPERTY_BITSET_WORDS], property_id: u16) -> bool {
+        let index = usize::from(property_id) / 64;
+        if index >= PROPERTY_BITSET_WORDS {
+            return true;
+        }
+        (bits[index] & (1u64 << (property_id % 64))) != 0
+    }
+
+    #[inline]
+    fn set_bit(bits: &mut [u64; PROPERTY_BITSET_WORDS], property_id: u16) {
+        let index = usize::from(property_id) / 64;
+        if index < PROPERTY_BITSET_WORDS {
+            bits[index] |= 1u64 << (property_id % 64);
+        }
+    }
+
+    #[inline]
+    fn clear_bit(bits: &mut [u64; PROPERTY_BITSET_WORDS], property_id: u16) {
+        let index = usize::from(property_id) / 64;
+        if index < PROPERTY_BITSET_WORDS {
+            bits[index] &= !(1u64 << (property_id % 64));
+        }
+    }
+
+    fn rebuild_index(&mut self) {
+        self.present_properties = [0u64; PROPERTY_BITSET_WORDS];
+        self.has_shorthand = false;
+        self.declares_transitions = false;
+        self.reads_attributes = false;
+        for property in &self.builder.properties {
+            Self::set_bit(&mut self.present_properties, property.property_id);
+            if property_is_shorthand(property.property_id) {
+                self.has_shorthand = true;
+            }
+            if !self.declares_transitions
+                && crate::css::property_metadata::property_defines_a_css_transition(property.property_id)
+            {
+                self.declares_transitions = true;
+            }
+            if !self.reads_attributes && crate::css::style::value_reads_attributes(&property.value) {
+                self.reads_attributes = true;
+            }
+        }
+        if !self.reads_attributes {
+            self.reads_attributes = self
+                .builder
+                .custom_properties
+                .iter()
+                .any(|property| crate::css::style::value_reads_attributes(&property.declaration.value));
+        }
+    }
+
+    fn note_added_declaration(&mut self, property_id: u16, value: &StyleValueArc) {
+        if !self.declares_transitions && crate::css::property_metadata::property_defines_a_css_transition(property_id) {
+            self.declares_transitions = true;
+        }
+        if !self.reads_attributes && crate::css::style::value_reads_attributes(value) {
+            self.reads_attributes = true;
+        }
+    }
+
+    fn set_declaration(&mut self, declaration: DeclaredProperty) -> bool {
+        let property_id = declaration.property_id;
+        if !Self::has_bit(&self.present_properties, property_id) {
+            Self::set_bit(&mut self.present_properties, property_id);
+            self.note_added_declaration(property_id, &declaration.value);
+            if property_is_shorthand(property_id) {
+                self.has_shorthand = true;
+                let position = self
+                    .builder
+                    .properties
+                    .iter()
+                    .position(|property| shorthand_has_leaf_longhand(property_id, property.property_id))
+                    .unwrap_or(self.builder.properties.len());
+                self.builder.properties.insert(position, declaration);
+            } else {
+                self.builder.properties.push(declaration);
+            }
+            return true;
+        }
+        let declares_transition =
+            !self.declares_transitions && crate::css::property_metadata::property_defines_a_css_transition(property_id);
+        let new_reads_attributes = crate::css::style::value_reads_attributes(&declaration.value);
+        let updated = self.builder.set_declaration(declaration);
+        if updated {
+            if property_is_shorthand(property_id) {
+                self.has_shorthand = true;
+            }
+            self.declares_transitions |= declares_transition;
+            if new_reads_attributes {
+                self.reads_attributes = true;
+            } else if self.reads_attributes {
+                self.reads_attributes = self
+                    .builder
+                    .properties
+                    .iter()
+                    .any(|property| crate::css::style::value_reads_attributes(&property.value));
+            }
+        }
+        updated
+    }
+
+    fn append_declaration(&mut self, declaration: DeclaredProperty) {
+        let property_id = declaration.property_id;
+        self.note_added_declaration(property_id, &declaration.value);
+        if Self::has_bit(&self.present_properties, property_id) {
+            self.builder
+                .properties
+                .retain(|existing| existing.property_id != property_id);
+        } else {
+            Self::set_bit(&mut self.present_properties, property_id);
+        }
+        if property_is_shorthand(property_id) {
+            self.has_shorthand = true;
+        }
+        self.builder.properties.push(declaration);
+        self.drop_shorthands_no_longer_pending_in(property_id);
+    }
+
+    fn drop_shorthands_no_longer_pending_in(&mut self, longhand: u16) {
+        if !self.has_shorthand || property_is_shorthand(longhand) {
+            return;
+        }
+        let len_before = self.builder.properties.len();
+        self.builder.drop_shorthands_no_longer_pending_in(longhand);
+        if self.builder.properties.len() != len_before {
+            self.rebuild_index();
+        }
+    }
+
+    fn remove_property(&mut self, property_id: u16) -> bool {
+        if !Self::has_bit(&self.present_properties, property_id) {
+            return false;
+        }
+        let Some(index) = self
+            .builder
+            .properties
+            .iter()
+            .position(|property| property.property_id == property_id)
+        else {
+            return false;
+        };
+        let removed = self.builder.properties.remove(index);
+        Self::clear_bit(&mut self.present_properties, property_id);
+        if self.has_shorthand {
+            if property_is_shorthand(property_id) {
+                self.has_shorthand = self
+                    .builder
+                    .properties
+                    .iter()
+                    .any(|property| property_is_shorthand(property.property_id));
+            } else {
+                self.drop_shorthands_no_longer_pending_in(property_id);
+            }
+        }
+        if self.declares_transitions && crate::css::property_metadata::property_defines_a_css_transition(property_id) {
+            self.declares_transitions =
+                self.builder.properties.iter().any(|property| {
+                    crate::css::property_metadata::property_defines_a_css_transition(property.property_id)
+                });
+        }
+        if self.reads_attributes && crate::css::style::value_reads_attributes(&removed.value) {
+            self.reads_attributes = self
+                .builder
+                .properties
+                .iter()
+                .any(|property| crate::css::style::value_reads_attributes(&property.value));
+        }
+        true
+    }
+
+    fn is_empty(&self) -> bool {
+        self.builder.properties.is_empty() && self.builder.custom_properties.is_empty()
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let mut size = self
+            .builder
+            .properties
+            .capacity()
+            .saturating_mul(size_of::<DeclaredProperty>())
+            .saturating_add(
+                self.builder
+                    .custom_properties
+                    .capacity()
+                    .saturating_mul(size_of::<CustomProperty>()),
+            );
+        for property in &self.builder.custom_properties {
+            size = size.saturating_add(size_of_val(property.name.units()));
+        }
+        size
+    }
+
+    fn finish(self) -> SharedDeclarationBlock {
+        self.builder.finish()
+    }
+}
+
+enum OwnerData {
+    Shared(SharedDeclarationBlock),
+    Mutable(MutableDeclarationBlock),
+}
+
+impl OwnerData {
+    fn shared(&mut self) -> SharedDeclarationBlock {
+        match self {
+            Self::Shared(data) => data.clone(),
+            Self::Mutable(_) => {
+                let Self::Mutable(mutable) = std::mem::replace(self, Self::Shared(SharedDeclarationBlock::default()))
+                else {
+                    unreachable!()
+                };
+                let shared = mutable.finish();
+                *self = Self::Shared(shared.clone());
+                shared
+            }
+        }
+    }
+
+    fn mutable(&mut self) -> &mut MutableDeclarationBlock {
+        if let Self::Shared(data) = self {
+            *self = Self::Mutable(MutableDeclarationBlock::from_shared(data));
+        }
+        let Self::Mutable(mutable) = self else { unreachable!() };
+        mutable
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Shared(data) => data.is_empty(),
+            Self::Mutable(mutable) => mutable.is_empty(),
+        }
+    }
+
+    fn declares_transitions(&self) -> bool {
+        match self {
+            Self::Shared(data) => data.declares_transitions(),
+            Self::Mutable(mutable) => mutable.declares_transitions,
+        }
+    }
+
+    fn reads_attributes(&self) -> bool {
+        match self {
+            Self::Shared(data) => data.reads_attributes(),
+            Self::Mutable(mutable) => mutable.reads_attributes,
+        }
+    }
+
+    fn has_custom_properties(&self) -> bool {
+        match self {
+            Self::Shared(data) => !data.custom_properties().is_empty(),
+            Self::Mutable(mutable) => !mutable.builder.custom_properties.is_empty(),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Shared(data) => data.heap_bytes(),
+            Self::Mutable(mutable) => mutable.heap_bytes(),
+        }
+    }
+
+    fn prefetch_header(&self) {
+        if let Self::Shared(data) = self {
+            prefetch(data.as_ptr());
+        }
+    }
+}
+
 struct DeclarationBlockOwner {
-    data: SharedDeclarationBlock,
+    data: OwnerData,
     identity: u64,
     revision: u64,
 }
@@ -849,7 +1153,7 @@ impl DeclarationBlock {
             #[cfg(test)]
             DECLARATION_OWNER_ALLOCATIONS.with(|count| count.set(count.get().checked_add(1).unwrap()));
             *state = DeclarationBlockState::Mutable(Rc::new(RefCell::new(DeclarationBlockOwner {
-                data: data.clone(),
+                data: OwnerData::Shared(data.clone()),
                 identity: NEXT_DECLARATION_BLOCK_IDENTITY
                     .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
                     .expect("declaration block identity overflow"),
@@ -865,7 +1169,7 @@ impl DeclarationBlock {
     pub(crate) fn data(&self) -> SharedDeclarationBlock {
         match &*self.state.borrow() {
             DeclarationBlockState::Immutable(data) => data.clone(),
-            DeclarationBlockState::Mutable(owner) => owner.borrow().data.clone(),
+            DeclarationBlockState::Mutable(owner) => owner.borrow_mut().data.shared(),
         }
     }
 
@@ -876,11 +1180,32 @@ impl DeclarationBlock {
         }
     }
 
+    pub(crate) fn declares_transitions(&self) -> bool {
+        match &*self.state.borrow() {
+            DeclarationBlockState::Immutable(data) => data.declares_transitions(),
+            DeclarationBlockState::Mutable(owner) => owner.borrow().data.declares_transitions(),
+        }
+    }
+
+    pub(crate) fn reads_attributes(&self) -> bool {
+        match &*self.state.borrow() {
+            DeclarationBlockState::Immutable(data) => data.reads_attributes(),
+            DeclarationBlockState::Mutable(owner) => owner.borrow().data.reads_attributes(),
+        }
+    }
+
+    pub(crate) fn has_custom_properties(&self) -> bool {
+        match &*self.state.borrow() {
+            DeclarationBlockState::Immutable(data) => !data.custom_properties().is_empty(),
+            DeclarationBlockState::Mutable(owner) => owner.borrow().data.has_custom_properties(),
+        }
+    }
+
     /// Asks for the memory [`Self::is_empty`] reads past the block.
     fn prefetch_header(&self) {
         match &*self.state.borrow() {
             DeclarationBlockState::Immutable(data) => prefetch(data.as_ptr()),
-            DeclarationBlockState::Mutable(owner) => prefetch(owner.borrow().data.as_ptr()),
+            DeclarationBlockState::Mutable(owner) => owner.borrow().data.prefetch_header(),
         }
     }
 
@@ -897,7 +1222,7 @@ impl DeclarationBlock {
         let data = source.data();
         let owner = self.owner();
         let mut owner = owner.borrow_mut();
-        owner.data = data;
+        owner.data = OwnerData::Shared(data);
         owner.revision = owner
             .revision
             .checked_add(1)
@@ -905,29 +1230,23 @@ impl DeclarationBlock {
     }
 
     pub(crate) fn remove(&mut self, property_id: u16) -> bool {
-        let Some(index) = self
-            .data()
-            .properties()
-            .iter()
-            .position(|property| property.property_id == property_id)
-        else {
-            return false;
-        };
-        self.mutate(|data| {
-            data.properties.remove(index);
-            data.drop_shorthands_no_longer_pending_in(property_id);
-            true
-        })
-    }
-
-    fn mutate(&mut self, mutation: impl FnOnce(&mut DeclarationBlockBuilder) -> bool) -> bool {
-        let owner = self.owner();
-        let mut owner = owner.borrow_mut();
-        let mut builder = owner.data.to_builder();
-        if !mutation(&mut builder) {
+        if let DeclarationBlockState::Immutable(data) = &*self.state.borrow()
+            && !data
+                .properties()
+                .iter()
+                .any(|property| property.property_id == property_id)
+        {
             return false;
         }
-        owner.data = builder.finish();
+        self.mutate_indexed(|data| data.remove_property(property_id))
+    }
+
+    fn mutate_indexed(&mut self, mutation: impl FnOnce(&mut MutableDeclarationBlock) -> bool) -> bool {
+        let owner = self.owner();
+        let mut owner = owner.borrow_mut();
+        if !mutation(owner.data.mutable()) {
+            return false;
+        }
         owner.revision = owner
             .revision
             .checked_add(1)
@@ -1133,8 +1452,23 @@ pub unsafe extern "C" fn rust_declaration_block_set_expanding_shorthands(
     block: &mut DeclarationBlock,
     property: &FfiDeclaredProperty,
 ) -> bool {
+    if !property_is_shorthand(property.property_id) {
+        let declaration = DeclaredProperty {
+            property_id: property.property_id,
+            important: property.important,
+            value: unsafe { retain_value(property.value) },
+        };
+        return block.mutate_indexed(|data| {
+            let property_id = declaration.property_id;
+            if data.set_declaration(declaration) {
+                data.drop_shorthands_no_longer_pending_in(property_id);
+                return true;
+            }
+            false
+        });
+    }
     let declarations = unsafe { declarations_expanding_shorthands(property) };
-    block.mutate(|data| {
+    block.mutate_indexed(|data| {
         // 7. Let updated be false.
         let mut updated = false;
 
@@ -1163,13 +1497,22 @@ pub unsafe extern "C" fn rust_declaration_block_append_expanding_shorthands(
     block: &mut DeclarationBlock,
     property: &FfiDeclaredProperty,
 ) {
+    if !property_is_shorthand(property.property_id) {
+        let declaration = DeclaredProperty {
+            property_id: property.property_id,
+            important: property.important,
+            value: unsafe { retain_value(property.value) },
+        };
+        block.mutate_indexed(|data| {
+            data.append_declaration(declaration);
+            true
+        });
+        return;
+    }
     let declarations = unsafe { declarations_expanding_shorthands(property) };
-    block.mutate(|data| {
+    block.mutate_indexed(|data| {
         for declaration in declarations {
-            let property_id = declaration.property_id;
-            data.properties.retain(|existing| existing.property_id != property_id);
-            data.properties.push(declaration);
-            data.drop_shorthands_no_longer_pending_in(property_id);
+            data.append_declaration(declaration);
         }
         true
     });
@@ -1207,8 +1550,11 @@ pub unsafe extern "C" fn rust_declaration_block_set_custom(
 ) {
     let name = CssString::from_utf16(&property.name.to_utf16().unwrap());
     let declaration = unsafe { declaration_from_view(property) };
-    block.mutate(|data| {
-        data.set_custom_property(name, declaration);
+    block.mutate_indexed(|data| {
+        if !data.reads_attributes && crate::css::style::value_reads_attributes(&declaration.value) {
+            data.reads_attributes = true;
+        }
+        data.builder.set_custom_property(name, declaration);
         true
     });
 }
@@ -1216,28 +1562,37 @@ pub unsafe extern "C" fn rust_declaration_block_set_custom(
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_declaration_block_remove_custom(block: &mut DeclarationBlock, name: FfiUtf16View) -> bool {
     let name = name.to_utf16().unwrap();
-    let Some(index) = block
-        .data()
-        .custom_properties()
-        .iter()
-        .position(|property| property.name.units() == name)
-    else {
+    if let DeclarationBlockState::Immutable(data) = &*block.state.borrow()
+        && !data
+            .custom_properties()
+            .iter()
+            .any(|property| property.name.units() == name)
+    {
         return false;
-    };
-    block.mutate(|data| {
-        data.custom_properties.remove(index);
+    }
+    block.mutate_indexed(|data| {
+        let Some(index) = data
+            .builder
+            .custom_properties
+            .iter()
+            .position(|property| property.name.units() == name)
+        else {
+            return false;
+        };
+        data.builder.custom_properties.remove(index);
         true
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_declaration_block_external_memory_size(block: &DeclarationBlock) -> usize {
-    let data = block.data();
-    let mut size = size_of::<DeclarationBlock>().saturating_add(data.heap_bytes());
-    if matches!(*block.state.borrow(), DeclarationBlockState::Mutable(_)) {
-        size = size.saturating_add(size_of::<DeclarationBlockOwner>());
+    let state = block.state.borrow();
+    match &*state {
+        DeclarationBlockState::Immutable(data) => size_of::<DeclarationBlock>().saturating_add(data.heap_bytes()),
+        DeclarationBlockState::Mutable(owner) => size_of::<DeclarationBlock>()
+            .saturating_add(size_of::<DeclarationBlockOwner>())
+            .saturating_add(owner.borrow().data.heap_bytes()),
     }
-    size
 }
 
 #[cfg(test)]

@@ -7,13 +7,15 @@
 use core::ffi::c_void;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, RawNativeFunctionResult, Realm, Trace, Value};
+use libjs_rust::api::{Gc, Realm, Trace, Value, Vm};
 use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use crate::fetch::body_init::{XMLHttpRequestBodyInit, safely_extract_body};
 use crate::fetch::infrastructure::http::bodies::CppBody;
 use crate::fetch::infrastructure::http::header_list::CppHeaderList;
+use crate::infra::json::serialize_a_javascript_value_to_json_bytes;
 
 unsafe extern "C" {
     fn web_fetch_response_create_for_init(
@@ -29,11 +31,6 @@ unsafe extern "C" {
     fn web_fetch_response_redirected(response: *mut c_void) -> bool;
     fn web_fetch_response_body(response: *mut c_void) -> *mut c_void;
     fn web_fetch_response_clone(realm: *mut c_void, response: *mut c_void) -> *mut c_void;
-    fn web_fetch_extract_json_body(
-        realm: *mut c_void,
-        data: Value,
-        out_body: *mut *mut c_void,
-    ) -> RawNativeFunctionResult;
     fn web_fetch_response_is_network_error(response: *mut c_void) -> bool;
     fn web_fetch_response_aborted(response: *mut c_void) -> bool;
     fn web_fetch_response_status(response: *mut c_void) -> u16;
@@ -270,10 +267,11 @@ impl CppResponseView {
 
 /// The body that steps 1 and 2 of https://fetch.spec.whatwg.org/#dom-response-json extract from the JSON serialization
 /// of the data, or what serializing it throws.
-pub(crate) fn extract_json_body(realm: Gc<Realm>, data: Value) -> WebIdlResult<CppBody> {
-    let mut body = core::ptr::null_mut();
-    // SAFETY: The realm and the data are live, and LibWeb returns a live body when it does not throw.
-    unsafe { web_fetch_extract_json_body(realm.as_ptr().cast(), data, &raw mut body) }.into_completion()?;
-    // SAFETY: LibWeb returned a live body.
-    Ok(unsafe { CppBody::from_raw(body) })
+pub(crate) fn extract_json_body(vm: &Vm, realm: Gc<Realm>, data: Value) -> WebIdlResult<CppBody> {
+    // 1. Let bytes the result of running serialize a JavaScript value to JSON bytes on data.
+    let bytes = serialize_a_javascript_value_to_json_bytes(vm, realm, data)?;
+
+    // 2. Let body be the result of extracting bytes.
+    // NB: Extracting a byte sequence cannot throw.
+    Ok(safely_extract_body(realm, &XMLHttpRequestBodyInit::Bytes(bytes)).body)
 }

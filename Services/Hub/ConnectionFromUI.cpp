@@ -654,7 +654,7 @@ Messages::HubServer::InitializeResponse ConnectionFromUI::initialize()
 
 Messages::HubServer::CreateViewResponse ConnectionFromUI::create_view(Hub::NewViewRequest request)
 {
-    auto& view = Application::the().create_view({
+    auto* view = Application::the().create_view_for_new_tab({
         .is_private = request.is_private,
         .device_pixel_ratio = request.device_pixel_ratio,
         .maximum_frames_per_second = request.maximum_frames_per_second,
@@ -666,7 +666,16 @@ Messages::HubServer::CreateViewResponse ConnectionFromUI::create_view(Hub::NewVi
         .websites_prefer_dark = request.websites_prefer_dark,
         .is_tab = request.is_tab,
     });
-    return { view.view_id(), view.current_state() };
+    if (!view) {
+        Hub::ViewState state {};
+        // IPC can't carry an empty URL.
+        state.url = URL::about_blank();
+        state.displayed_url = URL::about_blank();
+        state.permission_origin = URL::Origin::create_opaque();
+        state.crash_overlay_active = true;
+        return { 0, move(state) };
+    }
+    return { view->view_id(), view->current_state() };
 }
 
 Messages::HubServer::ViewDescriptionResponse ConnectionFromUI::view_description(u64 view_id)
@@ -1363,6 +1372,12 @@ void ConnectionFromUI::view_do_context_menu_media_action(u64 view_id, WebView::C
 {
     if (auto* view = find_view(view_id))
         view->do_context_menu_media_action(action);
+}
+
+void ConnectionFromUI::view_set_context_menu_media_playback_rate(u64 view_id, double playback_rate)
+{
+    if (auto* view = find_view(view_id))
+        view->set_context_menu_media_playback_rate(playback_rate);
 }
 
 void ConnectionFromUI::view_debug_request(u64 view_id, ByteString request, ByteString argument)

@@ -64,7 +64,7 @@ namespace Web::HTML {
 
 class IdleCallback;
 using AnimationFrameCallbackHandler = GC::Ref<GC::Function<void(double)>>;
-using IdleCallbackHandler = GC::Ref<GC::Function<JS::Completion(GC::Ref<RequestIdleCallback::IdleDeadline>)>>;
+using IdleCallbackHandler = GC::Ref<GC::Function<void(GC::Ref<RequestIdleCallback::IdleDeadline>)>>;
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#specifier-resolution-record
 // A specifier resolution record is a struct. It has the following items:
@@ -194,7 +194,6 @@ public:
     u32 length();
     GC::Ptr<WindowProxy const> top() const;
     JS::Value opener() const;
-    WebIDL::ExceptionOr<void> set_opener(JS::Value);
     GC::Ptr<WindowProxy const> parent() const;
     GC::Ptr<DOM::Element const> frame_element() const;
     WebIDL::ExceptionOr<GC::Ptr<WindowProxy>> open(Optional<Utf16String> const& url, Optional<Utf16String> const& target, Optional<Utf16String> const& features);
@@ -253,9 +252,6 @@ public:
     void cancel_idle_callback(u32 handle);
 
     GC::Ptr<Selection::Selection> get_selection() const;
-
-    void capture_events();
-    void release_events();
 
     [[nodiscard]] GC::Ref<External> external();
 

@@ -140,7 +140,6 @@
 #include <LibWeb/WebDriver/Actions.h>
 #include <LibWeb/WebDriver/InputState.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
-#include <LibWeb/WebIDL/Buffers.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWeb/WebIDL/Promise.h>
 #include <LibWeb/XHR/XMLHttpRequest.h>
@@ -909,9 +908,10 @@ void Internals::mouse_event_through_ui_process(Bindings::MouseEventThroughUIProc
     send_mouse_events_through_ui_process(move(events), promise);
 }
 
-void Internals::wheel_through_ui_process(double x, double y, double delta_x, double delta_y, bool precise, Bindings::ScrollGesturePhase phase, Bindings::WheelTicks const& ticks, GC::Ref<WebIDL::Promise> promise)
+void Internals::wheel_through_ui_process(double x, double y, double delta_x, double delta_y, bool precise, Bindings::ScrollGesturePhase phase, Bindings::WheelTicks const& ticks, WebIDL::UnsignedShort modifiers, GC::Ref<WebIDL::Promise> promise)
 {
     auto event = mouse_event_through_ui_process_at(Web::MouseEvent::Type::MouseWheel, x, y);
+    event.modifiers = static_cast<Web::UIEvents::KeyModifier>(modifiers);
     event.wheel_delta_x = delta_x;
     event.wheel_delta_y = delta_y;
     event.wheel_delta_precision = wheel_delta_precision_from(precise);
@@ -1063,10 +1063,7 @@ void Internals::wheel(GC::Ref<WebIDL::Promise> promise, double x, double y, doub
         HTML::TemporaryExecutionContext execution_context { realm };
         WebIDL::resolve_promise(realm, promise);
     });
-    WebIDL::wait_for_all(
-        realm, scroll_promises,
-        GC::create_function(GC::Heap::the(), GC::captures(resolve), [](auto& resolve, Vector<JS::Value> const&) { resolve->function()(); }),
-        GC::create_function(GC::Heap::the(), GC::captures(resolve), [](auto& resolve, JS::Value) { resolve->function()(); }));
+    WebIDL::wait_for_all(realm, scroll_promises, resolve, resolve);
 }
 
 void Internals::wheel(double x, double y, double delta_x, double delta_y, bool precise, Bindings::ScrollGesturePhase phase, Bindings::WheelTicks const& ticks, GC::Ref<WebIDL::Promise> promise)
@@ -1915,7 +1912,7 @@ struct EncodedVideoFilePlayer final : public RefCounted<EncodedVideoFilePlayer> 
 
 }
 
-WebIDL::ExceptionOr<GC::Ref<MediaCapture::MediaStreamTrack>> Internals::create_encoded_video_track(WebIDL::BufferSourceVariant const& media)
+WebIDL::ExceptionOr<GC::Ref<MediaCapture::MediaStreamTrack>> Internals::create_encoded_video_track(ErrorOr<ByteBuffer> media)
 {
     static constexpr size_t MAXIMUM_FRAME_COUNT = 1000;
     static constexpr AK::Duration DEFAULT_FRAME_DURATION = AK::Duration::from_milliseconds(33);
@@ -1924,11 +1921,10 @@ WebIDL::ExceptionOr<GC::Ref<MediaCapture::MediaStreamTrack>> Internals::create_e
         return WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "The media has no video track that can be read"_utf16 };
     };
 
-    auto media_data = WebIDL::get_buffer_source_copy(WebIDL::BufferSource { media });
-    if (media_data.is_error())
+    if (media.is_error())
         return invalid_media();
 
-    auto demuxer_or_error = Media::create_demuxer(Media::IncrementallyPopulatedStream::create_from_buffer(media_data.release_value()));
+    auto demuxer_or_error = Media::create_demuxer(Media::IncrementallyPopulatedStream::create_from_buffer(media.release_value()));
     if (demuxer_or_error.is_error())
         return invalid_media();
     auto demuxer = demuxer_or_error.release_value();
@@ -4266,6 +4262,8 @@ GC::Ptr<JS::Object> Internals::take_context_menu_request()
     if (request->media.has_value()) {
         object->define_direct_property("isPictureInPicture"_utf16_fly_string, JS::Value(request->media->is_picture_in_picture), JS::default_attributes);
         object->define_direct_property("canEnterPictureInPicture"_utf16_fly_string, JS::Value(request->media->can_enter_picture_in_picture), JS::default_attributes);
+        auto playback_rate = request->media->playback_rate.has_value() ? JS::Value(request->media->playback_rate.value()) : JS::js_null();
+        object->define_direct_property("playbackRate"_utf16_fly_string, playback_rate, JS::default_attributes);
     }
     return object;
 }
@@ -4445,6 +4443,11 @@ GC::Ref<WebIDL::Promise> Internals::activate_spelling_menu_item(Bindings::Spelli
 void Internals::toggle_media_context_menu_picture_in_picture()
 {
     page().toggle_media_picture_in_picture_state();
+}
+
+void Internals::set_media_context_menu_playback_rate(double playback_rate)
+{
+    page().set_media_playback_rate(playback_rate);
 }
 
 GC::Ptr<JS::Object> Internals::hit_test_result(double x, double y)

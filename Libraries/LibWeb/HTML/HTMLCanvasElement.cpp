@@ -10,6 +10,7 @@
 #include <LibGC/Heap.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/SharedImage.h>
+#include <LibJS/HostClassBuilder.h>
 #include <LibWeb/Bindings/CanvasRenderingContext2DSettings.h>
 #include <LibWeb/Bindings/ImageBitmapRenderingContextSettings.h>
 #include <LibWeb/Bindings/WebGLRenderingContextBase.h>
@@ -414,7 +415,7 @@ JS::ThrowCompletionOr<RenderingContextSettings> convert_rendering_context_option
     // 5. If contextId is "webgl" or "webgl2", then return the result of converting options to the dictionary type
     //    WebGLContextAttributes.
     if (context_id.is_one_of(u"webgl"sv, u"webgl2"sv))
-        return RenderingContextSettings { TRY(WebGL::convert_to_context_attributes(vm, options)) };
+        return RenderingContextSettings { TRY(WebGL::convert_to_context_attributes(options)) };
 
     // 6. Return null.
     return Empty {};
@@ -547,11 +548,11 @@ WebIDL::ExceptionOr<void> HTMLCanvasElement::to_blob(GC::Ref<WebIDL::CallbackTyp
 
                 // 2. Invoke callback with « result » and "report".
                 auto callback_argument = blob_result ? JS::Value { Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, GC::Ref { *blob_result }) } : JS::js_null();
-                TRY(WebIDL::invoke_callback(*callback, {}, WebIDL::ExceptionBehavior::Report, { { callback_argument } }));
+                WebIDL::web_webidl_invoke_callback_and_report(*callback, JS::js_special_empty_value(), &callback_argument, 1);
                 return {};
             });
             if (maybe_error.is_throw_completion())
-                report_exception(maybe_error.throw_completion(), HTML::relevant_realm(self));
+                web_html_report_the_exception(&HTML::relevant_realm(self), JS::HostABI::value_to_abi(maybe_error.throw_completion().value()));
         }));
     }));
     return {};

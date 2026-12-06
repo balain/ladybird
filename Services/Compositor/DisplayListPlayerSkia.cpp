@@ -76,6 +76,7 @@ struct DisplayListPlayerSkia::RasterState {
         Gfx::IntRect visible_rect_in_raster_pixels {};
         SkMatrix placement {};
         bool draws_pixel_exact { false };
+        bool applies_force_dark { false };
     };
     Vector<VectorImageInProgress, 2> vector_images_in_progress;
 };
@@ -93,18 +94,31 @@ Gfx::PaintingSurface& DisplayListPlayerSkia::surface() const
     return *m_surfaces.last();
 }
 
+static Gfx::FloatMatrix4x4 to_gfx_matrix4x4(SkM44 const& matrix)
+{
+    Gfx::FloatMatrix4x4 result;
+    for (int row = 0; row < 4; ++row) {
+        for (int column = 0; column < 4; ++column)
+            result[row, column] = matrix.rc(row, column);
+    }
+    return result;
+}
+
 // The C++ ends of the raster painter the Rust replay drives.
 struct DisplayListPlayerSkia::PainterCallbacks {
     static DisplayListPlayerSkia& player(void* context) { return *static_cast<DisplayListPlayerSkia*>(context); }
 
     static RustFFI::FfiRasterPainter for_player(DisplayListPlayerSkia& player)
     {
+        auto const& canvas = player.surface().canvas();
+        auto clip_bounds = canvas.getDeviceClipBounds();
         return {
             .context = &player,
-            .canvas_matrix = [](void* context) -> Gfx::FloatMatrix4x4 { return PainterCallbacks::player(context).canvas_matrix(); },
+            .start = {
+                .matrix = to_gfx_matrix4x4(canvas.getLocalToDevice()),
+                .clip_bounds = { clip_bounds.x(), clip_bounds.y(), clip_bounds.width(), clip_bounds.height() },
+            },
             .set_matrix = [](void* context, Gfx::FloatMatrix4x4 const* matrix) { PainterCallbacks::player(context).set_matrix(*matrix); },
-            .would_be_fully_clipped_by_painter = [](void* context, Gfx::IntRect rect) -> bool { return PainterCallbacks::player(context).would_be_fully_clipped_by_painter(rect); },
-            .device_clip_bounds = [](void* context) -> Gfx::IntRect { return PainterCallbacks::player(context).device_clip_bounds(); },
             .push_clip = [](void* context, ReplayClip const* clip) { PainterCallbacks::player(context).push_clip(*clip); },
             .push_clip_path = [](void* context, Gfx::FFI::PathGeometryData const* path, u64 path_identity, Gfx::WindingRule winding_rule) { PainterCallbacks::player(context).push_clip_path(Gfx::PathData::from_ffi(*path), path_identity, winding_rule); },
             .push_layer = [](void* context, ReplayLayer const* layer) { PainterCallbacks::player(context).push_layer(*layer); },
@@ -221,16 +235,6 @@ static SkM44 to_skia_matrix4x4(Gfx::FloatMatrix4x4 const& matrix)
         matrix[3, 1],
         matrix[3, 2],
         matrix[3, 3]);
-}
-
-static Gfx::FloatMatrix4x4 to_gfx_matrix4x4(SkM44 const& matrix)
-{
-    Gfx::FloatMatrix4x4 result;
-    for (int row = 0; row < 4; ++row) {
-        for (int column = 0; column < 4; ++column)
-            result[row, column] = matrix.rc(row, column);
-    }
-    return result;
 }
 
 void DisplayListPlayerSkia::flush(Gfx::PaintingSurface& surface)
@@ -1548,9 +1552,12 @@ RustFFI::VectorImageReplay DisplayListPlayerSkia::begin_vector_image(RustFFI::Ve
                 auto source_rect = visible_rect_in_raster_pixels.translated(-raster_rect.location());
                 auto destination_rect = placement.mapRect(to_skia_rect(visible_rect_in_raster_pixels));
                 auto sampling = draws_pixel_exact ? SkSamplingOptions() : SkSamplingOptions(SkFilterMode::kLinear);
+                SkPaint paint;
+                if (command.apply_force_dark)
+                    paint.setColorFilter(force_dark_image_color_filter());
                 canvas.save();
                 canvas.setMatrix(SkMatrix::I());
-                canvas.drawImageRect(&image, to_skia_rect(source_rect), destination_rect, sampling, nullptr, SkCanvas::kStrict_SrcRectConstraint);
+                canvas.drawImageRect(&image, to_skia_rect(source_rect), destination_rect, sampling, &paint, SkCanvas::kStrict_SrcRectConstraint);
                 canvas.restore();
             };
 
@@ -1590,6 +1597,7 @@ RustFFI::VectorImageReplay DisplayListPlayerSkia::begin_vector_image(RustFFI::Ve
                             .visible_rect_in_raster_pixels = visible_rect_in_raster_pixels,
                             .placement = placement,
                             .draws_pixel_exact = draws_pixel_exact,
+                            .applies_force_dark = command.apply_force_dark,
                         });
                         return RustFFI::VectorImageReplay::IntoRaster;
                     }
@@ -1598,7 +1606,21 @@ RustFFI::VectorImageReplay DisplayListPlayerSkia::begin_vector_image(RustFFI::Ve
         }
     }
 
-    canvas.save();
+    // The image is inverted as one picture, once its records have composited it, as a raster of it would be.
+    if (command.apply_force_dark) {
+        SkPaint paint;
+        paint.setColorFilter(force_dark_image_color_filter());
+        // Without bounds the layer would span the whole clip. A device pixel of margin covers the snapped placement.
+        SkMatrix inverse;
+        if (total_matrix.invert(&inverse)) {
+            auto bounds = inverse.mapRect(total_matrix.mapRect(to_skia_rect(command.rect)).makeOutset(1, 1));
+            canvas.saveLayer(&bounds, &paint);
+        } else {
+            canvas.saveLayer(nullptr, &paint);
+        }
+    } else {
+        canvas.save();
+    }
     // Axis-aligned content edges snap to the device pixel grid, the way integer-rect drawing
     // commands land there by construction — otherwise float rounding in the transform chain
     // leaves single-pixel antialiasing slivers along edges meant to be pixel-exact. The snapped
@@ -1637,9 +1659,12 @@ void DisplayListPlayerSkia::end_vector_image()
     auto source_rect = vector_image.visible_rect_in_raster_pixels.translated(-vector_image.raster_rect_in_raster_pixels.location());
     auto destination_rect = vector_image.placement.mapRect(to_skia_rect(vector_image.visible_rect_in_raster_pixels));
     auto sampling = vector_image.draws_pixel_exact ? SkSamplingOptions() : SkSamplingOptions(SkFilterMode::kLinear);
+    SkPaint paint;
+    if (vector_image.applies_force_dark)
+        paint.setColorFilter(force_dark_image_color_filter());
     canvas.save();
     canvas.setMatrix(SkMatrix::I());
-    canvas.drawImageRect(image.get(), to_skia_rect(source_rect), destination_rect, sampling, nullptr, SkCanvas::kStrict_SrcRectConstraint);
+    canvas.drawImageRect(image.get(), to_skia_rect(source_rect), destination_rect, sampling, &paint, SkCanvas::kStrict_SrcRectConstraint);
     canvas.restore();
 }
 
@@ -1863,26 +1888,10 @@ void DisplayListPlayerSkia::set_matrix(Gfx::FloatMatrix4x4 const& matrix)
     surface().canvas().setMatrix(to_skia_matrix4x4(matrix));
 }
 
-Gfx::FloatMatrix4x4 DisplayListPlayerSkia::canvas_matrix() const
-{
-    return to_gfx_matrix4x4(surface().canvas().getLocalToDevice());
-}
-
 void DisplayListPlayerSkia::clip_path(SkPath path, Gfx::WindingRule winding_rule, bool anti_aliased)
 {
     path.setFillType(to_skia_path_fill_type(winding_rule));
     surface().canvas().clipPath(path, anti_aliased);
-}
-
-bool DisplayListPlayerSkia::would_be_fully_clipped_by_painter(Gfx::IntRect rect) const
-{
-    return surface().canvas().quickReject(to_skia_rect(rect));
-}
-
-Gfx::IntRect DisplayListPlayerSkia::device_clip_bounds() const
-{
-    auto bounds = surface().canvas().getDeviceClipBounds();
-    return { bounds.x(), bounds.y(), bounds.width(), bounds.height() };
 }
 
 }

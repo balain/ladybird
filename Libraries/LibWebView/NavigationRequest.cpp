@@ -122,8 +122,8 @@ NonnullRefPtr<Web::Fetch::Infrastructure::ClientContextSnapshot const> navigatio
         .prohibits_mixed_security_contexts = does_settings_prohibit_mixed_security_contexts(source_navigable),
         .cache_mode_while_loading = HTTP::CacheMode::Default,
         .time_origin = fetch_client.time_origin,
-        .navigable_id = {},
-        .top_level_traversable_id = {},
+        .navigable_id = source_navigable.id(),
+        .top_level_traversable_id = source_navigable.top_level_traversable().id(),
         .referrer_source = move(referrer_source),
         .content_blocker_source_url = source_navigable.active_document_url(),
         .keepalive_quota_accountant = Web::Fetch::Infrastructure::KeepaliveQuotaAccountant::create(),
@@ -143,7 +143,7 @@ ErrorOr<NonnullRefPtr<Web::Fetch::Infrastructure::Request>> create_a_navigation_
         return Error::from_string_literal("The UI process has no record of the fetch client");
 
     // 3. Let request be a new request, with
-    //    url: entry's URL
+    //    URL: entry's URL
     //    client: sourceSnapshotParams's fetch client
     //    destination: "document"
     //    credentials mode: "include"

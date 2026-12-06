@@ -48,7 +48,7 @@ unsafe extern "C" {
     fn web_media_source_queue_a_media_source_task(
         media_element: *mut c_void,
         cell: *mut c_void,
-        steps: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        steps: unsafe extern "C" fn(*mut c_void),
     );
     fn web_media_source_set_live_seekable_range(media_element: *mut c_void, has_range: bool, start: f64, end: f64);
     fn web_media_source_run_media_element_duration_change(media_element: *mut c_void, new_duration: f64);
@@ -1048,24 +1048,25 @@ pub extern "C" fn web_rust_media_source_set_has_ever_been_attached(media_source:
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_media_source_set_assigned_to_media_element(
-    vm: &Vm,
     media_source: &InterfaceCell,
     media_element: &crate::bindings::cpp_cell::LentCppCell<crate::bindings::cpp_cell::cpp_class::Cell>,
 ) {
+    let vm = media_source.vm();
     *media_source_of(media_source).media_element_assigned_to.borrow_mut(vm) = Some(CppCell::from_lent(media_element));
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_media_source_set_ready_state_to_open_and_fire_sourceopen_event(
-    vm: &Vm,
     media_source: &InterfaceCell,
 ) {
+    let vm = media_source.vm();
     media_source_of(media_source).set_ready_state_to_open_and_fire_sourceopen_event(vm);
 }
 
 // https://w3c.github.io/media-source/#mediasource-detach
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_media_source_detach_from_media_element(vm: &Vm, media_source: &InterfaceCell) {
+pub extern "C" fn web_rust_media_source_detach_from_media_element(media_source: &InterfaceCell) {
+    let vm = media_source.vm();
     media_source_of(media_source).detach_from_media_element(vm);
 }
 

@@ -3,6 +3,7 @@ add_subdirectory("test-web")
 if (BUILD_TESTING AND NOT WIN32)
     ladybird_python_test(test-webdriver-http-error-responses.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-devtools-module-environment.py ARGS $<TARGET_FILE:ladybird>)
+    ladybird_python_test(test-devtools-indexed-db-records.py ARGS $<TARGET_FILE:ladybird>)
 endif()
 
 if (BUILD_BROWSER_TESTS_ONLY)
@@ -43,7 +44,6 @@ set(TEST_SOURCES
     TestStructuredSerializeHardening.cpp
     TestStructuredSerializeSharedArrayBuffer.cpp
     TestStyleEngineBridge.cpp
-    TestWebIDLBuffers.cpp
     TestWindowProxyWorld.cpp
     TestWorldCallback.cpp
     TestWrapperWorld.cpp

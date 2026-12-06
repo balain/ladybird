@@ -13,9 +13,15 @@
 #include <AK/DistinctNumeric.h>
 #include <AK/Function.h>
 #include <AK/Result.h>
+#include <AK/ThreadID.h>
 #include <LibCore/EventReceiver.h>
 #include <LibCore/Platform/ThreadQoS.h>
-#include <pthread.h>
+
+#if defined(AK_OS_WINDOWS)
+#    include <LibCore/Handle.h>
+#else
+#    include <pthread.h>
+#endif
 
 namespace Threading {
 
@@ -75,7 +81,7 @@ public:
     Result<T, ThreadError> join();
 
     ByteString thread_name() const;
-    pthread_t tid() const;
+    AK::ThreadID tid() const;
     ThreadState state() const;
     bool is_started() const;
     bool needs_to_be_joined() const;
@@ -83,8 +89,19 @@ public:
 
 private:
     explicit Thread(ESCAPING Function<intptr_t()> action, StringView thread_name);
+
+    void did_exit();
+    void detach_native_thread();
+    Result<void*, ThreadError> join_native_thread();
+
     Function<intptr_t()> m_action;
+#if defined(AK_OS_WINDOWS)
+    Core::Handle m_handle;
+    intptr_t m_exit_code { 0 };
+#else
     pthread_t m_tid {};
+#endif
+    AK::ThreadID m_thread_id;
     ByteString m_thread_name;
     Atomic<ThreadState> m_state { ThreadState::Startable };
     size_t m_stack_size { 0 };
@@ -96,11 +113,9 @@ Result<T, ThreadError> Thread::join()
 {
     VERIFY(needs_to_be_joined());
 
-    void* thread_return = nullptr;
-    int rc = pthread_join(m_tid, &thread_return);
-    if (rc != 0) {
-        return ThreadError { rc };
-    }
+    auto thread_return = join_native_thread();
+    if (thread_return.is_error())
+        return thread_return.release_error();
 
     // The other thread has now stopped running, so a TOCTOU bug is not possible.
     // (If you call join from two different threads, you're doing something *very* wrong anyways.)
@@ -110,20 +125,10 @@ Result<T, ThreadError> Thread::join()
     if constexpr (IsVoid<T>)
         return {};
     else
-        return { static_cast<T>(thread_return) };
+        return { static_cast<T>(thread_return.release_value()) };
 }
 
 }
-
-#ifdef AK_OS_WINDOWS
-template<>
-struct AK::Formatter<pthread_t> : AK::Formatter<FormatString> {
-    ErrorOr<void> format(FormatBuilder& builder, pthread_t const& tid)
-    {
-        return Formatter<FormatString>::format(builder, "{}"sv, pthread_getw32threadid_np(tid));
-    }
-};
-#endif
 
 template<>
 struct AK::Formatter<Threading::Thread> : AK::Formatter<FormatString> {

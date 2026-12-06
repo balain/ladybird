@@ -17,13 +17,11 @@ use super::node_core::NodeType;
 use super::node_objects::create_text;
 use super::node_ref::NodeRef;
 use super::queries::concatenated_data;
-use super::queries::shadow_including_root;
 use super::queries::text_descendants;
 use super::replace::replace_all_collecting;
 use super::rooted_nodes::RootedNodeListCore;
 use super::rooted_nodes::RootedNodes;
 use super::strings::BorrowedString;
-use super::strings::units_are_empty;
 use super::tree_version::bump_dom_tree_version;
 use crate::stage::MainThread;
 
@@ -70,7 +68,7 @@ pub(crate) fn string_replace_all(
     // 1. Let node be null.
     // 2. If string is not the empty string, then set node to a new Text node whose data is string and node document is
     //    parent’s node document.
-    let node = match units_are_empty(string.units()) {
+    let node = match string.units().is_empty() {
         true => None,
         false => Some(create_text(main_thread, parent.document(), string.to_utf16_string())),
     };
@@ -126,7 +124,7 @@ pub(super) fn set_text_content(
         //     String replace all with the given value within this.
         NodeType::DOCUMENT_FRAGMENT_NODE | NodeType::ELEMENT_NODE => {
             // OPTIMIZATION: Replacing nothing with nothing is a no-op. Avoid all invalidation in this case.
-            if node.first_child().is_none() && units_are_empty(value.units()) {
+            if node.first_child().is_none() && value.units().is_empty() {
                 return true;
             }
             string_replace_all(main_thread, node, value, list);
@@ -299,28 +297,6 @@ pub unsafe extern "C" fn rust_dom_string_replace_all(parent: &NodeCell, string: 
     // SAFETY: The list lives for the call, and only this code uses it.
     let mut list = unsafe { RootedNodes::from_core(list) };
     string_replace_all(&mut main_thread, parent, string, &mut list);
-}
-
-/// The result of getRootNode() on the node, with options["composed"] `composed`.
-/// https://dom.spec.whatwg.org/#dom-node-getrootnode
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_get_root_node(node: &NodeCell, composed: bool) -> &NodeCell {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
-    // The getRootNode(options) method steps are to return this’s shadow-including root if options["composed"] is
-    // true; otherwise this’s root.
-    let root = match composed {
-        true => shadow_including_root(node),
-        false => node.root(),
-    };
-    // SAFETY: The root is live as long as the node is.
-    unsafe { &*core::ptr::from_ref(root.cell()) }
 }
 
 /// The length of the node.

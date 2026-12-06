@@ -929,8 +929,28 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         } else {
             input_block_size
         };
+        // NB: Where the min-content and max-content inline sizes of the box are both transferred from its block size, an
+        //     intrinsic size keyword minimum or maximum resolves to the size that is computed here, and cannot change
+        //     it. Resolving one would compute this size again. A calc-size() of such a keyword does change the size,
+        //     so it resolves against the size that came in.
+        let is_transferred_intrinsic_limit = |size: &ComputedSize| {
+            size.is_intrinsic_sizing_constraint() && self.intrinsic_inline_sizes_are_transferred(sized, constraints)
+        };
+        let transferred_intrinsic_limit = |size: &ComputedSize| {
+            size.calc_size().map(|_| {
+                self.resolve_calc_size(
+                    sized,
+                    SizingAxis::Inline,
+                    size,
+                    input_inline_size,
+                    constraints.percentage_basis_inline_size,
+                )
+            })
+        };
         let min_inline = if is_plain_auto(style.min_width()) {
             CssPixels::default()
+        } else if is_transferred_intrinsic_limit(style.min_width()) {
+            transferred_intrinsic_limit(style.min_width()).unwrap_or_default()
         } else {
             self.calculate_inner_inline_size(sized, available_space.inline_size, style.min_width(), constraints)
         };
@@ -938,6 +958,8 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         let specified_max_inline =
             if self.should_treat_max_inline_size_as_none(node, available_space.inline_size, constraints) {
                 max_dimension_value()
+            } else if is_transferred_intrinsic_limit(style.max_width()) {
+                transferred_intrinsic_limit(style.max_width()).unwrap_or_else(max_dimension_value)
             } else {
                 self.calculate_inner_inline_size(sized, available_space.inline_size, style.max_width(), constraints)
             };
@@ -2156,19 +2178,21 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         root.set_content_inline_size(other_axis_size);
         root.set_content_block_size(transferred_size);
         root.has_definite_block_size = true;
-        let result = formatting_context::lay_out_measurement_root_for_its_result(
-            self.pass,
-            node,
-            root,
-            LayoutInput::new(
-                AvailableSpace {
-                    inline_size: AvailableSize::definite(other_axis_size),
-                    block_size: AvailableSize::definite(transferred_size),
-                },
-                constraints,
-                ParticipationInParentFormattingContext::Root,
-            ),
+        let mut input = LayoutInput::new(
+            AvailableSpace {
+                inline_size: AvailableSize::definite(other_axis_size),
+                block_size: AvailableSize::definite(transferred_size),
+            },
+            constraints,
+            ParticipationInParentFormattingContext::Root,
         );
+        // NB: This measures the block size of the contents of the box. A flex or grid container whose max-height is an
+        //     intrinsic size keyword would otherwise resolve it inside, which asks for this measurement again.
+        input.sizing.root_is_measured_for_its_content_block_size = matches!(
+            formatting_context::independent_formatting_context_type(node, &self.pass),
+            formatting_context::FormattingContextType::Flex | formatting_context::FormattingContextType::Grid
+        );
+        let result = formatting_context::lay_out_measurement_root_for_its_result(self.pass, node, root, input);
         result
             .content_block_size_for_aspect_ratio_minimum
             .unwrap_or(result.automatic_content_block_size)
@@ -4683,10 +4707,17 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
     ) -> CssPixels {
         let node = sized.node;
         if preferred_size.is_auto() && self.facts(node).has_preferred_aspect_ratio() {
-            // NB: A replaced element's calc-size() height resolves against its own automatic height, which its width
-            //     then follows through the ratio.
+            // NB: A replaced element's calc-size() size resolves against its own automatic height, which its width
+            //     then follows through the ratio. This is the height before its minimum and maximum apply: the size
+            //     asked for may be one of those, and asking for the used block size would ask for it again without
+            //     end.
             if preferred_size.calc_size().is_some() && self.facts(node).is_replaced_box() {
-                return self.compute_block_size_for_replaced_element(sized, available_space, constraints);
+                return self.tentative_block_size_for_replaced_element(
+                    sized,
+                    preferred_size,
+                    available_space,
+                    constraints,
+                );
             }
             let block_size = self.content_block_size_from_aspect_ratio(sized, sized.metrics().content_inline_size());
             return self.resolve_calc_size(

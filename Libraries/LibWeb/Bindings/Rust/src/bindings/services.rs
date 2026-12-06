@@ -53,9 +53,6 @@ unsafe extern "C" {
     /// Whether the realm exposes the [Experimental] member with the name, which is ASCII.
     pub(crate) fn web_bindings_realm_exposes_experimental_member(realm: *mut c_void, name: ak::Span<'_, u8>) -> bool;
 
-    pub(crate) fn web_bindings_report_an_exception(realm: *mut c_void, exception: u64);
-    pub(crate) fn web_bindings_report_an_exception_to_global_object(realm: *mut c_void, exception: u64);
-
     /// Runs the steps with the context while an execution context of the realm is on the stack, as an
     /// HTML::TemporaryExecutionContext puts it there, with callbacks enabled if `callbacks_enabled`.
     pub(crate) fn web_bindings_with_temporary_execution_context(
@@ -113,12 +110,10 @@ unsafe extern "C" {
         exception: *mut libweb_rust::dom::bindings::HookException,
     ) -> libjs_rust::api::RawNativeFunctionResult;
 
-    /// Whether the object is the exotic object of a WindowProxy.
-    pub(crate) fn web_bindings_object_is_window_proxy(object: *mut c_void) -> bool;
-
-    /// The object that scripts of the realm see for the WindowProxy whose exotic object this is: that of the
-    /// WindowProxy of its browsing context for the wrapper world of the realm, or the object itself if it has none.
-    pub(crate) fn web_bindings_window_proxy_object_in_realm(object: *mut c_void, realm: *mut c_void) -> *mut c_void;
+    /// The object that scripts of the realm see for the WindowProxy, a pointer to a HTML::WindowProxy, or null if the
+    /// WindowProxy is null: that of the WindowProxy of its browsing context for the wrapper world of the realm, or
+    /// its own object if it has none.
+    pub(crate) fn web_bindings_window_proxy_in_realm(window_proxy: *mut c_void, realm: *mut c_void) -> *mut c_void;
 
     /// Runs the extract an origin operation of the object, https://html.spec.whatwg.org/multipage/browsers.html#extract-an-origin,
     /// if it is a platform object of an interface implemented in C++ or a WindowProxy, and calls `on_origin` with the
@@ -128,15 +123,6 @@ unsafe extern "C" {
         ctx: *mut c_void,
         on_origin: unsafe extern "C" fn(*mut c_void, *const liburl_rust::FfiOrigin),
     ) -> bool;
-
-    /// HTML::perform_a_security_check() of the value, with the identifier, which is ASCII, and the
-    /// HTML::SecurityCheckType.
-    pub(crate) fn web_bindings_perform_a_security_check(
-        realm: *mut c_void,
-        platform_object: u64,
-        identifier: ak::Span<'_, u8>,
-        check_type: u8,
-    ) -> libjs_rust::api::RawNativeFunctionResult;
 
     /// The wrapper in the realm of a new DOMException with the name, which is ASCII, and the message, a borrowed
     /// AK::Utf16String.

@@ -17,7 +17,7 @@ use libjs_rust::api::{
     Array, ArrayBuffer, ArrayBufferOrder, ArrayBufferShared, DataView, ErrorKind, ErrorType, FunctionObject, Gc,
     IntegrityLevel, MarkedVec, Must, Object, PrimitiveString, PropertyKey, ThrowCompletionOr, Trace, TypedArrayBase,
     TypedArrayKind, Value, Vm, create_typed_array_on_buffer, get_iterator_from_method_impl, get_view_byte_length,
-    is_typed_array_out_of_bounds, is_view_out_of_bounds, iterator_step_value,
+    host_class_of, host_data_of, is_typed_array_out_of_bounds, is_view_out_of_bounds, iterator_step_value,
     make_data_view_with_buffer_witness_record, make_typed_array_with_buffer_witness_record, to_well_formed,
     typed_array_byte_length,
 };
@@ -27,10 +27,10 @@ use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::interface::{Interface, Ref, create_dictionary_object, wrap};
 use crate::bindings::promise::WebIdlPromise;
 use crate::bindings::services::{
-    web_bindings_cell_of_wrapper, web_bindings_object_implements_interface, web_bindings_object_is_window_proxy,
-    web_bindings_window_proxy_object_in_realm,
+    web_bindings_cell_of_wrapper, web_bindings_object_implements_interface, web_bindings_window_proxy_in_realm,
 };
 use crate::bindings::{CallContext, WebIdlResult};
+use crate::html::window_proxy::web_html_window_proxy_hooks;
 
 /// A USVString, a string without lone surrogates. Its UTF-16 code units are always well-formed. It is one word, which
 /// the C++ steps of a [RustBindings] member read as the AK::Utf16String in a sequence of them.
@@ -1489,8 +1489,10 @@ pub(crate) fn to_cpp_interface_in_union(
 
 /// The WindowProxy whose exotic object this is, if any.
 pub(crate) fn window_proxy_from_object(object: Gc<Object>) -> Option<CppInterface> {
-    // SAFETY: The object is live.
-    unsafe { web_bindings_object_is_window_proxy(object.as_ptr().cast()) }.then_some(CppInterface(object))
+    // NB: The internal methods of a WindowProxy are those of its host class, which no other host class shares.
+    host_class_of(&object)
+        .is_some_and(|host_class| core::ptr::eq(host_class.hooks, (&raw const web_html_window_proxy_hooks).cast()))
+        .then_some(CppInterface(object))
 }
 
 /// A WindowProxy converted from a JS value, https://webidl.spec.whatwg.org/#js-interface
@@ -1506,12 +1508,34 @@ pub(crate) fn to_window_proxy(vm: &Vm, value: Value) -> ThrowCompletionOr<CppInt
     vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAnObjectOfType, &[&"WindowProxy"])
 }
 
+/// The WindowProxy that LibWeb returned, a pointer to a HTML::WindowProxy, as the object that scripts of the realm of
+/// the call context see for it, if it is not null.
+///
+/// # Safety
+///
+/// `window_proxy` must be null or a live HTML::WindowProxy.
+pub(crate) unsafe fn window_proxy_in_realm(
+    cx: &CallContext,
+    window_proxy: *mut core::ffi::c_void,
+) -> Option<CppInterface> {
+    // SAFETY: Guaranteed by the caller, and the realm is live.
+    let object = unsafe { web_bindings_window_proxy_in_realm(window_proxy, cx.realm().as_ptr().cast()) };
+    // SAFETY: LibWeb returns null or the live object of a WindowProxy.
+    NonNull::new(object.cast::<Object>()).map(|object| CppInterface(unsafe { Gc::from_non_null(object) }))
+}
+
+/// The HTML::WindowProxy whose exotic object the WindowProxy is.
+pub(crate) fn window_proxy_cell(window_proxy: CppInterface) -> *mut core::ffi::c_void {
+    host_data_of(&window_proxy.0)
+        .expect("the object of a WindowProxy holds the WindowProxy")
+        .as_ptr()
+}
+
 /// A WindowProxy converted to a JS value, as the object that scripts of the realm see for it.
 pub(crate) fn window_proxy_to_js(cx: &CallContext, window_proxy: CppInterface) -> Value {
-    // SAFETY: The object and the realm are live.
-    let object = unsafe {
-        web_bindings_window_proxy_object_in_realm(window_proxy.0.as_ptr().cast(), cx.realm().as_ptr().cast())
-    };
+    // SAFETY: The WindowProxy and the realm are live.
+    let object =
+        unsafe { web_bindings_window_proxy_in_realm(window_proxy_cell(window_proxy), cx.realm().as_ptr().cast()) };
     let object = NonNull::new(object.cast::<Object>()).expect("a WindowProxy has an object");
     // SAFETY: LibWeb returns a live object.
     Value::from_object(unsafe { Gc::from_non_null(object) })

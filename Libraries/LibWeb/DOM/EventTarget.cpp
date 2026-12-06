@@ -10,19 +10,11 @@
 
 #include <AK/StringBuilder.h>
 #include <LibGC/Heap.h>
-#include <LibJS/Runtime/AbstractOperations.h>
 #include <LibJS/Runtime/ExternalMemory.h>
-#include <LibJS/Runtime/GlobalEnvironment.h>
-#include <LibJS/Runtime/NativeFunction.h>
-#include <LibJS/Runtime/ObjectEnvironment.h>
-#include <LibJS/Runtime/PrimitiveString.h>
-#include <LibJS/Runtime/VM.h>
-#include <LibJS/Runtime/Value.h>
-#include <LibJS/ScriptCompilation.h>
 #include <LibWeb/Bindings/EventTarget.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
+#include <LibWeb/Bindings/RustEventTarget.h>
 #include <LibWeb/Bindings/Wrappable.h>
-#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
 #include <LibWeb/DOM/AbortSignal.h>
 #include <LibWeb/DOM/BindingsGlue.h>
@@ -35,8 +27,6 @@
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/Gamepad/EventNames.h>
 #include <LibWeb/HTML/AttributeNames.h>
-#include <LibWeb/HTML/BeforeUnloadEvent.h>
-#include <LibWeb/HTML/ErrorEvent.h>
 #include <LibWeb/HTML/EventHandler.h>
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
@@ -48,7 +38,6 @@
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/Navigable.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/ExceptionReporter.h>
 #include <LibWeb/HTML/Storage.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
@@ -63,18 +52,6 @@
 #include <LibWebCommon/UIEvents/KeyCode.h>
 
 namespace Web::Bindings {
-
-GC::Ref<JS::Environment> new_event_handler_object_environment(JS::Realm& realm, GC::Ref<DOM::EventTarget> target, GC::Ref<JS::Environment> outer_environment)
-{
-    return JS::new_object_environment(*wrap(host_defined_wrapper_world(realm), realm, target), true, outer_environment);
-}
-
-JS::Realm* callback_realm(WebIDL::CallbackType* callback)
-{
-    if (!callback)
-        return nullptr;
-    return &callback->associated_realm();
-}
 
 HTML::Window* window_from_callback(WebIDL::CallbackType& callback)
 {
@@ -98,51 +75,20 @@ DOM::EventTarget* current_target_global(WebIDL::CallbackType& callback, DOM::Eve
     return HTML::window_from_global_object(wrapper->shape().realm().global_object());
 }
 
-void report_exception_for_callback(WebIDL::CallbackType& callback, JS::Value exception)
-{
-    auto& realm = callback.associated_realm();
-    HTML::report_an_exception(realm.global_object(), exception);
-}
-
-JS::Completion invoke_event_listener(WebIDL::CallbackType& callback, DOM::Event& event)
-{
-    auto& callback_realm = callback.associated_realm();
-    auto this_value = current_target_wrapper(callback_realm, event);
-    auto& event_realm = this_value ? this_value->shape().realm() : callback_realm;
-    auto wrapped_event = Bindings::event(event_realm, GC::Ref { event });
-
-    static Utf16FlyString const& handle_event = *new Utf16FlyString("handleEvent"_utf16_fly_string);
-    // Inner invoke has just skipped the listener if its callback's Window has a document that isn't fully active.
-    return WebIDL::call_user_object_operation(callback, handle_event, this_value.ptr(), { { wrapped_event } }, WebIDL::RefuseCallbackFromInactiveWindow::No);
-}
-
-JS::Completion invoke_event_handler(WebIDL::CallbackType& callback, DOM::Event& event, bool special_error_event_handling)
-{
-    // FIXME: This rewraps the this value from DOM::EventTarget::activate_event_handler().
-    //        If that is observable, we must reuse the original callback this value instead.
-    if (special_error_event_handling) {
-        auto error_information = HTML::error_event_information(event).release_value();
-        auto& vm = callback.callback->vm();
-        auto wrapped_message = JS::PrimitiveString::create(vm, move(error_information.message));
-        auto wrapped_filename = JS::PrimitiveString::create(vm, move(error_information.filename));
-        auto wrapped_lineno = JS::Value(error_information.lineno);
-        auto wrapped_colno = JS::Value(error_information.colno);
-
-        auto this_value = current_target_wrapper(callback.associated_realm(), event);
-        return WebIDL::invoke_callback(callback, this_value.ptr(), { { wrapped_message, wrapped_filename, wrapped_lineno, wrapped_colno, error_information.error } });
-    }
-
-    auto& callback_realm = callback.associated_realm();
-    auto this_value = current_target_wrapper(callback_realm, event);
-    auto& event_realm = this_value ? this_value->shape().realm() : callback_realm;
-    auto wrapped_event = Bindings::event(event_realm, GC::Ref { event });
-
-    return WebIDL::invoke_callback(callback, this_value.ptr(), { { wrapped_event } });
-}
-
 }
 
 namespace Web::DOM {
+
+extern "C" {
+// Defined in Bindings/Rust/src/dom/event_handlers.rs.
+WebIDL::CallbackType* web_dom_create_event_handler_listener_callback(WebIDL::CallbackType* event_handler_value, HTML::EnvironmentSettingsObject*);
+
+// Called by Bindings/Rust/src/dom/event_handler_processing.rs and Bindings/Rust/src/dom/event_handlers.rs.
+WebIDL::CallbackType* web_dom_current_event_handler_for_event(Event&, UncompiledEventHandler*, Bindings::RustInterfaceCell** special_error_event, Bindings::RustInterfaceCell** before_unload_event, bool* is_beforeunload);
+WebIDL::CallbackType* web_dom_event_handler_callback_for_event(Event&, WebIDL::CallbackType&, Bindings::RustInterfaceCell** special_error_event, Bindings::RustInterfaceCell** before_unload_event, bool* is_beforeunload);
+bool web_dom_uncompiled_event_handler(UncompiledEventHandler const&, EventTarget** element, EventTarget** document, EventTarget** form_owner, HTML::EnvironmentSettingsObject** settings_object, FlatPtr* body);
+void web_dom_set_event_handler_value(HTML::EventHandler&, WebIDL::CallbackType*);
+}
 
 GC_DEFINE_ALLOCATOR(EventTarget);
 
@@ -546,7 +492,7 @@ static Optional<Utf16FlyString> event_name_from_event_handler_attribute_local_na
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-attributes:event-handler-idl-attributes-2
-WebIDL::CallbackType* EventTarget::event_handler_attribute(Utf16FlyString const& name)
+WebIDL::CallbackType* EventTarget::event_handler_attribute(Utf16FlyString const& name, UncompiledEventHandler& uncompiled_handler)
 {
     // 1. Let eventTarget be the result of determining the target of an event handler given this object and name.
     auto target = determine_target_of_event_handler(*this, name);
@@ -556,14 +502,16 @@ WebIDL::CallbackType* EventTarget::event_handler_attribute(Utf16FlyString const&
         return nullptr;
 
     // 3. Return the result of getting the current value of the event handler given eventTarget and name.
-    return target->get_current_value_of_event_handler(name);
+    return target->event_handler_value(name, uncompiled_handler);
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#getting-the-current-value-of-the-event-handler
-WebIDL::CallbackType* EventTarget::get_current_value_of_event_handler(Utf16FlyString const& name)
+WebIDL::CallbackType* EventTarget::event_handler_value(Utf16FlyString const& name, UncompiledEventHandler& uncompiled_handler)
 {
     // 1. Let handlerMap be eventTarget's event handler map. (NOTE: Not necessary)
-    auto& handler_map = ensure_data().event_handler_map;
+    if (!m_data)
+        return nullptr;
+    auto& handler_map = m_data->event_handler_map;
 
     // 2. Let eventHandler be handlerMap[name].
     auto event_handler_iterator = handler_map.find(name);
@@ -576,125 +524,71 @@ WebIDL::CallbackType* EventTarget::get_current_value_of_event_handler(Utf16FlySt
     if (event_handler_iterator == handler_map.end())
         return nullptr;
 
-    auto& event_handler = event_handler_iterator->value;
+    auto& event_handler = *event_handler_iterator->value;
 
     // 3. If eventHandler's value is an internal raw uncompiled handler, then:
-    if (event_handler->value.has<Utf16String>()) {
-        // 1. If eventTarget is an element, then let element be eventTarget, and document be element's node document.
-        //    Otherwise, eventTarget is a Window object, let element be null, and document be eventTarget's associated Document.
-        GC::Ptr<Element> element;
-        GC::Ptr<Document> document;
-
-        if (auto* element_event_target = as_if<Element>(this)) {
-            element = element_event_target;
-            document = &element_event_target->document();
-        } else {
-            auto& window_event_target = as<HTML::Window>(*this);
-            document = window_event_target.associated_document();
-        }
-
-        VERIFY(document);
-
-        // 2. If scripting is disabled for document, then return null.
-        if (document->is_scripting_disabled())
-            return nullptr;
-
-        // 3. Let body be the uncompiled script body in eventHandler's value.
-        auto const& body = event_handler->value.get<Utf16String>();
-
-        // FIXME: 4. Let location be the location where the script body originated, as given by eventHandler's value.
-
-        // 5. If element is not null and element has a form owner, let form owner be that form owner. Otherwise, let form owner be null.
-        GC::Ptr<HTML::HTMLFormElement> form_owner;
-        if (auto* form_associated_element = as_if<HTML::FormAssociatedElement>(element.ptr())) {
-            if (auto* form = form_associated_element->form())
-                form_owner = form;
-        }
-
-        // 6. Let settings object be the relevant settings object of document.
-        auto& settings_object = document->relevant_settings_object();
-
-        // Build source text and parameter strings for the event handler function.
-        Utf16StringBuilder source_builder;
-        Utf16View parameters_string;
-
-        // sourceText / ParameterList
-        if (name == HTML::EventNames::error && is<HTML::Window>(this)) {
-            //  -> If name is onerror and eventTarget is a Window object
-            //      Let the function have five arguments, named event, source, lineno, colno, and error.
-            source_builder.appendff("function on{}(event, source, lineno, colno, error) {{\n{}\n}}", name, body);
-            parameters_string = u"event, source, lineno, colno, error"sv;
-        } else {
-            //  -> Otherwise
-            //      Let the function have a single argument called event.
-            source_builder.appendff("function on{}(event) {{\n{}\n}}", name, body);
-            parameters_string = u"event"sv;
-        }
-
-        auto source_text = source_builder.to_string();
-
-        auto& vm = JS::VM::the();
-
-        auto compiled_function = JS::CompiledDynamicFunction::compile(vm, source_text, parameters_string, body, JS::FunctionKind::Normal);
-
-        // 7. If body is not parsable as FunctionBody or if parsing detects an early error, then follow these substeps:
-        if (compiled_function.is_error()) {
-            // 1. Set eventHandler's value to null.
-            event_handler->value = GC::Ptr<WebIDL::CallbackType> {};
-
-            // 2. Let syntaxError be a new SyntaxError exception associated with settings object's realm which describes
-            //    the error while parsing. It should be based on location, where the script body originated.
-            // FIXME: Base the error on location.
-            auto syntax_error = JS::SyntaxError::create(settings_object.realm(), compiled_function.release_error());
-
-            // 3. Report an exception with syntaxError for settings object's global object.
-            HTML::report_an_exception(settings_object.global_object(), syntax_error);
-
-            // 4. Return null.
-            return nullptr;
-        }
-
-        // 8. Push settings object's realm execution context onto the JavaScript execution context stack; it is now the running JavaScript execution context.
-        vm.push_execution_context(settings_object.realm_execution_context());
-
-        // scope
-        //  1. Let realm be settings object's Realm.
-        auto& realm = settings_object.realm();
-
-        //  2. Let scope be realm.[[GlobalEnv]].
-        auto scope = GC::Ref<JS::Environment> { realm.global_environment() };
-
-        // 3. If eventHandler is an element's event handler, then set scope to NewObjectEnvironment(document, true, scope).
-        //    (Otherwise, eventHandler is a Window object's event handler.)
-        if (is<Element>(this))
-            scope = Bindings::new_event_handler_object_environment(realm, GC::Ref { *document }, scope);
-
-        //  4. If form owner is not null, then set scope to NewObjectEnvironment(form owner, true, scope).
-        if (form_owner)
-            scope = Bindings::new_event_handler_object_environment(realm, GC::Ref { *form_owner }, scope);
-
-        //  5. If element is not null, then set scope to NewObjectEnvironment(element, true, scope).
-        if (element)
-            scope = Bindings::new_event_handler_object_environment(realm, GC::Ref { *element }, scope);
-
-        // 9. Let function be the result of calling OrdinaryFunctionCreate.
-        auto function = compiled_function.value().instantiate(realm, *scope, nullptr, JS::ScriptOrModule {});
-
-        // 10. Remove settings object's realm execution context from the JavaScript execution context stack.
-        auto* popped_execution_context = vm.pop_execution_context();
-        VERIFY(popped_execution_context == &settings_object.realm_execution_context());
-
-        // 11. Set function.[[ScriptOrModule]] to null.
-        // NB: Step 9 already did this by instantiating the function with an empty script or module.
-
-        // 12. Set eventHandler's value to the result of creating a Web IDL EventHandler callback function object whose object reference is function and whose callback context is settings object.
-        // FIXME: Update this comment once the ShadowRealm proposal is merged to pass realm.
-        event_handler->value = GC::Ptr(GC::Heap::the().allocate<WebIDL::CallbackType>(*function, realm));
+    // NB: The Rust bindings run the substeps, see web_dom_uncompiled_event_handler().
+    if (event_handler.value.has<Utf16String>()) {
+        uncompiled_handler = { this, &event_handler, event_handler_iterator->key.raw_identity() };
+        return nullptr;
     }
 
     // 4. Return eventHandler's value.
-    VERIFY(event_handler->value.has<GC::Ptr<WebIDL::CallbackType>>());
-    return event_handler->value.get_pointer<GC::Ptr<WebIDL::CallbackType>>()->ptr();
+    return event_handler.value.get<GC::Ptr<WebIDL::CallbackType>>().ptr();
+}
+
+// Steps 3.1 to 3.6 of https://html.spec.whatwg.org/multipage/webappapis.html#getting-the-current-value-of-the-event-handler,
+// for the Rust bindings, which compile the event handler, in Libraries/LibWeb/Bindings/Rust/src/dom/event_handlers.rs:
+// writes element (null if there is none), document, form owner (null if there is none), settings object, and body, an
+// AK::Utf16String that the event handler lends, and returns false if scripting is disabled for document.
+bool web_dom_uncompiled_event_handler(UncompiledEventHandler const& uncompiled_handler, EventTarget** element_out, EventTarget** document_out, EventTarget** form_owner_out, HTML::EnvironmentSettingsObject** settings_object_out, FlatPtr* body_out)
+{
+    auto& event_target = *uncompiled_handler.event_target;
+
+    // 1. If eventTarget is an element, then let element be eventTarget, and document be element's node document.
+    //    Otherwise, eventTarget is a Window object, let element be null, and document be eventTarget's associated Document.
+    GC::Ptr<Element> element;
+    GC::Ptr<Document> document;
+
+    if (auto* element_event_target = as_if<Element>(event_target)) {
+        element = element_event_target;
+        document = &element_event_target->document();
+    } else {
+        auto& window_event_target = as<HTML::Window>(event_target);
+        document = window_event_target.associated_document();
+    }
+
+    VERIFY(document);
+
+    // 2. If scripting is disabled for document, then return null.
+    if (document->is_scripting_disabled())
+        return false;
+
+    // 3. Let body be the uncompiled script body in eventHandler's value.
+    *body_out = uncompiled_handler.event_handler->value.get<Utf16String>().raw_identity();
+
+    // FIXME: 4. Let location be the location where the script body originated, as given by eventHandler's value.
+
+    // 5. If element is not null and element has a form owner, let form owner be that form owner. Otherwise, let form owner be null.
+    GC::Ptr<HTML::HTMLFormElement> form_owner;
+    if (auto* form_associated_element = as_if<HTML::FormAssociatedElement>(element.ptr())) {
+        if (auto* form = form_associated_element->form())
+            form_owner = form;
+    }
+
+    // 6. Let settings object be the relevant settings object of document.
+    *settings_object_out = &document->relevant_settings_object();
+
+    *element_out = element.ptr();
+    *document_out = document.ptr();
+    *form_owner_out = form_owner.ptr();
+    return true;
+}
+
+// Sets the value of the event handler to the callback, or to null, for the Rust bindings.
+void web_dom_set_event_handler_value(HTML::EventHandler& event_handler, WebIDL::CallbackType* value)
+{
+    event_handler.value = GC::Ptr<WebIDL::CallbackType> { value };
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-attributes:event-handler-idl-attributes-3
@@ -745,22 +639,6 @@ void EventTarget::set_event_handler_attribute(Utf16FlyString const& name, GC::Pt
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#activate-an-event-handler
-static JS::Realm& event_handler_listener_realm(EventTarget& event_target, HTML::EventHandler& event_handler)
-{
-    if (auto* callback = event_handler.value.get_pointer<GC::Ptr<WebIDL::CallbackType>>()) {
-        if (auto* realm = Bindings::callback_realm(callback->ptr()))
-            return *realm;
-    }
-
-    if (auto* node = as_if<Node>(&event_target))
-        return node->document().relevant_settings_object().realm();
-
-    if (auto* window = as_if<HTML::Window>(&event_target))
-        return window->associated_document().relevant_settings_object().realm();
-
-    VERIFY_NOT_REACHED();
-}
-
 void EventTarget::activate_event_handler(Utf16FlyString const& name, HTML::EventHandler& event_handler)
 {
     // 1. Let handlerMap be eventTarget's event handler map.
@@ -771,34 +649,27 @@ void EventTarget::activate_event_handler(Utf16FlyString const& name, HTML::Event
     if (event_handler.listener)
         return;
 
-    JS::Realm& realm = event_handler_listener_realm(*this, event_handler);
-
     // 4. Let callback be the result of creating a Web IDL EventListener instance representing a reference to a function of one argument that executes the steps of the event handler processing algorithm, given eventTarget, name, and its argument.
     //    The EventListener's callback context can be arbitrary; it does not impact the steps of the event handler processing algorithm. [DOM]
-
-    // NB: The listener below is eventTarget's and has type name, so the event it is called with gives both, and the
-    //     function needs no captures.
-    auto callback_function = JS::NativeFunction::create(
-        realm, +[](JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
-            // The event dispatcher should only call this with one argument.
-            VERIFY(vm.argument_count() == 1);
-
-            // The argument must be an object and it must be an Event.
-            auto* event = Bindings::event_from_callback_argument(vm);
-            VERIFY(event);
-
-            TRY(event->current_target()->process_event_handler_for_event(event->type(), *event));
-            return JS::js_undefined();
-        },
-        0, Utf16FlyString {}, &realm);
-
-    // NOTE: As per the spec, the callback context is arbitrary.
-    auto callback = GC::Heap::the().allocate<WebIDL::CallbackType>(*callback_function, realm);
+    // NB: The Rust bindings create the callback, in Libraries/LibWeb/Bindings/Rust/src/dom/event_handlers.rs, in the
+    //     realm of the event handler's value if that is a callback, and otherwise in the realm of the relevant settings
+    //     object of the document of eventTarget, an element or a Window, whose handler is uncompiled.
+    WebIDL::CallbackType* value = nullptr;
+    if (auto* callback = event_handler.value.get_pointer<GC::Ptr<WebIDL::CallbackType>>())
+        value = callback->ptr();
+    HTML::EnvironmentSettingsObject* settings_object = nullptr;
+    if (!value) {
+        if (auto* node = as_if<Node>(this))
+            settings_object = &node->document().relevant_settings_object();
+        else
+            settings_object = &as<HTML::Window>(*this).associated_document().relevant_settings_object();
+    }
+    auto& callback = *web_dom_create_event_handler_listener_callback(value, settings_object);
 
     // 5. Let listener be a new event listener whose type is the event handler event type corresponding to eventHandler and callback is callback.
     auto listener = GC::Heap::the().allocate<DOMEventListener>();
     listener->type = name;
-    listener->callback = IDLEventListener::create(*callback);
+    listener->callback = IDLEventListener::create(callback);
 
     // 6. Add an event listener with eventTarget and listener.
     add_an_event_listener(*listener);
@@ -860,77 +731,45 @@ void EventTarget::erase_all_event_listeners_and_handlers()
     remove_all_event_listeners();
 }
 
-// https://html.spec.whatwg.org/multipage/webappapis.html#the-event-handler-processing-algorithm
-JS::ThrowCompletionOr<void> EventTarget::process_event_handler_for_event(Utf16FlyString const& name, Event& event)
+// Steps 2 to 5 of https://html.spec.whatwg.org/multipage/webappapis.html#the-event-handler-processing-algorithm, given
+// the event's currentTarget and type, for the rest of the algorithm in the Rust bindings, in
+// Libraries/LibWeb/Bindings/Rust/src/dom/event_handler_processing.rs. For an event handler whose value is an internal
+// raw uncompiled handler, writes it to uncompiled_handler and returns null, and the bindings run the steps from step 3
+// on through web_dom_event_handler_callback_for_event() once they have compiled it.
+WebIDL::CallbackType* web_dom_current_event_handler_for_event(Event& event, UncompiledEventHandler* uncompiled_handler, Bindings::RustInterfaceCell** special_error_event, Bindings::RustInterfaceCell** before_unload_event, bool* is_beforeunload)
 {
-    // FIXME: 1. If the result of WebDriver BiDi scripting is enabled with eventTarget's relevant settings object is false,
-    //           then return.
-
     // 2. Let callback be the result of getting the current value of the event handler given eventTarget and name.
-    auto* callback = get_current_value_of_event_handler(name);
+    auto* callback = event.current_target()->event_handler_value(event.type(), *uncompiled_handler);
 
     // 3. If callback is null, then return.
     if (!callback)
-        return {};
+        return nullptr;
+
+    return web_dom_event_handler_callback_for_event(event, *callback, special_error_event, before_unload_event, is_beforeunload);
+}
+
+// Steps 4 and 5 of https://html.spec.whatwg.org/multipage/webappapis.html#the-event-handler-processing-algorithm, given
+// callback, see web_dom_current_event_handler_for_event().
+WebIDL::CallbackType* web_dom_event_handler_callback_for_event(Event& event, WebIDL::CallbackType& callback, Bindings::RustInterfaceCell** special_error_event, Bindings::RustInterfaceCell** before_unload_event, bool* is_beforeunload)
+{
+    auto& event_target = *event.current_target();
+    auto const& name = event.type();
 
     // 4. If callback's associated realm's global object is a Window object whose associated Document is not fully
     //    active, then return.
-    if (auto* window = Bindings::window_from_callback(*callback); window && !window->associated_document().is_fully_active())
-        return {};
+    if (auto* window = Bindings::window_from_callback(callback); window && !window->associated_document().is_fully_active())
+        return nullptr;
 
     // 5. Let special error event handling be true if event is an ErrorEvent object, event's type is error, and event's currentTarget implements the WindowOrWorkerGlobalScope mixin.
     //    Otherwise, let special error event handling be false.
-    bool special_error_event_handling = HTML::is_error_event(event) && event.type() == HTML::EventNames::error && is<HTML::WindowOrWorkerGlobalScopeMixin>(event.current_target().ptr());
+    if (name == HTML::EventNames::error && is<HTML::WindowOrWorkerGlobalScopeMixin>(event_target))
+        *special_error_event = event.rust_event_owner(Bindings::InterfaceName::ErrorEvent);
 
-    // 6. Process the Event object event as follows:
-    JS::Completion return_value_or_error;
+    // NB: Step 7 processes the return value of a BeforeUnloadEvent of type beforeunload.
+    *is_beforeunload = name == HTML::EventNames::beforeunload;
+    *before_unload_event = event.rust_event_owner(Bindings::InterfaceName::BeforeUnloadEvent);
 
-    return_value_or_error = Bindings::invoke_event_handler(*callback, event, special_error_event_handling);
-
-    // If an exception gets thrown by the callback, end these steps and allow the exception to propagate. (It will propagate to the DOM event dispatch logic, which will then report the exception.)
-    if (return_value_or_error.is_error())
-        return return_value_or_error.release_error();
-
-    // FIXME: Ideally, invoke_callback would convert JS::Value to the appropriate return type for us as per the spec, but it doesn't currently.
-    auto return_value = return_value_or_error.value();
-
-    auto is_beforeunload = event.type() == HTML::EventNames::beforeunload;
-
-    // 7. Process return value as follows:
-    auto before_unload_event_return_value = HTML::before_unload_event_return_value(event);
-    if (before_unload_event_return_value.has_value() && is_beforeunload) {
-        // ->  If event is a BeforeUnloadEvent object and event's type is "beforeunload"
-        //         If return value is not null, then:
-        if (!return_value.is_nullish()) {
-            // 1. Set event's canceled flag.
-            event.set_cancelled(true);
-
-            // 2. If event's returnValue attribute's value is the empty string, then set event's returnValue attribute's value to return value.
-            if (before_unload_event_return_value->is_empty())
-                HTML::set_before_unload_event_return_value(event, TRY(return_value.to_utf16_string(vm())));
-        }
-    }
-
-    if (special_error_event_handling) {
-        // -> If special error event handling is true
-        //      If return value is true, then set event's canceled flag.
-        // NB: the return type of EventHandler is `any`, so no coercion happens, meaning we have to check if it's a
-        //     boolean first.
-        if (return_value.is_boolean() && return_value.as_bool())
-            event.set_cancelled(true);
-    } else {
-        // -> Otherwise
-        //      If return value is false, then set event's canceled flag.
-        // NB: the return type of EventHandler is `any`, so no coercion happens, meaning we have to check if it's a
-        //     boolean first.
-        // NOTE: If we've gotten to this "Otherwise" clause because event's type is "beforeunload" but event is not a
-        //       BeforeUnloadEvent object, then return value will never be false, since in such cases return value will
-        //       have been coerced into either null or a DOMString.
-        if (return_value.is_boolean() && !return_value.as_bool() && !is_beforeunload)
-            event.set_cancelled(true);
-    }
-
-    return {};
+    return &callback;
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-attributes:concept-element-attributes-change-ext

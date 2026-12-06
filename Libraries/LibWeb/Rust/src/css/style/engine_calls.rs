@@ -164,6 +164,8 @@ impl HostPublication {
 pub(crate) struct UnpublishedInputs {
     backing_elements: Vec<StyleNodeID>,
     declarations: Vec<FfiElementDeclarationDelta>,
+    /// The inline declarations staged for each element, by element, as the host last wrote them.
+    pub(super) inline_declarations: HashMap<StyleNodeID, Option<crate::css::declaration_block::DeclarationBlock>>,
 }
 
 impl EngineWrite {
@@ -513,7 +515,16 @@ pub extern "C" fn style_engine_stage_element_declaration_delta(
     host: &DocumentHost,
     delta: &FfiElementDeclarationDelta,
 ) {
-    host.engine_memo().unpublished.borrow_mut().declarations.push(*delta);
+    let mut unpublished = host.engine_memo().unpublished.borrow_mut();
+    if let Some(last) = unpublished.declarations.last()
+        && last.node == delta.node
+        && last.new_block == 1
+        && delta.old_block == 1
+        && delta.new_block == 1
+    {
+        return;
+    }
+    unpublished.declarations.push(*delta);
 }
 
 /// Whether the host wrote anything of its elements it has not published yet.
@@ -773,7 +784,7 @@ pub(crate) struct EngineMemo {
     /// The host's writer of the projection rows of its document's elements, which nothing else writes.
     pub(in crate::css::style) projection: std::cell::RefCell<super::pipeline::projection::ProjectionWriter>,
     /// What the host wrote beside the rows since its last barrier.
-    unpublished: std::cell::RefCell<UnpublishedInputs>,
+    pub(in crate::css::style) unpublished: std::cell::RefCell<UnpublishedInputs>,
     /// What `LIBWEB_STYLE_SELFCHECK` asked for as the host started.
     pub(super) style_self_check: super::pipeline::SelfCheckSettings,
     /// Whether the self-check of a style update that flew is yet to run: it is the next update's to run.
@@ -794,7 +805,7 @@ impl EngineMemo {
     /// Counts what the memo holds toward the host's own owner, but for its projection writer, whose rows count toward
     /// the projection.
     pub(crate) fn report_memory(&self, report: &mut super::memory_report::MemoryReport) {
-        use crate::heap_size::vec_bytes;
+        use crate::heap_size::{map_bytes, vec_bytes};
         let unpublished = self.unpublished.borrow();
         let bytes = size_of::<Memo<*const c_void>>()
             + self.held.borrow().heap_size()
@@ -802,7 +813,8 @@ impl EngineMemo {
             + self.baselines.borrow().heap_size()
             + self.atoms.borrow().heap_size()
             + vec_bytes(&unpublished.backing_elements)
-            + vec_bytes(&unpublished.declarations);
+            + vec_bytes(&unpublished.declarations)
+            + map_bytes(&unpublished.inline_declarations);
         report.add(super::memory_report::MemoryOwner::HostMemo, bytes);
     }
 
@@ -818,6 +830,7 @@ impl EngineMemo {
         self.projection.borrow().has_unpublished_writes()
             || !unpublished.backing_elements.is_empty()
             || !unpublished.declarations.is_empty()
+            || !unpublished.inline_declarations.is_empty()
     }
 
     /// Takes what the host wrote of its elements since its last barrier, where it wrote anything, as published at
@@ -827,8 +840,16 @@ impl EngineMemo {
             return None;
         }
         let unpublished = std::mem::take(&mut *self.unpublished.borrow_mut());
+        let mut projection = self.projection.borrow_mut();
+        for (node, block) in unpublished.inline_declarations {
+            if !projection.is_live(node) {
+                continue;
+            }
+            let data = block.map(|block| block.data()).filter(|data| !data.is_empty());
+            projection.write_inline_declarations(node, data);
+        }
         Some(HostPublication {
-            projection: self.projection.borrow_mut().publish(),
+            projection: projection.publish(),
             backing_elements: unpublished.backing_elements.into(),
             declarations: unpublished.declarations.into(),
         })
@@ -1186,6 +1207,7 @@ pub extern "C" fn style_engine_has_pending_transaction(host: &DocumentHost, read
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn style_engine_unpublished_writes_may_affect_chain(
     host: &DocumentHost,
+    read: &BegunRead,
     chain: *const u32,
     chain_len: usize,
 ) -> bool {
@@ -1195,19 +1217,29 @@ pub unsafe extern "C" fn style_engine_unpublished_writes_may_affect_chain(
     if keys.reached_by_any_arrival || !keys.names.is_empty() || !keys.states.is_empty() {
         return true;
     }
-    let Some(facts) = host.known_engine_facts() else {
-        return true;
+    let Some(facts) = host.known_engine_facts_ignoring_unpublished_writes() else {
+        return with_engine(read, host, |engine| {
+            engine.has_pending_transaction() || engine.has_deferred_element_style_inputs()
+        });
     };
-    if facts.has_pending_style_update {
+    if facts.has_pending_style_update || facts.has_deferred_element_style_inputs {
         return true;
     }
     let memo = host.engine_memo();
     let unpublished = memo.unpublished.borrow();
-    if !unpublished.backing_elements.is_empty() || !unpublished.declarations.is_empty() {
+    if !unpublished.backing_elements.is_empty() {
         return true;
     }
     // SAFETY: Guaranteed by the caller.
     let chain = unsafe { borrow(chain, chain_len) };
+    if unpublished.declarations.iter().any(|delta| chain.contains(&delta.node))
+        || unpublished
+            .inline_declarations
+            .iter()
+            .any(|(node, _)| chain.contains(&(node.element_slot() as u32)))
+    {
+        return true;
+    }
     memo.projection.borrow().unpublished_writes_may_affect_chain(chain)
 }
 

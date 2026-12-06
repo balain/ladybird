@@ -5,32 +5,40 @@
  */
 
 #include <AK/Function.h>
-#include <AK/TypeCasts.h>
 #include <LibGC/Function.h>
 #include <LibGC/Heap.h>
-#include <LibJS/Runtime/Array.h>
-#include <LibJS/Runtime/PromiseCapability.h>
-#include <LibJS/Runtime/PromiseConstructor.h>
+#include <LibJS/HostClassBuilder.h>
 #include <LibJS/Runtime/Realm.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/ExceptionReporter.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/WebIDL/ExceptionOrUtils.h>
 #include <LibWeb/WebIDL/Promise.h>
 
 namespace Web::WebIDL {
 
+// NB: The Rust bindings perform the promise operations, in Libraries/LibWeb/Bindings/Rust/src/webidl/promise.rs.
+extern "C" {
+Promise* web_webidl_create_promise(JS::Realm&);
+Promise* web_webidl_create_resolved_promise(JS::Realm&, JSValue value);
+Promise* web_webidl_create_rejected_promise(JS::Realm&, JSValue reason);
+void web_webidl_resolve_promise(Promise const&, JSValue value);
+void web_webidl_reject_promise(Promise const&, JSValue reason);
+void web_webidl_mark_promise_as_handled(Promise const&);
+Promise* web_webidl_get_promise_for_wait_for_all(JS::Realm&, Promise* const* promises, size_t promise_count);
+void web_webidl_wait_for_all(JS::Realm&, Promise* const* promises, size_t promise_count, GC::Function<void()>* success_steps, GC::Function<void()>* failure_steps);
+Promise* web_webidl_react_to_promise(Promise const&, ReactionSteps* on_fulfilled, ReactionSteps* on_rejected);
+
+// Called by Libraries/LibWeb/Bindings/Rust/src/webidl/promise.rs.
+bool web_webidl_run_reaction_steps(ReactionSteps&, JS::Realm&, JSValue value, JSValue* result);
+
+// Called by Libraries/LibWeb/Bindings/Rust/src/bindings/promise.rs.
+void web_webidl_run_wait_for_all_steps(GC::Function<void()>& steps);
+}
+
 // https://webidl.spec.whatwg.org/#a-new-promise
 GC::Ref<Promise> create_promise(JS::Realm& realm)
 {
-    auto& vm = realm.vm();
-
-    // 1. Let constructor be realm.[[Intrinsics]].[[%Promise%]].
-    auto constructor = realm.intrinsics().promise_constructor();
-
-    // Return ? NewPromiseCapability(constructor).
-    // NOTE: When called with %Promise%, NewPromiseCapability can't throw.
-    return MUST(JS::new_promise_capability(vm, constructor));
+    return *web_webidl_create_promise(realm);
 }
 
 GC::Ref<Promise> create_promise_for(HTML::EnvironmentSettingsObject& settings_object)
@@ -56,24 +64,7 @@ GC::Ref<Promise> create_promise_for(HTML::Window const& window)
 // https://webidl.spec.whatwg.org/#a-promise-resolved-with
 GC::Ref<Promise> create_resolved_promise(JS::Realm& realm, JS::Value value)
 {
-    auto& vm = realm.vm();
-
-    // 1. Let value be the result of converting x to an ECMAScript value.
-
-    // 2. Let constructor be realm.[[Intrinsics]].[[%Promise%]].
-    auto constructor = realm.intrinsics().promise_constructor();
-
-    // 3. Let promiseCapability be ? NewPromiseCapability(constructor).
-    // NOTE: When called with %Promise%, NewPromiseCapability can't throw.
-    auto promise_capability = MUST(JS::new_promise_capability(vm, constructor));
-
-    // 4. Perform ! Call(promiseCapability.[[Resolve]], undefined, « value »).
-    // AD-HOC: We perform SafePromiseResolve instead, which never runs script.
-    //         See https://github.com/whatwg/webidl/pull/1645
-    MUST(JS::safe_promise_resolve(vm, promise_capability, value));
-
-    // 5. Return promiseCapability.
-    return promise_capability;
+    return *web_webidl_create_resolved_promise(realm, JS::HostABI::value_to_abi(value));
 }
 
 GC::Ref<Promise> create_resolved_promise_for(JS::Object const& object, JS::Value value)
@@ -86,48 +77,15 @@ GC::Ref<Promise> create_resolved_promise_for(DOM::Node const& node, JS::Value va
     return create_resolved_promise(HTML::relevant_realm(node), value);
 }
 
-GC::Ref<Promise> create_resolved_promise_for(HTML::Window const& window, JS::Value value)
-{
-    return create_resolved_promise(HTML::relevant_realm(window), value);
-}
-
 // https://webidl.spec.whatwg.org/#a-promise-rejected-with
 GC::Ref<Promise> create_rejected_promise(JS::Realm& realm, JS::Value reason)
 {
-    auto& vm = realm.vm();
-
-    // 1. Let constructor be realm.[[Intrinsics]].[[%Promise%]].
-    auto constructor = realm.intrinsics().promise_constructor();
-
-    // 2. Let promiseCapability be ? NewPromiseCapability(constructor).
-    // NOTE: When called with %Promise%, NewPromiseCapability can't throw.
-    auto promise_capability = MUST(JS::new_promise_capability(vm, constructor));
-
-    // 3. Perform ! Call(promiseCapability.[[Reject]], undefined, « r »).
-    MUST(JS::call(vm, *promise_capability->reject(), JS::js_undefined(), reason));
-
-    // 4. Return promiseCapability.
-    return promise_capability;
+    return *web_webidl_create_rejected_promise(realm, JS::HostABI::value_to_abi(reason));
 }
 
 GC::Ref<Promise> create_rejected_promise(JS::Realm& realm, GC::Ref<DOMException> exception)
 {
     return create_rejected_promise(realm, Web::throw_completion(realm, exception).value());
-}
-
-GC::Ref<Promise> create_rejected_promise_for(HTML::EnvironmentSettingsObject& settings_object, JS::Value reason)
-{
-    return create_rejected_promise(settings_object.realm(), reason);
-}
-
-GC::Ref<Promise> create_rejected_promise_for(HTML::EnvironmentSettingsObject& settings_object, GC::Ref<DOMException> exception)
-{
-    return create_rejected_promise(settings_object.realm(), exception);
-}
-
-GC::Ref<Promise> create_rejected_promise_for(JS::Object const& object, JS::Value reason)
-{
-    return create_rejected_promise(HTML::relevant_realm(object), reason);
 }
 
 GC::Ref<Promise> create_rejected_promise_for(JS::Object const& object, GC::Ref<DOMException> exception)
@@ -141,18 +99,9 @@ JS::Realm& promise_realm(Promise const& promise)
 }
 
 // https://webidl.spec.whatwg.org/#resolve
-void resolve_promise(JS::Realm& realm, Promise const& promise, JS::Value value)
+void resolve_promise(JS::Realm&, Promise const& promise, JS::Value value)
 {
-    auto& vm = realm.vm();
-
-    // 1. If x is not given, then let it be the undefined value.
-    // NOTE: This is done via the default argument.
-
-    // 2. Let value be the result of converting x to an ECMAScript value.
-    // 3. Perform ! Call(p.[[Resolve]], undefined, « value »).
-    // AD-HOC: We perform SafePromiseResolve instead, which never runs script.
-    //         See https://github.com/whatwg/webidl/pull/1645
-    MUST(JS::safe_promise_resolve(vm, promise, value));
+    web_webidl_resolve_promise(promise, JS::HostABI::value_to_abi(value));
 }
 
 void resolve_promise(Promise const& promise, JS::Value value)
@@ -161,12 +110,9 @@ void resolve_promise(Promise const& promise, JS::Value value)
 }
 
 // https://webidl.spec.whatwg.org/#reject
-void reject_promise(JS::Realm& realm, Promise const& promise, JS::Value reason)
+void reject_promise(JS::Realm&, Promise const& promise, JS::Value reason)
 {
-    auto& vm = realm.vm();
-
-    // 1. Perform ! Call(p.[[Reject]], undefined, « r »).
-    MUST(JS::call(vm, *promise.reject(), JS::js_undefined(), reason));
+    web_webidl_reject_promise(promise, JS::HostABI::value_to_abi(reason));
 }
 
 void reject_promise(JS::Realm& realm, Promise const& promise, GC::Ref<DOMException> exception)
@@ -188,57 +134,20 @@ void reject_promise(Promise const& promise, GC::Ref<DOMException> exception)
 // https://webidl.spec.whatwg.org/#dfn-perform-steps-once-promise-is-settled
 GC::Ref<Promise> react_to_promise(Promise const& promise, GC::Ptr<ReactionSteps> on_fulfilled_callback, GC::Ptr<ReactionSteps> on_rejected_callback)
 {
-    auto& realm = promise_realm(promise);
-    auto& vm = realm.vm();
+    return *web_webidl_react_to_promise(promise, on_fulfilled_callback.ptr(), on_rejected_callback.ptr());
+}
 
-    // 1. Let onFulfilledSteps be the following steps given argument V:
-    auto on_fulfilled_steps = GC::create_function<JS::ThrowCompletionOr<JS::Value>(JS::VM&)>(realm.heap(), GC::captures(realm, on_fulfilled_callback), [](auto& realm, GC::Ptr<ReactionSteps>& on_fulfilled_callback, JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
-        // 1. Let value be the result of converting V to an IDL value of type T.
-        auto value = vm.argument(0);
-
-        // 2. If there is a set of steps to be run if the promise was fulfilled, then let result be the result of performing them, given value if T is not undefined. Otherwise, let result be value.
-        auto result = on_fulfilled_callback
-            ? TRY(WebIDL::throw_dom_exception_if_needed(vm, realm, [&] { return on_fulfilled_callback->function()(value); }))
-            : value;
-
-        // 3. Return result, converted to an ECMAScript value.
-        return result;
-    });
-
-    // 2. Let onFulfilled be CreateBuiltinFunction(onFulfilledSteps, 1, "", « »):
-    auto on_fulfilled = JS::NativeFunction::create(realm, on_fulfilled_steps, 1);
-
-    // 3. Let onRejectedSteps be the following steps given argument R:
-    auto on_rejected_steps = GC::create_function<JS::ThrowCompletionOr<JS::Value>(JS::VM&)>(realm.heap(), GC::captures(realm, on_rejected_callback), [](auto& realm, GC::Ptr<ReactionSteps>& on_rejected_callback, JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
-        // 1. Let reason be the result of converting R to an IDL value of type any.
-        auto reason = vm.argument(0);
-
-        // 2. If there is a set of steps to be run if the promise was rejected, then let result be the result of performing them, given reason. Otherwise, let result be a promise rejected with reason.
-        auto result = on_rejected_callback
-            ? TRY(WebIDL::throw_dom_exception_if_needed(vm, realm, [&] { return on_rejected_callback->function()(reason); }))
-            : WebIDL::create_rejected_promise(realm, reason)->promise();
-
-        // 3. Return result, converted to an ECMAScript value.
-        return result;
-    });
-
-    // 4. Let onRejected be CreateBuiltinFunction(onRejectedSteps, 1, "", « »):
-    auto on_rejected = JS::NativeFunction::create(realm, on_rejected_steps, 1);
-
-    // 5. Let constructor be promise.[[Promise]].[[Realm]].[[Intrinsics]].[[%Promise%]].
-    auto constructor = realm.intrinsics().promise_constructor();
-
-    // 6. Let newCapability be ? NewPromiseCapability(constructor).
-    // NOTE: When called with %Promise%, NewPromiseCapability can't throw.
-    auto new_capability = MUST(JS::new_promise_capability(vm, constructor));
-
-    // 7. Perform PerformPromiseThen(promise.[[Promise]], onFulfilled, onRejected, newCapability).
-    auto promise_object = as<JS::Promise>(promise.promise().ptr());
-    auto value = promise_object->perform_then(on_fulfilled, on_rejected, new_capability);
-    VERIFY(value == new_capability->promise());
-
-    // 8. Return newCapability.
-    return new_capability;
+// Performs the reaction steps given the value, for the Rust bindings, which writes the result or the value that the
+// steps threw if this returns false.
+bool web_webidl_run_reaction_steps(ReactionSteps& steps, JS::Realm& realm, JSValue value, JSValue* result)
+{
+    auto completion = WebIDL::throw_dom_exception_if_needed(realm.vm(), realm, [&] { return steps.function()(JS::HostABI::value_from_abi(value)); });
+    if (completion.is_error()) {
+        *result = JS::HostABI::value_to_abi(completion.release_error().value());
+        return false;
+    }
+    *result = JS::HostABI::value_to_abi(completion.release_value());
+    return true;
 }
 
 // https://webidl.spec.whatwg.org/#upon-fulfillment
@@ -265,164 +174,26 @@ GC::Ref<Promise> upon_rejection(Promise const& promise, GC::Ref<ReactionSteps> s
 // https://webidl.spec.whatwg.org/#mark-a-promise-as-handled
 void mark_promise_as_handled(Promise const& promise)
 {
-    // To mark as handled a Promise<T> promise, set promise.[[Promise]].[[PromiseIsHandled]] to true.
-    auto& promise_object = as<JS::Promise>(*promise.promise());
-
-    // AD-HOC: If the promise was already rejected, tell the host it is now handled, matching what
-    //         PerformPromiseThen does when a handler is attached to a rejected promise. This pulls the
-    //         promise out of the about-to-be-notified rejected promises list, so specs that reject a
-    //         promise and then mark it as handled (the Streams API does this on every reader and writer
-    //         release) don't leave a trail of queued unhandled-rejection notification tasks behind.
-    if (promise_object.state() == JS::Promise::State::Rejected && !promise_object.is_handled()) {
-        auto& vm = promise_object.vm();
-        if (vm.host_promise_rejection_tracker)
-            vm.host_promise_rejection_tracker(promise_object, JS::Promise::RejectionOperation::Handle);
-    }
-
-    promise_object.set_is_handled();
+    web_webidl_mark_promise_as_handled(promise);
 }
 
-struct WaitForAllResults : JS::Cell {
-    GC_CELL(WaitForAllResults, JS::Cell);
-    GC_DECLARE_ALLOCATOR(WaitForAllResults);
-
-    WaitForAllResults(GC::Ref<GC::Function<void(Vector<JS::Value> const&)>> s, size_t t)
-        : success_steps(s)
-        , total(t)
-    {
-        // 8. Let result be a list containing total null values.
-        result.ensure_capacity(total);
-        for (size_t i = 0; i < total; ++i)
-            result.unchecked_append(JS::js_null());
-    }
-
-    virtual void visit_edges(JS::Cell::Visitor& visitor) override
-    {
-        Base::visit_edges(visitor);
-        visitor.visit(success_steps);
-        visitor.visit(result);
-    }
-
-    GC::Ref<GC::Function<void(Vector<JS::Value> const&)>> success_steps;
-    Vector<JS::Value> result;
-    size_t total = 0;
-    size_t fulfilled_count = 0;
-};
-
-GC_DEFINE_ALLOCATOR(WaitForAllResults);
-
 // https://webidl.spec.whatwg.org/#wait-for-all
-void wait_for_all(JS::Realm& realm, ReadonlySpan<GC::Ref<Promise>> promises, GC::Ref<GC::Function<void(Vector<JS::Value> const&)>> success_steps, GC::Ref<GC::Function<void(JS::Value)>> failure_steps)
+void wait_for_all(JS::Realm& realm, ReadonlySpan<GC::Ref<Promise>> promises, GC::Ref<GC::Function<void()>> success_steps, GC::Ref<GC::Function<void()>> failure_steps)
 {
-    // FIXME: Fix spec typo, fullfilled --> fulfilled
-    // 1. Let fullfilledCount be 0.
-    // Handled later in WaitForAllResults
+    static_assert(sizeof(GC::Ref<Promise>) == sizeof(Promise*));
+    web_webidl_wait_for_all(realm, reinterpret_cast<Promise* const*>(promises.data()), promises.size(), success_steps.ptr(), failure_steps.ptr());
+}
 
-    // 2. Let rejected be false.
-    auto rejected = false;
-
-    // 3. Let rejectionHandlerSteps be the following steps given arg:
-    auto rejection_handler_steps = GC::create_function(realm.heap(), GC::captures(rejected, failure_steps), [](bool& rejected, GC::Ref<GC::Function<void(JS::Value)>>& failure_steps, JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
-        // 1. If rejected is true, abort these steps.
-        if (rejected)
-            return JS::js_undefined();
-
-        // 2. Set rejected to true.
-        rejected = true;
-
-        // 3. Perform failureSteps given arg.
-        failure_steps->function()(vm.argument(0));
-
-        return JS::js_undefined();
-    });
-
-    // 4. Let rejectionHandler be CreateBuiltinFunction(rejectionHandlerSteps, 1, "", « »):
-    auto rejection_handler = JS::NativeFunction::create(realm, rejection_handler_steps, 1);
-
-    // 5. Let total be promises’s size.
-    auto total = promises.size();
-
-    // 6. If total is 0, then:
-    if (total == 0) {
-        // 1. Queue a microtask to perform successSteps given « ».
-        HTML::queue_a_microtask(nullptr, GC::create_function(GC::Heap::the(), GC::captures(success_steps), [](auto& success_steps) {
-            success_steps->function()({});
-        }));
-
-        // 2. Return.
-        return;
-    }
-
-    // 7. Let index be 0.
-    auto index = 0;
-
-    // 8. Let result be a list containing total null values.
-    // Handled in WaitForAllResults
-
-    auto results = GC::Heap::the().allocate<WaitForAllResults>(success_steps, total);
-
-    // 9. For each promise of promises:
-    for (auto promise : promises) {
-        // 1. Let promiseIndex be index.
-        auto promise_index = index;
-
-        // FIXME: This should be fulfillmentHandlerSteps
-        // 2. Let fulfillmentHandler be the following steps given arg:
-        auto fulfillment_handler_steps = GC::create_function(realm.heap(), GC::captures(results, promise_index), [](GC::Ref<WaitForAllResults>& results, int& promise_index, JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
-            auto arg = vm.argument(0);
-
-            // 1. Set result[promiseIndex] to arg.
-            results->result[promise_index] = arg;
-
-            // 2. Set fullfilledCount to fullfilledCount + 1.
-            ++results->fulfilled_count;
-
-            // 3. If fullfilledCount equals total, then perform successSteps given result.
-            if (results->fulfilled_count == results->total)
-                results->success_steps->function()(results->result);
-
-            return JS::js_undefined();
-        });
-
-        // 3. Let fulfillmentHandler be CreateBuiltinFunction(fulfillmentHandler, 1, "", « »):
-        auto fulfillment_handler = JS::NativeFunction::create(realm, fulfillment_handler_steps, 1);
-
-        // 4. Perform PerformPromiseThen(promise, fulfillmentHandler, rejectionHandler).
-        static_cast<JS::Promise&>(*promise->promise()).perform_then(fulfillment_handler, rejection_handler, nullptr);
-
-        // 5. Set index to index + 1.
-        ++index;
-    }
+void web_webidl_run_wait_for_all_steps(GC::Function<void()>& steps)
+{
+    steps.function()();
 }
 
 // https://webidl.spec.whatwg.org/#waiting-for-all-promise
 GC::Ref<Promise> get_promise_for_wait_for_all(JS::Realm& realm, ReadonlySpan<GC::Ref<Promise>> promises)
 {
-    // 1. Let promise be a new promise of type Promise<sequence<T>> in realm.
-    auto promise = create_promise(realm);
-
-    // 2. Let successSteps be the following steps, given results:
-    auto success_steps = GC::create_function(realm.heap(), GC::captures(realm, promise), [](auto& realm, auto& promise, Vector<JS::Value> const& results) {
-        HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-
-        // 1. Resolve promise with results.
-        auto sequence = JS::Array::create_from(realm, results);
-        resolve_promise(realm, promise, sequence);
-    });
-
-    // 3. Let failureSteps be the following steps, given reason:
-    auto failure_steps = GC::create_function(realm.heap(), GC::captures(realm, promise), [](auto& realm, auto& promise, JS::Value reason) {
-        HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-
-        // 1. Reject promise with reason.
-        reject_promise(realm, promise, reason);
-    });
-
-    // 4. Wait for all with promises, given successSteps and failureSteps.
-    wait_for_all(realm, promises, success_steps, failure_steps);
-
-    // 5. Return promise.
-    return promise;
+    static_assert(sizeof(GC::Ref<Promise>) == sizeof(Promise*));
+    return *web_webidl_get_promise_for_wait_for_all(realm, reinterpret_cast<Promise* const*>(promises.data()), promises.size());
 }
 
 GC::Ref<Promise> create_rejected_promise_from_exception(JS::Realm& realm, Exception exception)

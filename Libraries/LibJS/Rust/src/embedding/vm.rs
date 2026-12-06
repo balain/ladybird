@@ -7,33 +7,25 @@
 //! Constructing the VM in storage the embedder provides, and the VM's state.
 
 use core::ffi::c_void;
-use core::ptr::NonNull;
 
 use libgc_api::capi::GCHeap;
 
-use crate::embedding::abi_types::{
-    JSRealm, cell_from_abi, completion_into_abi, optional_cell_from_abi, value_from_abi, vm_from_abi,
-};
+use crate::embedding::abi_types::{JSRealm, cell_from_abi, completion_into_abi, optional_cell_from_abi, vm_from_abi};
 use crate::embedding::debugger::{
     JSDebuggerSourceRange, JSDebuggerStackFrame, source_range_into_abi, stack_frame_into_abi,
 };
 use crate::embedding::hooks::{
-    Embedder, EmbedderAgent, JSAgent, JSImportedModulePayload, JSImportedModuleReferrer, JSModuleRequest, JSPromiseJob,
-    JSVmHostHooks, imported_module_payload_from_abi, imported_module_referrer_from_abi, install_embedder,
-    module_request_from_abi, promise_job_from_abi,
+    Embedder, EmbedderAgent, JSAgent, JSPromiseJob, JSVmHostHooks, install_embedder, promise_job_from_abi,
 };
 use crate::embedding::realm::JSJobCallback;
 use crate::interpreter::vm::{
-    Vm, VmOptions, default_host_enqueue_finalization_registry_cleanup_job, default_host_enqueue_promise_job,
-    default_host_grow_shared_array_buffer, default_host_promise_job_queue_is_empty, default_host_resize_array_buffer,
+    Vm, VmOptions, default_host_enqueue_promise_job, default_host_promise_job_queue_is_empty,
 };
-use crate::layout::host_class::{JSCompletion, JSObject, JSVM, JSValue};
+use crate::layout::host_class::{JSCompletion, JSVM, JSValue};
 use crate::layout::value::Value;
 use crate::layout::vm::{VM_ALIGN, VM_SIZE};
 use crate::runtime::agent::AgentRecord;
-use crate::runtime::array_buffer::ArrayBuffer;
 use crate::runtime::error_data::StackFrameSyntax;
-use crate::runtime::finalization_registry::FinalizationRegistry;
 use crate::runtime::function_prototype::NativeFunctionSourceSyntax;
 use crate::runtime::job_callback::call_job_callback;
 
@@ -110,19 +102,6 @@ pub unsafe extern "C" fn js_vm_heap(vm: *mut JSVM) -> *mut GCHeap {
     unsafe { vm_from_abi(vm) }.heap().raw()
 }
 
-/// VM::finish_execution_generation(): ends the synchronous run of code during which WeakRef targets that were
-/// dereferenced stay alive, as an embedder does at the end of each microtask checkpoint. Only the VM's thread may call
-/// this.
-///
-/// # Safety
-///
-/// `vm` must be a live VM.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_vm_finish_execution_generation(vm: *mut JSVM) {
-    // SAFETY: The caller passes a live VM.
-    unsafe { vm_from_abi(vm) }.head.finish_execution_generation();
-}
-
 /// VM::did_reach_stack_space_limit(): whether so little of the thread's native stack is left that running more
 /// JavaScript could overflow it, which code that recurses on behalf of JavaScript, such as structured serialization,
 /// checks before it goes deeper. Only the VM's thread may call this.
@@ -134,19 +113,6 @@ pub unsafe extern "C" fn js_vm_finish_execution_generation(vm: *mut JSVM) {
 pub unsafe extern "C" fn js_vm_did_reach_stack_space_limit(vm: *mut JSVM) -> bool {
     // SAFETY: The caller passes a live VM.
     unsafe { vm_from_abi(vm) }.did_reach_stack_space_limit()
-}
-
-/// VM::take_throw_site_of(): where `value` was thrown, or no source code if it is not the last exception thrown. The VM
-/// keeps the source code alive until it forgets the throw. Only the VM's thread may call this.
-///
-/// # Safety
-///
-/// `vm` must be a live VM.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_vm_throw_site_of(vm: *mut JSVM, value: JSValue) -> JSDebuggerSourceRange {
-    // SAFETY: The caller passes a live VM.
-    let vm = unsafe { vm_from_abi(vm) };
-    source_range_into_abi(vm.throw_site_of(value_from_abi(value)).as_ref())
 }
 
 /// VM::set_keeps_long_stack_traces(): whether errors keep at least 200 frames, even when Error.stackTraceLimit is not a
@@ -174,18 +140,6 @@ pub unsafe extern "C" fn js_vm_innermost_source_range(vm: *mut JSVM) -> JSDebugg
     // SAFETY: The caller passes a live VM.
     let vm = unsafe { vm_from_abi(vm) };
     source_range_into_abi(vm.innermost_source_range().as_ref())
-}
-
-/// VM::take_throw_site_of(): forgets where `value` was thrown, if it is the last exception thrown. Only the VM's thread
-/// may call this.
-///
-/// # Safety
-///
-/// `vm` must be a live VM.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_vm_forget_throw_site_of(vm: *mut JSVM, value: JSValue) {
-    // SAFETY: The caller passes a live VM.
-    unsafe { vm_from_abi(vm) }.forget_throw_site_of(value_from_abi(value));
 }
 
 /// Receives each StackTraceElement of a stack trace, which lives for the call.
@@ -339,104 +293,6 @@ pub unsafe extern "C" fn js_vm_default_host_enqueue_promise_job(
 pub unsafe extern "C" fn js_vm_default_host_promise_job_queue_is_empty(vm: *mut JSVM) -> bool {
     // SAFETY: The caller passes a live VM.
     default_host_promise_job_queue_is_empty(unsafe { vm_from_abi(vm) })
-}
-
-/// The runtime's own HostEnqueueFinalizationRegistryCleanupJob ( finalizationRegistry ), which an
-/// enqueue_finalization_registry_cleanup_job hook can fall back to: queues the cleanup in the VM's own queue. It runs
-/// no JavaScript. Only the VM's thread may call this.
-///
-/// # Safety
-///
-/// `vm` must be a live VM and `finalization_registry` one of its FinalizationRegistry objects.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_vm_default_host_enqueue_finalization_registry_cleanup_job(
-    vm: *mut JSVM,
-    finalization_registry: *mut JSObject,
-) {
-    // SAFETY: The caller passes a live VM and object.
-    let (vm, finalization_registry) = unsafe { (vm_from_abi(vm), cell_from_abi(finalization_registry)) };
-    let finalization_registry = finalization_registry
-        .downcast::<FinalizationRegistry>()
-        .expect("the embedder passes a FinalizationRegistry");
-    default_host_enqueue_finalization_registry_cleanup_job(vm, finalization_registry);
-}
-
-/// The runtime's own HostLoadImportedModule ( referrer, moduleRequest, hostDefined, payload ), which a
-/// load_imported_module hook can fall back to with the arguments it got: loads the module from a file, resolved
-/// against the referrer's, and finishes loading it before it returns. Only the VM's thread may call this.
-///
-/// # Safety
-///
-/// `vm` must be a live VM, and the other arguments those that the VM passed to a load_imported_module hook whose call
-/// is in progress.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_vm_default_host_load_imported_module(
-    vm: *mut JSVM,
-    referrer: JSImportedModuleReferrer,
-    module_request: *const JSModuleRequest,
-    host_defined: *mut c_void,
-    payload: JSImportedModulePayload,
-) {
-    // SAFETY: The caller passes a live VM, and the referrer, module request and payload of a hook call in progress.
-    let (vm, referrer, module_request, payload) = unsafe {
-        (
-            vm_from_abi(vm),
-            imported_module_referrer_from_abi(referrer),
-            module_request_from_abi(module_request),
-            imported_module_payload_from_abi(payload),
-        )
-    };
-    Vm::load_imported_module(vm, referrer, module_request, NonNull::new(host_defined), payload);
-}
-
-/// The runtime's own HostResizeArrayBuffer ( buffer, newByteLength ), which a resize_array_buffer hook falls back to
-/// for the buffers it does not handle itself: sets the byte length of the storage the buffer owns, or of the buffer
-/// whose storage it aliases, to `new_byte_length`, zero-filling new bytes, and completes normally with
-/// JS_HANDLED_BY_HOST_HANDLED, or throws a RangeError, with the buffer unchanged, if there is not enough memory. Only
-/// the VM's thread may call this.
-///
-/// # Safety
-///
-/// `vm` must be a live VM and `buffer` one of its ArrayBuffers that is not fixed-length, as
-/// ArrayBuffer.prototype.resize checks before it calls the hook, over storage that it owns or that an ArrayBuffer owns.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_vm_default_host_resize_array_buffer(
-    vm: *mut JSVM,
-    buffer: *mut JSObject,
-    new_byte_length: usize,
-) -> JSCompletion {
-    // SAFETY: The caller passes a live VM and object.
-    let (vm, buffer) = unsafe { (vm_from_abi(vm), cell_from_abi(buffer)) };
-    let buffer = buffer
-        .downcast::<ArrayBuffer>()
-        .expect("the embedder passes an ArrayBuffer");
-    // NB: Typed arrays cache where the bytes of a fixed-length buffer are and how many there are.
-    assert!(
-        !buffer.is_fixed_length(),
-        "the embedder resizes a buffer that is not fixed-length"
-    );
-    completion_into_abi(default_host_resize_array_buffer(vm, &buffer, new_byte_length))
-}
-
-/// The runtime's own HostGrowSharedArrayBuffer ( buffer, newByteLength ), which a grow_shared_array_buffer hook can
-/// fall back to: completes normally with JS_HANDLED_BY_HOST_UNHANDLED, so that the engine grows the buffer itself.
-/// Only the VM's thread may call this.
-///
-/// # Safety
-///
-/// `vm` must be a live VM and `buffer` one of its SharedArrayBuffers.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_vm_default_host_grow_shared_array_buffer(
-    vm: *mut JSVM,
-    buffer: *mut JSObject,
-    new_byte_length: usize,
-) -> JSCompletion {
-    // SAFETY: The caller passes a live VM and object.
-    let (vm, buffer) = unsafe { (vm_from_abi(vm), cell_from_abi(buffer)) };
-    let buffer = buffer
-        .downcast::<ArrayBuffer>()
-        .expect("the embedder passes a SharedArrayBuffer");
-    completion_into_abi(default_host_grow_shared_array_buffer(vm, &buffer, new_byte_length))
 }
 
 /// The runtime's own HostCallJobCallback ( jobCallback, V, argumentsList ): the completion of calling the callback with

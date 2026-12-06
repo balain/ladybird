@@ -136,18 +136,8 @@ impl IdMapField {
 impl IdMap {
     #[inline(always)]
     fn find(&self, hash: u32, units: Utf16StringUnits<'_>) -> Option<&IdEntry> {
-        self.entries.find(table_hash(hash), |entry| {
-            units_equal(entry.id.as_units(), copy_units(&units))
-        })
-    }
-}
-
-#[inline(always)]
-fn copy_units<'a>(units: &Utf16StringUnits<'a>) -> Utf16StringUnits<'a> {
-    match units {
-        Utf16StringUnits::Ascii(units) => Utf16StringUnits::Ascii(units),
-        Utf16StringUnits::Latin1(units) => Utf16StringUnits::Latin1(units),
-        Utf16StringUnits::Utf16(units) => Utf16StringUnits::Utf16(units),
+        self.entries
+            .find(table_hash(hash), |entry| units_equal(entry.id.as_units(), units))
     }
 }
 
@@ -210,9 +200,10 @@ fn remove(_main_thread: &mut MainThread<'_>, root: NodeRef, element: NodeRef, ha
     let Some(map) = (unsafe { id_map_of(&root).map.get().as_mut() }) else {
         return;
     };
-    let Ok(mut occupied) = map.entries.find_entry(table_hash(hash), |entry| {
-        units_equal(entry.id.as_units(), copy_units(&id))
-    }) else {
+    let Ok(mut occupied) = map
+        .entries
+        .find_entry(table_hash(hash), |entry| units_equal(entry.id.as_units(), id))
+    else {
         return;
     };
     let entry = occupied.get_mut();
@@ -285,7 +276,7 @@ pub(super) fn element_id_changing(
         value.filter(|&value| {
             // SAFETY: The caller borrows the values for the call.
             let string = unsafe { BorrowedString::from_raw(value) };
-            !super::strings::units_are_empty(string.units())
+            !string.units().is_empty()
         })
     };
     if let Some(old_value) = non_empty(old_value) {
@@ -306,15 +297,15 @@ pub(super) fn element_id_changing(
 
 /// Whether `node` is an element whose ID has the code units `id`.
 #[inline(always)]
-fn has_id(node: NodeRef, id: &Utf16StringUnits<'_>) -> bool {
+fn has_id(node: NodeRef, id: Utf16StringUnits<'_>) -> bool {
     node.element_core()
         .and_then(|core| core.id())
-        .is_some_and(|element_id| units_equal(element_id.units(), copy_units(id)))
+        .is_some_and(|element_id| units_equal(element_id.units(), id))
 }
 
 /// The first element in tree order within the inclusive descendants of `node` whose ID has the code units `id`, found
 /// by walking them.
-fn first_inclusive_descendant_with_id(node: NodeRef, id: &Utf16StringUnits<'_>) -> Option<NodeRef> {
+fn first_inclusive_descendant_with_id(node: NodeRef, id: Utf16StringUnits<'_>) -> Option<NodeRef> {
     let mut current = Some(node);
     while let Some(inclusive_descendant) = current {
         if has_id(inclusive_descendant, id) {
@@ -344,12 +335,10 @@ pub(crate) fn get_an_element_by_id(node: NodeRef, element_id: Utf16StringUnits<'
             _ => false,
         };
     if !is_scope_root {
-        return first_inclusive_descendant_with_id(node, &element_id);
+        return first_inclusive_descendant_with_id(node, element_id);
     }
     let root = node.root();
-    let entry = id_map_of(&root)
-        .map()?
-        .find(units_hash(&element_id), copy_units(&element_id))?;
+    let entry = id_map_of(&root).map()?.find(units_hash(&element_id), element_id)?;
     let first = entry.first.get();
     if first != NO_FIRST {
         return entry.elements[first as usize].get();
@@ -365,7 +354,7 @@ pub(crate) fn get_an_element_by_id(node: NodeRef, element_id: Utf16StringUnits<'
     } else {
         // NB: The first in tree order of several elements with the ID is found by walking the tree up to it, which
         //     comparing their tree positions pairwise can take quadratic time for, as for siblings.
-        let element = first_inclusive_descendant_with_id(root, &element_id).expect("the map holds connected elements");
+        let element = first_inclusive_descendant_with_id(root, element_id).expect("the map holds connected elements");
         let index = entry
             .elements
             .iter()
@@ -424,52 +413,34 @@ pub unsafe extern "C" fn rust_dom_elements_with_id(
     let mut result = unsafe { RootedNodes::from_core(result) };
     // SAFETY: The code units live for the call.
     let units = unsafe { units_of_view(latin1, utf16, length) };
-    if !in_tree_order {
-        for_each_element_with_id(root, units, |element| result.push(element));
-        return;
-    }
     let Some(entry) = id_map_of(&root)
         .map()
-        .and_then(|map| map.find(units_hash(&units), copy_units(&units)))
+        .and_then(|map| map.find(units_hash(&units), units))
     else {
         return;
     };
-    let count = entry.elements.iter().filter(|weak| weak.get().is_some()).count();
-    if count > 1 {
-        // NB: Several elements with the ID are found in tree order by walking the tree, up to the last of them, which
-        //     sorting them by comparing their tree positions can take quadratic time for, as for siblings.
-        let mut remaining = count;
-        let mut current = Some(root);
-        while let Some(node) = current
-            && remaining > 0
-        {
-            if has_id(node, &units) {
-                result.push(node);
-                remaining -= 1;
+    if in_tree_order {
+        let count = entry.elements.iter().filter(|weak| weak.get().is_some()).count();
+        if count > 1 {
+            // NB: Several elements with the ID are found in tree order by walking the tree, up to the last of them,
+            //     which sorting them by comparing their tree positions can take quadratic time for, as for siblings.
+            let mut remaining = count;
+            let mut current = Some(root);
+            while let Some(node) = current
+                && remaining > 0
+            {
+                if has_id(node, units) {
+                    result.push(node);
+                    remaining -= 1;
+                }
+                current = node.next_in_subtree(root);
             }
-            current = node.next_in_subtree(root);
+            return;
         }
-        return;
     }
     for weak in &entry.elements {
         if let Some(element) = weak.get() {
             result.push(element);
-        }
-    }
-}
-
-/// Calls `callback` with each element of the connected tree whose root is `root`, a document or shadow root, whose ID
-/// has the code units `id`, in no particular order.
-pub(super) fn for_each_element_with_id(root: NodeRef, id: Utf16StringUnits<'_>, mut callback: impl FnMut(NodeRef)) {
-    let Some(entry) = id_map_of(&root)
-        .map()
-        .and_then(|map| map.find(units_hash(&id), copy_units(&id)))
-    else {
-        return;
-    };
-    for weak in &entry.elements {
-        if let Some(element) = weak.get() {
-            callback(element);
         }
     }
 }

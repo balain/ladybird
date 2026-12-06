@@ -19,12 +19,8 @@
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Heap.h>
 #include <LibGfx/DecodedImageFrame.h>
-#include <LibJS/Runtime/Date.h>
-#include <LibJS/Runtime/NativeFunction.h>
-#include <LibJS/Runtime/RegExpObject.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/Bindings/RustInterface.h>
-#include <LibWeb/Bindings/RustSerialization.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/CSS/ElementBoxKind.h>
@@ -1285,23 +1281,16 @@ void HTMLInputElement::create_text_input_shadow_tree()
 
         MUST(stepper_container->append_child(*m_up_button_element));
 
-        auto mouseup_callback_function = JS::NativeFunction::create(
-            HTML::relevant_realm(*this), GC::create_function<JS::ThrowCompletionOr<JS::Value>(JS::VM&)>(GC::Heap::the(), GC::captures(*this), [](auto& self, JS::VM&) {
-                self.commit_pending_changes();
-                return JS::js_undefined();
-            }),
-            0, Utf16FlyString {}, &HTML::relevant_realm(*this));
-        auto mouseup_callback = GC::Heap::the().allocate<WebIDL::CallbackType>(*mouseup_callback_function, HTML::relevant_realm(*this));
+        auto& settings_object = HTML::relevant_settings_object(*this);
+        auto mouseup_callback = WebIDL::create_native_callback(settings_object, GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self, DOM::Event*) {
+            self.commit_pending_changes();
+        }));
         DOM::EventTarget::AddEventListenerOptions mouseup_listener_options;
         mouseup_listener_options.once = true;
 
-        auto up_callback_function = JS::NativeFunction::create(
-            HTML::relevant_realm(*this), GC::create_function<JS::ThrowCompletionOr<JS::Value>(JS::VM&)>(GC::Heap::the(), GC::captures(*this), [](auto& self, JS::VM&) {
-                self.step_for_user_interaction(StepDirection::Up, CommitChange::No);
-                return JS::js_undefined();
-            }),
-            0, Utf16FlyString {}, &HTML::relevant_realm(*this));
-        auto step_up_callback = GC::Heap::the().allocate<WebIDL::CallbackType>(*up_callback_function, HTML::relevant_realm(*this));
+        auto step_up_callback = WebIDL::create_native_callback(settings_object, GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self, DOM::Event*) {
+            self.step_for_user_interaction(StepDirection::Up, CommitChange::No);
+        }));
         m_up_button_element->add_event_listener(UIEvents::EventNames::mousedown, DOM::IDLEventListener::create(step_up_callback), {});
         m_up_button_element->add_event_listener(UIEvents::EventNames::mouseup, DOM::IDLEventListener::create(mouseup_callback), {});
 
@@ -1322,13 +1311,9 @@ void HTMLInputElement::create_text_input_shadow_tree()
 
         MUST(stepper_container->append_child(*m_down_button_element));
 
-        auto down_callback_function = JS::NativeFunction::create(
-            HTML::relevant_realm(*this), GC::create_function<JS::ThrowCompletionOr<JS::Value>(JS::VM&)>(GC::Heap::the(), GC::captures(*this), [](auto& self, JS::VM&) {
-                self.step_for_user_interaction(StepDirection::Down, CommitChange::No);
-                return JS::js_undefined();
-            }),
-            0, Utf16FlyString {}, &HTML::relevant_realm(*this));
-        auto step_down_callback = GC::Heap::the().allocate<WebIDL::CallbackType>(*down_callback_function, HTML::relevant_realm(*this));
+        auto step_down_callback = WebIDL::create_native_callback(settings_object, GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self, DOM::Event*) {
+            self.step_for_user_interaction(StepDirection::Down, CommitChange::No);
+        }));
         m_down_button_element->add_event_listener(UIEvents::EventNames::mousedown, DOM::IDLEventListener::create(step_down_callback), {});
         m_down_button_element->add_event_listener(UIEvents::EventNames::mouseup, DOM::IDLEventListener::create(mouseup_callback), {});
     }
@@ -1353,13 +1338,9 @@ void HTMLInputElement::create_text_input_shadow_tree()
             icon_path->set_attribute_value(SVG::AttributeNames::d, "M19,4H18V2H16V4H8V2H6V4H5A2,2 0 0,0 3,6V20A2,2 0 0,0 5,22H19A2,2 0 0,0 21,20V6A2,2 0 0,0 19,4M19,20H5V10H19V20M19,8H5V6H19V8M7,12H12V17H7V12Z"_utf16);
         MUST(icon->append_child(icon_path));
 
-        auto open_picker_function = JS::NativeFunction::create(
-            HTML::relevant_realm(*this), GC::create_function<JS::ThrowCompletionOr<JS::Value>(JS::VM&)>(GC::Heap::the(), GC::captures(*this), [](auto& self, JS::VM&) {
-                self.show_the_picker_if_applicable();
-                return JS::js_undefined();
-            }),
-            0, Utf16FlyString {}, &HTML::relevant_realm(*this));
-        auto open_picker_callback = GC::Heap::the().allocate<WebIDL::CallbackType>(*open_picker_function, HTML::relevant_realm(*this));
+        auto open_picker_callback = WebIDL::create_native_callback(HTML::relevant_settings_object(*this), GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self, DOM::Event*) {
+            self.show_the_picker_if_applicable();
+        }));
         picker_indicator->add_event_listener(UIEvents::EventNames::click, DOM::IDLEventListener::create(open_picker_callback), {});
     }
 
@@ -1407,14 +1388,9 @@ void HTMLInputElement::create_file_input_shadow_tree()
     m_file_label = DOM::create_element(document(), HTML::TagNames::label, Namespace::HTML).release_value_but_fixme_should_propagate_errors();
     m_file_label->set_attribute_value(HTML::AttributeNames::style, "padding-left: 4px;"_utf16);
 
-    auto on_button_click = GC::create_function<JS::ThrowCompletionOr<JS::Value>(JS::VM&)>(GC::Heap::the(), GC::captures(*this), [](auto& self, JS::VM&) {
+    auto on_button_click_callback = WebIDL::create_native_callback(HTML::relevant_settings_object(*this), GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self, DOM::Event*) {
         self.show_the_picker_if_applicable();
-        return JS::js_undefined();
-    });
-
-    auto& realm = HTML::relevant_realm(*this);
-    auto on_button_click_function = JS::NativeFunction::create(realm, on_button_click, 0, Utf16FlyString {}, &realm);
-    auto on_button_click_callback = GC::Heap::the().allocate<WebIDL::CallbackType>(on_button_click_function, realm);
+    }));
     m_file_button->add_event_listener(UIEvents::EventNames::click, DOM::IDLEventListener::create(on_button_click_callback), {});
 
     update_file_input_shadow_tree();
@@ -2732,7 +2708,7 @@ FlatPtr web_html_input_element_type(HTMLInputElement*);
 void web_html_input_element_set_type(HTMLInputElement*, FlatPtr value);
 Bindings::RustInterfaceCell* web_html_input_element_files(HTMLInputElement*);
 void web_html_input_element_set_files(HTMLInputElement*, Bindings::RustInterfaceCell* files);
-JSCompletion web_html_input_element_show_picker(HTMLInputElement*);
+bool web_html_input_element_show_picker(DOM::RustFFI::HookException*, HTMLInputElement*);
 }
 
 bool web_html_input_element_boolean(HTMLInputElement* element, InputElementBoolean which)
@@ -2804,13 +2780,10 @@ void web_html_input_element_set_files(HTMLInputElement* element, Bindings::RustI
     element->set_files(static_cast<FileAPI::FileList*>(files));
 }
 
-JSCompletion web_html_input_element_show_picker(HTMLInputElement* element)
+bool web_html_input_element_show_picker(DOM::RustFFI::HookException* exception, HTMLInputElement* element)
 {
-    auto& vm = JS::VM::the();
     auto result = element->show_picker();
-    if (result.is_exception())
-        return Bindings::completion_to_abi(*vm.current_realm(), result.release_error());
-    return Bindings::completion_to_abi(*vm.current_realm(), JS::js_undefined());
+    return DOM::completed_normally(*exception, result);
 }
 
 }

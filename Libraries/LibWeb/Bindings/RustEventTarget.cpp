@@ -21,7 +21,7 @@
 #include <LibWeb/WebIDL/CallbackType.h>
 
 // Defined by the generated Rust bindings.
-extern "C" JSObject* web_rust_bindings_wrap(JSVM*, void* realm, u16 interface_name, void* cell);
+extern "C" JSObject* web_rust_bindings_wrap(void* realm, u16 interface_name, void* cell);
 
 namespace Web::Bindings {
 
@@ -31,7 +31,7 @@ GC_DEFINE_ALLOCATOR(RustUIEvent);
 
 static GC::Ref<JS::HostObject> wrapper_of_owner(JS::Realm& realm, InterfaceName interface_name, RustInterfaceCell& owner)
 {
-    auto* wrapper = web_rust_bindings_wrap(JS::HostABI::vm_to_abi(realm.vm()), &realm, to_underlying(interface_name), &owner);
+    auto* wrapper = web_rust_bindings_wrap(&realm, to_underlying(interface_name), &owner);
     return as<JS::HostObject>(*JS::HostABI::object_from_abi(wrapper));
 }
 
@@ -179,18 +179,19 @@ void web_bindings_set_event_target_owner(RustEventTarget*, u16 interface_name, R
 void web_bindings_set_event_listener_list_changed_steps(RustEventTarget*, RustEventTarget::EventListenerListChanged);
 bool web_bindings_has_event_listener(DOM::EventTarget*, ReadonlyBytes type);
 bool web_bindings_has_event_listeners(DOM::EventTarget*);
-JSValue web_bindings_event_handler_attribute(RustEventTarget*, ReadonlyBytes name);
-void web_bindings_set_event_handler_attribute(RustEventTarget*, ReadonlyBytes name, JSValue);
+WebIDL::CallbackType* web_bindings_event_handler_attribute(RustEventTarget*, ReadonlyBytes name, DOM::UncompiledEventHandler*);
+void web_bindings_set_event_handler_attribute(RustEventTarget*, ReadonlyBytes name, JSObject* value);
+void* web_bindings_create_callback_function(JSObject* callable, bool returns_promise);
 void web_bindings_add_event_listener(void* realm, DOM::EventTarget*, ReadonlyBytes type, JSObject* callback);
 void web_bindings_add_event_listener_without_options(DOM::EventTarget*, ReadonlyBytes type, WebIDL::CallbackType*);
 void web_bindings_remove_event_listener_without_options(DOM::EventTarget*, ReadonlyBytes type, WebIDL::CallbackType*);
 DOM::Event* web_bindings_create_event(void* realm, ReadonlyBytes type, bool bubbles, bool cancelable, bool composed);
 RustEvent* web_bindings_create_rust_event(void* realm, FlatPtr type, bool bubbles, bool cancelable, bool composed);
 void web_bindings_set_event_owner(RustEvent*, u16 interface_name, RustInterfaceCell* owner);
-RustUIEvent* web_bindings_create_rust_ui_event(void* realm, FlatPtr type, bool bubbles, bool cancelable, bool composed, JSObject* view, i32 detail, RustUIEvent::Kind);
+RustUIEvent* web_bindings_create_rust_ui_event(void* realm, FlatPtr type, bool bubbles, bool cancelable, bool composed, HTML::WindowProxy* view, i32 detail, RustUIEvent::Kind);
 void web_bindings_set_ui_event_owner(RustUIEvent*, u16 interface_name, RustInterfaceCell* owner, RustUIEvent::Which);
-void web_bindings_ui_event_set_view(RustUIEvent*, JSObject* view);
-void web_bindings_ui_event_set_view_and_detail(RustUIEvent*, JSObject* view, i32 detail);
+void web_bindings_ui_event_set_view(RustUIEvent*, HTML::WindowProxy* view);
+void web_bindings_ui_event_set_view_and_detail(RustUIEvent*, HTML::WindowProxy* view, i32 detail);
 void web_bindings_event_set_target(DOM::Event*, DOM::EventTarget* target);
 DOM::EventTarget* web_bindings_event_related_target(DOM::Event*);
 void web_bindings_event_set_related_target(DOM::Event*, JSObject* related_target);
@@ -234,22 +235,20 @@ bool web_bindings_has_event_listeners(DOM::EventTarget* event_target)
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-idl-attributes
-JSValue web_bindings_event_handler_attribute(RustEventTarget* event_target, ReadonlyBytes name)
+// NB: The Rust bindings get the current value of an event handler that this writes to uncompiled_handler.
+WebIDL::CallbackType* web_bindings_event_handler_attribute(RustEventTarget* event_target, ReadonlyBytes name, DOM::UncompiledEventHandler* uncompiled_handler)
 {
-    auto* callback = event_target->event_handler_attribute(Utf16FlyString::from_utf8_without_validation(name));
-    if (!callback)
-        return JS::HostABI::value_to_abi(JS::js_null());
-    return JS::HostABI::value_to_abi(callback->callback.ptr());
+    return event_target->event_handler_attribute(Utf16FlyString::from_utf8_without_validation(name), *uncompiled_handler);
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-idl-attributes
-void web_bindings_set_event_handler_attribute(RustEventTarget* event_target, ReadonlyBytes name, JSValue raw_value)
+// NB: The Rust bindings pass the value converted to an EventHandler as its object, or null. EventHandler is
+//     [LegacyTreatNonObjectAsNull], so a value that is not an object sets the handler to null.
+void web_bindings_set_event_handler_attribute(RustEventTarget* event_target, ReadonlyBytes name, JSObject* value)
 {
-    // NB: EventHandler is [LegacyTreatNonObjectAsNull], so a value that is not an object sets the handler to null.
-    auto value = JS::HostABI::value_from_abi(raw_value);
     GC::Ptr<WebIDL::CallbackType> callback;
-    if (value.is_object())
-        callback = GC::Heap::the().allocate<WebIDL::CallbackType>(value.as_object(), HTML::incumbent_realm(), WebIDL::OperationReturnsPromise::No);
+    if (value)
+        callback = static_cast<WebIDL::CallbackType*>(web_bindings_create_callback_function(value, false));
     event_target->set_event_handler_attribute(Utf16FlyString::from_utf8_without_validation(name), callback);
 }
 
@@ -291,14 +290,14 @@ void web_bindings_set_event_owner(RustEvent* event, u16 interface_name, RustInte
     event->set_owner(static_cast<InterfaceName>(interface_name), *owner);
 }
 
-RustUIEvent* web_bindings_create_rust_ui_event(void* realm, FlatPtr type, bool bubbles, bool cancelable, bool composed, JSObject* view, i32 detail, RustUIEvent::Kind kind)
+RustUIEvent* web_bindings_create_rust_ui_event(void* realm, FlatPtr type, bool bubbles, bool cancelable, bool composed, HTML::WindowProxy* view, i32 detail, RustUIEvent::Kind kind)
 {
     auto& js_realm = *static_cast<JS::Realm*>(realm);
     UIEvents::UIEventInit event_init;
     event_init.bubbles = bubbles;
     event_init.cancelable = cancelable;
     event_init.composed = composed;
-    event_init.view = view ? HTML::WindowProxy::from_object(*JS::HostABI::object_from_abi(view)) : nullptr;
+    event_init.view = view;
     event_init.detail = detail;
     auto type_string = Utf16String::from_raw(type);
     return RustUIEvent::create(Utf16FlyString::from_utf16(type_string.utf16_view()), event_init, HighResolutionTime::current_high_resolution_time(js_realm.global_object()), kind).ptr();
@@ -309,12 +308,12 @@ void web_bindings_set_ui_event_owner(RustUIEvent* event, u16 interface_name, Rus
     event->set_owner(static_cast<InterfaceName>(interface_name), *owner, which);
 }
 
-void web_bindings_ui_event_set_view(RustUIEvent* event, JSObject* view)
+void web_bindings_ui_event_set_view(RustUIEvent* event, HTML::WindowProxy* view)
 {
-    event->set_view(view ? HTML::WindowProxy::from_object(*JS::HostABI::object_from_abi(view)) : nullptr);
+    event->set_view(view);
 }
 
-void web_bindings_ui_event_set_view_and_detail(RustUIEvent* event, JSObject* view, i32 detail)
+void web_bindings_ui_event_set_view_and_detail(RustUIEvent* event, HTML::WindowProxy* view, i32 detail)
 {
     web_bindings_ui_event_set_view(event, view);
     event->set_detail(detail);
@@ -401,38 +400,33 @@ DOM::EventTarget* web_bindings_event_retarget_against_current_target(DOM::Event*
 // Declared on the Rust side in Libraries/LibWeb/Bindings/Rust/src/bindings/dom_event_target.rs.
 extern "C" {
 
-DOM::EventTarget* web_bindings_window_of_window_proxy(JSObject* object);
-DOM::EventTarget* web_bindings_window_or_remote_window_of_window_proxy(JSObject* object, HTML::RemoteWindow** remote_window);
+DOM::EventTarget* web_bindings_window_of_window_proxy(HTML::WindowProxy&);
+DOM::EventTarget* web_bindings_window_or_remote_window_of_window_proxy(HTML::WindowProxy&, HTML::RemoteWindow** remote_window);
 void web_bindings_append_event_listener(DOM::EventTarget*, size_t type, JSObject* callback, bool capture, bool passive, bool once, DOM::AbortSignal* signal);
 }
 
-DOM::EventTarget* web_bindings_window_of_window_proxy(JSObject* object)
+DOM::EventTarget* web_bindings_window_of_window_proxy(HTML::WindowProxy& window_proxy)
 {
-    auto* window_proxy = HTML::WindowProxy::from_object(*JS::HostABI::object_from_abi(object));
-    if (!window_proxy)
-        return nullptr;
-    return window_proxy->window().ptr();
+    return window_proxy.window().ptr();
 }
 
-DOM::EventTarget* web_bindings_window_or_remote_window_of_window_proxy(JSObject* object, HTML::RemoteWindow** remote_window)
+DOM::EventTarget* web_bindings_window_or_remote_window_of_window_proxy(HTML::WindowProxy& window_proxy, HTML::RemoteWindow** remote_window)
 {
     *remote_window = nullptr;
-    auto* window_proxy = HTML::WindowProxy::from_object(*JS::HostABI::object_from_abi(object));
-    if (!window_proxy)
-        return nullptr;
-    if (auto remote = window_proxy->remote_window()) {
+    if (auto remote = window_proxy.remote_window()) {
         *remote_window = remote.ptr();
         return nullptr;
     }
-    return window_proxy->window().ptr();
+    return window_proxy.window().ptr();
 }
 
 void web_bindings_append_event_listener(DOM::EventTarget* target, size_t type, JSObject* callback, bool capture, bool passive, bool once, DOM::AbortSignal* signal)
 {
     // NB: This makes the IDL callback interface type value of the callback that the bindings converted the callback
-    //     argument to, with the incumbent realm as its callback context, which is the realm that was incumbent then.
+    //     argument to, with the incumbent settings object as its callback context, which is the one that was incumbent
+    //     then.
     //     https://webidl.spec.whatwg.org/#js-callback-interface
-    auto callback_type = GC::Heap::the().allocate<WebIDL::CallbackType>(*JS::HostABI::object_from_abi(callback), HTML::incumbent_realm());
+    auto callback_type = GC::Heap::the().allocate<WebIDL::CallbackType>(*JS::HostABI::object_from_abi(callback), HTML::incumbent_settings_object());
 
     auto listener = GC::Heap::the().allocate<DOM::DOMEventListener>();
     listener->type = Utf16FlyString::from_raw(static_cast<FlatPtr>(type));

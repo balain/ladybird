@@ -8,7 +8,7 @@
 
 #include <AK/OwnPtr.h>
 #include <AK/Utf16String.h>
-#include <LibJS/Heap/Cell.h>
+#include <LibGC/Cell.h>
 #include <LibJS/Position.h>
 #include <LibJS/Script.h>
 #include <LibJS/SourceCode.h>
@@ -22,8 +22,8 @@ namespace Web::HTML {
 struct ScriptFetchOptions;
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script
-class WEB_API Script : public JS::Cell {
-    GC_CELL(Script, JS::Cell);
+class WEB_API Script : public GC::Cell {
+    GC_CELL(Script, GC::Cell);
     GC_DECLARE_ALLOCATOR(Script);
 
 public:
@@ -77,11 +77,11 @@ private:
     OwnPtr<ScriptFetchOptions> m_fetch_options;
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-parse-error
-    JS::Value m_parse_error;
+    JS::Value m_parse_error { JS::js_null() };
     Optional<JS::Position> m_parse_error_position;
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
-    JS::Value m_error_to_rethrow;
+    JS::Value m_error_to_rethrow { JS::js_null() };
 };
 
 void register_javascript_source(Script&, NonnullRefPtr<JS::SourceCode const>, ScriptRegistry::JavaScriptSource::Type, ScriptRegistry::IsInlineSource, size_t source_line_number);
