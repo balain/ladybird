@@ -62,4 +62,5 @@ Meta/CMake/vcpkg/user-variables.cmake
 __pycache__
 
 Meta/SyncServer/sync-data/
+justfile
 
