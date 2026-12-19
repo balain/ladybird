@@ -29,8 +29,8 @@ use super::node_ref::NodeRef;
 use super::node_ref::RawNullableNodeRef;
 use super::range::adjust_live_ranges_for_insertion;
 use super::remove::remove_all_children;
-use super::rooted_nodes::RootedNodeListCore;
 use super::rooted_nodes::RootedNodes;
+use super::rooted_nodes::with_rooted_nodes;
 use super::slots::assign_slots_after_linking;
 use super::steps::ConnectingSubtreeFacts;
 use super::steps::connecting_character_data_insertion_steps_do_nothing;
@@ -102,25 +102,37 @@ pub(crate) fn insert(
     insert_nodes::<DomInserter>(main_thread, parent, node, nodes, child, suppress_observers);
 }
 
-/// Calls `steps` with the nodes of step 1 of inserting `node`: its children, which `list` holds above the nodes it holds
-/// as the call starts, if it is a DocumentFragment node; otherwise « node », which the stack holds.
+/// Calls `steps` with the nodes of step 1 of inserting. Only a fragment with more than one child
+/// needs a list to root its children through removal. Reuse the caller's scratch list where it has one.
 /// https://dom.spec.whatwg.org/#concept-node-insert
 #[inline(always)]
 pub(crate) fn with_nodes_to_insert<R>(
+    main_thread: &mut MainThread<'_>,
     node: NodeRef,
-    list: &mut RootedNodes<'_>,
-    steps: impl FnOnce(&[NodeRef]) -> R,
+    scratch: Option<&mut RootedNodes<'_>>,
+    steps: impl FnOnce(&mut MainThread<'_>, &[NodeRef]) -> R,
 ) -> R {
     // 1. Let nodes be node’s children, if node is a DocumentFragment node; otherwise « node ».
     if node.node_type() != NodeType::DOCUMENT_FRAGMENT_NODE {
-        // OPTIMIZATION: A single node needs no list.
-        return steps(&[node]);
+        return steps(main_thread, &[node]);
     }
-    let start = list.len();
-    push_children(node, list);
-    let result = steps(&list.as_slice()[start..]);
-    list.truncate(start);
-    result
+    // NB: A single child stays rooted on the stack after removal from the fragment.
+    let first = node.first_child();
+    if first == node.last_child() {
+        return steps(main_thread, first.as_slice());
+    }
+
+    let collect = |main_thread: &mut MainThread<'_>, list: &mut RootedNodes<'_>| {
+        let start = list.len();
+        push_children(node, list);
+        let result = steps(main_thread, &list.as_slice()[start..]);
+        list.truncate(start);
+        result
+    };
+    match scratch {
+        Some(list) => collect(main_thread, list),
+        None => with_rooted_nodes(main_thread, collect),
+    }
 }
 
 /// Appends the children of `node` to `list`, in tree order.
@@ -303,13 +315,15 @@ fn insert_each_node<I: Inserter>(
             // 3. Otherwise, insert node into parent’s children before child’s index.
             // Linking cannot run script or change the parent's root. The inserted node takes that same root.
             let needs_slot_assignment = parent.shadow_root().is_some() || parent.root().is_shadow_root();
-            links::insert_child_with_subtree_roots(
-                main_thread,
-                parent,
-                node,
-                child,
-                subtree_roots_for_insertion(parent, needs_slot_assignment),
-            );
+            // Slots can read the whole tree. Otherwise, give the descendants their roots as we check
+            // their insertion steps. For a connected parent, inserted_into_connected_children() settles
+            // them before any other consumer needs them.
+            let roots = if needs_slot_assignment {
+                SubtreeRoots::All
+            } else {
+                SubtreeRoots::RootOnly
+            };
+            links::insert_child_with_subtree_roots(main_thread, parent, node, child, roots);
 
             // 4. If parent is a shadow host whose shadow root’s slot assignment is "named" and node is a slottable,
             //    then assign a slot for node.
@@ -318,6 +332,8 @@ fn insert_each_node<I: Inserter>(
             // 6. Run assign slottables for a tree with node’s root.
             if needs_slot_assignment {
                 assign_slots_after_linking(main_thread, parent, node);
+            } else if node.first_child().is_some() && !parent.is_connected() && settle_disconnected_subtree(node) {
+                continue;
             }
         }
 
@@ -361,21 +377,15 @@ fn insert_each_node<I: Inserter>(
     }
 }
 
-/// Which nodes of the subtree of a node that is about to join `parent`'s children take `parent`'s root as their root as
-/// it is linked.
-///
-/// OPTIMIZATION: The walk that connects a subtree that joins a connected parent visits every node of it, and gives each
-///               its new root on the way, see run_insertion_steps_for_subtree(), where nothing reads the root of a node
-///               below the subtree's root before the walk. Of the steps between the two, those of slots do nothing
-///               where parent is no shadow host and its root is no shadow root. The callback for the DOM's insertions
-///               into a connected parent gives the nodes their root itself before it does anything that could read
-///               it, see RustDOMHooks::inserted_into_connected_children() in DOM/Node.cpp.
-#[inline(always)]
-fn subtree_roots_for_insertion(parent: NodeRef, needs_slot_assignment: bool) -> SubtreeRoots {
-    if parent.is_connected() && !needs_slot_assignment {
-        return SubtreeRoots::RootOnly;
-    }
-    SubtreeRoots::All
+/// Set every descendant's root before running any insertion hooks. Return true if we can skip
+/// the insertion walk entirely. Shadow hosts always require that walk to reach their shadow trees.
+#[inline]
+fn settle_disconnected_subtree(node: NodeRef) -> bool {
+    let mut done = insertion_steps_do_nothing(node);
+    links::set_descendant_roots(node, |descendant| {
+        done = done && insertion_steps_do_nothing(descendant);
+    });
+    done
 }
 
 /// Whether `parent` allows `node` as its last child, which every node but a document does for every node it can be
@@ -474,8 +484,7 @@ fn run_insertion_steps_for_subtree<I: Inserter>(
         }
         let (old_root, root) = (node.pointer(), node.core().root());
         for descendant in shadow_including_inclusive_descendants(node) {
-            // NB: The nodes below node take its root here where linking left them their old one, see
-            //     subtree_roots_for_insertion().
+            // NB: The nodes below node take its root here where linking left them their old one.
             links::settle_root(descendant, old_root, root);
             // OPTIMIZATION: Until we encounter a node with steps to run, we can finish
             //               connecting plain elements and text here. They have no IDs to
@@ -611,17 +620,16 @@ fn run_custom_element_steps_of_insertion(main_thread: &mut MainThread<'_>, inclu
     }
 }
 
-/// Inserts `node` into `parent` before `child`, for DOM::Node. `list` holds the nodes of step 1.
+/// Inserts `node` into `parent` before `child`, for DOM::Node.
 ///
 /// # Safety
 ///
-/// The nodes must be live and rooted for the call, `list` the core of an empty DOM::RootedNodeList that lives for the
-/// call, `child` a child of `parent`, and the call must be made on the main thread.
+/// The nodes must be live and rooted for the call, `child` a child of `parent`, and the call must be made on the
+/// main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_insert(
     parent: &NodeCell,
     node: &NodeCell,
-    list: &RootedNodeListCore,
     child: RawNullableNodeRef,
     suppress_observers: bool,
 ) {
@@ -630,10 +638,8 @@ pub unsafe extern "C" fn rust_dom_insert(
     // SAFETY: The nodes are live.
     let reference = |cell| unsafe { NodeRef::from_cell(cell, &main_thread) };
     let (parent, node) = (reference(parent), reference(node));
-    // SAFETY: The list lives for the call, and only this code uses it.
-    let mut list = unsafe { RootedNodes::from_core(list) };
-    with_nodes_to_insert(node, &mut list, |nodes| {
-        insert(&mut main_thread, node, nodes, parent, child.into(), suppress_observers);
+    with_nodes_to_insert(&mut main_thread, node, None, |main_thread, nodes| {
+        insert(main_thread, node, nodes, parent, child.into(), suppress_observers);
     });
 }
 
