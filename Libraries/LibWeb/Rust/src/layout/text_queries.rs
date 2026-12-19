@@ -8,6 +8,7 @@ use super::LayoutNodeArena;
 use super::node_data::{GENERATED_FOR_FIRST_LETTER, NodeKind, NodeSlotId};
 use super::node_facts::{kind_is_box, kind_is_text, node_style_view};
 use super::rendered_text::{FfiTextSourceRange, RenderedTextBoundary, ensure_text_content};
+use crate::cow_map::CowSet;
 use crate::css::css_enums::{visibility, white_space_collapse};
 use crate::css::style::tree::StyleNodeID;
 use crate::painting::paint_read::PaintRead;
@@ -187,18 +188,15 @@ pub(crate) fn rendered_text_with_dom_offsets(
 
 /// [`rendered_text`] as `rows` carry it, where they carry the rendered text of each of the text node's rows: a text row
 /// carries what [`rendered_text`] answers unless it is among `awaiting_render`, the rows that wait for their text to be
-/// rendered again, by slot index.
+/// rendered again.
 pub(crate) fn rendered_text_of_rows(
     rows: &impl PaintRead,
-    awaiting_render: &[NodeSlotId],
+    awaiting_render: &CowSet<NodeSlotId>,
     primary: NodeSlotId,
 ) -> Option<Vec<u16>> {
     let mut text = Vec::new();
     for &node in rows.text_fragments(primary).as_slice() {
-        if awaiting_render
-            .binary_search_by_key(&node.index, |row| row.index)
-            .is_ok()
-        {
+        if awaiting_render.contains(&node) {
             return None;
         }
         text.extend_from_slice(&rows.rendered_text(node)?.text);
@@ -813,9 +811,8 @@ pub(crate) fn select_matches(
 }
 
 /// The DOM range of the word at `dom_offset` in the text the rows of the text node whose primary row is `primary`
-/// render, which input reads in `read` as it selects the word at a point.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_text_word_range(
+/// render, which input reads as it selects the word at a point.
+pub(crate) fn host_text_word_range(
     host: &crate::render_state::DocumentHost,
     primary: NodeSlotId,
     dom_offset: usize,
@@ -826,22 +823,14 @@ pub extern "C" fn layout_text_word_range(
 }
 
 /// The DOM range of the word at `dom_offset` in the text node whose primary row is `primary`, where the word runs on
-/// into the text of other DOM text nodes through inline elements. False, leaving `range` alone, where it doesn't.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_text_inline_word_range(
+/// into the text of other DOM text nodes through inline elements, or none where it doesn't.
+pub(crate) fn host_inline_word_range(
     host: &crate::render_state::DocumentHost,
     primary: NodeSlotId,
     dom_offset: usize,
-    range: &mut FfiDomTextRange,
-) -> bool {
+) -> Option<FfiDomTextRange> {
     host.ask(node_read(), |state| {
-        match inline_word_range(state.arena_mut(), primary, dom_offset) {
-            Some(found) => {
-                *range = found;
-                true
-            }
-            None => false,
-        }
+        inline_word_range(state.arena_mut(), primary, dom_offset)
     })
 }
 

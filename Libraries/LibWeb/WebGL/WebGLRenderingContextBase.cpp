@@ -10,16 +10,13 @@
 #include <AK/Vector.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/Object.h>
-#include <LibJS/Runtime/Realm.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
+#include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/HTML/Canvas/CanvasHost.h>
+#include <LibWeb/HTML/CanvasRenderingContext2D.h>
 #include <LibWeb/HTML/HTMLCanvasElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
-#include <LibWeb/HTML/OffscreenCanvas.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/WebGL/WebGL2RenderingContext.h>
@@ -30,21 +27,10 @@ namespace Web::WebGL {
 
 namespace {
 
-// `ContextCreationArguments` of Bindings/Rust/src/web_gl/exports.rs.
-struct ContextCreationArguments {
-    bool is_webgl2 { false };
-    void* realm { nullptr };
-    void* canvas { nullptr };
-    void* canvas_host { nullptr };
-    bool canvas_is_offscreen { false };
-    ContextAttributes context_attributes;
-};
-
 // `TexImageSourceKind` of Bindings/Rust/src/web_gl/canvas.rs: the sources whose frame LibWeb reads.
 enum class TexImageSourceKind : u8 {
     HTMLImageElement,
     HTMLCanvasElement,
-    OffscreenCanvas,
 };
 
 }
@@ -52,68 +38,26 @@ enum class TexImageSourceKind : u8 {
 extern "C" {
 
 // Defined in Bindings/Rust/src/web_gl/exports.rs. A context is the cell of a context of either kind.
-void* web_webgl_context_create(ContextCreationArguments const*);
 bool web_webgl_context_is_lost(void* context);
 bool web_webgl_context_canvas_id(void* context, u64* out_canvas_id);
 void web_webgl_context_set_size(void* context, i32 width, i32 height);
 void web_webgl_context_present_for_compositing(void* context);
 void web_webgl_context_clear_drawing_buffer(void* context);
 void* web_webgl_context_read_back_drawing_buffer(void* context, i32 x, i32 y, i32 width, i32 height);
-bool web_webgl_context_attributes_from_value(JSValue, ContextAttributes* out_context_attributes, JSValue* out_exception);
 
 // What the Rust implementation asks of LibWeb, declared in Bindings/Rust/src/web_gl/canvas.rs.
 void web_webgl_canvas_did_change_content(void* canvas_host);
 void web_webgl_canvas_did_create_backing_storage(void* canvas_host);
 DOM::EventTarget* web_webgl_canvas_event_target(void* canvas_host);
 void web_webgl_canvas_bitmap_size(void* canvas_host, i32* out_width, i32* out_height);
-void* web_webgl_canvas_wrapper(void* canvas, bool canvas_is_offscreen, void* realm);
-void* web_webgl_canvas_relevant_realm(void* canvas_host);
 bool web_webgl_expose_experimental_interfaces();
-Gfx::DecodedImageFrame* web_webgl_texture_image_frame(void* source_wrapper, TexImageSourceKind);
+Gfx::DecodedImageFrame* web_webgl_texture_image_frame(void* source, TexImageSourceKind);
+bool web_webgl_texture_canvas_2d_source(void* source, TexImageSourceKind, u64* out_canvas_id);
 }
 
 static void* cell_of(WebGLRenderingContextBase const& context)
 {
     return const_cast<WebGLRenderingContextBase*>(&context);
-}
-
-JS::ThrowCompletionOr<ContextAttributes> convert_to_context_attributes(JS::Value value)
-{
-    ContextAttributes context_attributes;
-    JSValue exception {};
-    if (web_webgl_context_attributes_from_value(JS::HostABI::value_to_abi(value), &context_attributes, &exception))
-        return JS::throw_completion(JS::HostABI::value_from_abi(exception));
-    return context_attributes;
-}
-
-HTML::CanvasHost& canvas_host_for(CanvasOwner const& canvas)
-{
-    return canvas.visit([](auto const& canvas) -> HTML::CanvasHost& { return *canvas; });
-}
-
-WebGLRenderingContextBase* WebGLRenderingContextBase::create(JS::Realm& realm, CanvasOwner canvas, ContextAttributes const& context_attributes, WebGLVersion webgl_version)
-{
-    // We should be coming here from getContext being called on a wrapped <canvas> element or OffscreenCanvas.
-    auto& canvas_host = canvas_host_for(canvas);
-    ContextCreationArguments arguments {
-        .is_webgl2 = webgl_version == WebGLVersion::WebGL2,
-        .realm = &realm,
-        .canvas = canvas.visit([](auto const& canvas) -> void* { return static_cast<GC::Cell*>(canvas.ptr()); }),
-        .canvas_host = &canvas_host,
-        .canvas_is_offscreen = canvas.has<GC::Ref<HTML::OffscreenCanvas>>(),
-        .context_attributes = context_attributes,
-    };
-    return static_cast<WebGLRenderingContextBase*>(web_webgl_context_create(&arguments));
-}
-
-GC::Ptr<WebGLRenderingContext> WebGLRenderingContext::create(JS::Realm& realm, CanvasOwner canvas, ContextAttributes const& context_attributes)
-{
-    return static_cast<WebGLRenderingContext*>(WebGLRenderingContextBase::create(realm, canvas, context_attributes, WebGLVersion::WebGL1));
-}
-
-GC::Ptr<WebGL2RenderingContext> WebGL2RenderingContext::create(JS::Realm& realm, CanvasOwner canvas, ContextAttributes const& context_attributes)
-{
-    return static_cast<WebGL2RenderingContext*>(WebGLRenderingContextBase::create(realm, canvas, context_attributes, WebGLVersion::WebGL2));
 }
 
 bool WebGLRenderingContextBase::is_context_lost() const
@@ -174,42 +118,49 @@ void web_webgl_canvas_bitmap_size(void* canvas_host, i32* out_width, i32* out_he
     *out_height = size.height();
 }
 
-void* web_webgl_canvas_wrapper(void* canvas, bool canvas_is_offscreen, void* realm_pointer)
-{
-    auto& realm = *static_cast<JS::Realm*>(realm_pointer);
-    auto& wrapper_world = Bindings::host_defined_wrapper_world(realm);
-    auto* cell = static_cast<GC::Cell*>(canvas);
-    if (canvas_is_offscreen)
-        return Bindings::wrap(wrapper_world, realm, GC::Ref { *static_cast<HTML::OffscreenCanvas*>(cell) }).ptr();
-    return Bindings::wrap(wrapper_world, realm, GC::Ref { *static_cast<HTML::HTMLCanvasElement*>(cell) }).ptr();
-}
-
-void* web_webgl_canvas_relevant_realm(void* canvas_host)
-{
-    return &static_cast<HTML::CanvasHost*>(canvas_host)->canvas_relevant_global_object().shape().realm();
-}
-
 bool web_webgl_expose_experimental_interfaces()
 {
     return HTML::WindowOrWorkerGlobalScopeMixin::expose_experimental_interfaces();
 }
 
+// The canvas id of a canvas whose 2D context a texture upload can copy in the Compositor, with every command drawn on it
+// so far sent there. False where the upload takes the canvas's frame instead.
+bool web_webgl_texture_canvas_2d_source(void* source, TexImageSourceKind source_kind, u64* out_canvas_id)
+{
+    if (source_kind != TexImageSourceKind::HTMLCanvasElement)
+        return false;
+    auto& canvas = as<HTML::HTMLCanvasElement>(*static_cast<GC::Cell*>(source));
+    auto context = canvas.canvas_rendering_context_2d();
+    if (canvas.is_placeholder() || !context || canvas.bitmap_size_for_canvas().is_empty())
+        return false;
+    // The frame of a canvas in another color space is converted to sRGB, which the copy doesn't do.
+    if (context->color_space() != Bindings::PredefinedColorSpace::Srgb)
+        return false;
+    auto& page = canvas.document().page();
+    if (!page.has_compositor_host())
+        return false;
+    context->ensure_backing_storage();
+    auto canvas_id = canvas.canvas_id();
+    if (!canvas_id.has_value())
+        return false;
+    page.compositor_host().flush_canvas_2d_stream();
+    *out_canvas_id = canvas_id->value();
+    return true;
+}
+
 // The frame that a texture upload from an image or a canvas takes, allocated with new, or null.
-Gfx::DecodedImageFrame* web_webgl_texture_image_frame(void* source_wrapper, TexImageSourceKind source_kind)
+Gfx::DecodedImageFrame* web_webgl_texture_image_frame(void* source, TexImageSourceKind source_kind)
 {
     // FIXME: If source is null then an INVALID_VALUE error is generated.
-    auto& wrapper = *static_cast<JS::Object*>(source_wrapper);
+    auto& cell = *static_cast<GC::Cell*>(source);
     Optional<Gfx::DecodedImageFrame> frame;
     switch (source_kind) {
     case TexImageSourceKind::HTMLImageElement:
         // NB: The frame of an animated image that the Compositor moves through has another id than this one.
-        frame = Bindings::impl_from<HTML::HTMLImageElement>(wrapper).default_image_frame();
+        frame = HTML::shown_image_of(as<HTML::HTMLImageElement>(cell))->default_frame();
         break;
     case TexImageSourceKind::HTMLCanvasElement:
-        frame = Bindings::impl_from<HTML::HTMLCanvasElement>(wrapper).get_srgb_frame_from_surface();
-        break;
-    case TexImageSourceKind::OffscreenCanvas:
-        frame = Bindings::impl_from<HTML::OffscreenCanvas>(wrapper).get_srgb_frame_from_surface();
+        frame = as<HTML::HTMLCanvasElement>(cell).get_srgb_frame_from_surface();
         break;
     }
     // FIXME: Respect unpackColorSpace

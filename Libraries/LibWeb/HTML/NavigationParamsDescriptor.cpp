@@ -5,8 +5,10 @@
  */
 
 #include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
+#include <LibFetch/ServiceWorker/ResponseBodyReader.h>
 #include <LibGC/Heap.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/Fetch/Fetching/BodyStreamPullSource.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
@@ -65,7 +67,7 @@ static GC::Ptr<GC::Function<void(Fetch::Engine::Event::TransportActivity::Activi
     });
 }
 
-static ErrorOr<GC::Ref<Fetch::Infrastructure::ResponseView>> create_navigation_response_from_descriptor(JS::Realm& realm, LocalNavigable& navigable, NavigationResponseDescriptor descriptor, RefPtr<Fetch::Infrastructure::FetchTimingInfo> timing_info)
+static ErrorOr<GC::Ref<Fetch::Infrastructure::ResponseView>> create_navigation_response_from_descriptor(EnvironmentSettingsObject& settings_object, LocalNavigable& navigable, NavigationResponseDescriptor descriptor, RefPtr<Fetch::Infrastructure::FetchTimingInfo> timing_info)
 {
     auto response = Fetch::Infrastructure::Response::create();
     response->set_url_list(move(descriptor.url_list));
@@ -82,7 +84,7 @@ static ErrorOr<GC::Ref<Fetch::Infrastructure::ResponseView>> create_navigation_r
         auto network_response = descriptor.webdriver_bidi_network_response.is_object() ? Optional<JsonObject>(descriptor.webdriver_bidi_network_response.as_object()) : Optional<JsonObject> {};
         auto on_network_settled = network_navigation_response_observer(navigable, response, timing_info, move(network_response));
         auto report_network_activity = devtools_navigation_response_reporter(navigable, handle.devtools_request_id);
-        auto body_view = Fetch::Fetching::adopt_navigation_response_body(realm, response, handle.request_server_top_level_site, transfer_lease, timing_info, on_network_settled, report_network_activity);
+        auto body_view = Fetch::Fetching::adopt_navigation_response_body(settings_object, response, handle.request_server_top_level_site, transfer_lease, timing_info, on_network_settled, report_network_activity);
         if (!body_view) {
             on_network_settled->function()("Unable to adopt transferred navigation response body"sv);
             if (report_network_activity)
@@ -92,23 +94,31 @@ static ErrorOr<GC::Ref<Fetch::Infrastructure::ResponseView>> create_navigation_r
         return Fetch::Infrastructure::ResponseView::create(response, body_view);
     }
 
+    if (auto* stream = descriptor.body.get_pointer<NavigationResponseBodyStream>()) {
+        auto reader = TRY(ServiceWorker::ResponseBodyReader::create(stream->channel, nullptr, move(stream->bytes_read)));
+        reader->set_response(response);
+        auto channel = reader->channel();
+        response->set_body(Fetch::Infrastructure::ResponseBody { Fetch::Infrastructure::ResponseBody::ReadThroughStream {}, {} });
+        return Fetch::Infrastructure::ResponseView::create(response, Fetch::Fetching::create_body_from_channel(Streams::ReadableStream::create(settings_object), nullptr, move(channel)));
+    }
+
     if (descriptor.body.has<ByteBuffer>()) {
         auto bytes = Core::ImmutableBytes::adopt(move(descriptor.body.get<ByteBuffer>()));
         response->set_body(Fetch::Infrastructure::ResponseBody::from_bytes(move(bytes)));
         response->set_body_sizes(descriptor.encoded_body_size, descriptor.decoded_body_size);
     }
-    return Fetch::Infrastructure::ResponseView::create(realm, response);
+    return Fetch::Infrastructure::ResponseView::create(settings_object, response);
 }
 
-ErrorOr<GC::Ref<Fetch::Infrastructure::ResponseView>> create_pdf_navigation_response_from_descriptor(JS::Realm& realm, LocalNavigable& navigable, NavigationResponseDescriptor response, Optional<NavigationFetchTimingInfoDescriptor> fetch_timing)
+ErrorOr<GC::Ref<Fetch::Infrastructure::ResponseView>> create_pdf_navigation_response_from_descriptor(EnvironmentSettingsObject& settings_object, LocalNavigable& navigable, NavigationResponseDescriptor response, Optional<NavigationFetchTimingInfoDescriptor> fetch_timing)
 {
     RefPtr<Fetch::Infrastructure::FetchTimingInfo> timing_info;
     if (fetch_timing.has_value())
         timing_info = create_navigation_fetch_timing_info_from_descriptor(*fetch_timing);
-    return create_navigation_response_from_descriptor(realm, navigable, move(response), move(timing_info));
+    return create_navigation_response_from_descriptor(settings_object, navigable, move(response), move(timing_info));
 }
 
-ErrorOr<GC::Ref<NavigationParams>> create_navigation_params_from_document(JS::Realm& realm, LocalNavigable& navigable, Bindings::NavigationTimingType navigation_timing_type, NavigationDocument& document)
+ErrorOr<GC::Ref<NavigationParams>> create_navigation_params_from_document(EnvironmentSettingsObject& settings_object, LocalNavigable& navigable, Bindings::NavigationTimingType navigation_timing_type, NavigationDocument& document)
 {
     // NB: The caller checked that the document whose window the navigation reuses is still active.
     GC::Ptr<Window> window_to_reuse;
@@ -118,8 +128,8 @@ ErrorOr<GC::Ref<NavigationParams>> create_navigation_params_from_document(JS::Re
     RefPtr<Fetch::Infrastructure::FetchTimingInfo> fetch_timing_info;
     if (document.fetch_timing_info.has_value())
         fetch_timing_info = create_navigation_fetch_timing_info_from_descriptor(*document.fetch_timing_info);
-    auto response = TRY(create_navigation_response_from_descriptor(realm, navigable, move(document.response), fetch_timing_info));
-    auto navigation_params = realm.heap().allocate<NavigationParams>(
+    auto response = TRY(create_navigation_response_from_descriptor(settings_object, navigable, move(document.response), fetch_timing_info));
+    auto navigation_params = GC::Heap::the().allocate<NavigationParams>(
         move(document.navigation_id),
         &navigable,
         move(document.initialization),

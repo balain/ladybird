@@ -1,30 +1,30 @@
-$1d8ca011 private-method-call-description.js:1:1
+$c0a90f43 private-method-call-description.js:1:1
   Registers: 8
   Blocks:    1
+  Environment layout 0:
+    [0] `C` StrictImmutable = <Empty>
   Constants:
     [0] = Undefined
-    [1] = String("call")
 
 block0:
   [   0] EnterWithOwnEnvironments
   [   1] GetLexicalEnvironment dst:reg4
   [   3] Mov dst:reg5, src:Undefined
-  [   6] CreateLexicalEnvironment dst:reg7, parent:reg4, capacity:1, is_catch_environment:false
-  [  12] CreateVariable `C`, is_immutable:true, is_global:false, is_strict:true
-  [  19] CreatePrivateEnvironment
-  [  1a] AddPrivateName `#m`
-  [  1d] SetLexicalEnvironment environment:reg4
-  [  1f] NewClass dst:reg6, class_environment:reg7, class_blueprint_index:0, element_keys_are_in_array:false, element_keys:[element_keys:String("call")]
-  [  2f] LeavePrivateEnvironment
-  [  30] DynamicInitializeLexicalBinding `C`, src:reg6
-  [  36] GetGlobal value_feedback:0, dst:reg6, `C`
-  [  3e] CallConstruct call_feedback:0, dst:reg6, callee:reg6
-  [  44] GetById dst:reg7, base:reg6, `call`
-  [  4b] Call call_feedback:1, dst:reg5, callee:reg7, this_value:reg6
-  [  52] End value:reg5
+  [   6] CreateLexicalEnvironment dst:reg7, parent:reg4, layout:0
+  [   d] CreatePrivateEnvironment
+  [   e] AddPrivateName `#m`
+  [  11] SetLexicalEnvironment environment:reg4
+  [  13] NewClass dst:reg6, class_environment:reg7, class_blueprint_index:0, element_keys_are_in_array:false
+  [  21] LeavePrivateEnvironment
+  [  22] DynamicInitializeLexicalBinding `C`, src:reg6
+  [  28] GetGlobal value_feedback:0, dst:reg6, `C`
+  [  30] CallConstruct call_feedback:0, dst:reg6, callee:reg6
+  [  36] GetById dst:reg7, base:reg6, `call`
+  [  3d] Call call_feedback:1, dst:reg5, callee:reg7, this_value:reg6
+  [  44] End value:reg5
 
 
-C$16234245
+C$767ae9f3 private-method-call-description.js:1:1
   Registers: 5
   Blocks:    1
   Constants:
@@ -32,18 +32,19 @@ C$16234245
 
 block0:
   [   0] Enter
-  [   1] End value:Undefined
+  [   1] AddPrivateMethods object:this
+  [   3] End value:Undefined
 
 
-call$f2a8df8f private-method-call-description.js:6:9
+call$8d797b91 private-method-call-description.js:6:9
   Registers: 6
   Blocks:    1
 
 block0:
   [   0] Enter
   [   1] GetPrivateById dst:reg5, base:this, `#m`
-  [   6] Call call_feedback:0, dst:reg5, callee:reg5, this_value:this
-  [   d] Return value:reg5
+  [   8] Call call_feedback:0, dst:reg5, callee:reg5, this_value:this
+  [   f] Return value:reg5
 
 
 #m$72fd3d6a private-method-call-description.js:3:9

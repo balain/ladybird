@@ -14,9 +14,11 @@ use libjs_rust::api::{Gc, GcRefCell, MarkedVec, PropertyKey, Realm, ThrowComplet
 
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::conversions::{ToJs, frozen_array_to_js, sequence_to_js};
-use crate::bindings::interface::{Ref, Wrappable, allocate, create_dictionary_object, realm_is_window, wrap};
+use crate::bindings::interface::{Ref, Wrappable, allocate, create_dictionary_object, realm_is_window};
 use crate::bindings::realm_data::realm_data;
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::with_call_context;
+use crate::bindings::world::{self, BrandedCallContext, ToWorldValue};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::performance_timeline::entry_types::supported_entry_types;
 use crate::performance_timeline::performance_entry::AnyPerformanceEntry;
 use crate::performance_timeline::performance_observer_entry_list::PerformanceObserverEntryList;
@@ -82,7 +84,7 @@ fn is_supported_entry_type(global_is_window: bool, r#type: &Utf16String) -> bool
 
 impl PerformanceObserver {
     // https://w3c.github.io/performance-timeline/#dom-performanceobserver-constructor
-    pub(crate) fn construct(cx: &mut CallContext, callback: CallbackFunction) -> WebIdlResult<Ref<Self>> {
+    pub(crate) fn construct(cx: &BrandedCallContext<'_>, callback: CallbackFunction) -> WebIdlResult<Ref<Self>> {
         Ok(allocate(cx.vm(), |_| Self {
             realm: cx.realm(),
             callback,
@@ -96,7 +98,7 @@ impl PerformanceObserver {
     // https://w3c.github.io/performance-timeline/#dom-performanceobserver-observe
     pub(crate) fn observe(
         this: &Ref<Self>,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         options: PerformanceObserverInit,
     ) -> WebIdlResult<()> {
         let vm = cx.vm();
@@ -110,10 +112,10 @@ impl PerformanceObserver {
         }
 
         // 3. If options's entryTypes is present and any other member is also present, then throw a "TypeError".
-        if options.entry_types.is_some() && (options.r#type.is_some() || options.buffered.is_some()) {
-            return Err(Exception::type_error(
-                "Cannot specify type or buffered if entryTypes is specified",
-            ));
+        // INTEROP: Other engines only throw when type is present too. A buffered member next to entryTypes is ignored,
+        //          as WPT's tentative buffered-flag-with-entryTypes tests expect.
+        if options.entry_types.is_some() && options.r#type.is_some() {
+            return Err(Exception::type_error("Cannot specify type if entryTypes is specified"));
         }
 
         // 4. Update or check this's observer type by running these steps:
@@ -255,7 +257,7 @@ impl PerformanceObserver {
     }
 
     // https://w3c.github.io/performance-timeline/#dom-performanceobserver-disconnect
-    pub(crate) fn disconnect(this: &Ref<Self>, cx: &mut CallContext) -> WebIdlResult<()> {
+    pub(crate) fn disconnect(this: &Ref<Self>, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         let vm = cx.vm();
 
         // 1. Remove this from the list of registered performance observer objects of relevant global object.
@@ -272,7 +274,7 @@ impl PerformanceObserver {
     // https://w3c.github.io/performance-timeline/#dom-performanceobserver-takerecords
     pub(crate) fn take_records<'vm>(
         &self,
-        cx: &mut CallContext<'vm>,
+        cx: &BrandedCallContext<'vm>,
     ) -> WebIdlResult<MarkedVec<'vm, AnyPerformanceEntry>> {
         // The takeRecords() method must return a copy of this's observer buffer, and also empty this's observer buffer.
         let records = self.take_observer_buffer(cx.vm());
@@ -289,13 +291,13 @@ impl PerformanceObserver {
     }
 
     // https://w3c.github.io/performance-timeline/#dom-performanceobserver-supportedentrytypes
-    pub(crate) fn supported_entry_types(cx: &mut CallContext) -> WebIdlResult<Value> {
+    pub(crate) fn supported_entry_types<'w>(cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Value<'w>> {
         // When supportedEntryTypes’s attribute getter is called, run the following steps:
         // 1. Let globalObject be the environment settings object’s global object.
         // 2. Return globalObject’s frozen array of supported entry types.
         let data = realm_data(cx.vm(), cx.realm());
         if let Some(array) = data.performance_observer_supported_entry_types.get() {
-            return Ok(Value::from_object(array));
+            return Ok(Value::from_object(array).to_world_value(cx));
         }
         let global_is_window = realm_is_window(cx.realm());
         let types: Vec<Utf16String> = supported_entry_types(global_is_window)
@@ -304,7 +306,7 @@ impl PerformanceObserver {
         let array = frozen_array_to_js(cx, sequence_to_js(cx, types, |r#type| r#type.to_js(cx)))?;
         data.performance_observer_supported_entry_types
             .set(Some(array.as_object()));
-        Ok(array)
+        Ok(array.to_world_value(cx))
     }
 
     pub(crate) fn realm(&self) -> Gc<Realm> {
@@ -333,27 +335,25 @@ impl PerformanceObserver {
         observer_entry_list: Ref<PerformanceObserverEntryList>,
         dropped_entries_count: Option<u64>,
     ) -> ThrowCompletionOr<()> {
-        let cx = &CallContext::new(vm, this.realm);
-        let callback_options = create_dictionary_object(cx);
-        if let Some(dropped_entries_count) = dropped_entries_count {
-            callback_options.create_data_property(
-                vm,
-                &PropertyKey::from_utf8("droppedEntriesCount"),
-                dropped_entries_count.to_js(cx)?,
-                None,
-                None,
-            )?;
-        }
-        let observer = Value::from_object(wrap(cx, this));
-        this.callback.invoke(
-            vm,
-            Some(observer),
-            &[
-                Value::from_object(wrap(cx, observer_entry_list)),
-                observer,
-                Value::from_object(callback_options),
-            ],
-        )?;
-        Ok(())
+        with_call_context(vm, this.realm, |cx| {
+            let callback_options = create_dictionary_object(cx);
+            if let Some(dropped_entries_count) = dropped_entries_count {
+                callback_options.create_data_property(
+                    vm,
+                    const { &PropertyKey::from_constant_string("droppedEntriesCount") },
+                    dropped_entries_count.to_js(cx)?,
+                    None,
+                    None,
+                )?;
+            }
+            this.callback
+                .invoke_detached(
+                    vm,
+                    this,
+                    (observer_entry_list, this, Value::from_object(callback_options)),
+                )
+                .map_err(|exception| exception.throw(cx))?;
+            Ok(())
+        })
     }
 }

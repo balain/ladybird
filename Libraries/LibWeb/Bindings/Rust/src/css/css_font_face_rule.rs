@@ -10,8 +10,9 @@ use super::css_font_face_descriptors::CSSFontFaceDescriptors;
 use super::css_rule::CSSRule;
 use super::css_rule::RuleText;
 use super::css_rule::impl_rule_wrappable;
+use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Inherits, Ref, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
 use libweb_rust::NativeRule;
@@ -45,8 +46,10 @@ impl CSSFontFaceRule {
     }
 
     // https://drafts.csswg.org/css-fonts/#dom-cssfontfacerule-style
-    pub(crate) fn style(&self, cx: &mut CallContext) -> WebIdlResult<Ref<CSSFontFaceDescriptors>> {
-        Ok(self.rule.declarations_object(cx))
+    pub(crate) fn style(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<CSSFontFaceDescriptors>> {
+        Ok(self.rule.descriptors_object(cx.vm(), |vm, rule| {
+            CSSFontFaceDescriptors::create(vm, rule, FONT_FACE_AT_RULE)
+        }))
     }
 
     fn descriptor(&self, name: &str) -> Option<Utf16String> {

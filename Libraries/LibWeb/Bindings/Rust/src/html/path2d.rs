@@ -15,8 +15,9 @@ use libjs_rust::api::Trace;
 use super::canvas_path::{
     self, UnrestrictedDoubleOrDOMPointInitOrUnrestrictedDoubleOrDOMPointInitSequence, round_rect_radii,
 };
+use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::geometry::dictionaries::{DOMMatrix2DInit, validate_and_fixup_2d};
 
 /// The union (Path2D or DOMString) of HTML/Path2D.idl, whose members the bindings convert.
@@ -57,7 +58,7 @@ impl Path2D {
     }
 
     /// https://html.spec.whatwg.org/multipage/canvas.html#dom-path2d
-    pub(crate) fn construct(_: &mut CallContext, path: Option<Path2DOrDOMString>) -> WebIdlResult<Self> {
+    pub(crate) fn construct(_: &BrandedCallContext<'_>, path: Option<Path2DOrDOMString>) -> WebIdlResult<Self> {
         // 1. Let output be a new Path2D object.
         let output = Self {
             path: RefCell::new(Path::new()),
@@ -100,7 +101,7 @@ impl Path2D {
     /// https://html.spec.whatwg.org/multipage/canvas.html#dom-path2d-addpath
     pub(crate) fn add_path(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         path: Ref<Path2D>,
         transform: DOMMatrix2DInit,
     ) -> WebIdlResult<()> {
@@ -139,24 +140,24 @@ impl Path2D {
 
     // The operations of the CanvasPath mixin, whose steps are in canvas_path.rs.
 
-    pub(crate) fn close_path(&self, _: &mut CallContext) -> WebIdlResult<()> {
+    pub(crate) fn close_path(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         self.build(canvas_path::close_path);
         Ok(())
     }
 
-    pub(crate) fn move_to(&self, _: &mut CallContext, x: f64, y: f64) -> WebIdlResult<()> {
+    pub(crate) fn move_to(&self, _: &BrandedCallContext<'_>, x: f64, y: f64) -> WebIdlResult<()> {
         self.build(|path| canvas_path::move_to(path, float(x), float(y)));
         Ok(())
     }
 
-    pub(crate) fn line_to(&self, _: &mut CallContext, x: f64, y: f64) -> WebIdlResult<()> {
+    pub(crate) fn line_to(&self, _: &BrandedCallContext<'_>, x: f64, y: f64) -> WebIdlResult<()> {
         self.build(|path| canvas_path::line_to(path, float(x), float(y)));
         Ok(())
     }
 
     pub(crate) fn quadratic_curve_to(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         cpx: f64,
         cpy: f64,
         x: f64,
@@ -169,7 +170,7 @@ impl Path2D {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn bezier_curve_to(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         cp1x: f64,
         cp1y: f64,
         cp2x: f64,
@@ -184,7 +185,7 @@ impl Path2D {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn arc_to(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         x1: f64,
         y1: f64,
         x2: f64,
@@ -196,7 +197,7 @@ impl Path2D {
         Ok(())
     }
 
-    pub(crate) fn rect(&self, _: &mut CallContext, x: f64, y: f64, w: f64, h: f64) -> WebIdlResult<()> {
+    pub(crate) fn rect(&self, _: &BrandedCallContext<'_>, x: f64, y: f64, w: f64, h: f64) -> WebIdlResult<()> {
         self.build(|path| canvas_path::rect(path, x, y, w, h));
         Ok(())
     }
@@ -204,7 +205,7 @@ impl Path2D {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn round_rect(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         x: f64,
         y: f64,
         w: f64,
@@ -219,7 +220,7 @@ impl Path2D {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn arc(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         x: f64,
         y: f64,
         radius: f64,
@@ -244,7 +245,7 @@ impl Path2D {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ellipse(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         x: f64,
         y: f64,
         radius_x: f64,

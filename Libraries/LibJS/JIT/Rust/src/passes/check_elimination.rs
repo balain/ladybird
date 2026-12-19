@@ -12,7 +12,7 @@
 //! prototype chains are valid, which values passed which value checks, and
 //! what named properties, bindings, element counts and elements hold. Loop
 //! headers start optimistically with what holds on entry and are revisited
-//! until what the back edges bring agrees with it.
+//! until the facts along the back edges stop changing.
 //!
 //! Branches on the kind of a value tell their targets what it is, and
 //! become jumps where what is known decides them. So do branches on values
@@ -34,8 +34,9 @@
 //! check that relies on that after other code ran becomes an `AssumeValid`,
 //! and the code depends on the stable shapes known from then on.
 
+use core::ops::ControlFlow;
+
 use super::edit;
-use super::edit::Constants;
 use super::edit::Replacements;
 use super::facts::BranchKey;
 use super::facts::ElementCount;
@@ -69,8 +70,6 @@ struct Decisions<'w> {
     assumptions: ZoneVec<'w, NodeId>,
     /// The stable shapes the code relies on staying stable.
     stable_shapes: ZoneVec<'w, CellId>,
-    /// The inputs of the node being visited, as the analysis knows them.
-    inputs: ZoneVec<'w, NodeId>,
     /// The cases of the shape switch being visited that can match.
     possible: ZoneVec<'w, (ShapeCheck, BlockId)>,
 }
@@ -105,6 +104,9 @@ impl Decisions<'_> {
         let mut value = self.replacements.resolve(value);
         loop {
             let unrefined = graph.unrefined(value);
+            if unrefined == value {
+                return value;
+            }
             let replaced = self.replacements.resolve(unrefined);
             if replaced == value {
                 return value;
@@ -190,7 +192,6 @@ fn move_limit(kept: usize) -> usize {
 }
 
 pub fn run(graph: &mut Graph, work: &Zone, steps: &mut [Zone; 2]) {
-    let mut constants = Constants::new(graph, work);
     // NB: The visits add no nodes to blocks, only constants.
     let mut decisions = Decisions {
         replacements: Replacements::new(graph, work),
@@ -198,10 +199,9 @@ pub fn run(graph: &mut Graph, work: &Zone, steps: &mut [Zone; 2]) {
         controls: ZoneVec::new_in(work),
         assumptions: ZoneVec::new_in(work),
         stable_shapes: ZoneVec::new_in(work),
-        inputs: ZoneVec::new_in(work),
         possible: ZoneVec::new_in(work),
     };
-    let mut round = Round::new(graph, &mut constants, &mut decisions, work);
+    let mut round = Round::new(graph, &mut decisions, work);
     // NB: The facts of each block copy lists of the facts before it, which a zone takes back only all at once. So
     //     the visits stop when the store of the facts holds much more than after the last move, the facts in use
     //     move to the other step zone, and the zone they leave is reset.
@@ -224,7 +224,7 @@ pub fn run(graph: &mut Graph, work: &Zone, steps: &mut [Zone; 2]) {
     }
 
     decisions.replacements.apply(graph);
-    edit::remove_nodes(graph, &decisions.removed);
+    edit::remove_body_nodes(graph, &decisions.removed);
     for node in decisions.assumptions.drain_all() {
         graph.nodes[node.index()].op = Op::AssumeValid;
         graph.nodes[node.index()].inputs.clear();
@@ -256,90 +256,56 @@ pub fn run(graph: &mut Graph, work: &Zone, steps: &mut [Zone; 2]) {
 /// two visits.
 struct Round<'a, 'g, 'w> {
     graph: &'a mut Graph<'g>,
-    constants: &'a mut Constants<'w>,
     decisions: &'a mut Decisions<'w>,
-    /// Whether each block has predecessors later in the order. Only those can see other facts in another round:
-    /// they decide when the rounds are done.
-    revisited: ZoneVec<'w, bool>,
-    visited: ZoneVec<'w, bool>,
-    skipped: ZoneVec<'w, BlockId>,
-    /// For each block, the edges out of it from its latest visit that no block took the facts of yet.
+    /// Edges out of each block. A successor takes the facts of a forward edge on its visit.
+    /// The facts along a backward edge stay until its source can compare them with this round's.
     edges: ZoneVec<'w, EdgeSlots<'w>>,
-    /// For each block that `revisited` holds for, the slot of its facts at entry from its latest visit, if any.
-    entry_facts: ZoneVec<'w, Option<u32>>,
     /// The slots of the store that are free.
     free: ZoneVec<'w, u32>,
-    /// Whether the facts changed in this round.
-    changed: bool,
+    /// The first block to skip once a backward edge brings different facts
+    /// into the next round. The block count means we have to visit them all.
+    restart_at: Option<usize>,
     /// The block to visit next in this round.
     next: usize,
 }
 
 impl<'a, 'g, 'w> Round<'a, 'g, 'w> {
-    fn new(
-        graph: &'a mut Graph<'g>,
-        constants: &'a mut Constants<'w>,
-        decisions: &'a mut Decisions<'w>,
-        work: &'w Zone,
-    ) -> Self {
+    fn new(graph: &'a mut Graph<'g>, decisions: &'a mut Decisions<'w>, work: &'w Zone) -> Self {
         let block_count = graph.blocks.len();
-        let revisited = ZoneVec::from_iter_in(
-            (0..block_count).map(|block| {
-                graph.blocks[block]
-                    .predecessors
-                    .iter()
-                    .any(|predecessor| predecessor.index() >= block)
-            }),
-            work,
-        );
-        let mut round = Self {
+        Self {
             graph,
-            constants,
             decisions,
-            revisited,
-            visited: ZoneVec::from_elem_in(false, block_count, work),
-            skipped: ZoneVec::new_in(work),
             edges: ZoneVec::from_iter_in((0..block_count).map(|_| ZoneVec::new_in(work)), work),
-            entry_facts: ZoneVec::from_elem_in(None, block_count, work),
             free: ZoneVec::new_in(work),
-            changed: false,
+            restart_at: None,
             next: 0,
-        };
-        round.start();
-        round
-    }
-
-    /// Starts a round.
-    fn start(&mut self) {
-        self.decisions.clear();
-        self.changed = false;
-        self.visited.fill(false);
-        self.skipped.clear();
-        self.next = 0;
+        }
     }
 
     /// Visits blocks until the facts stop changing, and returns true, or until `store` holds more than `limit` bytes
     /// before a visit, and returns false. It goes on where it stopped when it is called again.
     fn run(&mut self, store: &mut Store, limit: usize) -> bool {
         loop {
-            if self.next == self.graph.blocks.len() {
-                // NB: A block that only back edges lead to (code after an entry that comes later in the order,
-                //     such as an on-stack replacement entry) is skipped until they bring facts, which they did if
-                //     a predecessor visited later has facts along its edge. What can be reached from it then saw
-                //     other facts along the other paths in this round.
-                let edges = &self.edges;
-                let graph = &*self.graph;
-                self.changed |= self.skipped.iter().any(|block| {
-                    graph
-                        .block(*block)
-                        .predecessors
-                        .iter()
-                        .any(|predecessor| edges[predecessor.index()].iter().any(|(target, _)| target == block))
-                });
-                if !self.changed {
+            if self.next == self.restart_at.unwrap_or(self.graph.blocks.len()) {
+                let Some(end) = self.restart_at.take() else {
                     return true;
+                };
+                // Every forward edge into a block we visited has been taken. Free
+                // the ones into the blocks that we skipped, leaving the backward
+                // edges alone for the next round.
+                if end < self.graph.blocks.len() {
+                    for edges in &mut self.edges[..end] {
+                        edges.retain(|(target, slot)| {
+                            if target.index() < end {
+                                return true;
+                            }
+                            store.take(*slot, &mut self.free);
+                            false
+                        });
+                    }
                 }
-                self.start();
+                self.decisions.clear();
+                self.next = 0;
                 continue;
             }
             if store.zone.used() > limit {
@@ -348,6 +314,20 @@ impl<'a, 'g, 'w> Round<'a, 'g, 'w> {
             self.visit(store, self.next);
             self.next += 1;
         }
+    }
+
+    /// Only backward edges carry facts to the next round. Once we know it will
+    /// replace this one's decisions, stop after the last block that has one.
+    fn note_change(&mut self, block: usize) {
+        let mut end = self.graph.blocks.len();
+        while end > block + 1 {
+            let from = BlockId::from_index(end - 1);
+            if self.graph.successors(from).iter().any(|to| to.index() <= from.index()) {
+                break;
+            }
+            end -= 1;
+        }
+        self.restart_at = Some(end);
     }
 
     /// Frees the slots of the edges out of `block`.
@@ -365,41 +345,35 @@ impl<'a, 'g, 'w> Round<'a, 'g, 'w> {
             self.graph,
             block_id,
             (&mut self.edges, store, &mut self.free, &mut incoming),
-            &self.visited,
-            &self.revisited,
             self.decisions,
         );
         store.incoming = incoming;
-        let Some(mut facts) = facts else {
-            // No visited predecessor reaches this block.
+        let Some(facts) = facts else {
+            // If this block became unreachable, its old backward edges disappear too.
+            if self.restart_at.is_none() && !self.edges[block].is_empty() {
+                self.note_change(block);
+            }
             self.clear_edges(store, block);
-            self.skipped.push(block_id);
             return;
         };
-        self.visited[block] = true;
-        if self.revisited[block] {
-            match self.entry_facts[block] {
-                Some(slot) if *store.get(slot) == facts => {}
-                Some(slot) => {
-                    self.changed = true;
-                    *store.get_mut(slot) = facts.share();
-                }
-                None => {
-                    self.changed = true;
-                    self.entry_facts[block] = Some(store.put(facts.share(), &mut self.free));
-                }
+        let mut outgoing = store.outgoing.take();
+        visit_block(self.graph, block_id, facts, self.decisions, &mut outgoing);
+        // Only backward edges carry facts across rounds. If they bring the same facts,
+        // every block would see the same inputs again. The forward edges from our last
+        // visit have all been taken by now.
+        if self.restart_at.is_none() {
+            let previous = self.edges[block]
+                .iter()
+                .map(|(target, slot)| (*target, store.get(*slot)));
+            let current = outgoing
+                .iter()
+                .filter(|(target, _)| target.index() <= block)
+                .map(|(target, facts)| (*target, facts));
+            if !previous.eq(current) {
+                self.note_change(block);
             }
         }
         self.clear_edges(store, block);
-        let mut outgoing = store.outgoing.take();
-        visit_block(
-            self.graph,
-            self.constants,
-            block_id,
-            facts,
-            self.decisions,
-            &mut outgoing,
-        );
         for (target, facts) in outgoing.drain_all() {
             let slot = store.put(facts, &mut self.free);
             self.edges[block].push((target, slot));
@@ -410,39 +384,59 @@ impl<'a, 'g, 'w> Round<'a, 'g, 'w> {
 
 /// The facts at the start of `block`, which takes them from the edges into
 /// it: what holds on every edge into it from a visited predecessor. Edges
-/// from predecessors not visited yet in this round (loop back edges) are
-/// assumed to agree, and checked when the next round sees what they bring.
+/// from predecessors not visited yet in this round bring what they knew
+/// in the previous round. In the first round we have only forward edges.
 /// Roots start knowing nothing, except that the code is valid: invalidated
 /// code is discarded, so nothing enters it.
 ///
 /// A phi of a block that no back edge leads to is of a kind one of its
 /// inputs is, where it comes from.
 ///
-/// It takes the facts of the edges into the block out of `store`, whose
-/// slots `edges` names, and frees their slots in `free`. `incoming` is a list
+/// Takes the facts of forward edges from `store` and shares those of
+/// backward edges with the source that will check them. `incoming` is a list
 /// for the facts along the edges into the block, which is empty and stays
 /// empty.
 fn facts_at_entry<'f>(
     graph: &Graph,
     block: BlockId,
     (edges, store, free, incoming): (&mut [EdgeSlots], &mut Store<'f>, &mut ZoneVec<u32>, &mut Edges<'f>),
-    visited: &[bool],
-    revisited: &[bool],
     decisions: &Decisions,
 ) -> Option<Facts<'f>> {
     let zone = store.zone;
-    let predecessors = &graph.block(block).predecessors;
+    let data = graph.block(block);
+    let predecessors = &data.predecessors[..];
+    let phis = &data.phis;
     if predecessors.is_empty() {
         let mut facts = Facts::new_in(zone);
         facts.assume_code_valid();
         return Some(facts);
     }
+    // With just one predecessor on a forward edge and no phis, there's nothing to merge.
+    if let [predecessor] = predecessors
+        && predecessor.index() < block.index()
+        && phis.is_empty()
+    {
+        let edges = &mut edges[predecessor.index()];
+        let index = edges.iter().position(|(target, _)| *target == block)?;
+        let (_, slot) = edges.remove(index);
+        return Some(store.take(slot, free));
+    }
+    let mut has_back_edge = false;
     for predecessor in predecessors {
-        let is_back_edge = predecessor.index() >= block.index();
-        if !is_back_edge && !visited[predecessor.index()] {
+        let edges = &mut edges[predecessor.index()];
+        if predecessor.index() >= block.index() {
+            has_back_edge = true;
+            // Each predecessor occurs once per edge. Read all its edges to this block together.
+            if graph.successors(*predecessor).len() > 1 && incoming.iter().any(|(from, _)| from == predecessor) {
+                continue;
+            }
+            for (target, slot) in edges.iter() {
+                if *target == block {
+                    incoming.push((*predecessor, store.get_mut(*slot).share()));
+                }
+            }
             continue;
         }
-        let edges = &mut edges[predecessor.index()];
         let mut index = 0;
         while index < edges.len() {
             if edges[index].0 == block {
@@ -453,14 +447,9 @@ fn facts_at_entry<'f>(
             }
         }
     }
-    let phis = &graph.block(block).phis;
-    // NB: Each predecessor brings the facts along its one edge here.
-    let knows_phi_inputs = !revisited[block.index()]
-        && !phis.is_empty()
-        && incoming.len() == predecessors.len()
-        && predecessors
-            .iter()
-            .all(|predecessor| incoming.iter().filter(|(source, _)| source == predecessor).count() == 1);
+    // A block with phis is the only successor of each of its predecessors (see verify_edges()).
+    // With facts from every predecessor, we have one set per input, in the order of the inputs.
+    let knows_phi_inputs = !has_back_edge && !phis.is_empty() && incoming.len() == predecessors.len();
     if !knows_phi_inputs {
         return match incoming.len() {
             0 => None,
@@ -468,20 +457,15 @@ fn facts_at_entry<'f>(
             _ => Some(Facts::merge(zone, incoming.drain_all().map(|(_, facts)| facts))),
         };
     }
+    debug_assert!(incoming.iter().map(|(from, _)| from).eq(predecessors.iter()));
     let mut facts = Facts::merge(zone, incoming.iter_mut().map(|(_, facts)| facts.share()));
     for phi in phis {
         let inputs = graph
             .node(*phi)
             .inputs
             .iter()
-            .zip(predecessors)
-            .map(|(input, predecessor)| {
-                let (_, facts) = incoming
-                    .iter()
-                    .find(|(source, _)| source == predecessor)
-                    .expect("each predecessor brings facts");
-                (facts, decisions.value(graph, *input))
-            });
+            .zip(incoming.iter())
+            .map(|(input, (_, facts))| (facts, decisions.value(graph, *input)));
         facts.set_phi_kinds(graph, *phi, inputs);
     }
     incoming.clear();
@@ -492,22 +476,23 @@ fn facts_at_entry<'f>(
 /// the facts flowing along each of its outgoing edges to `edges`.
 fn visit_block<'f>(
     graph: &mut Graph,
-    constants: &mut Constants,
     block: BlockId,
     mut facts: Facts<'f>,
     decisions: &mut Decisions,
     edges: &mut Edges<'f>,
 ) {
-    // NB: A phi makes another value of the objects it merges, which anything
-    //     may see.
-    for phi in &graph.block(block).phis {
-        for input in &graph.node(*phi).inputs {
-            facts.expose(decisions.value(graph, *input));
+    if facts.has_unexposed_objects() {
+        // NB: A phi makes another value of the objects it merges, which anything
+        //     may see.
+        for phi in &graph.block(block).phis {
+            for input in &graph.node(*phi).inputs {
+                facts.expose(decisions.value(graph, *input));
+            }
         }
     }
     for index in 0..graph.block(block).body.len() {
         let node = graph.block(block).body[index];
-        visit_node(graph, constants, node, &mut facts, decisions);
+        visit_node(graph, node, &mut facts, decisions);
     }
     let control = graph.control_id(block);
     // A branch on the kind of a value (or of the elements of an object)
@@ -538,18 +523,7 @@ fn visit_block<'f>(
     // A branch on values alone goes the way a branch on the same values
     // went before.
     if let Op::Branch { .. } = graph.node(control).op {
-        let mut inputs = decisions.inputs.take();
-        inputs.clear();
-        inputs.extend(
-            graph
-                .node(control)
-                .inputs
-                .iter()
-                .map(|input| decisions.value(graph, *input)),
-        );
-        let undecided = visit_value_branch(graph, control, &inputs, facts, decisions, edges);
-        decisions.inputs = inputs;
-        let Some(undecided) = undecided else {
+        let Some(undecided) = visit_value_branch(graph, control, facts, decisions, edges) else {
             return;
         };
         facts = undecided;
@@ -595,24 +569,32 @@ fn visit_block<'f>(
     decisions.possible = possible;
 }
 
-/// The edges of the branch `control` on values alone, its `inputs` as the
-/// analysis knows them: it goes the way a branch on the same values went
-/// before. Gives `facts` back where it is no such branch.
+/// The edges of the branch `control` on values alone. It goes the way a
+/// branch on the same values went before. Gives `facts` back where it
+/// is no such branch.
 fn visit_value_branch<'f>(
     graph: &Graph,
     control: NodeId,
-    inputs: &[NodeId],
     mut facts: Facts<'f>,
     decisions: &mut Decisions,
     edges: &mut Edges<'f>,
 ) -> Option<Facts<'f>> {
+    let branch = graph.node(control);
     let Op::Branch {
         condition,
         if_true,
         if_false,
-    } = graph.node(control).op
+    } = branch.op
     else {
         return Some(facts);
+    };
+    // A branch key describes at most two inputs.
+    let resolve = |value| decisions.value(graph, value);
+    let inputs: &[NodeId] = match &branch.inputs[..] {
+        [] => &[],
+        &[input] => &[resolve(input)],
+        &[left, right] => &[resolve(left), resolve(right)],
+        _ => return Some(facts),
     };
     // NB: A value of a known kind is no empty value (like a binding that
     //     is initialized, which a store of it checks).
@@ -628,26 +610,27 @@ fn visit_value_branch<'f>(
     let Some(key) = BranchKey::of(graph, condition, inputs) else {
         return Some(facts);
     };
-    if let Some(holds) = facts.branch_outcome(&key) {
-        let target = if holds { if_true } else { if_false };
-        decisions.controls.push((control, NewControl::Jump { target }));
-        edges.push((target, facts));
-        return None;
-    }
-    let mut passed = facts.share();
-    passed.set_branch_outcome(key, true);
-    facts.set_branch_outcome(key, false);
-    // Strings that are the empty value where only the slow path makes
-    // them are strings where they are not.
+    let mut passed = match facts.split_on_branch(key) {
+        ControlFlow::Break(holds) => {
+            let target = if holds { if_true } else { if_false };
+            decisions.controls.push((control, NewControl::Jump { target }));
+            edges.push((target, facts));
+            return None;
+        }
+        ControlFlow::Continue(passed) => passed,
+    };
+    // Some nodes have a known result kind on the edge where they succeeded.
     if let BranchCondition::TaggedEquals { equal } = condition
         && graph.constant_value(inputs[1]) == Some(value::EMPTY)
-        && matches!(
-            graph.node(inputs[0]).op,
-            Op::ConcatenateStrings { .. } | Op::IntegerToString
-        )
     {
         let not_empty = if equal { &mut facts } else { &mut passed };
-        not_empty.set_value_kind(inputs[0], ValueKind::String);
+        match graph.node(inputs[0]).op {
+            Op::ConcatenateStrings { .. } | Op::IntegerToString => {
+                not_empty.set_value_kind(inputs[0], ValueKind::String);
+            }
+            Op::ProbeDirectIndexedGetter => not_empty.set_object(inputs[0]),
+            _ => {}
+        }
     }
     edges.push((if_true, passed));
     edges.push((if_false, facts));
@@ -669,73 +652,57 @@ fn accesses_properties(op: &Op, index: usize) -> bool {
     }
 }
 
-fn visit_node(
-    graph: &mut Graph,
-    constants: &mut Constants,
-    node_id: NodeId,
-    facts: &mut Facts,
-    decisions: &mut Decisions,
-) {
-    let mut inputs = decisions.inputs.take();
-    inputs.clear();
-    inputs.extend(
-        graph
-            .node(node_id)
-            .inputs
-            .iter()
-            .map(|input| decisions.value(graph, *input)),
-    );
-    visit_node_with_inputs(graph, constants, node_id, &inputs, facts, decisions);
-    decisions.inputs = inputs;
-}
-
-/// `visit_node()`, with the inputs of the node as the analysis knows them.
-fn visit_node_with_inputs(
-    graph: &mut Graph,
-    constants: &mut Constants,
-    node_id: NodeId,
-    inputs: &[NodeId],
-    facts: &mut Facts,
-    decisions: &mut Decisions,
-) {
+fn visit_node(graph: &mut Graph, node_id: NodeId, facts: &mut Facts, decisions: &mut Decisions) {
     let node = graph.node(node_id);
-    let input = |index: usize| inputs[index];
-    for (index, input) in inputs.iter().enumerate() {
-        if facts.is_unexposed(*input) && !accesses_properties(&node.op, index) {
-            facts.expose(*input);
+    let input = |index: usize| decisions.value(graph, node.inputs[index]);
+    if facts.has_unexposed_objects() {
+        for (index, &value) in node.inputs.iter().enumerate() {
+            if !accesses_properties(&node.op, index) {
+                facts.expose(decisions.value(graph, value));
+            }
+        }
+        for value in graph.legacy_argument_values_read_by(node_id, |_| true) {
+            facts.expose(decisions.value(graph, value));
         }
     }
-    for value in graph.legacy_argument_values_read_by(node_id, |_| true) {
-        facts.expose(decisions.value(graph, value));
-    }
+    // The checks below can both tell us something about their input and refine
+    // it for later uses. Resolve the input only once for both.
+    let mut refined = None;
+    let mut checked_input = || {
+        let value = input(0);
+        debug_assert_eq!(node.op.refined_input(), Some(0));
+        refined = node.repr.map(|_| value);
+        value
+    };
     // NB: A check known to pass is replaced by what refined its input
     //     before (see `Facts::refinement()`), and stays where nothing did.
-    let refines = node.op.refined_input().is_some() && node.repr.is_some();
-    let anchor = if refines {
-        facts
-            .refinement(input(0))
-            .or_else(|| graph.constant_value(input(0)).map(|_| input(0)))
-    } else {
-        None
+    let mut anchor = None;
+    let mut can_remove_check = |facts: &Facts, value| {
+        if node.repr.is_none() {
+            return true;
+        }
+        anchor = facts
+            .refinement(value)
+            .or_else(|| graph.constant_value(value).map(|_| value));
+        anchor.is_some()
     };
-    let removable = !refines || anchor.is_some();
     let mut remove = false;
     let mut becomes_assumption = false;
     match node.op {
         Op::CheckObject => {
-            let value = input(0);
+            let value = checked_input();
             let is_object_constant = graph
                 .constant_value(value)
                 .is_some_and(|bits| crate::ir::value::tag(bits) == crate::ir::value::OBJECT_TAG);
-            remove = removable && (is_object_constant || facts.is_object(value));
+            remove = (is_object_constant || facts.is_object(value)) && can_remove_check(facts, value);
             facts.set_object(value);
         }
         Op::CheckShape { shapes } => {
-            let object = input(0);
-            remove = removable
-                && facts
-                    .shapes(object)
-                    .is_some_and(|known| known.iter().all(|shape| shapes.contains(shape)));
+            let object = checked_input();
+            remove = facts
+                .shapes(object)
+                .is_some_and(|known| known.iter().all(|shape| shapes.contains(shape)))
+                && can_remove_check(facts, object);
             if remove && facts.is_unvalidated(object) {
                 // The object still has its stable shape if the code is still
                 // valid, and so do all objects with known shapes after this.
@@ -769,9 +736,9 @@ fn visit_node_with_inputs(
             facts.set_prototype_chain_valid(validity);
         }
         Op::CheckValue { expected, .. } => {
-            let value = input(0);
-            remove =
-                removable && (graph.constant_value(value) == Some(expected) || facts.is_checked_value(value, expected));
+            let value = checked_input();
+            remove = (graph.constant_value(value) == Some(expected) || facts.is_checked_value(value, expected))
+                && can_remove_check(facts, value);
             if !remove {
                 facts.set_checked_value(value, expected);
                 // A checked load of a property or a global binding makes it
@@ -780,13 +747,15 @@ fn visit_node_with_inputs(
                     loaded_location(graph, decisions, value)
                     && facts.contents(location) == Some(value)
                 {
-                    let constant = constants.get(graph, expected);
+                    let constant = graph.constant(expected);
                     facts.set_contents(location, constant);
                 }
             }
         }
         Op::LoadNamed { .. }
+        | Op::LoadDirectGetter { .. }
         | Op::LoadGlobalBinding { .. }
+        | Op::LoadImmutableEnvironmentBinding { .. }
         | Op::LoadEnvironmentBinding { .. }
         | Op::LoadElementsLength
         | Op::LoadElementsCapacity
@@ -834,15 +803,15 @@ fn visit_node_with_inputs(
             facts.set_contents(Location::Named { object, offset }, input(1));
         }
         Op::CheckElements { kind } => {
-            let object = input(0);
+            let object = checked_input();
             // NB: A holey access takes packed elements too.
-            remove = removable
-                && graph
-                    .constant_value(object)
-                    .and_then(|bits| graph.typed_array_constants.iter().find(|(value, _)| *value == bits))
-                    .map(|(_, array)| ElementsKind::TypedArray(array.element))
-                    .or_else(|| facts.elements_kind(object))
-                    .is_some_and(|known| elements_kind_implies(known, kind) == Some(true));
+            remove = graph
+                .constant_value(object)
+                .and_then(|bits| graph.typed_array_constants.iter().find(|(value, _)| *value == bits))
+                .map(|(_, array)| ElementsKind::TypedArray(array.element))
+                .or_else(|| facts.elements_kind(object))
+                .is_some_and(|known| elements_kind_implies(known, kind) == Some(true))
+                && can_remove_check(facts, object);
             facts.set_object(object);
             if !remove {
                 facts.set_elements_kind(object, kind);
@@ -861,7 +830,7 @@ fn visit_node_with_inputs(
                     dictionary_generation: None,
                 }],
             );
-            let undefined = constants.get(graph, crate::ir::value::UNDEFINED);
+            let undefined = graph.constant(crate::ir::value::UNDEFINED);
             for offset in 0..property_count {
                 facts.set_contents(
                     Location::Named {
@@ -895,19 +864,26 @@ fn visit_node_with_inputs(
         }
         Op::CheckAppendableArray | Op::CheckArray => {
             // It exits for anything but arrays.
-            facts.set_object(input(0));
+            facts.set_object(checked_input());
         }
         ref op => {
+            refined = node.repr.and_then(|_| op.refined_input()).map(input);
             facts.apply(&op.properties(), &graph.stable_shapes);
         }
     }
+    debug_assert_eq!(
+        refined.is_some(),
+        graph.node(node_id).repr.is_some() && graph.node(node_id).op.refined_input().is_some()
+    );
     if remove {
         if let Some(anchor) = anchor {
             decisions.replacements.replace(node_id, anchor);
         }
         decisions.removed.insert(node_id.index());
-    } else if refines && !becomes_assumption {
-        facts.set_refinement(input(0), node_id);
+    } else if let Some(value) = refined
+        && !becomes_assumption
+    {
+        facts.set_refinement(value, node_id);
     }
 }
 
@@ -921,8 +897,13 @@ fn loaded_location(graph: &Graph, decisions: &Decisions, load: NodeId) -> Option
             object: input(0),
             offset,
         },
+        Op::LoadDirectGetter { getter, descriptor } => Location::DirectGetter {
+            object: storage_object(graph, decisions, input(0)),
+            getter,
+            immutable: descriptor.field.immutable,
+        },
         Op::LoadGlobalBinding { environment, index } => Location::GlobalBinding { environment, index },
-        Op::LoadEnvironmentBinding { index } => Location::Binding {
+        Op::LoadEnvironmentBinding { index } | Op::LoadImmutableEnvironmentBinding { index } => Location::Binding {
             environment: input(0),
             index,
         },

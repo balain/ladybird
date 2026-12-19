@@ -15,9 +15,10 @@
 use core::cell::RefCell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use libweb_rust::dom::bindings::OnMainThread;
 
 use ak::{Utf16FlyString, Utf16String};
-use libjs_rust::api::{GcRefCell, MarkedVec, Trace, Value, Vm};
+use libjs_rust::api::{GcRefCell, MarkedVec, Trace, Vm};
 use libweb_rust::dom::mutation_observers::{
     InterestedObserver, MutationObserverCell, MutationRecordFacts, OBSERVE_ATTRIBUTE_OLD_VALUE, OBSERVE_ATTRIBUTES,
     OBSERVE_CHARACTER_DATA, OBSERVE_CHARACTER_DATA_OLD_VALUE, OBSERVE_CHILD_LIST, OBSERVE_HAS_ATTRIBUTE_FILTER,
@@ -29,16 +30,18 @@ use libweb_rust::dom::node_class::NodeClassId;
 
 use super::mutation_record::{MutationRecord, MutationRecordInit};
 use crate::bindings::callback::CallbackFunction;
-use crate::bindings::conversions::{CppInterface, ToJs, sequence_to_js};
+use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::{CppCell, WeakCppCell};
 use crate::bindings::dom_node::DomNode;
-use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_from_abi, wrap};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_from_abi};
+use crate::bindings::world::{BrandedCallContext, on_main_thread};
+use crate::bindings::{Exception, WebIdlResult};
+use crate::dom::node_list::NodeList;
 
 unsafe extern "C" {
     /// The relevant agent's mutation observer counter, which the hook then increases by 1, see
     /// DOM/MutationObserver.cpp.
-    fn web_mutation_observer_take_creation_index(global_object: *mut c_void) -> u64;
+    fn web_mutation_observer_take_creation_index() -> u64;
 }
 
 // https://dom.spec.whatwg.org/#dictdef-mutationobserverinit
@@ -90,13 +93,12 @@ fn observer_cell(observer: Ref<MutationObserver>) -> &'static MutationObserverCe
 
 impl MutationObserver {
     // https://dom.spec.whatwg.org/#dom-mutationobserver-mutationobserver
-    pub(crate) fn construct(cx: &mut CallContext, callback: CallbackFunction) -> WebIdlResult<Ref<Self>> {
+    pub(crate) fn construct(cx: &BrandedCallContext<'_>, callback: CallbackFunction) -> WebIdlResult<Ref<Self>> {
         // 1. Set this’s callback to callback.
         // 2. Set this’s creation index to this’s relevant agent’s mutation observer counter.
         // 3. Increase this’s relevant agent’s mutation observer counter by 1.
-        // SAFETY: The global object is live.
-        let creation_index =
-            unsafe { web_mutation_observer_take_creation_index(cx.realm().global_object().as_ptr().cast()) };
+        // SAFETY: The hook has no preconditions.
+        let creation_index = unsafe { web_mutation_observer_take_creation_index() };
         Ok(allocate(cx.vm(), |_| Self {
             callback,
             creation_index,
@@ -109,7 +111,7 @@ impl MutationObserver {
     // https://dom.spec.whatwg.org/#dom-mutationobserver-observe
     pub(crate) fn observe(
         this: &Ref<Self>,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         target: CppInterface,
         mut options: MutationObserverInit,
     ) -> WebIdlResult<()> {
@@ -194,8 +196,7 @@ impl MutationObserver {
 
         // 7. Let registered be the registered observer in target’s registered observer list that is not a transient
         //    registered observer and whose observer is this, if any; otherwise null.
-        // SAFETY: The node and the observer are live, and this runs on the main thread.
-        let registered = unsafe { has_registered_observer_of(node_cell(&target), observer) };
+        let registered = has_registered_observer_of(cx, node_cell(&target), observer);
 
         // 8. If registered is non-null:
         if registered {
@@ -205,22 +206,26 @@ impl MutationObserver {
                 let Some(node) = node.get() else {
                     continue;
                 };
-                // SAFETY: The nodes and the observer are live, and this runs on the main thread.
-                unsafe {
-                    remove_registered_observers_of(
-                        node_cell(&node),
-                        observer,
-                        RegisteredObserversToRemove::TransientWithSource,
-                        Some(node_cell(&target)),
-                    );
-                }
+                remove_registered_observers_of(
+                    cx,
+                    node_cell(&node),
+                    observer,
+                    RegisteredObserversToRemove::TransientWithSource,
+                    Some(node_cell(&target)),
+                );
             }
 
             // 2. Set registered’s options to options.
             // SAFETY: The node and the observer are live, the filter's strings are held for the call, and this runs on
             //         the main thread.
             unsafe {
-                set_registered_observer(node_cell(&target), observer, flags, ak::Span::new(&attribute_filter));
+                set_registered_observer(
+                    cx,
+                    node_cell(&target),
+                    observer,
+                    flags,
+                    ak::Span::new(&attribute_filter),
+                );
             }
         }
         // 9. Otherwise:
@@ -228,7 +233,13 @@ impl MutationObserver {
             // 1. Append a new registered observer whose observer is this and options is options to target’s registered observer list.
             // SAFETY: As above.
             unsafe {
-                set_registered_observer(node_cell(&target), observer, flags, ak::Span::new(&attribute_filter));
+                set_registered_observer(
+                    cx,
+                    node_cell(&target),
+                    observer,
+                    flags,
+                    ak::Span::new(&attribute_filter),
+                );
             }
 
             // 2. Append a weak reference to target to this’s node list.
@@ -238,7 +249,7 @@ impl MutationObserver {
     }
 
     // https://dom.spec.whatwg.org/#dom-mutationobserver-disconnect
-    pub(crate) fn disconnect(this: &Ref<Self>, cx: &mut CallContext) -> WebIdlResult<()> {
+    pub(crate) fn disconnect(this: &Ref<Self>, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // 1. For each node of this’s node list, remove any registered observer from node’s registered observer list for which this is the observer.
         let observer = observer_cell(*this);
         for node in this.node_list.borrow().iter() {
@@ -246,14 +257,11 @@ impl MutationObserver {
             let Some(node) = node.get() else {
                 continue;
             };
-            // SAFETY: The node and the observer are live, and this runs on the main thread.
-            unsafe {
-                remove_registered_observers_of(node_cell(&node), observer, RegisteredObserversToRemove::All, None);
-            }
+            remove_registered_observers_of(cx, node_cell(&node), observer, RegisteredObserversToRemove::All, None);
         }
 
         // 2. Remove transient registered observers for this.
-        Self::remove_transient_registered_observers(this);
+        Self::remove_transient_registered_observers(this, cx);
 
         // 3. Empty this’s node list.
         this.node_list.borrow_mut().clear();
@@ -266,7 +274,7 @@ impl MutationObserver {
     // https://dom.spec.whatwg.org/#dom-mutationobserver-takerecords
     pub(crate) fn take_records<'vm>(
         &self,
-        cx: &mut CallContext<'vm>,
+        cx: &BrandedCallContext<'vm>,
     ) -> WebIdlResult<MarkedVec<'vm, Ref<MutationRecord>>> {
         Ok(self.take_record_queue(cx.vm()))
     }
@@ -287,7 +295,7 @@ impl MutationObserver {
     }
 
     // https://dom.spec.whatwg.org/#remove-transient-registered-observers
-    fn remove_transient_registered_observers(this: &Ref<Self>) {
+    fn remove_transient_registered_observers(this: &Ref<Self>, cx: impl OnMainThread) {
         // 1. For each node of observer’s transient node set: remove all transient registered observers whose observer is
         //    observer from node’s registered observer list.
         let observer = observer_cell(*this);
@@ -296,15 +304,13 @@ impl MutationObserver {
             let Some(node) = node.get() else {
                 continue;
             };
-            // SAFETY: The node and the observer are live, and this runs on the main thread.
-            unsafe {
-                remove_registered_observers_of(
-                    node_cell(&node),
-                    observer,
-                    RegisteredObserversToRemove::Transient,
-                    None,
-                );
-            }
+            remove_registered_observers_of(
+                cx,
+                node_cell(&node),
+                observer,
+                RegisteredObserversToRemove::Transient,
+                None,
+            );
         }
 
         // 2. Empty observer’s transient node set.
@@ -312,13 +318,7 @@ impl MutationObserver {
     }
 
     fn invoke_callback(this: Ref<Self>, vm: &Vm, records: &MarkedVec<'_, Ref<MutationRecord>>) {
-        let cx = &CallContext::new(vm, this.callback.callback_context_realm());
-        let Ok(wrapped_records) = sequence_to_js(cx, records.to_vec(), |record| record.to_js(cx)) else {
-            unreachable!("creating an array of wrappers throws nothing");
-        };
-        let wrapped_observer = Value::from_object(wrap(cx, this));
-        this.callback
-            .invoke_with_this_and_report(vm, wrapped_observer, &[wrapped_records, wrapped_observer]);
+        this.callback.invoke_and_report(vm, this, (records, this));
     }
 }
 
@@ -340,7 +340,7 @@ pub extern "C" fn web_mutation_observer_notify(observer: &InterfaceCell) {
     let records = mutation_observer.take_record_queue(vm);
 
     // 3. Remove transient registered observers for mo.
-    MutationObserver::remove_transient_registered_observers(&mutation_observer);
+    MutationObserver::remove_transient_registered_observers(&mutation_observer, on_main_thread(vm));
 
     // 4. If records is not empty, then invoke mo’s callback with « records, mo » and "report", and with
     //    callback this value mo.
@@ -379,11 +379,14 @@ pub extern "C" fn web_mutation_observer_enqueue_records(
         // SAFETY: C++ passes live cells, which it roots for the call, or null.
         NonNull::new(cell).map(|cell| unsafe { CppCell::from_raw(cell.as_ptr()) })
     };
-    let (target, added_nodes, removed_nodes) = (
-        cell(target).expect("a record has a target"),
-        cell(added_nodes).expect("a record has added nodes"),
-        cell(removed_nodes).expect("a record has removed nodes"),
-    );
+    let target = cell(target).expect("a record has a target");
+    // SAFETY: C++ passes the live cells of NodeLists, and defers collection for the call.
+    let (added_nodes, removed_nodes) = unsafe {
+        (
+            cell_from_abi::<NodeList>(added_nodes),
+            cell_from_abi::<NodeList>(removed_nodes),
+        )
+    };
 
     // 5. For each observer → mappedOldValue of interestedObservers:
     for interested_observer in interested_observers.as_slice() {
@@ -398,8 +401,8 @@ pub extern "C" fn web_mutation_observer_enqueue_records(
             MutationRecord::new(MutationRecordInit {
                 r#type: record_type.clone(),
                 target: target.clone(),
-                added_nodes: added_nodes.clone(),
-                removed_nodes: removed_nodes.clone(),
+                added_nodes,
+                removed_nodes,
                 previous_sibling: cell(previous_sibling),
                 next_sibling: cell(next_sibling),
                 attribute_name: attribute_name.clone(),

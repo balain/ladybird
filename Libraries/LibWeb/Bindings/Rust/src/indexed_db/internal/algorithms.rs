@@ -22,17 +22,19 @@ use libunicode_rust::character_types::{
 
 use crate::bindings::conversions::{ToJs, buffer_source_type_of};
 use crate::bindings::cpp_cell::CppCell;
-use crate::bindings::event_target::{CppEvent, CppEventTarget};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{
     Interface, Ref, implementation_if, implementation_of, with_temporary_execution_context_and_callbacks,
 };
-use crate::bindings::{CallContext, Exception, MustNotThrow, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::with_call_context;
+use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
+use crate::dom::event::Event;
 use crate::dom::event::EventInit;
 use crate::file_api::blob::{AnyBlob, Blob};
 use crate::file_api::file::File;
 use crate::html::dom_string_list::DOMStringList;
 use crate::html::structured_serialize::{structured_deserialize_for_storage, structured_serialize_for_storage};
-use crate::indexed_db::cpp::DomException;
 use crate::indexed_db::idb_cursor::IDBCursorDirection;
 use crate::indexed_db::idb_database::{ConnectionState, IDBDatabase, IDBTransactionDurability};
 use crate::indexed_db::idb_key_range::{IDBKeyRange, key_range_from_value};
@@ -50,6 +52,7 @@ use crate::indexed_db::internal::object_store::ObjectStoreRef;
 use crate::indexed_db::remote;
 use crate::indexed_db::remote_ops;
 use crate::storage_api::storage_key::StorageKey;
+use crate::webidl::dom_exception::AnyDOMException;
 use libwebcommon_rust::indexed_db::backend::{Error as BackendError, Operation as BackendOperation, OperationResult};
 
 /// A key path, https://w3c.github.io/IndexedDB/#key-path-construct: a string or a list of strings.
@@ -67,7 +70,7 @@ fn strictly_split_key_path(key_path: &Utf16String) -> Vec<Utf16String> {
         .collect()
 }
 
-pub(crate) type OpenResult = Result<Ref<IDBDatabase>, DomException>;
+pub(crate) type OpenResult = Result<Ref<IDBDatabase>, AnyDOMException>;
 
 // https://w3c.github.io/IndexedDB/#open-a-database-connection
 pub(crate) fn open_a_database_connection(
@@ -82,7 +85,10 @@ pub(crate) fn open_a_database_connection(
     let Some(client_id) = remote::client_for(vm, realm) else {
         on_complete.call(
             vm,
-            Err(DomException::create("UnknownError", "The databases can't be reached")),
+            Err(AnyDOMException::create(
+                "UnknownError",
+                "The databases can't be reached",
+            )),
         );
         return;
     };
@@ -117,7 +123,7 @@ pub(crate) fn run_upgrade_for_backend(
                 // NB: A connection that close() was called on during the upgrade closes once the upgrade transaction
                 //     finishes, which is now, so its close pending flag counts here.
                 if connection.state() == ConnectionState::Closed || connection.close_pending() {
-                    on_complete.call(vm, Err(DomException::create("AbortError", "Connection was closed")));
+                    on_complete.call(vm, Err(AnyDOMException::create("AbortError", "Connection was closed")));
                     return;
                 }
 
@@ -130,7 +136,7 @@ pub(crate) fn run_upgrade_for_backend(
                         Some(create_function(vm, on_complete, |vm, &on_complete, ()| {
                             on_complete.call(
                                 vm,
-                                Err(DomException::create("AbortError", "Upgrade transaction was aborted")),
+                                Err(AnyDOMException::create("AbortError", "Upgrade transaction was aborted")),
                             );
                         })),
                         false,
@@ -174,12 +180,12 @@ pub(crate) fn fire_a_version_change_event(
     // 6. Let legacyOutputDidListenersThrowFlag be false.
     // 7. Dispatch event at target with legacyOutputDidListenersThrowFlag.
     // 8. Return legacyOutputDidListenersThrowFlag.
-    target.dispatch_event_with_legacy_output_did_listeners_throw_flag(event.event())
+    target.dispatch_event_with_legacy_output_did_listeners_throw_flag(event)
 }
 
 // https://w3c.github.io/IndexedDB/#convert-value-to-key
 pub(crate) fn convert_a_value_to_a_key(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     input: Value,
     seen_input: Option<&MarkedVec<'_, Value>>,
 ) -> WebIdlResult<Rc<Key>> {
@@ -335,7 +341,7 @@ pub(crate) fn close_a_database_connection(
             abort_a_transaction(
                 vm,
                 *transaction,
-                Some(DomException::create("AbortError", "Connection was closed")),
+                Some(AnyDOMException::create("AbortError", "Connection was closed")),
             );
         }
     }
@@ -353,7 +359,7 @@ pub(crate) fn close_a_database_connection(
 
                 // 4. If the forced flag is true, then fire an event named close at connection.
                 if forced {
-                    connection.event_target().dispatch_event(&CppEvent::create(
+                    connection.event_target().dispatch_event(Event::create(
                         connection.realm(),
                         "close",
                         false,
@@ -440,7 +446,7 @@ pub(crate) fn upgrade_a_database(
                     request.set_done(true);
                     request.set_error(
                         vm,
-                        Some(DomException::create("AbortError", "Upgrade transaction was aborted")),
+                        Some(AnyDOMException::create("AbortError", "Upgrade transaction was aborted")),
                     );
                     connection.wait_for_transactions_to_finish(vm, &[transaction], on_complete);
                     return;
@@ -482,7 +488,7 @@ pub(crate) fn upgrade_a_database(
                         abort_a_transaction(
                             vm,
                             transaction,
-                            Some(DomException::create(
+                            Some(AnyDOMException::create(
                                 "AbortError",
                                 "Version change event threw an exception",
                             )),
@@ -508,7 +514,7 @@ pub(crate) fn upgrade_a_database(
     );
 }
 
-pub(crate) type DeleteResult = Result<u64, DomException>;
+pub(crate) type DeleteResult = Result<u64, AnyDOMException>;
 
 // https://w3c.github.io/IndexedDB/#delete-a-database
 pub(crate) fn delete_a_database(
@@ -522,7 +528,10 @@ pub(crate) fn delete_a_database(
     let Some(client_id) = remote::client_for(vm, realm) else {
         on_complete.call(
             vm,
-            Err(DomException::create("UnknownError", "The databases can't be reached")),
+            Err(AnyDOMException::create(
+                "UnknownError",
+                "The databases can't be reached",
+            )),
         );
         return;
     };
@@ -581,7 +590,7 @@ fn abort_an_upgrade_transaction(vm: &Vm, transaction: Ref<IDBTransaction>) {
 }
 
 // https://w3c.github.io/IndexedDB/#abort-a-transaction
-pub(crate) fn abort_a_transaction(vm: &Vm, transaction: Ref<IDBTransaction>, error: Option<DomException>) {
+pub(crate) fn abort_a_transaction(vm: &Vm, transaction: Ref<IDBTransaction>, error: Option<AnyDOMException>) {
     // NOTE: This is not spec'ed anywhere, but we need to know IF the transaction was aborted.
     transaction.set_aborted(true);
 
@@ -631,13 +640,16 @@ pub(crate) fn abort_a_transaction(vm: &Vm, transaction: Ref<IDBTransaction>, err
                 request.set_result(Value::UNDEFINED);
 
                 // 6.3. Set request’s error to a newly created "AbortError" DOMException.
-                request.set_error(vm, Some(DomException::create("AbortError", "Transaction was aborted")));
+                request.set_error(
+                    vm,
+                    Some(AnyDOMException::create("AbortError", "Transaction was aborted")),
+                );
 
                 // 6.4. Fire an event named error at request with its bubbles and cancelable
                 //      attributes initialized to true.
                 request
                     .event_target()
-                    .dispatch_event(&CppEvent::create(request.realm(), "error", true, true, false));
+                    .dispatch_event(Event::create(request.realm(), "error", true, true, false));
             }),
         );
     }
@@ -659,13 +671,9 @@ pub(crate) fn abort_a_transaction(vm: &Vm, transaction: Ref<IDBTransaction>, err
             }
 
             // 7.2. Fire an event named abort at transaction with its bubbles attribute initialized to true.
-            transaction.event_target().dispatch_event(&CppEvent::create(
-                transaction.realm(),
-                "abort",
-                true,
-                false,
-                false,
-            ));
+            transaction
+                .event_target()
+                .dispatch_event(Event::create(transaction.realm(), "abort", true, false, false));
 
             // 7.3. If transaction is an upgrade transaction, then:
             if transaction.is_upgrade_transaction() {
@@ -686,7 +694,7 @@ pub(crate) fn abort_a_transaction(vm: &Vm, transaction: Ref<IDBTransaction>, err
                 // x. Set transaction's associated request's error to a newly created "AbortError" DOMException.
                 request.set_error(
                     vm,
-                    Some(DomException::create("AbortError", "Upgrade transaction was aborted")),
+                    Some(AnyDOMException::create("AbortError", "Upgrade transaction was aborted")),
                 );
 
                 // 7.3.4. Set request’s processed flag to false.
@@ -705,7 +713,7 @@ pub(crate) fn abort_a_transaction(vm: &Vm, transaction: Ref<IDBTransaction>, err
 }
 
 // https://w3c.github.io/IndexedDB/#convert-a-key-to-a-value
-pub(crate) fn convert_a_key_to_a_value(cx: &CallContext, key: &Key) -> Value {
+pub(crate) fn convert_a_key_to_a_value(cx: &BrandedCallContext<'_>, key: &Key) -> Value {
     let vm = cx.vm();
     let realm = cx.realm();
 
@@ -928,7 +936,7 @@ pub(crate) fn commit_a_transaction(vm: &Vm, transaction: Ref<IDBTransaction>) {
                             IDBTransaction::set_finished(vm, transaction);
 
                             // 2.5.3. Fire an event named complete at transaction.
-                            transaction.event_target().dispatch_event(&CppEvent::create(
+                            transaction.event_target().dispatch_event(Event::create(
                                 transaction.realm(),
                                 "complete",
                                 false,
@@ -961,7 +969,11 @@ pub(crate) fn commit_a_transaction(vm: &Vm, transaction: Ref<IDBTransaction>) {
 }
 
 // https://w3c.github.io/IndexedDB/#clone
-pub(crate) fn clone_in_realm(cx: &CallContext, value: Value, transaction: Ref<IDBTransaction>) -> WebIdlResult<Value> {
+pub(crate) fn clone_in_realm(
+    cx: &BrandedCallContext<'_>,
+    value: Value,
+    transaction: Ref<IDBTransaction>,
+) -> WebIdlResult<Value> {
     // 1. Assert: transaction’s state is active.
     assert!(transaction.state() == TransactionState::Active);
 
@@ -989,7 +1001,7 @@ pub(crate) fn clone_in_realm(cx: &CallContext, value: Value, transaction: Ref<ID
 }
 
 // https://w3c.github.io/IndexedDB/#convert-a-value-to-a-multientry-key
-pub(crate) fn convert_a_value_to_a_multi_entry_key(cx: &CallContext, value: Value) -> WebIdlResult<Rc<Key>> {
+pub(crate) fn convert_a_value_to_a_multi_entry_key(cx: &BrandedCallContext<'_>, value: Value) -> WebIdlResult<Rc<Key>> {
     let vm = cx.vm();
 
     // 1. If input is an Array exotic object, then:
@@ -1046,7 +1058,7 @@ pub(crate) struct KeyPathFailure;
 
 // https://w3c.github.io/IndexedDB/#evaluate-a-key-path-on-a-value
 pub(crate) fn evaluate_key_path_on_a_value(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     mut value: Value,
     key_path: &KeyPath,
 ) -> WebIdlResult<Result<Value, KeyPathFailure>> {
@@ -1165,7 +1177,7 @@ pub(crate) fn evaluate_key_path_on_a_value(
 
 // https://w3c.github.io/IndexedDB/#extract-a-key-from-a-value-using-a-key-path
 pub(crate) fn extract_a_key_from_a_value_using_a_key_path(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     value: Value,
     key_path: &KeyPath,
     multi_entry: bool,
@@ -1202,7 +1214,7 @@ fn can_create_data_property(value: Gc<Object>, identifier: &Utf16String) -> bool
 
 // https://w3c.github.io/IndexedDB/#check-that-a-key-could-be-injected-into-a-value
 pub(crate) fn check_that_a_key_could_be_injected_into_a_value(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     mut value: Value,
     key_path: &KeyPath,
 ) -> bool {
@@ -1252,7 +1264,7 @@ pub(crate) fn fire_an_error_event(vm: &Vm, request: AnyIDBRequest) {
     // 1. Let event be the result of creating an event using Event.
     // 2. Set event’s type attribute to "error".
     // 3. Set event’s bubbles and cancelable attributes to true.
-    let event = CppEvent::create(request.realm(), "error", true, true, false);
+    let event = Event::create(request.realm(), "error", true, true, false);
 
     // 4. Let transaction be request’s transaction.
     let transaction = request.transaction_object().expect("the request has a transaction");
@@ -1266,7 +1278,7 @@ pub(crate) fn fire_an_error_event(vm: &Vm, request: AnyIDBRequest) {
     // 7. Dispatch event at request with legacyOutputDidListenersThrowFlag.
     let legacy_output_did_listeners_throw_flag = request
         .event_target()
-        .dispatch_event_with_legacy_output_did_listeners_throw_flag(&event);
+        .dispatch_event_with_legacy_output_did_listeners_throw_flag(event);
 
     // 8. If transaction’s state is active, then:
     if transaction.state() == TransactionState::Active {
@@ -1279,7 +1291,7 @@ pub(crate) fn fire_an_error_event(vm: &Vm, request: AnyIDBRequest) {
             abort_a_transaction(
                 vm,
                 transaction,
-                Some(DomException::create(
+                Some(AnyDOMException::create(
                     "AbortError",
                     "Error event interrupted by exception",
                 )),
@@ -1288,7 +1300,7 @@ pub(crate) fn fire_an_error_event(vm: &Vm, request: AnyIDBRequest) {
         }
 
         // 3. If event’s canceled flag is false, then run abort a transaction using transaction and request's error, and terminate these steps.
-        if !event.canceled() {
+        if !event.core().canceled() {
             abort_a_transaction(vm, transaction, request.error_object());
             return;
         }
@@ -1305,7 +1317,7 @@ pub(crate) fn fire_a_success_event(vm: &Vm, request: AnyIDBRequest) {
     // 1. Let event be the result of creating an event using Event.
     // 2. Set event’s type attribute to "success".
     // 3. Set event’s bubbles and cancelable attributes to false.
-    let event = CppEvent::create(request.realm(), "success", false, false, false);
+    let event = Event::create(request.realm(), "success", false, false, false);
 
     // 4. Let transaction be request’s transaction.
     let transaction = request.transaction_object().expect("the request has a transaction");
@@ -1319,7 +1331,7 @@ pub(crate) fn fire_a_success_event(vm: &Vm, request: AnyIDBRequest) {
     // 7. Dispatch event at request with legacyOutputDidListenersThrowFlag.
     let legacy_output_did_listeners_throw_flag = request
         .event_target()
-        .dispatch_event_with_legacy_output_did_listeners_throw_flag(&event);
+        .dispatch_event_with_legacy_output_did_listeners_throw_flag(event);
 
     // 8. If transaction’s state is active, then:
     if transaction.state() == TransactionState::Active {
@@ -1331,7 +1343,7 @@ pub(crate) fn fire_a_success_event(vm: &Vm, request: AnyIDBRequest) {
             abort_a_transaction(
                 vm,
                 transaction,
-                Some(DomException::create("AbortError", "An error occurred")),
+                Some(AnyDOMException::create("AbortError", "An error occurred")),
             );
             return;
         }
@@ -1390,7 +1402,7 @@ pub(crate) fn asynchronously_execute_a_remote_request(
                     return;
                 }
                 let result = match result {
-                    Ok(result) => convert_result(vm, conversion, result).map_err(DomException::from_exception),
+                    Ok(result) => convert_result(vm, conversion, result).map_err(AnyDOMException::from_exception),
                     Err(error) => Err(remote::dom_exception_from(&error)),
                 };
 
@@ -1429,7 +1441,7 @@ pub(crate) fn asynchronously_execute_a_remote_request(
                                 abort_a_transaction(
                                     vm,
                                     transaction,
-                                    Some(DomException::create(
+                                    Some(AnyDOMException::create(
                                         "AbortError",
                                         "The document is no longer fully active",
                                     )),
@@ -1489,7 +1501,7 @@ pub(crate) fn asynchronously_execute_a_remote_request(
 
 // https://w3c.github.io/IndexedDB/#inject-a-key-into-a-value-using-a-key-path
 pub(crate) fn inject_a_key_into_a_value_using_a_key_path(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     mut value: Value,
     key: &Key,
     key_path: &KeyPath,
@@ -1559,7 +1571,7 @@ pub(crate) fn inject_a_key_into_a_value_using_a_key_path(
 //         corrupt or written by a newer format version, so treat failure as the "error occurs while
 //         reading the value from the underlying storage" case: a "NotReadableError" DOMException.
 pub(crate) fn deserialize_a_stored_record(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     serialized: &StorageSerializationRecord,
 ) -> WebIdlResult<Value> {
     structured_deserialize_for_storage(cx, serialized).map_err(|_| {
@@ -1612,20 +1624,21 @@ pub(crate) fn queue_the_creation_of_an_index(vm: &Vm, handle: Ref<IDBObjectStore
                 let entries = match result {
                     Ok(OperationResult::Records(records)) => {
                         with_temporary_execution_context_and_callbacks(realm, || {
-                            let cx = CallContext::new(vm, realm);
-                            records
-                                .iter()
-                                .map(|record| {
-                                    let value = remote_ops::read_record_value(&cx, index.object_store(), record)?;
-                                    Ok(remote_ops::IndexKeyEntryOf::entry(
-                                        &cx,
-                                        index,
-                                        value,
-                                        &record.primary_key,
-                                    ))
-                                })
-                                .collect::<WebIdlResult<Vec<_>>>()
-                                .map_err(DomException::from_exception)
+                            with_call_context(vm, realm, |cx| {
+                                records
+                                    .iter()
+                                    .map(|record| {
+                                        let value = remote_ops::read_record_value(cx, index.object_store(), record)?;
+                                        Ok(remote_ops::IndexKeyEntryOf::entry(
+                                            cx,
+                                            index,
+                                            value,
+                                            &record.primary_key,
+                                        ))
+                                    })
+                                    .collect::<WebIdlResult<Vec<_>>>()
+                                    .map_err(AnyDOMException::from_exception)
+                            })
                         })
                     }
                     Ok(_) => Ok(Vec::new()),
@@ -1691,7 +1704,12 @@ pub(crate) fn queue_the_creation_of_an_index(vm: &Vm, handle: Ref<IDBObjectStore
 /// backend performed the failed operation only after those events.
 // NB: The failed request stays unprocessed until the abort runs, so the commit wait is dropped at once: Nothing may
 //     commit the transaction once one of its requests has failed this way, even if the request is collected first.
-fn abort_after_queued_events(vm: &Vm, transaction: Ref<IDBTransaction>, request: AnyIDBRequest, error: DomException) {
+fn abort_after_queued_events(
+    vm: &Vm,
+    transaction: Ref<IDBTransaction>,
+    request: AnyIDBRequest,
+    error: AnyDOMException,
+) {
     transaction.request_list().clear_on_all_processed();
     queue_a_database_task(
         vm,
@@ -1707,7 +1725,7 @@ fn abort_after_queued_events(vm: &Vm, transaction: Ref<IDBTransaction>, request:
 
 // https://w3c.github.io/IndexedDB/#convert-a-value-to-a-key-range
 pub(crate) fn convert_a_value_to_a_key_range(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     value: Option<Value>,
     null_disallowed: bool,
 ) -> WebIdlResult<Ref<IDBKeyRange>> {
@@ -1794,7 +1812,7 @@ pub(crate) fn cleanup_indexed_database_transactions(vm: &Vm, event_loop: &CppCel
 }
 
 // https://w3c.github.io/IndexedDB/#is-a-potentially-valid-key-range
-pub(crate) fn is_a_potentially_valid_key_range(cx: &CallContext, value: Value) -> bool {
+pub(crate) fn is_a_potentially_valid_key_range(cx: &BrandedCallContext<'_>, value: Value) -> bool {
     // 1. If value is a key range, return true.
     if key_range_from_value(value).is_some() {
         return true;
@@ -1865,7 +1883,7 @@ fn retrieve_multiple_items_remote_operation(
 
 // https://w3c.github.io/IndexedDB/#create-a-request-to-retrieve-multiple-items
 pub(crate) fn create_a_request_to_retrieve_multiple_items(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     source_handle: IDBRequestSource,
     kind: RecordKind,
     query_or_options: Value,
@@ -1922,16 +1940,20 @@ pub(crate) fn create_a_request_to_retrieve_multiple_items(
         // 1. Set range to the result of converting a value to a key range with queryOrOptions["query"]. Rethrow any exceptions.
         range = convert_a_value_to_a_key_range(
             cx,
-            Some(query_or_options.get(vm, &PropertyKey::from_utf8("query"))?),
+            Some(query_or_options.get(vm, const { &PropertyKey::from_constant_string("query") })?),
             false,
         )?;
 
         // 2. Set count to queryOrOptions["count"].
-        count = Some(query_or_options.get(vm, &PropertyKey::from_utf8("count"))?.to_u32(vm)?);
+        count = Some(
+            query_or_options
+                .get(vm, const { &PropertyKey::from_constant_string("count") })?
+                .to_u32(vm)?,
+        );
 
         // 3. Set direction to queryOrOptions["direction"].
         let direction_value = query_or_options
-            .get(vm, &PropertyKey::from_utf8("direction"))?
+            .get(vm, const { &PropertyKey::from_constant_string("direction") })?
             .to_utf16_string(vm)?;
         if direction_value == Utf16String::from_utf8("next") {
             direction = IDBCursorDirection::Next;
@@ -1964,7 +1986,7 @@ pub(crate) fn create_a_request_to_retrieve_multiple_items(
 
 // https://w3c.github.io/IndexedDB/#create-a-request-to-retrieve-multiple-items
 pub(crate) fn create_a_request_to_retrieve_multiple_items_with_options(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     source_handle: IDBRequestSource,
     kind: RecordKind,
     options: &IDBGetAllOptions,
@@ -2001,7 +2023,7 @@ pub(crate) fn create_a_request_to_retrieve_multiple_items_with_options(
     }
 
     // 6. Let range be a key range.
-    let range = convert_a_value_to_a_key_range(cx, Some(options.query), false)?;
+    let range = convert_a_value_to_a_key_range(cx, Some(options.query.raw()), false)?;
 
     // 10. Let operation be an algorithm to run.
     let (operation, conversion) = retrieve_multiple_items_remote_operation(
@@ -2024,7 +2046,7 @@ pub(crate) fn create_a_request_to_retrieve_multiple_items_with_options(
     ))
 }
 
-pub(crate) fn convert_a_key_path_to_a_value(cx: &CallContext, key_path: &KeyPath) -> Value {
+pub(crate) fn convert_a_key_path_to_a_value(cx: &BrandedCallContext<'_>, key_path: &KeyPath) -> Value {
     let vm = cx.vm();
     match key_path {
         KeyPath::String(value) => Value::from_string(PrimitiveString::create(vm, value.clone())),
@@ -2039,12 +2061,17 @@ pub(crate) fn convert_a_key_path_to_a_value(cx: &CallContext, key_path: &KeyPath
 }
 
 pub(crate) fn set_idb_request_result(vm: &Vm, realm: Gc<Realm>, request: AnyIDBRequest, database: Ref<IDBDatabase>) {
-    let cx = CallContext::new(vm, realm);
-    request.set_result(database.to_js(&cx).must());
+    with_call_context(vm, realm, |cx| {
+        request.set_result(database.to_js(cx).must());
+    });
 }
 
 /// The value of a special key path property of a Blob or a File, https://w3c.github.io/IndexedDB/#key-path-construct
-fn key_path_value_for_blob_or_file(cx: &CallContext, value: Value, identifier: &Utf16String) -> Option<Value> {
+fn key_path_value_for_blob_or_file(
+    cx: &BrandedCallContext<'_>,
+    value: Value,
+    identifier: &Utf16String,
+) -> Option<Value> {
     if !value.is_object() {
         return None;
     }

@@ -54,13 +54,12 @@ target_link_libraries(libcompositing_rust INTERFACE $<LINK_ONLY:harfbuzz>)
 test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libcompositing_rust)
 
 ladybird_lib(LibCompositing compositing EXPLICIT_SYMBOL_EXPORT)
+# The video presentation reads the limits of video frames from LibMediaCodecs/VocabularyRustFFI.h.
+add_dependencies(LibCompositing libmedia_vocabulary_headers-ffi-headers)
 target_link_libraries(LibCompositing PUBLIC LibWebCommon)
-target_link_libraries(LibCompositing PRIVATE LibCore LibGfx LibIPC LibMedia LibThreading libcompositing_rust)
+target_link_libraries(LibCompositing PRIVATE LibCore LibGfx LibIPC LibThreading libcompositing_rust)
 
 get_target_property(_libcompositing_rust_lib libcompositing_rust IMPORTED_LOCATION)
-if ((LINUX OR BSD) AND NOT BUILD_SHARED_LIBS)
-    target_link_options(LibCompositing INTERFACE LINKER:--allow-multiple-definition)
-endif()
 if ((LINUX OR BSD) AND BUILD_SHARED_LIBS)
     # The crate is an implementation detail of this library, and LibWeb carries its own copy of the
     # same entry points. Keep the crate's symbols, including its copy of the Rust standard library,
@@ -69,7 +68,8 @@ if ((LINUX OR BSD) AND BUILD_SHARED_LIBS)
     target_link_options(LibCompositing PRIVATE LINKER:--exclude-libs=liblibcompositing_rust.a)
 endif()
 
-if(NOT BUILD_SHARED_LIBS)
+# MSVC-style linkers resolve the circular references between this library and its crate without a merged archive.
+if(NOT BUILD_SHARED_LIBS AND NOT MSVC)
     add_custom_command(TARGET LibCompositing POST_BUILD
         COMMAND ${CMAKE_AR} -x $<TARGET_FILE:libcompositing_rust>
         COMMAND ${CMAKE_AR} -qS $<TARGET_FILE:LibCompositing> *.o

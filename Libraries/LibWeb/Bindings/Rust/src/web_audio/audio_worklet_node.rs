@@ -15,10 +15,10 @@ use std::sync::Arc;
 
 use ak::Utf16String;
 use libjs_rust::api::{
-    Array, EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, FunctionObject, GcWeak, MarkedVec, Object,
-    PropertyKey, TypedArrayBase, TypedArrayKind, Value, Vm, call, construct, create_typed_array,
+    Array, EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, GcWeak, MarkedVec, Object, PropertyKey,
+    TypedArrayBase, TypedArrayKind, Value, Vm, call, construct, create_typed_array,
 };
-use libjs_rust::api::{Gc, Realm, Trace};
+use libjs_rust::api::{Gc, Trace};
 use libweb_rust::web_audio::rendering::audio_worklet_pipe::{
     AudioWorkletPipe, AudioWorkletPipeClient, Config, WorkletPipeState, ring_sizing_for_device_latency,
 };
@@ -31,9 +31,9 @@ use super::audio_node::{
 };
 use super::audio_param::{AudioParam, AutomationRate, FixedAutomationRate};
 use super::audio_param_map::AudioParamMap;
+use super::audio_worklet_global_scope::{AudioWorkletGlobalScope, PendingProcessorConstructionData};
 use super::audio_worklet_processor::AudioWorkletProcessor;
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
-use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{Inherits, Ref, Wrappable, Wrapped, allocate};
 use crate::bindings::interface::{
@@ -41,7 +41,10 @@ use crate::bindings::interface::{
     with_temporary_execution_context_and_callbacks, wrap,
 };
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::StoredValue;
+use crate::bindings::world::with_call_context;
+use crate::bindings::{Exception, WebIdlResult};
 use crate::html::message_port::MessagePort;
 use crate::html::structured_serialize::transfer_record::TransferRecord;
 use crate::html::structured_serialize::{structured_deserialize_with_transfer, structured_serialize_with_transfer};
@@ -58,7 +61,7 @@ pub(crate) struct AudioWorkletNode {
     parameter_map: Ref<AudioParamMap>,
     parameter_names: Vec<Utf16String>, // descriptor order; keys for the `parameters` argument
     port: Ref<MessagePort>,
-    scope: CppCell,
+    scope: Gc<EmbedderCell<AudioWorkletGlobalScope>>,
     processor: Cell<Option<Ref<AudioWorkletProcessor>>>,
     #[gc(untraced)]
     pipe: RefCell<Option<Arc<AudioWorkletPipe>>>,
@@ -98,23 +101,15 @@ pub(crate) struct AudioWorkletNodeOptions {
     pub number_of_outputs: u32,
     pub output_channel_count: Option<Vec<u32>>,
     pub parameter_data: Option<Vec<(Utf16String, f64)>>,
-    pub processor_options: Option<Gc<Object>>,
-}
-
-struct AudioParamDescriptor {
-    name: Utf16String,
-    default_value: f32,
-    min_value: f32,
-    max_value: f32,
-    automation_rate: AutomationRate,
+    pub processor_options: Option<StoredValue>,
 }
 
 #[derive(Trace)]
 struct ProcessorConstructionTask {
     node: Ref<AudioWorkletNode>,
-    scope: CppCell,
+    scope: Gc<EmbedderCell<AudioWorkletGlobalScope>>,
     processor_port: Ref<MessagePort>,
-    options_object: Gc<Object>,
+    options_object: StoredValue,
 }
 
 static PROCESSOR_CONSTRUCTION_TASK_CLASS: EmbedderClass<ProcessorConstructionTask> =
@@ -124,23 +119,13 @@ impl EmbedderValue for ProcessorConstructionTask {
 }
 
 unsafe extern "C" {
-    fn web_audio_worklet_find_definition(
-        worklet: *mut c_void,
-        name: usize,
-        context: *mut c_void,
-        descriptor: unsafe extern "C" fn(*mut c_void, usize, f32, f32, f32, AutomationRate),
-    ) -> bool;
-    fn web_audio_worklet_global_scope(worklet: *mut c_void) -> *mut c_void;
-    fn web_audio_worklet_scope_realm(scope: *mut c_void) -> *mut c_void;
-    fn web_audio_worklet_processor_constructor(scope: *mut c_void, name: usize) -> *mut c_void;
-    fn web_audio_worklet_set_pending_data(
-        scope: *mut c_void,
-        node_reference: *mut c_void,
-        transferred_port: *mut c_void,
+    /// Queues a task to fire a processorerror event with the message at the target. Lends the message for the call.
+    fn web_audio_worklet_queue_processor_error(
+        node: *mut c_void,
+        target: *mut c_void,
+        global: *mut c_void,
+        message: usize,
     );
-    fn web_audio_worklet_clear_pending_data(scope: *mut c_void);
-    fn web_audio_worklet_set_current_frame(scope: *mut c_void, current_frame: u64);
-    fn web_audio_worklet_queue_processor_error(node: *mut c_void, target: *mut c_void, global: *mut c_void, error: u64);
 }
 
 struct PumpClient {
@@ -169,7 +154,7 @@ impl AudioWorkletNode {
 
     // https://webaudio.github.io/web-audio-api/#dom-audioworkletnode-audioworkletnode
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         context: AnyBaseAudioContext,
         name: Utf16String,
         options: AudioWorkletNodeOptions,
@@ -178,33 +163,8 @@ impl AudioWorkletNode {
 
         // 1. If nodeName does not exist as a key in the BaseAudioContext's node name to parameter descriptor
         //    map, throw an InvalidStateError exception and abort these steps.
-        let worklet = context.audio_worklet_cell(vm);
-        let mut descriptors = Vec::<AudioParamDescriptor>::new();
-        unsafe extern "C" fn descriptor(
-            context: *mut c_void,
-            name: usize,
-            default_value: f32,
-            min_value: f32,
-            max_value: f32,
-            automation_rate: AutomationRate,
-        ) {
-            let name = unsafe { ak::Utf16FlyString::from_raw_borrowed(name) }.into();
-            unsafe { &mut *context.cast::<Vec<AudioParamDescriptor>>() }.push(AudioParamDescriptor {
-                name,
-                default_value,
-                min_value,
-                max_value,
-                automation_rate,
-            });
-        }
-        if !unsafe {
-            web_audio_worklet_find_definition(
-                worklet.as_ptr(),
-                name.raw_identity(),
-                (&raw mut descriptors).cast(),
-                descriptor,
-            )
-        } {
+        let worklet = context.audio_worklet_value(vm);
+        let Some(descriptors) = worklet.parameter_descriptors(&name) else {
             let mut message: Vec<u16> = b"No AudioWorkletProcessor named '"
                 .iter()
                 .copied()
@@ -213,7 +173,7 @@ impl AudioWorkletNode {
             message.extend_from_slice(&name.to_utf16());
             message.extend(b"' is registered".iter().copied().map(u16::from));
             return Err(Exception::Dom("InvalidStateError", Utf16String::from_utf16(&message)));
-        }
+        };
 
         // https://webaudio.github.io/web-audio-api/#configuring-channels-with-audioworkletnodeoptions
         // If both numberOfInputs and numberOfOutputs are zero, throw a NotSupportedError.
@@ -242,9 +202,10 @@ impl AudioWorkletNode {
                 }
             }
         }
-        let scope = unsafe { CppCell::from_raw(web_audio_worklet_global_scope(worklet.as_ptr())) };
-        let worklet_realm: Gc<Realm> =
-            unsafe { Gc::from_non_null(NonNull::new(web_audio_worklet_scope_realm(scope.as_ptr()).cast()).unwrap()) };
+        let scope = worklet
+            .global_scope()
+            .expect("a processor is registered from the global scope");
+        let worklet_realm = scope.realm();
 
         // 2. Let node be this value; initialize node's AudioNode base with context and options.
         let parameter_map = AudioParamMap::create(vm);
@@ -257,7 +218,7 @@ impl AudioWorkletNode {
             parameter_map,
             parameter_names: descriptors.iter().map(|descriptor| descriptor.name.clone()).collect(),
             port: node_port,
-            scope: scope.clone(),
+            scope,
             processor: Cell::new(None),
             pipe: RefCell::new(None),
         });
@@ -307,12 +268,13 @@ impl AudioWorkletNode {
         if let Some(processor_options) = options.processor_options {
             // NB: An empty transfer list makes these StructuredSerialize and StructuredDeserialize. Deserializing
             //     runs in the worklet's realm, in which it throws.
-            let serialized = structured_serialize_with_transfer(cx, Value::from_object(processor_options), &[])?;
+            let serialized = structured_serialize_with_transfer(cx, processor_options.raw(), &[] as &[Gc<Object>])?;
             let deserialized = with_temporary_execution_context(worklet_realm, || {
-                let worklet_cx = CallContext::new(vm, worklet_realm);
-                structured_deserialize_with_transfer(&worklet_cx, serialized)
-                    .map(|record| record.deserialized)
-                    .map_err(|exception| Exception::Thrown(exception.throw(&worklet_cx)))
+                with_call_context(vm, worklet_realm, |worklet_cx| {
+                    structured_deserialize_with_transfer(worklet_cx, serialized)
+                        .map(|record| record.deserialized)
+                        .map_err(|exception| Exception::Thrown(exception.throw(worklet_cx)))
+                })
             });
             TransferRecord::discard(serialized);
             let value = deserialized?;
@@ -323,7 +285,7 @@ impl AudioWorkletNode {
         options_object
             .create_data_property(
                 vm,
-                &PropertyKey::from_utf8("numberOfInputs"),
+                const { &PropertyKey::from_constant_string("numberOfInputs") },
                 Value::from_f64(f64::from(options.number_of_inputs)),
                 None,
                 None,
@@ -332,7 +294,7 @@ impl AudioWorkletNode {
         options_object
             .create_data_property(
                 vm,
-                &PropertyKey::from_utf8("numberOfOutputs"),
+                const { &PropertyKey::from_constant_string("numberOfOutputs") },
                 Value::from_f64(f64::from(options.number_of_outputs)),
                 None,
                 None,
@@ -355,7 +317,7 @@ impl AudioWorkletNode {
             options_object
                 .create_data_property(
                     vm,
-                    &PropertyKey::from_utf8("outputChannelCount"),
+                    const { &PropertyKey::from_constant_string("outputChannelCount") },
                     Value::from_object(array),
                     None,
                     None,
@@ -377,7 +339,7 @@ impl AudioWorkletNode {
             options_object
                 .create_data_property(
                     vm,
-                    &PropertyKey::from_utf8("parameterData"),
+                    const { &PropertyKey::from_constant_string("parameterData") },
                     Value::from_object(data),
                     None,
                     None,
@@ -392,7 +354,7 @@ impl AudioWorkletNode {
         options_object
             .create_data_property(
                 vm,
-                &PropertyKey::from_utf8("processorOptions"),
+                const { &PropertyKey::from_constant_string("processorOptions") },
                 Value::from_object(processor_options),
                 None,
                 None,
@@ -476,7 +438,7 @@ impl AudioWorkletNode {
             node,
             scope,
             processor_port,
-            options_object,
+            options_object: Value::from_object(options_object).into(),
         });
         queue_a_global_task(
             vm,
@@ -485,7 +447,7 @@ impl AudioWorkletNode {
             task,
             |vm, task| {
                 task.node
-                    .invoke_processor_constructor(vm, &task.scope, task.processor_port, task.options_object);
+                    .invoke_processor_constructor(vm, task.scope, task.processor_port, task.options_object);
             },
         );
         Ok(node)
@@ -495,9 +457,9 @@ impl AudioWorkletNode {
     fn invoke_processor_constructor(
         &self,
         vm: &Vm,
-        scope: &CppCell,
+        scope: Gc<EmbedderCell<AudioWorkletGlobalScope>>,
         processor_port: Ref<MessagePort>,
-        options_object: Gc<Object>,
+        options_object: StoredValue,
     ) {
         // 1. Let constructionData be the processor construction data transferred from the control thread.
         // 2. Let processorName, nodeReference and serializedPort be constructionData’s name, node, and port respectively.
@@ -505,40 +467,34 @@ impl AudioWorkletNode {
         // 4. Let deserializedPort be the result of StructuredDeserialize(serializedPort, the current Realm).
         // 5. Let deserializedOptions be the result of StructuredDeserialize(serializedOptions, the current Realm).
         // NB: The queued task carries the construction data with the port and options already deserialized.
-        let worklet_realm: Gc<Realm> =
-            unsafe { Gc::from_non_null(NonNull::new(web_audio_worklet_scope_realm(scope.as_ptr()).cast()).unwrap()) };
+        let worklet_realm = scope.realm();
         with_temporary_execution_context_and_callbacks(worklet_realm, || {
             // 6. Let processorCtor be the result of looking up processorName on the AudioWorkletGlobalScope’s node name to processor constructor map.
-            let processor_ctor: Gc<FunctionObject> = unsafe {
-                Gc::from_non_null(
-                    NonNull::new(
-                        web_audio_worklet_processor_constructor(scope.as_ptr(), self.name.raw_identity()).cast(),
-                    )
-                    .unwrap(),
-                )
-            };
+            // NB: registerProcessor() checked that the processor constructor is a constructor.
+            let processor_ctor = scope
+                .processor_constructor(&self.name)
+                .expect("the name has a parameter descriptor map entry");
+            let processor_ctor = Value::from_object(processor_ctor.callback_object()).as_function();
 
             // 7. Store nodeReference and deserializedPort to node reference and transferred port of this AudioWorkletGlobalScope’s pending processor construction data respectively.
-            unsafe {
-                web_audio_worklet_set_pending_data(
-                    scope.as_ptr(),
-                    cell_into_abi(self.this()),
-                    cell_into_abi(processor_port),
-                );
-            };
+            scope.set_pending_processor_construction_data(Some(PendingProcessorConstructionData {
+                node_reference: self.this(),
+                transferred_port: processor_port,
+            }));
 
             // 8. Construct a callback function from processorCtor with the argument of deserializedOptions. If any exceptions are thrown in the callback, queue a task to the control thread to fire an event named processorerror at nodeReference using ErrorEvent.
             // AD-HOC: A constructor that returns an object other than an AudioWorkletProcessor fails with a TypeError.
-            let constructed =
-                construct(vm, processor_ctor, &[Value::from_object(options_object)], None).and_then(|object| {
-                    implementation_if_wrapper::<AudioWorkletProcessor>(object).ok_or_else(|| {
-                        vm.throw_completion_with_message::<()>(
-                            ErrorKind::TypeError,
-                            "The processor constructor did not return an AudioWorkletProcessor".to_string(),
-                        )
-                        .unwrap_err()
-                    })
-                });
+            // NB: The options object is of the realm of the worklet, in which it loads as it is.
+            let options_object = with_call_context(vm, worklet_realm, |cx| options_object.load(cx).raw());
+            let constructed = construct(vm, processor_ctor, &[options_object], None).and_then(|object| {
+                implementation_if_wrapper::<AudioWorkletProcessor>(object).ok_or_else(|| {
+                    vm.throw_completion_with_message::<()>(
+                        ErrorKind::TypeError,
+                        "The processor constructor did not return an AudioWorkletProcessor".to_string(),
+                    )
+                    .unwrap_err()
+                })
+            });
             let processor = match constructed {
                 Ok(processor) => Some(processor),
                 Err(error) => {
@@ -549,7 +505,7 @@ impl AudioWorkletNode {
             };
 
             // 9. Empty the pending processor construction data slot.
-            unsafe { web_audio_worklet_clear_pending_data(scope.as_ptr()) };
+            scope.set_pending_processor_construction_data(None);
             let Some(processor) = processor else {
                 return;
             };
@@ -577,14 +533,12 @@ impl AudioWorkletNode {
             return;
         }
 
-        let realm: Gc<Realm> = unsafe {
-            Gc::from_non_null(NonNull::new(web_audio_worklet_scope_realm(self.scope.as_ptr()).cast()).unwrap())
-        };
+        let realm = self.scope.realm();
 
         // Keep one execution context for the batch so its microtask checkpoint runs after all available quanta.
         with_temporary_execution_context_and_callbacks(realm, || {
             // 4.4.4.2. Let O be the ECMAScript object corresponding to processor.
-            let processor_object = wrap(&CallContext::new(vm, realm), processor);
+            let processor_object = with_call_context(vm, realm, |cx| wrap(cx, processor));
             let config = &pipe.config;
             loop {
                 if pipe.output_occupancy() == config.ring_capacity {
@@ -600,7 +554,7 @@ impl AudioWorkletNode {
 
                         // https://webaudio.github.io/web-audio-api/#rendering-loop — currentFrame/currentTime
                         // reflect the block being processed.
-                        web_audio_worklet_set_current_frame(self.scope.as_ptr(), input_slot.start_frame());
+                        self.scope.set_current_frame(input_slot.start_frame());
 
                         // The processor may detach channel arrays, so they cannot be reused without checking their buffers.
                         // FIXME: Reuse arrays that remain attached.
@@ -692,23 +646,24 @@ impl AudioWorkletNode {
                         }
 
                         // 4.4.4.7. Let getResult be Get(O, "process").
-                        let process_value = match processor_object.get(vm, &PropertyKey::from_utf8("process")) {
-                            Ok(value) if value.is_function() => value,
-                            Ok(_) => {
-                                let error = vm
-                                    .throw_completion_with_message::<()>(
-                                        ErrorKind::TypeError,
-                                        "AudioWorkletProcessor.process must be a function".to_string(),
-                                    )
-                                    .unwrap_err();
-                                pump_error = Some(error.value());
-                                return;
-                            }
-                            Err(error) => {
-                                pump_error = Some(error.value());
-                                return;
-                            }
-                        };
+                        let process_value =
+                            match processor_object.get(vm, const { &PropertyKey::from_constant_string("process") }) {
+                                Ok(value) if value.is_function() => value,
+                                Ok(_) => {
+                                    let error = vm
+                                        .throw_completion_with_message::<()>(
+                                            ErrorKind::TypeError,
+                                            "AudioWorkletProcessor.process must be a function".to_string(),
+                                        )
+                                        .unwrap_err();
+                                    pump_error = Some(error.value());
+                                    return;
+                                }
+                                Err(error) => {
+                                    pump_error = Some(error.value());
+                                    return;
+                                }
+                            };
 
                         // 4.4.4.11. Set [[callable process]] to true.
                         processor.callable_process.set(true);
@@ -809,21 +764,22 @@ impl AudioWorkletNode {
         // https://webaudio.github.io/web-audio-api/#dom-audioworkletnode-onprocessorerror
         // "...the processor will queue a task to fire an event named processorerror using ErrorEvent at the
         //  associated AudioWorkletNode."
+        let message = error.to_utf16_string_without_side_effects();
         unsafe {
             web_audio_worklet_queue_processor_error(
                 cell_into_abi(self.this()),
                 self.node.event_target().as_ptr(),
                 self.node.context_value().global_event_target().as_ptr(),
-                error.to_raw(),
+                message.raw_identity(),
             );
         };
     }
 
-    pub(crate) fn parameters(&self, _: &mut CallContext) -> WebIdlResult<Ref<AudioParamMap>> {
+    pub(crate) fn parameters(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AudioParamMap>> {
         Ok(self.parameter_map)
     }
 
-    pub(crate) fn port(&self, _: &mut CallContext) -> WebIdlResult<Ref<MessagePort>> {
+    pub(crate) fn port(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<MessagePort>> {
         Ok(self.port)
     }
 

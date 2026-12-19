@@ -12,8 +12,10 @@ use core::cell::Cell;
 use libjs_rust::api::{GcRefCell, Throw, Trace, Value};
 
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::promise::{WebIdlPromise, create_resolved_promise, exception_value, upon_rejection};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::promise::exception_value;
+use crate::bindings::world::with_call_context;
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::streams::algorithms::{CancelAlgorithm, FlushAlgorithm, TransformAlgorithm};
 use crate::streams::readable_stream_default_controller::{
     readable_stream_default_controller_can_close_or_enqueue, readable_stream_default_controller_close,
@@ -32,7 +34,7 @@ pub(crate) struct TransformStreamDefaultController {
     // https://streams.spec.whatwg.org/#transformstreamdefaultcontroller-cancelalgorithm
     cancel_algorithm: GcRefCell<Option<CancelAlgorithm>>,
     // https://streams.spec.whatwg.org/#transformstreamdefaultcontroller-finishpromise
-    finish_promise: Cell<Option<WebIdlPromise>>,
+    finish_promise: Cell<Option<StoredPromise>>,
     // https://streams.spec.whatwg.org/#transformstreamdefaultcontroller-flushalgorithm
     flush_algorithm: GcRefCell<Option<FlushAlgorithm>>,
     // https://streams.spec.whatwg.org/#transformstreamdefaultcontroller-transformalgorithm
@@ -63,11 +65,11 @@ impl TransformStreamDefaultController {
         self.stream.set(Some(stream));
     }
 
-    pub(crate) fn finish_promise(&self) -> Option<WebIdlPromise> {
+    pub(crate) fn finish_promise(&self) -> Option<StoredPromise> {
         self.finish_promise.get()
     }
 
-    pub(crate) fn set_finish_promise(&self, promise: Option<WebIdlPromise>) {
+    pub(crate) fn set_finish_promise(&self, promise: Option<StoredPromise>) {
         self.finish_promise.set(promise);
     }
 
@@ -96,7 +98,7 @@ impl TransformStreamDefaultController {
     }
 
     // https://streams.spec.whatwg.org/#ts-default-controller-desired-size
-    pub(crate) fn desired_size(this: &Ref<Self>, _: &mut CallContext) -> WebIdlResult<Option<f64>> {
+    pub(crate) fn desired_size(this: &Ref<Self>, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<f64>> {
         // 1. Let readableController be this.[[stream]].[[readable]].[[controller]].
         let readable_controller = readable_default_controller(this.stream().readable_stream());
 
@@ -105,29 +107,43 @@ impl TransformStreamDefaultController {
     }
 
     // https://streams.spec.whatwg.org/#ts-default-controller-enqueue
-    pub(crate) fn enqueue(this: &Ref<Self>, cx: &mut CallContext, chunk: Option<Value>) -> WebIdlResult<()> {
-        let cx = &CallContext::new(cx.vm(), this.stream().backpressure_change_promise_realm());
-
-        // 1. Perform ? TransformStreamDefaultControllerEnqueue(this, chunk).
-        transform_stream_default_controller_enqueue(cx, *this, chunk.unwrap_or(Value::UNDEFINED))
+    pub(crate) fn enqueue<'w>(
+        this: &Ref<Self>,
+        cx: &mut BrandedCallContext<'w>,
+        chunk: Option<world::Value<'w>>,
+    ) -> WebIdlResult<()> {
+        let chunk = chunk.map(world::Value::raw);
+        with_call_context(cx.vm(), this.stream().backpressure_change_promise_realm(), |cx| {
+            // 1. Perform ? TransformStreamDefaultControllerEnqueue(this, chunk).
+            cx.with_brand(|cx| {
+                transform_stream_default_controller_enqueue(cx, *this, chunk.unwrap_or(Value::UNDEFINED))
+            })
+        })
     }
 
     // https://streams.spec.whatwg.org/#ts-default-controller-error
-    pub(crate) fn error(this: &Ref<Self>, cx: &mut CallContext, reason: Option<Value>) -> WebIdlResult<()> {
-        let cx = &this.stream().context(cx.vm());
-
-        // 1. Perform ? TransformStreamDefaultControllerError(this, e).
-        transform_stream_default_controller_error(cx, *this, reason.unwrap_or(Value::UNDEFINED));
-        Ok(())
+    pub(crate) fn error<'w>(
+        this: &Ref<Self>,
+        cx: &mut BrandedCallContext<'w>,
+        reason: Option<world::Value<'w>>,
+    ) -> WebIdlResult<()> {
+        let reason = reason.map(world::Value::raw);
+        this.stream().with_context(cx.vm(), |cx| {
+            // 1. Perform ? TransformStreamDefaultControllerError(this, e).
+            cx.with_brand(|cx| {
+                transform_stream_default_controller_error(cx, *this, reason.unwrap_or(Value::UNDEFINED));
+            });
+            Ok(())
+        })
     }
 
     // https://streams.spec.whatwg.org/#ts-default-controller-terminate
-    pub(crate) fn terminate(this: &Ref<Self>, cx: &mut CallContext) -> WebIdlResult<()> {
-        let cx = &this.stream().context(cx.vm());
-
-        // 1. Perform ? TransformStreamDefaultControllerTerminate(this).
-        transform_stream_default_controller_terminate(cx, *this);
-        Ok(())
+    pub(crate) fn terminate(this: &Ref<Self>, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+        this.stream().with_context(cx.vm(), |cx| {
+            // 1. Perform ? TransformStreamDefaultControllerTerminate(this).
+            transform_stream_default_controller_terminate(cx, *this);
+            Ok(())
+        })
     }
 }
 
@@ -161,7 +177,7 @@ pub(crate) fn set_up_transform_stream_default_controller(
 
 // https://streams.spec.whatwg.org/#set-up-transform-stream-default-controller-from-transformer
 pub(crate) fn set_up_transform_stream_default_controller_from_transformer(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     stream: Ref<TransformStream>,
     transformer: Value,
     transformer_dict: Transformer,
@@ -184,7 +200,7 @@ pub(crate) fn set_up_transform_stream_default_controller_from_transformer(
     if let Some(transform) = transformer_dict.transform {
         transform_algorithm = TransformAlgorithm::Callback {
             transform,
-            transformer,
+            transformer: transformer.into(),
             controller,
         };
     }
@@ -194,7 +210,7 @@ pub(crate) fn set_up_transform_stream_default_controller_from_transformer(
     if let Some(flush) = transformer_dict.flush {
         flush_algorithm = FlushAlgorithm::Callback {
             flush,
-            transformer,
+            transformer: transformer.into(),
             controller,
         };
     }
@@ -205,7 +221,7 @@ pub(crate) fn set_up_transform_stream_default_controller_from_transformer(
     if let Some(cancel) = transformer_dict.cancel {
         cancel_algorithm = CancelAlgorithm::Callback {
             cancel,
-            this_value: transformer,
+            this_value: transformer.into(),
         };
     }
 
@@ -235,7 +251,7 @@ pub(crate) fn transform_stream_default_controller_clear_algorithms(controller: R
 
 // https://streams.spec.whatwg.org/#transform-stream-default-controller-enqueue
 pub(crate) fn transform_stream_default_controller_enqueue(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<TransformStreamDefaultController>,
     chunk: Value,
 ) -> WebIdlResult<()> {
@@ -276,11 +292,9 @@ pub(crate) fn transform_stream_default_controller_enqueue(
         assert!(backpressure);
 
         // 2. Perform ! TransformStreamSetBackpressure(stream, true).
-        transform_stream_set_backpressure(
-            &CallContext::new(cx.vm(), stream.backpressure_change_promise_realm()),
-            stream,
-            true,
-        );
+        with_call_context(cx.vm(), stream.backpressure_change_promise_realm(), |cx| {
+            transform_stream_set_backpressure(cx, stream, true);
+        });
     }
 
     Ok(())
@@ -288,7 +302,7 @@ pub(crate) fn transform_stream_default_controller_enqueue(
 
 // https://streams.spec.whatwg.org/#transform-stream-default-controller-error
 pub(crate) fn transform_stream_default_controller_error(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<TransformStreamDefaultController>,
     error: Value,
 ) {
@@ -298,35 +312,37 @@ pub(crate) fn transform_stream_default_controller_error(
 
 // https://streams.spec.whatwg.org/#transform-stream-default-controller-perform-transform
 pub(crate) fn transform_stream_default_controller_perform_transform(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<TransformStreamDefaultController>,
     chunk: Value,
-) -> WebIdlPromise {
+) -> StoredPromise {
     let vm = cx.vm();
 
     // 1. Let transformPromise be the result of performing controller.[[transformAlgorithm]], passing chunk.
     // AD-HOC: A write that waited for backpressure to go away can get here after terminate() or an error cleared the
     //         algorithms. There is nothing left to run then.
     let transform_promise = match controller.transform_algorithm() {
-        Some(transform_algorithm) => transform_algorithm.run(&controller.stream().context(vm), chunk),
-        None => create_resolved_promise(vm, cx.realm(), Value::UNDEFINED),
+        Some(transform_algorithm) => controller
+            .stream()
+            .with_context(vm, |cx| transform_algorithm.run(cx, chunk)),
+        None => StoredPromise::create_resolved(vm, cx.realm(), world::Value::UNDEFINED),
     };
 
     // 2. Return the result of reacting to transformPromise with the following rejection steps given the argument r:
-    upon_rejection(vm, transform_promise, controller, |cx, controller, reason| {
+    transform_promise.upon_rejection(vm, controller, |cx, controller, reason| {
         let stream = controller.stream();
 
         // 1. Perform ! TransformStreamError(controller.[[stream]], r).
-        transform_stream_error(&stream.context(cx.vm()), stream, reason);
+        stream.with_context(cx.vm(), |cx| transform_stream_error(cx, stream, reason.raw()));
 
         // 2. Throw r.
-        Err(Exception::Thrown(Throw::new(reason)))
+        Err(Exception::Thrown(Throw::new(reason.raw())))
     })
 }
 
 // https://streams.spec.whatwg.org/#transform-stream-default-controller-terminate
 pub(crate) fn transform_stream_default_controller_terminate(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<TransformStreamDefaultController>,
 ) {
     // 1. Let stream be controller.[[stream]].

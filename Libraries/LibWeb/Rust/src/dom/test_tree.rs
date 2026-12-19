@@ -26,8 +26,9 @@ use super::node_core::DocumentFragmentCore;
 use super::node_core::NodeCore;
 use super::node_core::NodePointer;
 use super::node_core::NodeType;
-use super::node_core::ParentNodeCore;
+use super::node_core::TEXT_RARE_DATA_CORE_OFFSET;
 use super::node_core::TextCore;
+use super::node_core::TreeVersions;
 use super::node_ref::NodeRef;
 use super::prefix::CharacterDataPrefix;
 use super::prefix::DocumentFragmentPrefix;
@@ -180,10 +181,29 @@ pub(crate) fn set_assigned_slot(slottable: Node<'_>, slot: Node<'_>) {
     ));
     // SAFETY: Every Text node of a test tree starts with a TextPrefix.
     let cell = unsafe { &*(slottable.cell() as *const NodeCell as *const TestCell) };
-    unsafe { &cell.text }
-        .core
+    let rare_data = &unsafe { &cell.text }.character_data.node.rare_data;
+    if rare_data.is_null() {
+        // NB: Zeros, as an empty DOM::Text::RareData holds them in the fields Rust reads, and the core of a Text node
+        //     without an assigned slot or a maximum length. The test tree keeps it for the rest of the process.
+        let words = Box::leak(Box::new([0u64; TEXT_RARE_DATA_WORDS]));
+        let bytes = words.as_mut_ptr().cast::<u8>();
+        // SAFETY: The words hold the core at its offset, which is aligned for it.
+        unsafe {
+            bytes
+                .add(TEXT_RARE_DATA_CORE_OFFSET)
+                .cast::<TextCore>()
+                .write(TextCore::null_for_test());
+        }
+        rare_data.set_for_test(bytes);
+    }
+    // SAFETY: The node is a Text node, whose rare data is laid out as a DOM::Text::RareData.
+    unsafe { rare_data.text_core() }
+        .expect("the Text node has rare data")
         .set_assigned_slot_for_test(Some(pointer_of(slot)));
 }
+
+/// The size of the rare data of a Text node of a test tree, in words: enough to hold its TextCore.
+const TEXT_RARE_DATA_WORDS: usize = (TEXT_RARE_DATA_CORE_OFFSET + size_of::<TextCore>()).div_ceil(8);
 
 /// Sets the host of a DocumentFragment node.
 pub(crate) fn set_host(fragment: Node<'_>, host: Node<'_>) {
@@ -238,10 +258,7 @@ fn new_node<'a>(
     let mut core = NodeCore::for_test(node_type, pointer, document.unwrap_or(pointer));
     initialize(&mut core);
     let node = NodePrefix::for_test(class_id, core);
-    let parent_node = |node| ParentNodePrefix {
-        node,
-        core: ParentNodeCore::for_test(),
-    };
+    let parent_node = |node| ParentNodePrefix { node };
     let character_data = |node| CharacterDataPrefix {
         node,
         core: CharacterDataCore::for_test(""),
@@ -262,6 +279,7 @@ fn new_node<'a>(
             shadow_root: ManuallyDrop::new(ShadowRootPrefix {
                 document_fragment: DocumentFragmentPrefix {
                     parent_node: parent_node(node),
+                    tree_versions: TreeVersions::for_test(),
                     core: DocumentFragmentCore::null_for_test(),
                 },
                 core: ShadowRootCore::empty_for_test(),
@@ -270,11 +288,14 @@ fn new_node<'a>(
         NodeType::DOCUMENT_FRAGMENT_NODE => TestCell {
             document_fragment: ManuallyDrop::new(DocumentFragmentPrefix {
                 parent_node: parent_node(node),
+                tree_versions: TreeVersions::for_test(),
                 core: DocumentFragmentCore::null_for_test(),
             }),
         },
         NodeType::TEXT_NODE | NodeType::CDATA_SECTION_NODE => TestCell {
-            text: ManuallyDrop::new(TextPrefix::for_test(character_data(node), TextCore::null_for_test())),
+            text: ManuallyDrop::new(TextPrefix {
+                character_data: character_data(node),
+            }),
         },
         NodeType::PROCESSING_INSTRUCTION_NODE | NodeType::COMMENT_NODE => TestCell {
             character_data: ManuallyDrop::new(character_data(node)),
@@ -304,7 +325,7 @@ pub(crate) fn set_document(node: Node<'_>, document: Node<'_>) {
 
 /// Gives the node the identity `node` in its document's style engine, or none.
 pub(crate) fn set_style_node_id(node: Node<'_>, style_node_id: Option<StyleNodeID>) {
-    node.core().set_style_node_id_for_test(style_node_id);
+    node.core().set_style_node_id(style_node_id);
 }
 
 /// Numbers the tree scope of a shadow root.

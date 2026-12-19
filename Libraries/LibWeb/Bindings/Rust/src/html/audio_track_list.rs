@@ -14,10 +14,11 @@ use core::ptr::NonNull;
 use ak::Utf16String;
 use libjs_rust::api::{GcRefCell, Trace, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::html::audio_track::AudioTrack;
 
 // https://html.spec.whatwg.org/multipage/media.html#audiotracklist
@@ -102,11 +103,11 @@ impl AudioTrackList {
     }
 
     // https://html.spec.whatwg.org/multipage/media.html#dom-audiotracklist-length
-    pub(crate) fn length(&self, _: &mut CallContext) -> WebIdlResult<u32> {
+    pub(crate) fn length(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
         Ok(u32::try_from(self.audio_tracks.borrow().len()).expect("a list has fewer tracks than an index can name"))
     }
 
-    pub(crate) fn item(&self, _: &mut CallContext, index: u32) -> WebIdlResult<Ref<AudioTrack>> {
+    pub(crate) fn item(&self, _: &BrandedCallContext<'_>, index: u32) -> WebIdlResult<Ref<AudioTrack>> {
         // To determine the value of an indexed property for a given index index in an AudioTrackList or VideoTrackList
         // object list, the user agent must return the AudioTrack or VideoTrack object that represents the indexth
         // track in list.
@@ -116,7 +117,7 @@ impl AudioTrackList {
     // https://html.spec.whatwg.org/multipage/media.html#dom-audiotracklist-gettrackbyid
     pub(crate) fn get_track_by_id(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         id: Utf16String,
     ) -> WebIdlResult<Option<Ref<AudioTrack>>> {
         // The AudioTrackList getTrackById(id) and VideoTrackList getTrackById(id) methods must return the first

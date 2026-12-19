@@ -6,7 +6,6 @@
 
 //! ScrollTimeline, https://drafts.csswg.org/scroll-animations-1/#scrolltimeline
 
-use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use libjs_rust::api::{Trace, Visitor, Vm};
@@ -16,13 +15,11 @@ use super::animation_timeline::{
     AnimationTimeline, did_create_timeline, element_of_wrapper, element_wrapper, finalize_timeline,
 };
 use super::document_timeline::document_of_realm;
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, cell_into_abi};
-use crate::bindings::{CallContext, WebIdlResult};
-
-unsafe extern "C" {
-    fn web_animation_document_scrolling_element(document: *mut c_void) -> *mut c_void;
-}
+use crate::bindings::world::BrandedCallContext;
+use crate::dom::document::web_dom_document_scrolling_element;
 
 // https://drafts.csswg.org/scroll-animations-1/#enumdef-scrollaxis
 // NB: The numeric values are those of the host's ScrollAxis.
@@ -90,7 +87,7 @@ impl ScrollTimeline {
     }
 
     // https://drafts.csswg.org/scroll-animations-1/#dom-scrolltimeline-scrolltimeline
-    pub(crate) fn construct(cx: &mut CallContext, options: ScrollTimelineOptions) -> WebIdlResult<Ref<Self>> {
+    pub(crate) fn construct(cx: &BrandedCallContext<'_>, options: ScrollTimelineOptions) -> WebIdlResult<Ref<Self>> {
         let document = document_of_realm(cx.realm());
 
         // 1. Let timeline be the new ScrollTimeline object.
@@ -102,7 +99,7 @@ impl ScrollTimeline {
             // Otherwise,
             //     The scrollingElement of the Document associated with the Window that is the current global object.
             // SAFETY: The document is live.
-            None => NonNull::new(unsafe { web_animation_document_scrolling_element(document.as_ptr()) }),
+            None => NonNull::new(unsafe { web_dom_document_scrolling_element(document.as_ptr()) }.cast()),
         };
 
         // 3. Set the axis property of timeline to the corresponding value from options.
@@ -123,7 +120,7 @@ impl ScrollTimeline {
     }
 
     // https://drafts.csswg.org/scroll-animations-1/#dom-scrolltimeline-source
-    pub(crate) fn source(&self, cx: &mut CallContext) -> WebIdlResult<Option<CppInterface>> {
+    pub(crate) fn source(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<CppInterface>> {
         // NB: The host finds the scroll container element an anonymous source names from its target, and the source of a
         //     view timeline from its subject.
         let source = self.timeline.record().source_element();
@@ -131,7 +128,7 @@ impl ScrollTimeline {
     }
 
     // https://drafts.csswg.org/scroll-animations-1/#dom-scrolltimeline-axis
-    pub(crate) fn axis(&self, _: &mut CallContext) -> WebIdlResult<ScrollAxis> {
+    pub(crate) fn axis(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<ScrollAxis> {
         Ok(ScrollAxis::from_host(self.timeline.record().axis()))
     }
 }

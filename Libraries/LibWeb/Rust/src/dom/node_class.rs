@@ -29,6 +29,14 @@ super::trace::fields_without_cells!(NodeClassId);
 #[repr(transparent)]
 pub struct NodeClassId(u16);
 
+pub trait NodeClass {
+    const ID: NodeClassId;
+}
+
+pub trait NodeSubclass: NodeClass {
+    type Parent: NodeClass;
+}
+
 include!(concat!(env!("OUT_DIR"), "/node_classes_generated.rs"));
 
 #[allow(non_upper_case_globals, reason = "the ids are named as the C++ classes are")]
@@ -71,6 +79,15 @@ impl NodeClassId {
     #[inline(always)]
     pub(super) fn cxx_steps(self) -> u16 {
         ladybird_dom_node_class_steps[self.index()]
+    }
+
+    /// The subtree name filter bits of the local names that the attribute change steps of the C++ class act on for an
+    /// attribute without a namespace, beyond those of every element and every HTML element: all of them, but for a
+    /// class that lists the names, see GC::CellConstructionHook in DOM/Node.h. A name whose bit is not set is surely
+    /// none of those, while a name whose bit is set may be one.
+    #[inline(always)]
+    pub(super) fn cxx_attribute_change_name_mask(self) -> u64 {
+        ladybird_dom_node_class_attribute_change_name_masks[self.index()]
     }
 
     /// What C++ works out of the class for Rust, which defines its objects.
@@ -135,22 +152,27 @@ pub const NODE_CLASS_HAS_BOX_KIND: u16 = 1 << 8;
 /// has.
 /// https://dom.spec.whatwg.org/#concept-node-adopt-ext
 pub const NODE_CLASS_HAS_ADOPTING_STEPS: u16 = 1 << 9;
-/// Whether the class has a reset algorithm, which only a class that overrides reset_algorithm() has in C++.
-/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-form-reset-control
-pub const NODE_CLASS_HAS_RESET_ALGORITHM: u16 = 1 << 10;
+
+/// Whether the class has attribute change steps of its own for id or class in no namespace.
+/// The form-associated element steps act only on form and disabled.
+pub(super) const NODE_CLASS_HAS_ID_OR_CLASS_CHANGE_STEPS: u16 = 1 << 11;
+
+/// Whether any of the class's attribute change steps can do work on a newly created element
+/// that has no parent yet.
+pub(super) const NODE_CLASS_HAS_PARENTLESS_ATTRIBUTE_CHANGE_STEPS: u16 = 1 << 12;
 
 #[cfg(not(test))]
-#[allow(non_upper_case_globals, reason = "the table is named as in C++")]
 unsafe extern "C" {
     /// The NODE_CLASS_HAS_* bits of each class of nodes, by class id, which DOM/NodeClassSteps.cpp defines.
     safe static ladybird_dom_node_class_steps: [u16; NODE_CLASS_ID_COUNT];
 }
 
-/// The unit tests take an input element to have the steps it has in C++, and every other class to have none.
+/// The unit tests model the steps of an input element and the insertion steps of a select element.
 #[cfg(test)]
 #[allow(non_upper_case_globals, reason = "the table is named as in C++")]
 static ladybird_dom_node_class_steps: [u16; NODE_CLASS_ID_COUNT] = {
     let mut steps = [0; NODE_CLASS_ID_COUNT];
+    steps[NodeClassId::HTMLSelectElement.index()] = NODE_CLASS_HAS_INSERTION_STEPS;
     steps[NodeClassId::HTMLInputElement.index()] = NODE_CLASS_HAS_INSERTION_STEPS
         | NODE_CLASS_HAS_REMOVING_STEPS
         | NODE_CLASS_HAS_MOVING_STEPS
@@ -158,6 +180,33 @@ static ladybird_dom_node_class_steps: [u16; NODE_CLASS_ID_COUNT] = {
         | NODE_CLASS_HAS_ACTIVATION_BEHAVIOR;
     steps
 };
+
+#[cfg(not(test))]
+unsafe extern "C" {
+    /// The subtree name filter bits of the local names that the attribute change steps of each C++ class of nodes act
+    /// on, by class id, which DOM/NodeClassSteps.cpp defines.
+    safe static ladybird_dom_node_class_attribute_change_name_masks: [u64; NODE_CLASS_ID_COUNT];
+}
+
+/// The unit tests take the attribute change steps of every class to act on every name.
+#[cfg(test)]
+#[allow(non_upper_case_globals, reason = "the table is named as in C++")]
+static ladybird_dom_node_class_attribute_change_name_masks: [u64; NODE_CLASS_ID_COUNT] =
+    [u64::MAX; NODE_CLASS_ID_COUNT];
+
+// A C++ class that lists the names it acts on cannot list id or class, see
+// lists_neither_id_nor_class() in DOM/NodeClassSteps.cpp.
+const fn cxx_class_steps(steps: u16, attribute_names: u64) -> u16 {
+    if steps & NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS == 0 {
+        return steps;
+    }
+    let steps = steps | NODE_CLASS_HAS_PARENTLESS_ATTRIBUTE_CHANGE_STEPS;
+    if attribute_names == u64::MAX {
+        steps | NODE_CLASS_HAS_ID_OR_CLASS_CHANGE_STEPS
+    } else {
+        steps
+    }
+}
 
 /// The NODE_CLASS_HAS_* bits of each class of nodes, by class id, for the steps it has in C++ or in Rust: those of the
 /// steps Rust runs for it, to which add_cxx_class_steps() adds those of its C++ class as C++ registers its hooks,
@@ -177,7 +226,10 @@ static CLASS_STEPS: ClassSteps = ClassSteps(UnsafeCell::new({
     let mut steps = element_steps::RUST_CLASS_STEPS;
     let mut index = 0;
     while index < NODE_CLASS_ID_COUNT {
-        steps[index] |= ladybird_dom_node_class_steps[index];
+        steps[index] |= cxx_class_steps(
+            ladybird_dom_node_class_steps[index],
+            ladybird_dom_node_class_attribute_change_name_masks[index],
+        );
         index += 1;
     }
     steps
@@ -194,12 +246,16 @@ pub(super) unsafe fn add_cxx_class_steps() {
     // SAFETY: Guaranteed by the caller.
     let steps = unsafe { &mut *CLASS_STEPS.0.get() };
     for (index, steps) in steps.iter_mut().enumerate() {
-        *steps |= ladybird_dom_node_class_steps[index];
+        *steps |= cxx_class_steps(
+            ladybird_dom_node_class_steps[index],
+            ladybird_dom_node_class_attribute_change_name_masks[index],
+        );
         if ladybird_html_element_categories[index] & HTML_ELEMENT_IS_FORM_ASSOCIATED != 0 {
             *steps |= NODE_CLASS_HAS_INSERTION_STEPS
                 | NODE_CLASS_HAS_REMOVING_STEPS
                 | NODE_CLASS_HAS_MOVING_STEPS
-                | NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS;
+                | NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS
+                | NODE_CLASS_HAS_PARENTLESS_ATTRIBUTE_CHANGE_STEPS;
         }
     }
 }
@@ -234,7 +290,6 @@ pub const NODE_OBJECT_PAYLOAD_HAS_EXTERNAL_MEMORY: u32 = 1 << 2;
 pub const NODE_OBJECT_PAYLOAD_NEEDS_FINALIZE: u32 = 1 << 3;
 
 #[cfg(not(test))]
-#[allow(non_upper_case_globals, reason = "the table is named as in C++")]
 unsafe extern "C" {
     /// The facts of each class of nodes, by class id, which DOM/NodeObjects.cpp defines.
     safe static ladybird_dom_node_class_facts: [NodeClassFacts; NODE_CLASS_ID_COUNT];

@@ -20,7 +20,7 @@
 //!
 //! This file knows no rule of CSS. The code that sizes a box decides what it holds.
 
-use crate::css::css_enums::{content_visibility, overflow};
+use crate::css::css_enums::{content_visibility, overflow, transform_box};
 use crate::css::css_pixels::{CssPixels, FIXED_POINT_DENOMINATOR};
 use crate::layout::LayoutNodeArena;
 use crate::layout::fragment_tree::SizeHeld;
@@ -72,6 +72,7 @@ impl LayoutNodeArena {
         self.rows_marked_for_layout_themselves.clear();
         self.rows_with_rows_marked_for_layout_inside.clear();
         self.rows_with_changes_of_their_own.clear();
+        self.pending_build_child_lists = Default::default();
         self.tree_was_built_ahead_of_layout = false;
     }
 
@@ -87,6 +88,12 @@ impl LayoutNodeArena {
     /// Whether a change marked the box `row`, or a box inside it, for layout itself.
     fn row_has_row_marked_for_layout_inside(&self, row: NodeSlotId) -> bool {
         row_bit(&self.rows_with_rows_marked_for_layout_inside, row)
+    }
+
+    /// Whether a pending change of the child list of the box `row` is noted, see
+    /// [`Self::note_layout_change_pending_in_row`]. The proofs below then see the change.
+    pub(crate) fn layout_change_is_noted_in_row(&self, row: NodeSlotId) -> bool {
+        self.row_has_change_of_its_own(row) && self.row_has_row_marked_for_layout_inside(row)
     }
 
     /// Whether the committed size of the box `node` still holds while layout work is pending. The read is of its
@@ -129,7 +136,7 @@ impl LayoutNodeArena {
         let holds_in_document = self.committed_boxes_are_those_of(node, chain, viewport_size)
             && can_compute_client_rects_without_visual_context_update(self, node, true)
             && fragment_count(self, node) == 1
-            && self.box_keeps_place_and_sizes(node);
+            && (self.unchanged_shape_in_isolated_svg(node) || self.box_keeps_place_and_sizes(node));
         // NB: Script can see a scroll offset that a layout update changed, whatever it reads.
         if !holds_in_document || !self.viewport_scroll_offset_holds(node, viewport_size, viewport_scroll_offset) {
             return CommittedRect::DoesNotHold;
@@ -153,6 +160,62 @@ impl LayoutNodeArena {
         } else {
             CommittedRect::DoesNotHold
         }
+    }
+
+    /// An outer SVG viewport is a replaced box. Its contents cannot change its intrinsic
+    /// size or its place in the surrounding layout. When all changes are inside it, a
+    /// shape whose geometry depends only on that viewport and its own style stays put.
+    /// The caller has already checked the ancestor chain and ruled out nested viewports,
+    /// scrollers and transforms outside SVG. Anchors could couple the contents to boxes
+    /// elsewhere in the document.
+    fn unchanged_shape_in_isolated_svg(&self, node: NodeSlotId) -> bool {
+        if self.data(node).kind.get() != NodeKind::SVGGeometryBox
+            || self.row_has_row_marked_for_layout_inside(node)
+            || self.with_current_committed_fragment(node, |_| ()).is_none()
+            || self.may_have_anchor_candidates()
+        {
+            return false;
+        }
+        let mut current = node;
+        loop {
+            let Some(style) = self.style_view(current) else {
+                return false;
+            };
+            // A group's fill and stroke boxes include its other children. A transform
+            // relative to either can move even an otherwise unchanged descendant.
+            if style.transform().has_offset_path
+                || super::used_transform::used_transform_box(style, true) != transform_box::VIEW_BOX
+            {
+                return false;
+            }
+            current = self.data(current).parent.get();
+            match self.data(current).kind.get() {
+                NodeKind::SVGGraphicsBox => {}
+                NodeKind::SVGSVGBox => break,
+                _ => return false,
+            }
+        }
+        if !self.node_is_partial_relayout_boundary(current) || !self.row_has_row_marked_for_layout_inside(current) {
+            return false;
+        }
+        // No change may reach the layout that sizes and places the viewport itself.
+        let mut siblings_left = MOST_SIBLINGS_A_PROOF_WALKS;
+        while self.data(current).kind.get() != NodeKind::Viewport {
+            let parent = self.data(current).parent.get();
+            if self.row_has_change_of_its_own(parent) {
+                return false;
+            }
+            let mut child = self.data(parent).first_child.get();
+            while !child.is_invalid() {
+                if siblings_left == 0 || (child != current && self.row_has_row_marked_for_layout_inside(child)) {
+                    return false;
+                }
+                siblings_left -= 1;
+                child = self.data(child).next_sibling.get();
+            }
+            current = parent;
+        }
+        true
     }
 
     /// Whether the pending layout leaves the viewport scrolled to `viewport_scroll_offset`. A layout update clamps the
@@ -437,6 +500,7 @@ impl LayoutNodeArena {
         if node.is_invalid() || !self.slot_is_live(node) {
             return false;
         }
+        let needs_tree_build = self.layout_tree_update_marks().need_build();
         let mut chain = chain.iter();
         let mut current = node;
         loop {
@@ -451,6 +515,9 @@ impl LayoutNodeArena {
                 return false;
             };
             if chain.next() != Some(&style_node.raw()) {
+                return false;
+            }
+            if needs_tree_build && !self.kept_box_holds_published_style(style_node, current) {
                 return false;
             }
             current = data.parent.get();

@@ -2,7 +2,7 @@
 <html>
     <head>
         <title>Settings</title>
-        <link rel="icon" type="image/png" href="resource://icons/48x48/app-browser.png" />
+        <link rel="icon" type="image/svg+xml" href="resource://icons/16x16/page-settings.svg" />
         <link rel="stylesheet" type="text/css" href="resource://ladybird/ladybird.css" />
         <link rel="stylesheet" type="text/css" href="resource://ladybird/about-pages/webui.css" />
         <style>
@@ -1109,6 +1109,14 @@
                                 </label>
                             </div>
                         </div>
+                        <div class="card-group inline-container control-row">
+                            <label for="horizontal-tab-min-width-preset">Minimum tab width</label>
+                            <select id="horizontal-tab-min-width-preset">
+                                <option value="small">Small</option>
+                                <option value="medium">Medium</option>
+                                <option value="large">Large</option>
+                            </select>
+                        </div>
                         <div class="card-group inline-container control-row hidden">
                             <label for="vertical-tabs-expand-on-hover">
                                 Expand vertical tabs on hover when collapsed
@@ -1125,6 +1133,10 @@
                         <div class="card-group inline-container control-row">
                             <label for="show-all-tabs-button">Show tab search button</label>
                             <input id="show-all-tabs-button" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container control-row">
+                            <label for="show-home-button">Show home button</label>
+                            <input id="show-home-button" type="checkbox" switch />
                         </div>
                         <div id="show-sidebar-button-group" class="card-group inline-container control-row hidden">
                             <label for="show-sidebar-button">Show sidebar button</label>
@@ -1302,6 +1314,13 @@
                                 <option value="perOrigin">Same subdomain</option>
                                 <option value="perSite">Same site</option>
                             </select>
+                        </div>
+                        <div class="card-group inline-container control-row">
+                            <label for="keep-spare-web-content-process">
+                                Keep a process ready for new tabs
+                                <p class="description">Opens new tabs faster, but uses more memory.</p>
+                            </label>
+                            <input id="keep-spare-web-content-process" type="checkbox" switch />
                         </div>
                     </div>
                 </div>
@@ -1611,21 +1630,37 @@
                             <div class="card-group inline-container control-row">
                                 <label for="dns-type">Type</label>
                                 <select id="dns-type">
+                                    <option value="auto">Auto</option>
                                     <option value="udp">UDP</option>
                                     <option value="tls">TLS</option>
+                                    <option value="https">HTTPS</option>
                                 </select>
                             </div>
+                            <div class="card-group inline-container control-row">
+                                <label for="dns-server">DNS server</label>
+                                <input id="dns-server" type="text" spellcheck="false" />
+                            </div>
+                            <div id="dns-port-row" class="card-group inline-container control-row">
+                                <label for="dns-port">Port</label>
+                                <input id="dns-port" type="text" placeholder="53" spellcheck="false" />
+                            </div>
+                            <div id="dns-path-row" class="card-group inline-container control-row hidden">
+                                <label for="dns-path">Path</label>
+                                <input id="dns-path" type="text" placeholder="/dns-query" spellcheck="false" />
+                            </div>
+                            <p id="dns-server-status" class="description hidden" role="status"></p>
                             <div class="card-group inline-container control-row">
                                 <label for="dnssec-toggle">Validate DNSSEC locally</label>
                                 <input id="dnssec-toggle" type="checkbox" switch />
                             </div>
                             <div class="card-group inline-container control-row">
-                                <label for="dns-server">DNS server (IP or hostname)</label>
-                                <input id="dns-server" type="text" spellcheck="false" />
-                            </div>
-                            <div class="card-group inline-container control-row">
-                                <label for="dns-port">Port</label>
-                                <input id="dns-port" type="text" placeholder="53" spellcheck="false" />
+                                <label for="dns-exceptions">Use system DNS for</label>
+                                <input
+                                    id="dns-exceptions"
+                                    type="text"
+                                    placeholder="intranet.example, home.arpa"
+                                    spellcheck="false"
+                                />
                             </div>
                         </div>
                     </div>

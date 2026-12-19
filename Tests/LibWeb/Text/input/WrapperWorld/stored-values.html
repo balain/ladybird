@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<body>
+<script>
+    // Script of a world other than the main one sees the values that an object stores once, as the data of a message
+    // or the state of the history, in its own realm, the same value on each read, and script of the main world sees
+    // the values that script of another world stores in its own realm.
+    asyncTest(async done => {
+        internals.evaluateInWorld("extension", `
+            var lines = [];
+            var check = (name, value, again) => {
+                lines.push(name + ": " + (value instanceof Object) + ", " + (value.list instanceof Array) + ", same value: " + (value === again));
+            };
+            window.addEventListener("message", event => check("MessageEvent.data of postMessage()", event.data, event.data));
+            window.addEventListener("popstate", event => check("PopStateEvent.state", event.state, event.state));
+            document.body.addEventListener("main", event => check("CustomEvent.detail", event.detail, event.detail));
+            document.body.addEventListener("main-error", event => check("ErrorEvent.error", event.error, event.error));
+            document.body.addEventListener("window", event => lines.push("CustomEvent.detail of a WindowProxy: " + (event.detail === window)));
+            document.body.addEventListener("location", event => lines.push("CustomEvent.detail of a Location: " + (event.detail === location)));
+            var reentrantEvent = null;
+            var reentrantValue = null;
+            document.body.addEventListener("reenter", () => { reentrantValue = reentrantEvent.detail; });
+            document.body.addEventListener("reentrant", event => {
+                reentrantEvent = event;
+                const value = event.detail;
+                lines.push("CustomEvent.detail read again while it is cloned: same value: " + (value === reentrantValue) + ", " + (value === event.detail));
+            });
+            var retainedEvents = [];
+            document.body.addEventListener("retained", event => retainedEvents.push(event));
+            window.addEventListener("retained-message", event => retainedEvents.push(event));
+        `);
+        const lines = [];
+        document.body.addEventListener("world", event => {
+            lines.push("CustomEvent.detail of the world in the main world: " + (event.detail instanceof Object) + ", " + (event.detail.list instanceof Array));
+        });
+        history.replaceState({ list: [1] }, "");
+        internals.evaluateInWorld("extension", `check("History.state", history.state, history.state);`);
+        window.dispatchEvent(new PopStateEvent("popstate", { state: { list: [1] } }));
+        document.body.dispatchEvent(new CustomEvent("main", { detail: { list: [1] } }));
+        document.body.dispatchEvent(new ErrorEvent("main-error", { error: { list: [1] } }));
+        document.body.dispatchEvent(new CustomEvent("window", { detail: window }));
+        document.body.dispatchEvent(new CustomEvent("location", { detail: location }));
+        let reentered = false;
+        const reentrantDetail = {
+            get value() {
+                if (!reentered) {
+                    reentered = true;
+                    document.body.dispatchEvent(new Event("reenter"));
+                }
+                return 1;
+            },
+        };
+        document.body.dispatchEvent(new CustomEvent("reentrant", { detail: reentrantDetail }));
+        const retainedEvent = new CustomEvent("retained", {
+            detail: { get value() { retainedEvent.initCustomEvent("retained", false, false, 2); return 1; } },
+        });
+        document.body.dispatchEvent(retainedEvent);
+        const retainedMessage = new MessageEvent("retained-message", {
+            data: { get value() { retainedMessage.initMessageEvent("retained-message", false, false, 2); return 1; } },
+        });
+        window.dispatchEvent(retainedMessage);
+        internals.evaluateInWorld("extension", `
+            lines.push("CustomEvent.detail reinitialized while it is cloned: " + retainedEvents[0].detail.value + ", " + retainedEvents[0].detail);
+            lines.push("MessageEvent.data reinitialized while it is cloned: " + retainedEvents[1].data.value + ", " + retainedEvents[1].data);
+        `);
+        internals.evaluateInWorld("extension", `document.body.dispatchEvent(new CustomEvent("world", { detail: { list: [1] } }));`);
+        window.postMessage({ list: [1] }, "*");
+        await new Promise(resolve => window.addEventListener("message", resolve, { once: true }));
+        println(internals.evaluateInWorld("extension", "lines.join('\\n')"));
+        println(lines.join("\n"));
+        done();
+    });
+</script>

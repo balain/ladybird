@@ -5,6 +5,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 
 import http.server
+import importlib
 import json
 import os
 import runpy
@@ -14,6 +15,7 @@ import threading
 
 from pathlib import Path
 
+network = importlib.import_module("test-webdriver-bidi")
 helpers = runpy.run_path(str(Path(__file__).with_name("test-webdriver-delete-session.py")))
 request = helpers["request"]
 hits = []
@@ -27,11 +29,55 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/favicon.ico":
             self.send_error(404)
             return
-        if self.path == "/page":
+        if self.path.partition("?")[0] in ("/page", "/intercept"):
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             self.end_headers()
             self.wfile.write(b"<!doctype html><body>")
+            return
+        if self.path == "/external.js":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/javascript")
+            self.end_headers()
+            self.wfile.write(b"document.body.append('external')")
+            return
+        if self.path.partition("?")[0] == "/policy/import.js":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/javascript")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        if self.path.partition("?")[0] == "/policy/worker.js":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/javascript")
+            self.end_headers()
+            self.wfile.write(
+                b"""importScripts("/policy/import.js?version=2");
+                self.addEventListener("fetch", event => {
+                    if (new URL(event.request.url).pathname === "/policy/forward") {
+                        event.respondWith(fetch(event.request).then(response =>
+                            response.headers.has("Content-Security-Policy") ? new Response("already filtered") : response
+                        ));
+                    } else if (event.request.mode === "navigate") {
+                        const html = "<!doctype html><body>worker<script>document.body.append('inline')</script>";
+                        event.respondWith(new Response(html, { headers: { "Content-Type": "text/html" } }));
+                    }
+                });"""
+            )
+            return
+        if self.path.startswith("/policy/"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Cache-Control", "no-store")
+            if self.path == "/policy/combined":
+                self.send_header("Content-Security-Policy", "script-src 'self'")
+            self.end_headers()
+            self.wfile.write(
+                b"<!doctype html><body>loaded<script>document.body.append('inline')</script>"
+                b"<script src='/external.js'></script>"
+            )
+            if self.path == "/policy/main":
+                self.wfile.write(b"<iframe src='/policy/frame'></iframe>")
             return
         if self.path == "/before-stall":
             release_downloads.wait()
@@ -83,7 +129,15 @@ with tempfile.TemporaryDirectory() as directory:
     )
     session = None
     try:
-        session = helpers["create_session"](port)
+        status, payload, raw = request(
+            port,
+            "POST",
+            "/session",
+            {"capabilities": {"alwaysMatch": {"ladybird:headless": True, "webSocketUrl": True}}},
+        )
+        assert status == 200, raw
+        session = payload["value"]["sessionId"]
+        websocket_url = payload["value"]["capabilities"]["webSocketUrl"]
 
         def command(path, body):
             status, payload, raw = request(port, "POST", f"/session/{session}/{path}", body)
@@ -193,6 +247,141 @@ with tempfile.TemporaryDirectory() as directory:
         command("window", {"handle": page_window})
         command("execute/sync", {"script": "popup.close()", "args": []})
         command("window", {"handle": settings_window})
+        settings("setCustomContentBlockerFilters", "/page$removeparam=ref_campaign\n/page?blocked$xhr")
+        command("window", {"handle": page_window})
+        command("url", {"url": f"http://127.0.0.1:{server.server_port}/page?ref_campaign=x&a=1#section"})
+        assert "/page?a=1" in hits and "/page?ref_campaign=x&a=1" not in hits
+        assert (
+            command("execute/sync", {"script": "return location.search + location.hash", "args": []}) == "?a=1#section"
+        )
+        bidi = network.BiDiConnection(websocket_url)
+        try:
+            origin = f"http://127.0.0.1:{server.server_port}"
+            start = origin + "/intercept"
+            contexts = bidi.command("browsingContext.getTree", {})["contexts"]
+            context = next(item["context"] for item in contexts if item["url"].startswith(origin))
+            bidi.command("session.subscribe", {"events": ["network.beforeRequestSent", "network.responseCompleted"]})
+            intercept = bidi.command(
+                "network.addIntercept",
+                {"phases": ["beforeRequestSent"], "urlPatterns": [{"type": "string", "pattern": start}]},
+            )["intercept"]
+            for query in ["blocked", "ref_campaign=x&blocked"]:
+                pending = network.send_fetch(bidi, context, start)
+                event = network.intercepted_event(bidi, "network.beforeRequestSent", start)
+                target = "/page?" + query
+                bidi.command(
+                    "network.continueRequest", {"request": event["request"]["request"], "url": origin + target}
+                )
+                result = bidi.response(pending)
+                assert result["result"]["type"] == "exception", result
+                assert target not in hits and "/page?blocked" not in hits, hits
+            pending = bidi.send("browsingContext.navigate", {"context": context, "url": start, "wait": "complete"})
+            event = network.intercepted_event(bidi, "network.beforeRequestSent", start)
+            target = "/page?ref_campaign=x&navigation=1"
+            bidi.command("network.continueRequest", {"request": event["request"]["request"], "url": origin + target})
+            assert bidi.response(pending)["type"] == "success"
+            assert target not in hits and "/page?navigation=1" in hits, hits
+            assert bidi.evaluate(context, "location.search")["result"]["value"] == "?navigation=1"
+            completed = bidi.event("network.responseCompleted")
+            while completed["request"]["request"] != event["request"]["request"]:
+                completed = bidi.event("network.responseCompleted")
+            assert completed["request"]["url"] == origin + "/page?navigation=1", completed
+            pending = network.send_fetch(bidi, context, start)
+            event = network.intercepted_event(bidi, "network.beforeRequestSent", start)
+            command("window", {"handle": settings_window})
+            settings("setCustomContentBlockerFilters", "/intercept$xhr")
+            bidi.command("network.continueRequest", {"request": event["request"]["request"]})
+            result = bidi.response(pending)
+            assert result["result"]["type"] == "exception", result
+            assert "/intercept" not in hits, hits
+            bidi.command("network.removeIntercept", {"intercept": intercept})
+        finally:
+            bidi.close()
+        command("window", {"handle": settings_window})
+        settings(
+            "setCustomContentBlockerFilters",
+            "/policy/blocked.js$script,redirect=noopjs\n"
+            "/policy/$script,removeparam=version\n"
+            "/policy/forward$csp=script-src 'none'\n"
+            "/policy/synthetic$csp=script-src 'none'\n"
+            "/policy/main$csp=script-src 'none'\n"
+            "/policy/frame$csp=script-src 'self' data:\n"
+            "/policy/combined$csp=script-src 'unsafe-inline'\n"
+            "/policy/except$csp=script-src 'none'\n"
+            "@@/policy/except$csp\n"
+            "/policy/control$domain=example.com,csp=script-src 'none'",
+        )
+        command("window", {"handle": page_window})
+        for path, expected in [
+            ("main", "loaded"),
+            ("combined", "loaded"),
+            ("except", "loadedinlineexternal"),
+            ("control", "loadedinlineexternal"),
+        ]:
+            command("url", {"url": f"http://127.0.0.1:{server.server_port}/policy/{path}"})
+            text = command("execute/sync", {"script": "return document.body.innerText", "args": []})
+            assert text.strip() == expected, (path, text)
+            if path == "main":
+                assert "/external.js" in hits
+                frame_text = command("execute/sync", {"script": "return frames[0].document.body.innerText", "args": []})
+                assert frame_text == "loadedexternal", frame_text
+        assert (
+            command(
+                "execute/async",
+                {
+                    "script": """
+                    const done = arguments[0];
+                    navigator.serviceWorker.register("/policy/blocked.js")
+                        .then(registration => registration.unregister().then(() => done("registered")),
+                              () => done("blocked"));
+                """,
+                    "args": [],
+                },
+            )
+            == "blocked"
+        )
+        assert "/policy/blocked.js" not in hits
+        assert (
+            command(
+                "execute/async",
+                {
+                    "script": """
+                    const done = arguments[0];
+                    navigator.serviceWorker.register("/policy/worker.js?version=2")
+                        .then(() => navigator.serviceWorker.ready)
+                        .then(registration => registration.update())
+                        .then(() => done(true), error => done(String(error)));
+                """,
+                    "args": [],
+                },
+            )
+            is True
+        )
+        for script in ["/policy/worker.js", "/policy/import.js"]:
+            assert hits.count(script + "?version=2") >= 2 and script not in hits, hits
+        for path, expected in [("unrestricted", "workerinline"), ("forward", "loaded"), ("synthetic", "worker")]:
+            command("url", {"url": f"http://127.0.0.1:{server.server_port}/policy/{path}"})
+            text = command("execute/sync", {"script": "return document.body.innerText", "args": []})
+            assert text.strip() == expected, (path, text)
+        command(
+            "execute/async",
+            {
+                "script": "navigator.serviceWorker.ready.then(r => r.unregister()).then(arguments[0])",
+                "args": [],
+            },
+        )
+        command("window", {"handle": settings_window})
+        settings("setCustomContentBlockerFilters", "/policy/frame$frame,redirect=noopframe")
+        frame_hits = hits.count("/policy/frame")
+        command("window", {"handle": page_window})
+        command("url", {"url": f"http://127.0.0.1:{server.server_port}/policy/main"})
+        assert hits.count("/policy/frame") == frame_hits
+        assert command(
+            "execute/sync",
+            {"script": "return [frames[0].document.contentType, frames[0].document.body.innerText]", "args": []},
+        ) == ["text/html", ""]
+        command("window", {"handle": settings_window})
+        settings("setCustomContentBlockerFilters", "")
         command(
             "execute/sync",
             {

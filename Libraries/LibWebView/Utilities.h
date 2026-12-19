@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <AK/Atomic.h>
 #include <AK/ByteString.h>
 #include <AK/Error.h>
 #include <AK/String.h>
@@ -19,6 +20,10 @@
 #include <LibWebView/Forward.h>
 
 namespace WebView {
+
+#if defined(AK_OS_LINUX)
+WEBVIEW_API Core::Handle open_helper_executable(StringView path);
+#endif
 
 WEBVIEW_API ErrorOr<Web::HTML::SelectedFile> create_selected_file(ByteString const&);
 
@@ -33,5 +38,13 @@ WEBVIEW_API ErrorOr<JsonObject> read_json_file(ByteString const& path);
 // private pages leave their site out.
 WEBVIEW_API ByteString sleep_inhibition_reason(StringView activity, URL::URL const&, IsPrivate);
 WEBVIEW_API ErrorOr<void> write_json_file(ByteString const& path, JsonValue const& value);
+
+// NB: A profile database that cannot be written, as a read-only or full one, loses the change rather than stop the
+//     process. Only the first failure of each database is told, so that every later change does not add to the log.
+WEBVIEW_API void warn_of_store_write_failure(StringView database_name, Atomic<bool>& has_warned, ErrorOr<void> const&);
+
+// NB: A removal that the user asked for and that failed is told each time, as nothing else tells that the entries
+//     stay.
+WEBVIEW_API void warn_of_store_delete_failure(StringView database_name, ErrorOr<void> const&);
 
 }

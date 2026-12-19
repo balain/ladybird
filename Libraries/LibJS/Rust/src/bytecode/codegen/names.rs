@@ -85,7 +85,6 @@ struct ScriptNames {
     fly_strings: Vec<Option<Utf16FlyString>>,
     /// Texts that are no names, which code that was minified repeats a lot: `a.b` for the error of a call, for example.
     texts: Vec<Utf16FlyString>,
-    text_hashes: Vec<u64>,
     text_index: IndexTable,
 }
 
@@ -101,7 +100,6 @@ impl ScriptNames {
 
     fn forget_texts(&mut self) {
         self.texts.clear();
-        self.text_hashes.clear();
         self.text_index.clear();
     }
 
@@ -120,7 +118,6 @@ impl ScriptNames {
             Err(slot) => {
                 let index = u32_from_usize(self.texts.len());
                 self.texts.push(text.to_utf16_fly_string());
-                self.text_hashes.push(hash);
                 self.text_index.insert_at(slot, hash, index);
                 index
             }
@@ -413,6 +410,12 @@ impl NameTables {
     pub(super) fn fly_string_of_text(&mut self, text: Utf16View<'_>, hash: u64) -> &Utf16FlyString {
         let id = self.script_names.text_id(text, hash);
         &self.script_names.texts[id as usize]
+    }
+
+    /// The fly string of a text that has no hash yet.
+    pub(super) fn fly_string_of_any_text(&mut self, text: Utf16View<'_>) -> Utf16FlyString {
+        self.fly_string_of_text(text, super::constants::hash_of_units(text))
+            .clone()
     }
 
     /// The fly string of a name, which only takes the global table once per name of a script on this thread.

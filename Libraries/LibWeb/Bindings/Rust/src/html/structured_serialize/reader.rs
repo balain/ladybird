@@ -13,6 +13,7 @@
 //! beside them. What the deserialization reads that the record does not hold throws a "DataCloneError" DOMException in
 //! the realm that it creates its values in.
 
+use core::cell::RefCell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::sync::Arc;
@@ -25,6 +26,7 @@ use libjs_rust::api::{
 use libwebcommon_rust::html::serialization_records::{DecodeError, DecodedString, RecordDecoder, SerializationType};
 
 use crate::bindings::WebIdlResult;
+use crate::file_api::blob::SharedBytes;
 use crate::html::structured_serialize::cpp::{
     ReceivedIPCSerializationRecord, data_clone_error_from_serialization_error,
 };
@@ -47,6 +49,8 @@ pub(crate) struct StructuredSerializeReader<'a> {
     decoder: RecordDecoder<'a>,
     realm: Gc<Realm>,
     shared_array_buffers: SharedArrayBuffers<'a>,
+    /// The immutable bytes of Blobs that a message carries, by index, until a Blob takes them over.
+    shared_bytes: RefCell<Vec<Option<SharedBytes>>>,
 }
 
 impl<'a> StructuredSerializeReader<'a> {
@@ -55,6 +59,7 @@ impl<'a> StructuredSerializeReader<'a> {
             decoder: RecordDecoder::new(SerializationType::Ipc, record.data()).expect("an IPC record has no prologue"),
             realm,
             shared_array_buffers: SharedArrayBuffers::Lent(record),
+            shared_bytes: RefCell::default(),
         }
     }
 
@@ -63,6 +68,19 @@ impl<'a> StructuredSerializeReader<'a> {
             decoder: RecordDecoder::new(SerializationType::Ipc, &record.bytes).expect("an IPC record has no prologue"),
             realm,
             shared_array_buffers: SharedArrayBuffers::Message(record),
+            shared_bytes: RefCell::default(),
+        }
+    }
+
+    /// The reader of a message whose immutable bytes of Blobs, taken from the record, go to the Blobs it creates.
+    pub(crate) fn new_message_sharing_bytes(
+        realm: Gc<Realm>,
+        record: &'a MessageRecord,
+        shared_bytes: Vec<SharedBytes>,
+    ) -> Self {
+        Self {
+            shared_bytes: RefCell::new(shared_bytes.into_iter().map(Some).collect()),
+            ..Self::new_message(realm, record)
         }
     }
 
@@ -74,6 +92,7 @@ impl<'a> StructuredSerializeReader<'a> {
             decoder,
             realm,
             shared_array_buffers: SharedArrayBuffers::None,
+            shared_bytes: RefCell::default(),
         })
     }
 
@@ -218,6 +237,11 @@ impl<'a> StructuredSerializeReader<'a> {
         buffer_of_shared_memory(vm, self.realm, id, fixed_byte_length)
             .map(Value::from_object)
             .ok_or_else(|| data_clone_error_from_serialization_error(self.realm, "SharedArrayBuffer is out of reach"))
+    }
+
+    /// The immutable bytes at the index of those that the message carries, unless a Blob has taken them already.
+    pub(crate) fn take_shared_bytes(&self, index: u32) -> Option<SharedBytes> {
+        self.shared_bytes.borrow_mut().get_mut(index as usize)?.take()
     }
 
     /// A new SharedArrayBuffer that shares the storage of the buffer at the index of the record's same-agent side

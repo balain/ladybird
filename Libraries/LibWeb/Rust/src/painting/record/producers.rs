@@ -23,7 +23,9 @@ use crate::painting::paint_order_plan::{
 };
 use crate::painting::paint_read::{GeometryRead, PaintRead, PaintSource};
 use crate::painting::record::change_ticks::RowChanges;
-use crate::painting::record::paint::background_resolution::root_paint_covers_canvas;
+use crate::painting::record::paint::background_resolution::{
+    root_clip_path_clips_root_background, root_paint_covers_canvas,
+};
 use crate::painting::record::svg_resources::MaskLayerSet;
 use crate::painting::{node_painting, paintable_geometry};
 use libgfx_rust::Color;
@@ -103,12 +105,14 @@ impl<O: Observer> PaintRecorder<'_, O> {
                 );
                 root_group_color = canvas_color;
             }
+            let root = inputs.uncaptured.root_background_source.root_layout_node;
+            if root_clip_path_clips_root_background(this.source, root) {
+                return;
+            }
             // The root element paints its background over the canvas as well, wherever its own paint covers the canvas.
             // So there, fill with it only when it's opaque, since painting it twice changes nothing: A translucent one
             // would otherwise be applied twice.
-            if inputs.uncaptured.background_color.alpha() == 255
-                || !root_paint_covers_canvas(this.source, inputs.uncaptured.root_background_source.root_layout_node)
-            {
+            if inputs.uncaptured.background_color.alpha() == 255 || !root_paint_covers_canvas(this.source, root) {
                 this.recorder.fill_rect(
                     inputs.bitmap_rect,
                     inputs.uncaptured.background_color,
@@ -128,7 +132,13 @@ impl<O: Observer> PaintRecorder<'_, O> {
     fn record_scope_preamble(&mut self, owner: NodeSlotId) {
         let context = self.own_context(owner);
         self.recorder.set_accumulated_visual_context(context);
-        if let Some(svg_filter_bounds) = self.source.committed_side_data(owner).svg_filter_bounds {
+        if let Some(svg_filter_bounds) = self
+            .source
+            .committed_side_data(owner)
+            .svg_filter_bounds
+            .as_deref()
+            .copied()
+        {
             let device_rect = self
                 .converter
                 .enclosing_device_rect(CssPixelRect::from(svg_filter_bounds));
@@ -313,10 +323,23 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
         let chunk = self.recorder.take_chunk();
         let record_notes = self.recorder.take_record_notes();
         let draws_vector_image_placeholders = std::mem::take(&mut self.run_draws_vector_image_placeholders);
+        let image_draws = std::mem::take(&mut self.run_image_draws);
         if chunk.records.is_empty() {
             return None;
         }
-        let chunk = RecordedChunk::new(chunk, draws_vector_image_placeholders);
+        debug_assert!(
+            self.inputs.records_without_visual_contexts
+                || !crate::painting::display_list::summary::records_blend_with_content_painted_before_them(
+                    &chunk.records
+                ),
+            "a page reads the backdrop of another layer through an effect node"
+        );
+        let chunk = RecordedChunk::new(
+            chunk,
+            draws_vector_image_placeholders,
+            crate::painting::record::image_draw_scales::largest_draw_of_each_image_in_each_space(image_draws)
+                .into_boxed_slice(),
+        );
         if let Some(record_notes) = record_notes {
             self.record_notes_of_chunks.push((Arc::clone(&chunk), record_notes));
         }
@@ -508,6 +531,7 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
         self.source
             .node_style_if_live(owner)
             .is_some_and(|style| style.overflow_x() != overflow::VISIBLE || style.overflow_y() != overflow::VISIBLE)
+            || crate::painting::style_queries::is_svg_document_element(self.source, owner)
     }
 
     // SVG content is recorded by its root.

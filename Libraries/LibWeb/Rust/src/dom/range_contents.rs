@@ -20,8 +20,6 @@ use super::character_data::substring_of_data;
 use super::clone::CloneError;
 use super::clone::Cloning;
 use super::clone::clone_a_node;
-use super::hooks;
-use super::hooks::FallbackRegistry;
 use super::hooks::HookException;
 use super::node::Node;
 use super::node::NodeCell;
@@ -30,8 +28,6 @@ use super::node_interface::replace_all_data;
 use super::node_mixins::pre_insert_collecting;
 use super::node_objects::create_document_fragment;
 use super::node_ref::NodeRef;
-use super::node_ref::NullableNodeRef;
-use super::node_ref::RawNullableNodeRef;
 use super::pre_insert::ChildrenToExclude;
 use super::pre_insert::PreInsertValidity;
 use super::pre_insert::ensure_pre_insert_validity_of;
@@ -41,21 +37,21 @@ use super::pre_insert::is_text;
 use super::range::RangeCell;
 use super::range::RangeException;
 use super::range::StartOrEnd;
+use super::range::boundary_points_set;
 use super::range::offset;
 use super::range::select;
 use super::range::set_the_start_or_end;
 use super::remove::remove;
 use super::replace::replace_all_collecting;
-use super::rooted_nodes::RootedNodeListCore;
 use super::rooted_nodes::RootedNodes;
 use super::rooted_nodes::with_rooted_node_list;
 use super::strings::BorrowedString;
+use crate::html::custom_element_registry::RawCustomElementRegistry;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
-/// The range method rust_dom_range_change_contents() runs.
-#[repr(u8)]
+/// The range method range_change_contents() runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RangeContentsMethod {
     ExtractContents,
@@ -67,7 +63,6 @@ pub enum RangeContentsMethod {
 
 /// The DOMException a range method throws, or none, with the offset an IndexSizeError names, or the PreInsertValidity
 /// that RangeException::PreInsertValidity throws.
-#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RangeOutcome {
     pub exception: RangeException,
@@ -75,8 +70,6 @@ pub struct RangeOutcome {
 }
 
 impl RangeOutcome {
-    const NONE: Self = Self::exception(RangeException::None);
-
     const fn exception(exception: RangeException) -> Self {
         Self { exception, argument: 0 }
     }
@@ -182,7 +175,7 @@ impl RangeRef {
             core.set_start(node.pointer(), node_offset);
             core.set_end(node.pointer(), node_offset);
         }
-        hooks::range_boundary_points_set(main_thread, self.cell);
+        boundary_points_set(main_thread, self.cell);
     }
 
     /// Sets the end of the range to `boundary_point`, and tells the range's owner document, selection and highlights of
@@ -199,7 +192,7 @@ impl RangeRef {
             set_the_start_or_end(main_thread, core, node.read(main_thread), node_offset, StartOrEnd::End)
         };
         check_range_exception(exception, node_offset)?;
-        hooks::range_boundary_points_set(main_thread, self.cell);
+        boundary_points_set(main_thread, self.cell);
         Ok(())
     }
 
@@ -212,7 +205,7 @@ impl RangeRef {
             select(core, node.read(main_thread))
         };
         check_range_exception(exception, 0)?;
-        hooks::range_boundary_points_set(main_thread, self.cell);
+        boundary_points_set(main_thread, self.cell);
         Ok(())
     }
 }
@@ -236,7 +229,7 @@ impl Contents<'_, '_> {
         // NB: Cloning a node without a document clones it into node's node document, with a null fallbackRegistry.
         let mut cloning = Cloning {
             exception: &mut *self.exception,
-            fallback_registry: FallbackRegistry::null(),
+            fallback_registry: RawCustomElementRegistry::null(),
             document: node.document(),
         };
         Ok(clone_a_node(
@@ -273,10 +266,7 @@ impl Contents<'_, '_> {
 
         // 2. Set clone’s data to the result of substringing data of node with offset and count.
         let data = substring_data(main_thread, node, data_offset, count)?;
-        // SAFETY: The string lives until the data is replaced.
-        replace_all_data(main_thread, clone, unsafe {
-            BorrowedString::from_raw(data.raw_identity())
-        });
+        replace_all_data(main_thread, clone, BorrowedString::of(&data));
 
         // 3. If clone is a ProcessingInstruction node, then update attributes from data given clone.
         // FIXME: Update the attributes of a ProcessingInstruction node from its data.
@@ -1069,41 +1059,6 @@ fn change_contents(
     }
 }
 
-/// Runs `method` on `range`, with `node` as the argument of insertNode() and surroundContents(), for DOM::Range, and
-/// answers which DOMException to throw, if one is thrown. Sets `fragment` to the fragment extractContents() and
-/// cloneContents() return. Where a step of cloning a node that C++ runs throws, answers RangeException::CloneThrew, and
-/// `exception` holds the exception. `list` holds the nodes the steps collect.
-///
-/// # Safety
-///
-/// The range must be live, `node` a live node for insertNode() and surroundContents(), `exception` a slot that holds no
-/// exception and `list` the core of an empty DOM::RootedNodeList that live for the call, and the call must be made on
-/// the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_range_change_contents(
-    range: &RangeCell,
-    method: RangeContentsMethod,
-    node: RawNullableNodeRef,
-    exception: &mut HookException,
-    list: &RootedNodeListCore,
-    fragment: &mut NullableNodeRef,
-) -> RangeOutcome {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    let range = RangeRef {
-        cell: NonNull::from(range),
-    };
-    // SAFETY: The list lives for the call, and only this code uses it.
-    let mut list = unsafe { RootedNodes::from_core(list) };
-    match change_contents(&mut main_thread, range, method, node.into(), exception, &mut list) {
-        Ok(changed) => {
-            *fragment = changed.into();
-            RangeOutcome::NONE
-        }
-        Err(outcome) => outcome,
-    }
-}
-
 /// Runs `method` on `this`, with `node` as the argument of insertNode() and surroundContents(), for the Rust bindings,
 /// and answers the fragment that extractContents() and cloneContents() return, or which DOMException to throw. Where a
 /// step of cloning a node that C++ runs throws, answers RangeException::CloneThrew, and `exception` holds the
@@ -1111,22 +1066,20 @@ pub unsafe extern "C" fn rust_dom_range_change_contents(
 ///
 /// # Safety
 ///
-/// The range must be live, `node` a live node for insertNode() and surroundContents(), `exception` must hold no
-/// exception, and the call must be made on the main thread.
+/// `exception` must hold no exception.
 #[inline(always)]
 pub unsafe fn range_change_contents<'a>(
+    cx: impl crate::stage::OnMainThread,
     this: &'a RangeCell,
     method: RangeContentsMethod,
     node: Option<&NodeCell>,
     exception: &mut HookException,
 ) -> Result<Option<&'a NodeCell>, RangeOutcome> {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
+    let mut main_thread = MainThread::of(cx);
     let range = RangeRef {
         cell: NonNull::from(this),
     };
-    // SAFETY: The node is live.
-    let node = node.map(|node| unsafe { NodeRef::from_cell(node, &main_thread) });
+    let node = node.map(|node| crate::dom::bindings::node(cx, node));
     // SAFETY: Guaranteed by the caller. The list holds the nodes the steps collect.
     let changed = unsafe {
         with_rooted_node_list(|list| change_contents(&mut main_thread, range, method, node, exception, list))

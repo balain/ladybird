@@ -25,7 +25,7 @@ use libweb_rust::dom::bindings::{self as dom_bindings, EntryListOps, EntryListSe
 use libweb_rust::dom::node::NodeCell;
 
 use crate::bindings::conversions::UsvString;
-use crate::bindings::interface::{Inherits, InterfaceCell, Ref, Wrapped, allocate, cell_into_abi};
+use crate::bindings::interface::{Inherits, InterfaceCell, Ref, Wrapped, allocate, cell_from_abi, cell_into_abi};
 use crate::file_api::exports::any_blob_from_abi;
 use crate::file_api::file::File;
 use crate::xhr::exports::EntryAbi;
@@ -99,6 +99,7 @@ static ENTRY_LIST_OPS: EntryListOps = EntryListOps {
     append_string,
     append_file,
     append_empty_file,
+    append_entries,
     form_data: form_data_of,
     clone: clone_list,
     serialize,
@@ -184,16 +185,15 @@ unsafe fn append_empty_file(list: NonNull<c_void>, name: &Utf16String) {
     list.append((UsvString::from_utf16_string(name), FormDataEntryValue::File(file)));
 }
 
-/// Appends `entry`, an entry that C++ hands over, to `list`.
-///
 /// # Safety
 ///
-/// `list` must be a live entry list that C++ lends, and `entry` an entry that C++ hands over.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_html_entry_list_append_entry(list: NonNull<c_void>, entry: EntryAbi) {
+/// `list` must be a live entry list that the caller lends, and `form_data` another live FormData object.
+unsafe fn append_entries(list: NonNull<c_void>, form_data: NonNull<c_void>) {
     // SAFETY: Guaranteed by the caller.
-    let (list, entry) = unsafe { (lent(list), entry.into_entry()) };
-    list.append(entry);
+    let (list, form_data) = unsafe { (lent(list), cell_from_abi::<FormData>(form_data.as_ptr())) };
+    for entry in form_data.entry_list().iter() {
+        list.append(entry.clone());
+    }
 }
 
 /// The cell of the FormData object that `list` is associated with.
@@ -289,21 +289,6 @@ fn get_an_encoding(label: &Utf16String, output: bool) -> Option<Utf16String> {
     let encoding = libtextcodec_rust::encoding_for_label(label.as_units())?;
     let encoding = if output { encoding.output_encoding() } else { encoding };
     Some(Utf16String::from_ascii(encoding.name().as_bytes()))
-}
-
-/// Serializes the entry list of `form_data` with the multipart/form-data encoding algorithm and UTF-8, and calls
-/// `on_result` with `context`, the bytes and the multipart/form-data boundary string, which it borrows for the call,
-/// for the bodies of Fetch.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_form_data_serialize_to_multipart_form_data(
-    form_data: &InterfaceCell,
-    context: *mut c_void,
-    on_result: unsafe extern "C" fn(context: *mut c_void, bytes: ak::Span<'_, u8>, boundary: ak::Span<'_, u8>),
-) {
-    let form_data: Ref<FormData> = form_data.object();
-    let (bytes, boundary) = multipart_form_data_encode(&form_data.entry_list(), UTF_8);
-    // SAFETY: The callback borrows the bytes and the boundary for the call.
-    unsafe { on_result(context, ak::Span::new(&bytes), ak::Span::new(boundary.as_bytes())) };
 }
 
 /// The encoding that the serializations of form submission encode with, given `encoding`, the name of the one that
@@ -455,7 +440,7 @@ fn append_escaping_line_feed_carriage_return_and_double_quote(value: &[u8], outp
 /// The result of running the multipart/form-data encoding algorithm with `entry_list` and `encoding`, with the
 /// multipart/form-data boundary string that it generates.
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#multipart/form-data-encoding-algorithm
-fn multipart_form_data_encode(entry_list: &[Entry], encoding: &'static Encoding) -> (Vec<u8>, String) {
+pub(crate) fn multipart_form_data_encode(entry_list: &[Entry], encoding: &'static Encoding) -> (Vec<u8>, String) {
     // The boundary used by the user agent in generating the return value of this algorithm is the multipart/form-data
     // boundary string.
     let mut random = [0u8; 8];

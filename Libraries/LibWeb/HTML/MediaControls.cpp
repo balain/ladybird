@@ -9,7 +9,6 @@
 #include <AK/WeakPtr.h>
 #include <LibGC/Function.h>
 #include <LibGC/Heap.h>
-#include <LibMedia/PlaybackDebugInfo.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/DOM/BindingsGlue.h>
@@ -17,7 +16,6 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/DOM/Event.h>
-#include <LibWeb/DOM/IDLEventListener.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/HTML/AudioTrackList.h>
 #include <LibWeb/HTML/EventNames.h>
@@ -27,6 +25,7 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/TimeRanges.h>
 #include <LibWeb/HTML/Window.h>
+#include <LibWeb/MediaClient/RemotePlaybackManager.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/PictureInPicture/PictureInPictureController.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
@@ -34,9 +33,16 @@
 #include <LibWeb/UIEvents/EventNames.h>
 #include <LibWeb/UIEvents/KeyboardEvent.h>
 #include <LibWeb/UIEvents/MouseEvent.h>
+#include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWebCommon/Clipboard/SystemClipboard.h>
 
 namespace Web::HTML {
+
+extern "C" {
+// Defined in Bindings/Rust/src/html/animation_frame_callbacks.rs.
+u32 web_html_window_request_animation_frame(Window&, GC::Function<void(double)>&);
+void web_html_window_cancel_animation_frame(Window&, u32 handle);
+}
 
 MediaControls::MediaControls(HTMLMediaElement& host, HTMLMediaElement& media_element)
     : m_host(host)
@@ -113,12 +119,12 @@ void MediaControls::create_shadow_tree()
 }
 
 template<typename T, CallableAs<bool, MediaControls&, T&> Handler>
-GC::Ref<DOM::IDLEventListener> MediaControls::add_event_listener(EnvironmentSettingsObject& settings_object, DOM::EventTarget& target, Utf16FlyString const& event_name, ListenOnce listen_once, Handler)
+GC::Ref<WebIDL::CallbackType> MediaControls::add_event_listener(EnvironmentSettingsObject& settings_object, DOM::EventTarget& target, Utf16FlyString const& event_name, ListenOnce listen_once, Handler)
 {
     // NB: A handler captures nothing and is handed these controls, which it holds weakly so that it does nothing once the
     //     controls are gone.
     static_assert(__is_empty(Handler) && IsConstructible<Handler>, "A media controls handler captures nothing");
-    auto callback = WebIDL::create_native_callback(settings_object, GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr<MediaControls>()), [](WeakPtr<MediaControls>& controls, DOM::Event* event) {
+    auto listener = WebIDL::create_native_callback(settings_object, GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr<MediaControls>()), [](WeakPtr<MediaControls>& controls, DOM::Event* event) {
         if (!controls || !event)
             return;
         if (auto* typed_event = as_if<T>(*event)) {
@@ -126,7 +132,6 @@ GC::Ref<DOM::IDLEventListener> MediaControls::add_event_listener(EnvironmentSett
                 typed_event->prevent_default();
         }
     }));
-    auto listener = DOM::IDLEventListener::create(callback);
 
     DOM::EventTarget::AddEventListenerOptions options;
     options.once = listen_once == ListenOnce::Yes;
@@ -137,7 +142,7 @@ GC::Ref<DOM::IDLEventListener> MediaControls::add_event_listener(EnvironmentSett
 }
 
 template<CallableAs<bool, MediaControls&> Handler>
-GC::Ref<DOM::IDLEventListener> MediaControls::add_event_listener(EnvironmentSettingsObject& settings_object, DOM::EventTarget& target, Utf16FlyString const& event_name, Handler)
+GC::Ref<WebIDL::CallbackType> MediaControls::add_event_listener(EnvironmentSettingsObject& settings_object, DOM::EventTarget& target, Utf16FlyString const& event_name, Handler)
 {
     return add_event_listener<DOM::Event>(settings_object, target, event_name, ListenOnce::No, [](MediaControls& controls, DOM::Event&) {
         return Handler {}(controls);
@@ -145,13 +150,13 @@ GC::Ref<DOM::IDLEventListener> MediaControls::add_event_listener(EnvironmentSett
 }
 
 template<CallableAs<bool, MediaControls&, UIEvents::MouseEventData const&> Handler>
-GC::Ref<DOM::IDLEventListener> MediaControls::add_event_listener(EnvironmentSettingsObject& settings_object, DOM::EventTarget& target, Utf16FlyString const& event_name, Handler handler)
+GC::Ref<WebIDL::CallbackType> MediaControls::add_event_listener(EnvironmentSettingsObject& settings_object, DOM::EventTarget& target, Utf16FlyString const& event_name, Handler handler)
 {
     return add_event_listener(settings_object, target, event_name, ListenOnce::No, handler);
 }
 
 template<CallableAs<bool, MediaControls&, UIEvents::MouseEventData const&> Handler>
-GC::Ref<DOM::IDLEventListener> MediaControls::add_event_listener(EnvironmentSettingsObject& settings_object, DOM::EventTarget& target, Utf16FlyString const& event_name, ListenOnce listen_once, Handler)
+GC::Ref<WebIDL::CallbackType> MediaControls::add_event_listener(EnvironmentSettingsObject& settings_object, DOM::EventTarget& target, Utf16FlyString const& event_name, ListenOnce listen_once, Handler)
 {
     return add_event_listener<DOM::Event>(settings_object, target, event_name, listen_once, [](MediaControls& controls, DOM::Event& event) {
         auto mouse_event = UIEvents::mouse_event_attributes(event);
@@ -174,7 +179,7 @@ void MediaControls::remove_event_listeners()
     // host's finalizer, so the GC may already have cleared our weak pointer to it, while the window may live on and
     // would otherwise call back into us.
     if (m_request_animation_frame_id != 0 && m_animation_frame_window)
-        m_animation_frame_window->cancel_animation_frame(m_request_animation_frame_id);
+        web_html_window_cancel_animation_frame(*m_animation_frame_window, m_request_animation_frame_id);
 }
 
 // NB: Timeline and volume scrubbing share one mousemove listener slot, so a scrub that starts before the previous one
@@ -254,7 +259,8 @@ void MediaControls::set_up_event_listeners()
         self.update_timeline();
         self.update_timestamp();
         self.update_volume_and_mute_indicator();
-        self.m_playback_debug_info = {};
+        if (self.m_media_element)
+            self.m_media_element->clear_playback_debug_info();
         self.refresh_statistics();
         return true;
     });
@@ -308,7 +314,8 @@ void MediaControls::set_up_event_listeners()
 
     // Timeline scrubbing
     static constexpr auto compute_timeline_progress = [](UIEvents::MouseEventData const& event, DOM::Element& timeline_element) -> double {
-        auto rect = timeline_element.get_bounding_client_rect();
+        CSSPixelRect rect;
+        DOM::RustFFI::rust_dom_element_bounding_client_rect(&timeline_element, &rect);
         return clamp((event.client_x - rect.left().to_double()) / rect.width().to_double(), 0.0, 1.0);
     };
 
@@ -386,7 +393,8 @@ void MediaControls::set_up_event_listeners()
 
     // Volume scrubbing
     static constexpr auto compute_volume = [](UIEvents::MouseEventData const& event, DOM::Element& volume_element) -> Optional<double> {
-        auto rect = volume_element.get_bounding_client_rect();
+        CSSPixelRect rect;
+        DOM::RustFFI::rust_dom_element_bounding_client_rect(&volume_element, &rect);
         if (rect.width() <= 0)
             return {};
         return clamp((event.client_x - rect.left().to_double()) / rect.width().to_double(), 0.0, 1.0);
@@ -733,7 +741,7 @@ void MediaControls::request_timeline_update()
 
     auto& window = relevant_window(*m_host);
     m_animation_frame_window = window;
-    m_request_animation_frame_id = window.request_animation_frame(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr()), [](WeakPtr<MediaControls>& weak_self, double) {
+    m_request_animation_frame_id = web_html_window_request_animation_frame(window, *GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr()), [](WeakPtr<MediaControls>& weak_self, double) {
         auto* self = weak_self.ptr();
         if (!self)
             return;
@@ -955,7 +963,6 @@ void MediaControls::update_statistics_visibility()
             refresh_statistics();
     } else {
         m_statistics_sections.clear();
-        m_playback_debug_info = {};
         if (auto content = m_dom->statistics_content)
             content->remove_all_children();
     }
@@ -967,11 +974,8 @@ void MediaControls::update_statistics_visibility()
         m_media_element->remove_playback_debug_info_listener(*this);
 }
 
-void MediaControls::playback_debug_info_reported(Media::PlaybackDebugInfo const& info)
+void MediaControls::playback_debug_info_reported()
 {
-    if (!m_dom->statistics_panel || !m_host->is_showing_statistics() || !m_media_element)
-        return;
-    m_playback_debug_info = info;
     refresh_statistics();
 }
 
@@ -979,7 +983,7 @@ void MediaControls::refresh_statistics()
 {
     if (!m_dom->statistics_panel || !m_host->is_showing_statistics() || !m_media_element)
         return;
-    show_statistics(describe_media_statistics(*m_media_element, m_playback_debug_info));
+    show_statistics(describe_media_statistics(*m_media_element));
 }
 
 bool MediaControls::is_in_statistics(GC::Ptr<DOM::Node const> node) const

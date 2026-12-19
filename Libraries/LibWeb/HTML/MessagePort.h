@@ -10,7 +10,6 @@
 
 #include <LibGC/Ptr.h>
 #include <LibGC/RootVector.h>
-#include <LibJS/Forward.h>
 #include <LibWeb/Bindings/MessagePort.h>
 #include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Export.h>
@@ -24,12 +23,12 @@ class WEB_API MessagePort : public Bindings::RustInterfaceCell {
     WEB_RUST_INTERFACE(MessagePort, message_port)
 
 public:
-    [[nodiscard]] static GC::Ref<MessagePort> create(JS::Realm&);
+    [[nodiscard]] static GC::Ref<MessagePort> create(EnvironmentSettingsObject&);
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#message-ports:transfer-receiving-steps
-    [[nodiscard]] static GC::Ref<MessagePort> create_from_transfer(JS::Realm&, TransferDataEncoder&&);
+    [[nodiscard]] static GC::Ref<MessagePort> create_from_transfer(EnvironmentSettingsObject&, TransferDataEncoder&&);
 
-    static void disentangle_ports_of_realm(JS::Realm&);
+    static void disentangle_ports_of_environment(EnvironmentSettingsObject&);
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#entangle
     void entangle_with(MessagePort&);
@@ -52,7 +51,7 @@ public:
         No,
         Yes,
     };
-    WebIDL::ExceptionOr<TransferredToWorker> transfer_to_worker(JS::Realm&, WorkerMayBeInOtherProcess);
+    WebIDL::ExceptionOr<TransferredToWorker> transfer_to_worker(EnvironmentSettingsObject&, WorkerMayBeInOtherProcess);
 
     // Tells that the data holder is not going to arrive in this process, unless it did already: the port goes on over the
     // socket that the data holder carries, if it may leave the process, and otherwise its peer is gone.

@@ -10,43 +10,40 @@ use core::cell::Cell;
 
 use ak::ScopeGuard;
 use ak::Utf16FlyString;
-use libjs_abi::{EnvironmentMode, register};
+use libjs_abi::register;
 
-use super::strict_at;
+use super::{feedback, strict_at, throw_error};
 use crate::bytecode::encoding::IdentifierTableIndex;
 use crate::bytecode::executable::{Executable, PropertyLookupCacheEntryType};
 use crate::bytecode::op;
 use crate::bytecode::operand::UNCACHED_SITE;
-use crate::bytecode::property_access::{Strict, get_cached_property_value};
-use crate::interpreter::runtime_functions::{SlowPathControl, asm_try, handle_asm_exception};
+use crate::bytecode::property_access::{Strict, get_cached_property_value, is_shared_accessor};
+use crate::interpreter::runtime_functions::{SlowPathControl, asm_try};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
-use crate::layout::execution_context::{ExecutionContext, ScriptOrModule};
+use crate::layout::execution_context::ScriptOrModule;
 use crate::layout::property_lookup_cache::GlobalVariableCache;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{
     call, function_with_frame_as_this_environment, get_this_environment, new_object_environment,
     new_private_environment, perform_import_call,
 };
-use crate::runtime::completion::{Must, ThrowCompletionOr};
+use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::declarative_environment::DeclarativeEnvironment;
 use crate::runtime::environment::{Environment, InitializeBindingHint};
 use crate::runtime::environment_coordinate::EnvironmentCoordinate;
-use crate::runtime::environment_shape::{EnvironmentShape, EnvironmentShapeCache};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_environment::FunctionEnvironment;
-use crate::runtime::global_environment::GlobalEnvironment;
 use crate::runtime::object::{
     CacheableGetPropertyMetadata, CacheableGetPropertyMetadataType, CacheableSetPropertyMetadata,
-    CacheableSetPropertyMetadataType, PropertyLookupPhase,
+    CacheableSetPropertyMetadataType, PropertyLookupPhase, accessor_this_value,
 };
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_key::PropertyKey;
-use crate::runtime::reference::{BaseType, Reference};
+use crate::runtime::reference::Reference;
 use crate::runtime::shape::ShapeKey;
 use crate::runtime::source_text_module::SourceTextModule;
-use crate::utf16::{Utf16Display, Utf16View, utf16_formatted};
 
 /// The environment `coordinate` refers to from `environment`, if the interpreter may keep finding the binding there:
 /// every environment on the way must be declarative and not open to eval adding bindings.
@@ -102,188 +99,14 @@ pub fn update_environment_coordinate_cache(
     }
 }
 
-/// The environment a static coordinate refers to. The bytecode only carries static coordinates of declarative
-/// environments.
-pub fn environment_at_coordinate(
-    environment: Gc<Environment>,
-    coordinate: EnvironmentCoordinate,
-) -> Gc<DeclarativeEnvironment> {
-    assert!(coordinate.is_valid());
-
-    let mut environment = environment;
-    for _ in 0..coordinate.hops {
-        environment = environment
-            .outer_environment()
-            .expect("a static coordinate stays within the environment chain");
-    }
-    environment
-        .downcast::<DeclarativeEnvironment>()
-        .expect("static coordinates refer to declarative environments")
-}
-
-/// What CreateLexicalEnvironment does besides storing the new environment as the running context's lexical
-/// environment and in its destination.
-pub fn create_lexical_environment(
-    vm: &Vm,
-    parent: Gc<Environment>,
-    shape_cache: EnvironmentShapeCache,
-    capacity: u32,
-    is_catch_environment: bool,
-) -> Gc<DeclarativeEnvironment> {
-    // NB: NewDeclarativeEnvironment(parent), with room for the bindings the code creates.
-    let environment = DeclarativeEnvironment::create_with_binding_capacity(vm, Some(parent), capacity as usize);
-    environment.set_environment_shape_cache(shape_cache, capacity as usize);
-    environment.ensure_capacity(capacity as usize);
-    environment.set_is_catch_environment(is_catch_environment);
-    environment
-}
-
-/// What CreateVariableEnvironment does besides storing the new environment as the running context's variable and
-/// lexical environment. The shape cache is the active function's var environment shape, when `capacity` is the
-/// number of var bindings that function declares.
-pub fn create_variable_environment(
-    vm: &Vm,
-    lexical_environment: Gc<Environment>,
-    shape_cache: Option<EnvironmentShapeCache>,
-    capacity: u32,
-) -> Gc<DeclarativeEnvironment> {
-    // NB: NewDeclarativeEnvironment(lexicalEnvironment), with room for the bindings the code creates.
-    let var_environment =
-        DeclarativeEnvironment::create_with_binding_capacity(vm, Some(lexical_environment), capacity as usize);
-    if let Some(shape_cache) = shape_cache {
-        var_environment.set_environment_shape_cache(shape_cache, capacity as usize);
-    }
-    var_environment.ensure_capacity(capacity as usize);
-    var_environment
-}
-
-fn running_execution_context_environment(vm: &Vm, mode: EnvironmentMode) -> Gc<Environment> {
-    let context = vm
-        .running_execution_context_if_any()
-        .expect("bindings are created in an execution context");
-    match mode {
-        EnvironmentMode::Lexical => context.lexical_environment.get(),
-        EnvironmentMode::Var => context.variable_environment(),
-    }
-    .expect("the running execution context has its environments")
-}
-
-/// The flags of the binding CreateVariable creates in a declarative environment: those of
-/// CreateImmutableBinding(name, is_strict) or CreateMutableBinding(name, is_strict).
-pub fn create_variable_binding_flags(is_immutable: bool, is_strict: bool) -> u8 {
-    match (is_immutable, is_strict) {
-        (true, true) => EnvironmentShape::BINDING_FLAG_STRICT,
-        (true, false) => 0,
-        (false, true) => EnvironmentShape::BINDING_FLAG_MUTABLE | EnvironmentShape::BINDING_FLAG_CAN_BE_DELETED,
-        (false, false) => EnvironmentShape::BINDING_FLAG_MUTABLE,
-    }
-}
-
-/// What CreateVariable does.
-pub fn create_variable(
-    vm: &Vm,
-    name: &Utf16FlyString,
-    mode: EnvironmentMode,
-    is_global: bool,
-    is_immutable: bool,
-    is_strict: bool,
-) -> ThrowCompletionOr<()> {
-    // OPTIMIZATION: An environment that has its final shape from the start gets the bindings its shape has, in order,
-    //               whose names it has no other bindings of.
-    if !is_global
-        && let Some(environment) = running_execution_context_environment(vm, mode).as_declarative_environment()
-        && environment.create_next_binding_of_shape(name, create_variable_binding_flags(is_immutable, is_strict))
-    {
-        return Ok(());
-    }
-
-    if mode == EnvironmentMode::Lexical {
-        assert!(!is_global);
-
-        let lexical_environment = running_execution_context_environment(vm, EnvironmentMode::Lexical);
-
-        // Note: This is papering over an issue where "FunctionDeclarationInstantiation" creates these bindings for us.
-        //       Instead of crashing in there, we'll just raise an exception here.
-        if lexical_environment.has_binding(vm, name, None)? {
-            return vm.throw_completion_with_utf16_message(
-                ErrorKind::InternalError,
-                utf16_formatted("Lexical environment already has binding '{}'", &[name]),
-            );
-        }
-
-        if is_immutable {
-            return lexical_environment.create_immutable_binding(vm, name, is_strict);
-        }
-        return lexical_environment.create_mutable_binding(vm, name, is_strict);
-    }
-
-    if !is_global {
-        let variable_environment = running_execution_context_environment(vm, EnvironmentMode::Var);
-        if is_immutable {
-            return variable_environment.create_immutable_binding(vm, name, is_strict);
-        }
-        return variable_environment.create_mutable_binding(vm, name, is_strict);
-    }
-
-    // NOTE: CreateVariable with m_is_global set to true is expected to only be used in GlobalDeclarationInstantiation currently, which only uses "false" for "can_be_deleted".
-    //       The only area that sets "can_be_deleted" to true is EvalDeclarationInstantiation, which is currently fully implemented in the runtime and not in Bytecode.
-    running_execution_context_environment(vm, EnvironmentMode::Var)
-        .downcast::<GlobalEnvironment>()
-        .expect("a global CreateVariable runs with the global environment as its variable environment")
-        .create_global_var_binding(vm, name, false)
-}
-
-fn running_execution_context(vm: &Vm) -> &ExecutionContext {
-    vm.running_execution_context_if_any()
-        .expect("slow paths run in an execution context")
-}
-
-/// VM::current_executable(): the executable of the running frame.
-fn current_executable(vm: &Vm) -> Gc<Executable> {
-    let executable = running_execution_context(vm)
-        .executable
-        .get()
-        .expect("a running frame has an executable");
-    Executable::from_head(executable)
+fn running_lexical_environment(vm: &Vm) -> Gc<Environment> {
+    vm.lexical_environment()
+        .expect("the running execution context has its environments")
 }
 
 /// VM::get_identifier(), copied out of the executable's identifier table.
 fn get_identifier(vm: &Vm, index: &IdentifierTableIndex) -> Utf16FlyString {
-    current_executable(vm).get_identifier(index).clone()
-}
-
-fn environment_mode_of(raw_mode: u8) -> EnvironmentMode {
-    match raw_mode {
-        0 => EnvironmentMode::Lexical,
-        1 => EnvironmentMode::Var,
-        _ => unreachable!("{raw_mode} is not an EnvironmentMode"),
-    }
-}
-
-/// Throws a new error and hands it to the interpreter.
-fn throw_error(
-    vm: &Vm,
-    pc: u32,
-    kind: ErrorKind,
-    error_type: ErrorType,
-    arguments: &[&dyn Utf16Display],
-) -> SlowPathControl {
-    match vm.throw_completion::<()>(kind, error_type, arguments) {
-        Err(throw) => handle_asm_exception(vm, pc, throw.value()),
-        Ok(()) => unreachable!("throw_completion always throws"),
-    }
-}
-
-/// What a binding helper returns to continue after its instruction.
-fn continue_after_instruction(pc: u32) -> SlowPathControl {
-    SlowPathControl::continue_at(pc)
-}
-
-fn advance_or_continue(pc: u32, next_pc: SlowPathControl, instruction_length: u32) -> SlowPathControl {
-    if next_pc != continue_after_instruction(pc) {
-        return next_pc;
-    }
-    SlowPathControl::continue_at(pc + instruction_length)
+    vm.current_executable().get_identifier(index).clone()
 }
 
 /// An environment coordinate cache of the running executable. It is borrowed afresh at each use, since the binding
@@ -296,7 +119,7 @@ struct EnvironmentCoordinateCacheSlot {
 impl EnvironmentCoordinateCacheSlot {
     fn of_running_executable(vm: &Vm, index: u32) -> Self {
         Self {
-            executable: current_executable(vm),
+            executable: vm.current_executable(),
             index,
         }
     }
@@ -307,7 +130,7 @@ impl EnvironmentCoordinateCacheSlot {
 
     /// Remembers where a binding was resolved from `environment`, unless this is the slot that sites share.
     fn update(&self, environment: Gc<Environment>, coordinate: Option<EnvironmentCoordinate>) {
-        if self.index != UNCACHED_SITE {
+        if self.index != u32::from(UNCACHED_SITE) {
             update_environment_coordinate_cache(environment, coordinate, self.get());
         }
     }
@@ -332,135 +155,64 @@ fn as_declarative(environment: &Environment) -> &DeclarativeEnvironment {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AsmBindingIsKnownToBeInitialized {
-    No,
-    Yes,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BindingInitializationMode {
     Initialize,
     Set,
 }
 
-fn asm_get_binding(
+fn resolve_and_cache_dynamic_binding(
     vm: &Vm,
-    pc: u32,
-    dst: &mut Value,
-    cache: EnvironmentCoordinate,
-    binding_is_known_to_be_initialized: AsmBindingIsKnownToBeInitialized,
-) -> SlowPathControl {
-    assert!(cache.is_valid());
-
-    let environment = environment_at_hops(running_lexical_environment(vm), cache.hops);
-
-    let value = if binding_is_known_to_be_initialized == AsmBindingIsKnownToBeInitialized::No {
-        asm_try!(
-            vm,
-            pc,
-            as_declarative(&environment).get_binding_value_direct(vm, cache.index as usize)
-        )
-    } else {
-        as_declarative(&environment).get_initialized_binding_value_direct(cache.index as usize)
-    };
-    *dst = value;
-    continue_after_instruction(pc)
-}
-
-fn asm_dynamic_get_binding(
-    vm: &Vm,
-    pc: u32,
-    dst: &mut Value,
+    current_environment: Gc<Environment>,
     identifier_index: &IdentifierTableIndex,
     strict: Strict,
     cache: &EnvironmentCoordinateCacheSlot,
-    binding_is_known_to_be_initialized: AsmBindingIsKnownToBeInitialized,
-) -> SlowPathControl {
-    let current_environment = running_lexical_environment(vm);
-    if let Some(cached_environment) = get_cached_environment(current_environment, cache.get()) {
-        let index = cache.get().get().index as usize;
-        let value = if binding_is_known_to_be_initialized == AsmBindingIsKnownToBeInitialized::No {
-            asm_try!(vm, pc, cached_environment.get_binding_value_direct(vm, index))
-        } else {
-            cached_environment.get_initialized_binding_value_direct(index)
-        };
-        *dst = value;
-        return continue_after_instruction(pc);
-    }
-    if let Some(value) = asm_try!(
-        vm,
-        pc,
-        cached_dynamic_global_variable_value(vm, current_environment, identifier_index, strict, cache)
-    ) {
-        *dst = value;
-        return continue_after_instruction(pc);
-    }
-
-    let reference = asm_try!(
-        vm,
-        pc,
-        vm.resolve_binding(&get_identifier(vm, identifier_index), strict, None)
-    );
+) -> ThrowCompletionOr<Reference> {
+    let reference = vm.resolve_binding(&get_identifier(vm, identifier_index), strict, None)?;
     cache.update(current_environment, reference.environment_coordinate());
     update_dynamic_global_variable_cache(vm, current_environment, &reference, cache);
-
-    *dst = asm_try!(vm, pc, reference.get_value(vm));
-    continue_after_instruction(pc)
+    Ok(reference)
 }
 
-fn asm_dynamic_get_callee_and_this_from_environment(
+fn get_dynamic_binding(
     vm: &Vm,
-    pc: u32,
-    callee_dst: &mut Value,
-    this_value_dst: &mut Value,
     identifier_index: &IdentifierTableIndex,
     strict: Strict,
     cache: &EnvironmentCoordinateCacheSlot,
-) -> SlowPathControl {
+) -> ThrowCompletionOr<Value> {
     let current_environment = running_lexical_environment(vm);
     if let Some(cached_environment) = get_cached_environment(current_environment, cache.get()) {
-        let callee = asm_try!(
-            vm,
-            pc,
-            cached_environment.get_binding_value_direct(vm, cache.get().get().index as usize)
-        );
-        *callee_dst = callee;
-        *this_value_dst = Value::UNDEFINED;
-        return continue_after_instruction(pc);
+        return cached_environment.get_binding_value_direct(vm, cache.get().get().index as usize);
+    }
+    if let Some(value) = cached_dynamic_global_variable_value(vm, current_environment, identifier_index, cache)? {
+        return Ok(value);
+    }
+
+    resolve_and_cache_dynamic_binding(vm, current_environment, identifier_index, strict, cache)?.get_value(vm)
+}
+
+fn get_dynamic_callee_and_this(
+    vm: &Vm,
+    identifier_index: &IdentifierTableIndex,
+    strict: Strict,
+    cache: &EnvironmentCoordinateCacheSlot,
+) -> ThrowCompletionOr<(Value, Value)> {
+    let current_environment = running_lexical_environment(vm);
+    if let Some(cached_environment) = get_cached_environment(current_environment, cache.get()) {
+        let callee = cached_environment.get_binding_value_direct(vm, cache.get().get().index as usize)?;
+        return Ok((callee, Value::UNDEFINED));
     }
     // NB: The global environment has no WithBaseObject, so a global variable is called with an undefined this value.
-    if let Some(callee) = asm_try!(
-        vm,
-        pc,
-        cached_dynamic_global_variable_value(vm, current_environment, identifier_index, strict, cache)
-    ) {
-        *callee_dst = callee;
-        *this_value_dst = Value::UNDEFINED;
-        return continue_after_instruction(pc);
+    if let Some(callee) = cached_dynamic_global_variable_value(vm, current_environment, identifier_index, cache)? {
+        return Ok((callee, Value::UNDEFINED));
     }
 
-    let reference = asm_try!(
-        vm,
-        pc,
-        vm.resolve_binding(&get_identifier(vm, identifier_index), strict, None)
-    );
-    cache.update(current_environment, reference.environment_coordinate());
-    update_dynamic_global_variable_cache(vm, current_environment, &reference, cache);
-
-    let callee = asm_try!(vm, pc, reference.get_value(vm));
-
-    let mut this_value = Value::UNDEFINED;
-    if reference.is_property_reference() {
-        this_value = reference.get_this_value();
-    } else if reference.is_environment_reference()
-        && let Some(base_object) = reference.base_environment().with_base_object()
-    {
-        this_value = Value::from_object(base_object);
-    }
-
-    *callee_dst = callee;
-    *this_value_dst = this_value;
-    continue_after_instruction(pc)
+    let reference = resolve_and_cache_dynamic_binding(vm, current_environment, identifier_index, strict, cache)?;
+    let callee = reference.get_value(vm)?;
+    let this_value = reference
+        .base_environment()
+        .with_base_object()
+        .map_or(Value::UNDEFINED, Value::from_object);
+    Ok((callee, this_value))
 }
 
 /// OPTIMIZATION: A dynamic binding access that found its binding in the global environment marks its environment
@@ -488,9 +240,7 @@ fn is_global_environment_at_hops(
         let Some(declarative_environment) = environment.as_declarative_environment() else {
             return false;
         };
-        if environment.is_permanently_screwed_by_eval()
-            && declarative_environment.find_binding_and_index(identifier).is_some()
-        {
+        if environment.is_permanently_screwed_by_eval() && declarative_environment.find_binding(identifier).is_some() {
             return false;
         }
         let Some(outer_environment) = environment.outer_environment() else {
@@ -508,7 +258,6 @@ fn cached_dynamic_global_variable_value(
     vm: &Vm,
     current_environment: Gc<Environment>,
     identifier_index: &IdentifierTableIndex,
-    strict: Strict,
     cache: &EnvironmentCoordinateCacheSlot,
 ) -> ThrowCompletionOr<Option<Value>> {
     let Some(hops) = global_environment_hops(cache.get().get()) else {
@@ -517,7 +266,7 @@ fn cached_dynamic_global_variable_value(
     let identifier = cache.executable.get_identifier(identifier_index);
     if is_global_environment_at_hops(vm, current_environment, hops, identifier) {
         let global_variable_cache = cache.executable.dynamic_global_variable_cache(cache.index);
-        if let Some(value) = global_variable_value(vm, identifier_index, global_variable_cache, cache.index, strict)? {
+        if let Some(value) = global_variable_value(vm, identifier_index, global_variable_cache, cache.index)? {
             return Ok(Some(value));
         }
     }
@@ -532,7 +281,7 @@ fn update_dynamic_global_variable_cache(
     reference: &Reference,
     cache: &EnvironmentCoordinateCacheSlot,
 ) {
-    if cache.index == UNCACHED_SITE || cache.get().get().is_valid() || !reference.is_environment_reference() {
+    if cache.index == u32::from(UNCACHED_SITE) || cache.get().get().is_valid() || reference.is_unresolvable() {
         return;
     }
     let base_environment = reference.base_environment();
@@ -540,7 +289,7 @@ fn update_dynamic_global_variable_cache(
         return;
     }
 
-    let identifier = reference.name().as_string();
+    let identifier = reference.name();
     let mut hops = 0;
     let mut environment = current_environment;
     while environment != base_environment {
@@ -558,102 +307,46 @@ fn update_dynamic_global_variable_cache(
     }
 }
 
-fn running_lexical_environment(vm: &Vm) -> Gc<Environment> {
-    running_execution_context_environment(vm, EnvironmentMode::Lexical)
-}
-
-fn asm_initialize_or_set_binding(
-    vm: &Vm,
-    pc: u32,
-    environment_mode: EnvironmentMode,
-    initialization_mode: BindingInitializationMode,
-    strict: Strict,
-    value: Value,
-    cache: EnvironmentCoordinate,
-) -> SlowPathControl {
-    assert!(cache.is_valid());
-
-    let environment = environment_at_hops(running_execution_context_environment(vm, environment_mode), cache.hops);
-
-    if initialization_mode == BindingInitializationMode::Initialize {
-        asm_try!(
-            vm,
-            pc,
-            as_declarative(&environment).initialize_binding_direct(
-                vm,
-                cache.index as usize,
-                value,
-                InitializeBindingHint::Normal
-            )
-        );
-    } else {
-        asm_try!(
-            vm,
-            pc,
-            as_declarative(&environment).set_mutable_binding_direct(
-                vm,
-                cache.index as usize,
-                value,
-                strict == Strict::Yes
-            )
-        );
-    }
-    continue_after_instruction(pc)
-}
-
 #[allow(clippy::too_many_arguments)]
-fn asm_dynamic_initialize_or_set_binding(
+fn initialize_or_set_dynamic_binding(
     vm: &Vm,
-    pc: u32,
-    environment_mode: EnvironmentMode,
     initialization_mode: BindingInitializationMode,
     identifier_index: &IdentifierTableIndex,
     strict: Strict,
     value: Value,
     cache: &EnvironmentCoordinateCacheSlot,
-) -> SlowPathControl {
-    let environment = running_execution_context_environment(vm, environment_mode);
-
+) -> ThrowCompletionOr<()> {
+    let environment = running_lexical_environment(vm);
     if let Some(cached_environment) = get_cached_environment(environment, cache.get()) {
         let index = cache.get().get().index as usize;
         match initialization_mode {
             BindingInitializationMode::Initialize => {
-                asm_try!(
-                    vm,
-                    pc,
-                    cached_environment.initialize_binding_direct(vm, index, value, InitializeBindingHint::Normal)
-                );
+                cached_environment.initialize_binding_direct(vm, index, value, InitializeBindingHint::Normal)?;
             }
             BindingInitializationMode::Set => {
-                asm_try!(
-                    vm,
-                    pc,
-                    cached_environment.set_mutable_binding_direct(vm, index, value, strict == Strict::Yes)
-                );
+                cached_environment.set_mutable_binding_direct(vm, index, value, strict == Strict::Yes)?;
             }
         }
-        return continue_after_instruction(pc);
+        return Ok(());
     }
 
-    let reference = asm_try!(
-        vm,
-        pc,
-        vm.resolve_binding(&get_identifier(vm, identifier_index), strict, Some(environment))
-    );
-    cache.update(environment, reference.environment_coordinate());
+    let reference = vm.resolve_binding(&get_identifier(vm, identifier_index), strict, Some(environment))?;
+    // A cached assignment only needs to check initialization. Initialization
+    // itself can cache any declarative binding, including a const.
+    let coordinate = reference.environment_coordinate().filter(|coordinate| {
+        initialization_mode == BindingInitializationMode::Initialize
+            || as_declarative(&reference.base_environment()).binding_is_mutable(coordinate.index as usize)
+    });
+    cache.update(environment, coordinate);
     match initialization_mode {
         BindingInitializationMode::Initialize => {
-            asm_try!(
-                vm,
-                pc,
-                reference.initialize_referenced_binding(vm, value, InitializeBindingHint::Normal)
-            );
+            reference.initialize_referenced_binding(vm, value)?;
         }
         BindingInitializationMode::Set => {
-            asm_try!(vm, pc, reference.put_value(vm, value));
+            reference.put_value(vm, value)?;
         }
     }
-    continue_after_instruction(pc)
+    Ok(())
 }
 
 pub fn get_binding(
@@ -662,69 +355,15 @@ pub fn get_binding(
     instruction: &op::GetBinding,
     values: &mut op::GetBindingValues,
 ) -> SlowPathControl {
-    let next_pc = asm_get_binding(
+    let cache = instruction.cache.get();
+    let environment = environment_at_hops(running_lexical_environment(vm), cache.hops);
+    values.dst = asm_try!(
         vm,
         pc,
-        &mut values.dst,
-        instruction.cache.get(),
-        AsmBindingIsKnownToBeInitialized::No,
+        as_declarative(&environment).get_binding_value_direct(vm, cache.index as usize)
     );
-    advance_or_continue(pc, next_pc, op::GetBinding::LENGTH)
-}
-
-/// Only JIT code calls this: the interpreter reads initialized bindings inline.
-pub fn get_initialized_binding(
-    vm: &Vm,
-    pc: u32,
-    instruction: &op::GetInitializedBinding,
-    values: &mut op::GetInitializedBindingValues,
-) -> SlowPathControl {
-    let next_pc = asm_get_binding(
-        vm,
-        pc,
-        &mut values.dst,
-        instruction.cache.get(),
-        AsmBindingIsKnownToBeInitialized::Yes,
-    );
-    advance_or_continue(pc, next_pc, op::GetInitializedBinding::LENGTH)
-}
-
-/// Only JIT code calls this: the interpreter initializes bindings inline.
-pub fn initialize_lexical_binding(
-    vm: &Vm,
-    pc: u32,
-    instruction: &op::InitializeLexicalBinding,
-    values: &mut op::InitializeLexicalBindingValues,
-) -> SlowPathControl {
-    let next_pc = asm_initialize_or_set_binding(
-        vm,
-        pc,
-        EnvironmentMode::Lexical,
-        BindingInitializationMode::Initialize,
-        strict_at(vm, pc),
-        values.src,
-        instruction.cache.get(),
-    );
-    advance_or_continue(pc, next_pc, op::InitializeLexicalBinding::LENGTH)
-}
-
-/// Only JIT code calls this: the interpreter initializes bindings inline.
-pub fn initialize_variable_binding(
-    vm: &Vm,
-    pc: u32,
-    instruction: &op::InitializeVariableBinding,
-    values: &mut op::InitializeVariableBindingValues,
-) -> SlowPathControl {
-    let next_pc = asm_initialize_or_set_binding(
-        vm,
-        pc,
-        EnvironmentMode::Var,
-        BindingInitializationMode::Initialize,
-        strict_at(vm, pc),
-        values.src,
-        instruction.cache.get(),
-    );
-    advance_or_continue(pc, next_pc, op::InitializeVariableBinding::LENGTH)
+    feedback::record_value(vm, instruction.value_feedback, values.dst);
+    SlowPathControl::continue_at(pc + op::GetBinding::LENGTH)
 }
 
 pub fn dynamic_get_binding(
@@ -734,60 +373,13 @@ pub fn dynamic_get_binding(
     values: &mut op::DynamicGetBindingValues,
 ) -> SlowPathControl {
     let cache = EnvironmentCoordinateCacheSlot::of_running_executable(vm, instruction.cache.into());
-    let next_pc = asm_dynamic_get_binding(
+    values.dst = asm_try!(
         vm,
         pc,
-        &mut values.dst,
-        &instruction.identifier,
-        strict_at(vm, pc),
-        &cache,
-        AsmBindingIsKnownToBeInitialized::No,
+        get_dynamic_binding(vm, &instruction.identifier, strict_at(vm, pc), &cache)
     );
-    advance_or_continue(pc, next_pc, op::DynamicGetBinding::LENGTH)
-}
-
-pub fn dynamic_get_initialized_binding(
-    vm: &Vm,
-    pc: u32,
-    instruction: &op::DynamicGetInitializedBinding,
-    values: &mut op::DynamicGetInitializedBindingValues,
-) -> SlowPathControl {
-    let cache = EnvironmentCoordinateCacheSlot::of_running_executable(vm, instruction.cache.into());
-    let next_pc = asm_dynamic_get_binding(
-        vm,
-        pc,
-        &mut values.dst,
-        &instruction.identifier,
-        strict_at(vm, pc),
-        &cache,
-        AsmBindingIsKnownToBeInitialized::Yes,
-    );
-    advance_or_continue(pc, next_pc, op::DynamicGetInitializedBinding::LENGTH)
-}
-
-pub fn get_callee_and_this(
-    vm: &Vm,
-    pc: u32,
-    instruction: &op::GetCalleeAndThisFromEnvironment,
-    values: &mut op::GetCalleeAndThisFromEnvironmentValues,
-) -> SlowPathControl {
-    let cache = instruction.cache.get();
-    assert!(cache.is_valid());
-
-    let environment = environment_at_hops(running_lexical_environment(vm), cache.hops);
-
-    let callee = asm_try!(
-        vm,
-        pc,
-        as_declarative(&environment).get_binding_value_direct(vm, cache.index as usize)
-    );
-    values.callee = callee;
-    let mut this_value = Value::UNDEFINED;
-    if let Some(base_object) = environment.with_base_object() {
-        this_value = Value::from_object(base_object);
-    }
-    values.this_value = this_value;
-    SlowPathControl::continue_at(pc + op::GetCalleeAndThisFromEnvironment::LENGTH)
+    feedback::record_value(vm, instruction.value_feedback, values.dst);
+    SlowPathControl::continue_at(pc + op::DynamicGetBinding::LENGTH)
 }
 
 pub fn dynamic_get_callee_and_this(
@@ -797,69 +389,50 @@ pub fn dynamic_get_callee_and_this(
     values: &mut op::DynamicGetCalleeAndThisFromEnvironmentValues,
 ) -> SlowPathControl {
     let cache = EnvironmentCoordinateCacheSlot::of_running_executable(vm, instruction.cache.into());
-    let next_pc = asm_dynamic_get_callee_and_this_from_environment(
+    (values.callee, values.this_value) = asm_try!(
         vm,
         pc,
-        &mut values.callee,
-        &mut values.this_value,
-        &instruction.identifier,
-        strict_at(vm, pc),
-        &cache,
+        get_dynamic_callee_and_this(vm, &instruction.identifier, strict_at(vm, pc), &cache)
     );
-    advance_or_continue(pc, next_pc, op::DynamicGetCalleeAndThisFromEnvironment::LENGTH)
+    feedback::record_value(vm, instruction.value_feedback, values.callee);
+    SlowPathControl::continue_at(pc + op::DynamicGetCalleeAndThisFromEnvironment::LENGTH)
 }
 
-pub fn get_import_meta(
-    vm: &Vm,
-    pc: u32,
-    _instruction: &op::GetImportMeta,
-    values: &mut op::GetImportMetaValues,
-) -> SlowPathControl {
+pub fn get_import_meta(vm: &Vm, pc: u32, values: &mut op::GetImportMetaValues) -> SlowPathControl {
     values.dst = Value::from_object(vm.get_import_meta());
     SlowPathControl::continue_at(pc + op::GetImportMeta::LENGTH)
 }
 
 pub fn get_import(vm: &Vm, pc: u32, instruction: &op::GetImport, values: &mut op::GetImportValues) -> SlowPathControl {
-    let ScriptOrModule::Module(module) = running_execution_context(vm).script_or_module() else {
+    let ScriptOrModule::Module(module) = vm.running_execution_context_ref().script_or_module() else {
         unreachable!("GetImport only runs in the code of a module");
     };
     let module = module
         .downcast::<SourceTextModule>()
         .expect("GetImport only runs in the code of a Source Text Module Record");
-    let identifier = get_identifier(vm, &instruction.identifier);
-    values.dst = asm_try!(
-        vm,
-        pc,
-        module.get_imported_binding_value(vm, instruction.import_index, &identifier)
-    );
+    values.dst = asm_try!(vm, pc, module.get_imported_binding_value(vm, instruction.import_index));
     SlowPathControl::continue_at(pc + op::GetImport::LENGTH)
 }
 
-pub fn get_new_target(
-    vm: &Vm,
-    pc: u32,
-    _instruction: &op::GetNewTarget,
-    values: &mut op::GetNewTargetValues,
-) -> SlowPathControl {
+pub fn get_new_target(vm: &Vm, pc: u32, values: &mut op::GetNewTargetValues) -> SlowPathControl {
     values.dst = vm.get_new_target();
     SlowPathControl::continue_at(pc + op::GetNewTarget::LENGTH)
 }
 
 pub fn get_global(vm: &Vm, pc: u32, instruction: &op::GetGlobal, values: &mut op::GetGlobalValues) -> SlowPathControl {
-    let strict = strict_at(vm, pc);
     match asm_try!(
         vm,
         pc,
         global_variable_value(
             vm,
             &instruction.identifier,
-            current_executable(vm).global_variable_cache(instruction.cache.into()),
+            vm.current_executable().global_variable_cache(instruction.cache.into()),
             instruction.cache.into(),
-            strict
         )
     ) {
         Some(value) => {
             values.dst = value;
+            feedback::record_value(vm, instruction.value_feedback, values.dst);
             SlowPathControl::continue_at(pc + op::GetGlobal::LENGTH)
         }
         None => throw_error(
@@ -879,16 +452,14 @@ pub fn typeof_global(
     instruction: &op::TypeofGlobal,
     values: &mut op::TypeofGlobalValues,
 ) -> SlowPathControl {
-    let strict = strict_at(vm, pc);
     let value = asm_try!(
         vm,
         pc,
         global_variable_value(
             vm,
             &instruction.identifier,
-            current_executable(vm).global_variable_cache(instruction.cache.into()),
+            vm.current_executable().global_variable_cache(instruction.cache.into()),
             instruction.cache.into(),
-            strict
         )
     );
     values.dst = Value::from_string(value.unwrap_or(Value::UNDEFINED).typeof_(vm));
@@ -903,10 +474,9 @@ fn global_variable_value(
     identifier: &IdentifierTableIndex,
     cache: &GlobalVariableCache,
     cache_index: u32,
-    strict: Strict,
 ) -> ThrowCompletionOr<Option<Value>> {
     // NB: Sites past the last slot share it, and what one of them remembers means nothing for the others.
-    let _forget = (cache_index == UNCACHED_SITE).then(|| ScopeGuard::new(|| cache.reset()));
+    let _forget = (cache_index == u32::from(UNCACHED_SITE)).then(|| ScopeGuard::new(|| cache.reset()));
     let binding_object = vm.global_object();
     let declarative_record = vm.global_declarative_environment();
 
@@ -916,7 +486,9 @@ fn global_variable_value(
             && entry.shape == Some(ShapeKey::of(shape))
         {
             let value = binding_object.get_direct(entry.property_offset);
-            return get_cached_property_value(vm, value, Value::from_object(binding_object)).map(Some);
+            if !is_shared_accessor(value) {
+                return get_cached_property_value(vm, value, Value::from_object(binding_object)).map(Some);
+            }
         }
 
         if cache.has_environment_binding_index.get() {
@@ -938,9 +510,7 @@ fn global_variable_value(
         let offset = offset.expect("the global declarative record reports the index of its bindings");
         cache.environment_binding_index.set(offset as u32);
         cache.has_environment_binding_index.set(true);
-        return declarative_record
-            .get_binding_value(vm, &identifier, strict == Strict::Yes)
-            .map(Some);
+        return declarative_record.get_binding_value_direct(vm, offset).map(Some);
     }
 
     let identifier_key = PropertyKey::from(identifier);
@@ -973,10 +543,10 @@ fn global_variable_value(
 pub fn set_global(vm: &Vm, pc: u32, instruction: &op::SetGlobal, values: &mut op::SetGlobalValues) -> SlowPathControl {
     let binding_object = vm.global_object();
     let declarative_record = vm.global_declarative_environment();
-    let executable = current_executable(vm);
+    let executable = vm.current_executable();
     let cache = || executable.global_variable_cache(instruction.cache.into());
     // NB: Sites past the last slot share it, and what one of them remembers means nothing for the others.
-    let _forget = (u32::from(instruction.cache) == UNCACHED_SITE).then(|| ScopeGuard::new(|| cache().reset()));
+    let _forget = (instruction.cache == UNCACHED_SITE).then(|| ScopeGuard::new(|| cache().reset()));
     let shape = binding_object.shape();
     let src = values.src;
     let strict = strict_at(vm, pc);
@@ -986,17 +556,20 @@ pub fn set_global(vm: &Vm, pc: u32, instruction: &op::SetGlobal, values: &mut op
             && entry.shape == Some(ShapeKey::of(shape))
         {
             let value = binding_object.get_direct(entry.property_offset);
-            if value.is_accessor() {
+            if is_shared_accessor(value) {
+                // NB: The put without the cache gives the property an accessor of its own.
+            } else if value.is_accessor() {
                 // 10.1.9.2 OrdinarySetWithOwnDescriptor ( O, P, V, Receiver, ownDesc ), https://tc39.es/ecma262/#sec-ordinarysetwithowndescriptor
                 // NB: Steps 4 to 7, for the accessor that the cache found.
                 // 4. Let setter be ownDesc.[[Set]].
                 // 5. If setter is undefined, return false.
                 // NB: The path with no cache does that.
-                if let Some(setter) = value.as_accessor().setter() {
+                if let Some(setter) = value.as_accessor().setter(vm) {
+                    let this_value = accessor_this_value(&setter, Value::from_object(binding_object));
                     let setter = Value::from_object(setter);
 
                     // 6. Perform ? Call(setter, Receiver, « V »).
-                    asm_try!(vm, pc, call(vm, setter, Value::from_object(binding_object), &[src]));
+                    asm_try!(vm, pc, call(vm, setter, this_value, &[src]));
 
                     // 7. Return true.
                     return SlowPathControl::continue_at(pc + op::SetGlobal::LENGTH);
@@ -1032,14 +605,16 @@ pub fn set_global(vm: &Vm, pc: u32, instruction: &op::SetGlobal, values: &mut op
     let mut offset = None;
     if asm_try!(vm, pc, declarative_record.has_binding(&identifier, Some(&mut offset))) {
         let offset = offset.expect("the global declarative record reports the index of its bindings");
-        // NB: Fast paths assign the binding through the cache from now on, without telling the environment.
-        declarative_record.note_binding_assignment(vm, offset);
-        cache().environment_binding_index.set(offset as u32);
-        cache().has_environment_binding_index.set(true);
+        // NB: SetGlobal cache hits assign directly, without checking mutability or notifying the environment.
+        if declarative_record.binding_is_mutable(offset) {
+            declarative_record.note_binding_assignment(vm, offset);
+            cache().environment_binding_index.set(offset as u32);
+            cache().has_environment_binding_index.set(true);
+        }
         asm_try!(
             vm,
             pc,
-            declarative_record.set_mutable_binding(vm, &identifier, src, strict == Strict::Yes)
+            declarative_record.set_mutable_binding_direct(vm, offset, src, strict == Strict::Yes)
         );
         return SlowPathControl::continue_at(pc + op::SetGlobal::LENGTH);
     }
@@ -1099,12 +674,7 @@ pub fn set_global(vm: &Vm, pc: u32, instruction: &op::SetGlobal, values: &mut op
     SlowPathControl::continue_at(pc + op::SetGlobal::LENGTH)
 }
 
-pub fn import_call(
-    vm: &Vm,
-    pc: u32,
-    _instruction: &op::ImportCall,
-    values: &mut op::ImportCallValues,
-) -> SlowPathControl {
+pub fn import_call(vm: &Vm, pc: u32, values: &mut op::ImportCallValues) -> SlowPathControl {
     let specifier = values.specifier;
     let options_value = values.options;
     values.dst = asm_try!(vm, pc, perform_import_call(vm, specifier, options_value));
@@ -1117,36 +687,19 @@ pub fn dynamic_initialize_lexical_binding(
     instruction: &op::DynamicInitializeLexicalBinding,
     values: &mut op::DynamicInitializeLexicalBindingValues,
 ) -> SlowPathControl {
-    let next_pc = asm_dynamic_initialize_or_set_binding(
+    asm_try!(
         vm,
         pc,
-        EnvironmentMode::Lexical,
-        BindingInitializationMode::Initialize,
-        &instruction.identifier,
-        strict_at(vm, pc),
-        values.src,
-        &EnvironmentCoordinateCacheSlot::of_running_executable(vm, instruction.cache.into()),
+        initialize_or_set_dynamic_binding(
+            vm,
+            BindingInitializationMode::Initialize,
+            &instruction.identifier,
+            strict_at(vm, pc),
+            values.src,
+            &EnvironmentCoordinateCacheSlot::of_running_executable(vm, instruction.cache.into()),
+        )
     );
-    advance_or_continue(pc, next_pc, op::DynamicInitializeLexicalBinding::LENGTH)
-}
-
-pub fn dynamic_initialize_variable_binding(
-    vm: &Vm,
-    pc: u32,
-    instruction: &op::DynamicInitializeVariableBinding,
-    values: &mut op::DynamicInitializeVariableBindingValues,
-) -> SlowPathControl {
-    let next_pc = asm_dynamic_initialize_or_set_binding(
-        vm,
-        pc,
-        EnvironmentMode::Var,
-        BindingInitializationMode::Initialize,
-        &instruction.identifier,
-        strict_at(vm, pc),
-        values.src,
-        &EnvironmentCoordinateCacheSlot::of_running_executable(vm, instruction.cache.into()),
-    );
-    advance_or_continue(pc, next_pc, op::DynamicInitializeVariableBinding::LENGTH)
+    SlowPathControl::continue_at(pc + op::DynamicInitializeLexicalBinding::LENGTH)
 }
 
 pub fn set_lexical_binding(
@@ -1155,16 +708,19 @@ pub fn set_lexical_binding(
     instruction: &op::SetLexicalBinding,
     values: &mut op::SetLexicalBindingValues,
 ) -> SlowPathControl {
-    let next_pc = asm_initialize_or_set_binding(
+    let coordinate = instruction.cache.get();
+    let environment = environment_at_hops(running_lexical_environment(vm), coordinate.hops);
+    asm_try!(
         vm,
         pc,
-        EnvironmentMode::Lexical,
-        BindingInitializationMode::Set,
-        strict_at(vm, pc),
-        values.src,
-        instruction.cache.get(),
+        as_declarative(&environment).set_mutable_binding_direct(
+            vm,
+            coordinate.index as usize,
+            values.src,
+            strict_at(vm, pc) == Strict::Yes,
+        )
     );
-    advance_or_continue(pc, next_pc, op::SetLexicalBinding::LENGTH)
+    SlowPathControl::continue_at(pc + op::SetLexicalBinding::LENGTH)
 }
 
 pub fn dynamic_set_lexical_binding(
@@ -1173,59 +729,24 @@ pub fn dynamic_set_lexical_binding(
     instruction: &op::DynamicSetLexicalBinding,
     values: &mut op::DynamicSetLexicalBindingValues,
 ) -> SlowPathControl {
-    let next_pc = asm_dynamic_initialize_or_set_binding(
+    asm_try!(
         vm,
         pc,
-        EnvironmentMode::Lexical,
-        BindingInitializationMode::Set,
-        &instruction.identifier,
-        strict_at(vm, pc),
-        values.src,
-        &EnvironmentCoordinateCacheSlot::of_running_executable(vm, instruction.cache.into()),
+        initialize_or_set_dynamic_binding(
+            vm,
+            BindingInitializationMode::Set,
+            &instruction.identifier,
+            strict_at(vm, pc),
+            values.src,
+            &EnvironmentCoordinateCacheSlot::of_running_executable(vm, instruction.cache.into()),
+        )
     );
-    advance_or_continue(pc, next_pc, op::DynamicSetLexicalBinding::LENGTH)
-}
-
-pub fn set_variable_binding(
-    vm: &Vm,
-    pc: u32,
-    instruction: &op::SetVariableBinding,
-    values: &mut op::SetVariableBindingValues,
-) -> SlowPathControl {
-    let next_pc = asm_initialize_or_set_binding(
-        vm,
-        pc,
-        EnvironmentMode::Var,
-        BindingInitializationMode::Set,
-        strict_at(vm, pc),
-        values.src,
-        instruction.cache.get(),
-    );
-    advance_or_continue(pc, next_pc, op::SetVariableBinding::LENGTH)
-}
-
-pub fn dynamic_set_variable_binding(
-    vm: &Vm,
-    pc: u32,
-    instruction: &op::DynamicSetVariableBinding,
-    values: &mut op::DynamicSetVariableBindingValues,
-) -> SlowPathControl {
-    let next_pc = asm_dynamic_initialize_or_set_binding(
-        vm,
-        pc,
-        EnvironmentMode::Var,
-        BindingInitializationMode::Set,
-        &instruction.identifier,
-        strict_at(vm, pc),
-        values.src,
-        &EnvironmentCoordinateCacheSlot::of_running_executable(vm, instruction.cache.into()),
-    );
-    advance_or_continue(pc, next_pc, op::DynamicSetVariableBinding::LENGTH)
+    SlowPathControl::continue_at(pc + op::DynamicSetLexicalBinding::LENGTH)
 }
 
 /// What evaluating a block function in non-strict program code does in place of FunctionDeclaration Evaluation:
 /// GlobalDeclarationInstantiation step 12.b.ii.2.a.ii.3 for a script, EvalDeclarationInstantiation step 13.b.ii.7.b for
-/// an eval. Declaration instantiation decides whether it applies, which gets decided again here.
+/// an eval. Declaration instantiation decided whether this assignment applies.
 pub fn set_variable_binding_of_block_function(
     vm: &Vm,
     pc: u32,
@@ -1233,42 +754,17 @@ pub fn set_variable_binding_of_block_function(
     values: &mut op::SetVariableBindingOfBlockFunctionValues,
 ) -> SlowPathControl {
     let next = pc + op::SetVariableBindingOfBlockFunction::LENGTH;
+    if !vm
+        .current_executable()
+        .block_function_is_enabled(instruction.candidate as usize)
+    {
+        return SlowPathControl::continue_at(next);
+    }
     let name = get_identifier(vm, &instruction.identifier);
-    let context = running_execution_context(vm);
-    let variable_environment = context
+    let variable_environment = vm
+        .running_execution_context_ref()
         .variable_environment()
         .expect("program code has a VariableEnvironment");
-    let mut environment = context
-        .lexical_environment
-        .get()
-        .expect("program code has a LexicalEnvironment");
-    for _ in 0..instruction.program_environment_depth {
-        environment = environment
-            .outer_environment()
-            .expect("the environment of the program encloses the running one");
-    }
-
-    // NB: This is the walk of EvalDeclarationInstantiation step 13.b.ii.4. The lexical environment of a script is its
-    //     variable environment, so only an eval gets through it.
-    while environment != variable_environment {
-        if !environment.is_object_environment()
-            && environment.has_binding(vm, &name, None).must()
-            && !environment.is_catch_environment()
-        {
-            return SlowPathControl::continue_at(next);
-        }
-        environment = environment
-            .outer_environment()
-            .expect("the variable environment encloses the lexical environment");
-    }
-    if let Some(global_environment) = variable_environment.downcast::<GlobalEnvironment>() {
-        // NB: This is GlobalDeclarationInstantiation step 12.b.ii.2.a and EvalDeclarationInstantiation step 13.b.ii.5.
-        let is_definable = !global_environment.has_lexical_declaration(&name)
-            && asm_try!(vm, pc, global_environment.can_declare_global_var(vm, &name));
-        if !is_definable {
-            return SlowPathControl::continue_at(next);
-        }
-    }
 
     // Perform ? globalEnv.SetMutableBinding(funcName, funcObj, false).
     asm_try!(
@@ -1292,7 +788,6 @@ pub fn resolve_binding(
         return SlowPathControl::continue_at(pc + op::ResolveBinding::LENGTH);
     }
 
-    assert!(reference.is_environment_reference());
     values.dst = Value::from_environment(reference.base_environment());
     SlowPathControl::continue_at(pc + op::ResolveBinding::LENGTH)
 }
@@ -1319,12 +814,7 @@ pub fn resolve_global_binding(
     SlowPathControl::continue_at(pc + op::ResolveGlobalBinding::LENGTH)
 }
 
-pub fn resolve_super_base(
-    vm: &Vm,
-    pc: u32,
-    _instruction: &op::ResolveSuperBase,
-    values: &mut op::ResolveSuperBaseValues,
-) -> SlowPathControl {
+pub fn resolve_super_base(vm: &Vm, pc: u32, values: &mut op::ResolveSuperBaseValues) -> SlowPathControl {
     // OPTIMIZATION: GetSuperBase() of the function environment, for a running function whose frame answers for it.
     if let Some(function) = function_with_frame_as_this_environment(vm) {
         let home_object = function.home_object().expect("super is only resolved in a method");
@@ -1348,12 +838,8 @@ pub fn get_resolved_binding(
     values: &mut op::GetResolvedBindingValues,
 ) -> SlowPathControl {
     let identifier = get_identifier(vm, &instruction.identifier);
-    let strict = strict_at(vm, pc);
-    let reference = if values.environment.is_null() {
-        Reference::with_base_type(BaseType::Unresolvable, PropertyKey::from(identifier), strict)
-    } else {
-        Reference::with_base_environment(values.environment.as_environment(), identifier, strict, None)
-    };
+    let environment = (!values.environment.is_null()).then(|| values.environment.as_environment());
+    let reference = Reference::new(environment, identifier, strict_at(vm, pc), None);
     values.dst = asm_try!(vm, pc, reference.get_value(vm));
     SlowPathControl::continue_at(pc + op::GetResolvedBinding::LENGTH)
 }
@@ -1365,35 +851,10 @@ pub fn set_resolved_binding(
     values: &mut op::SetResolvedBindingValues,
 ) -> SlowPathControl {
     let identifier = get_identifier(vm, &instruction.identifier);
-    let strict = strict_at(vm, pc);
-    let environment = values.environment;
-    let reference = if environment.is_null() {
-        Reference::with_base_type(BaseType::Unresolvable, PropertyKey::from(identifier), strict)
-    } else {
-        Reference::with_base_environment(environment.as_environment(), identifier, strict, None)
-    };
+    let environment = (!values.environment.is_null()).then(|| values.environment.as_environment());
+    let reference = Reference::new(environment, identifier, strict_at(vm, pc), None);
     asm_try!(vm, pc, reference.put_value(vm, values.src));
     SlowPathControl::continue_at(pc + op::SetResolvedBinding::LENGTH)
-}
-
-pub fn typeof_binding(
-    vm: &Vm,
-    pc: u32,
-    instruction: &op::TypeofBinding,
-    values: &mut op::TypeofBindingValues,
-) -> SlowPathControl {
-    let cache = instruction.cache.get();
-    assert!(cache.is_valid());
-
-    let environment = environment_at_hops(running_lexical_environment(vm), cache.hops);
-
-    let value = asm_try!(
-        vm,
-        pc,
-        as_declarative(&environment).get_binding_value_direct(vm, cache.index as usize)
-    );
-    values.dst = Value::from_string(value.typeof_(vm));
-    SlowPathControl::continue_at(pc + op::TypeofBinding::LENGTH)
 }
 
 pub fn dynamic_typeof_binding(
@@ -1433,96 +894,9 @@ pub fn dynamic_typeof_binding(
     SlowPathControl::continue_at(pc + op::DynamicTypeofBinding::LENGTH)
 }
 
-#[cold]
-fn report_wrong_environment_coordinate(
-    name: &Utf16FlyString,
-    coordinate: EnvironmentCoordinate,
-    hop: u32,
-    reason: &str,
-) -> ! {
-    panic!(
-        "Environment coordinate for '{}' ({} hops, index {}) is wrong at hop {hop}: {reason}",
-        Utf16View::of_fly_string(name).to_utf8(),
-        coordinate.hops,
-        coordinate.index
-    )
-}
-
-pub fn verify_environment_coordinate(
-    vm: &Vm,
-    pc: u32,
-    instruction: &op::VerifyEnvironmentCoordinate,
-    _values: &mut op::VerifyEnvironmentCoordinateValues,
-) -> SlowPathControl {
-    let coordinate = instruction.coordinate.get();
-    assert!(coordinate.is_valid());
-
-    let name = get_identifier(vm, &instruction.identifier);
-    let context = running_execution_context(vm);
-    let mut environment = match environment_mode_of(instruction.mode) {
-        EnvironmentMode::Lexical => context.lexical_environment.get(),
-        EnvironmentMode::Var => context.variable_environment(),
-    };
-
-    let mut hop = 0;
-    loop {
-        let Some(current_environment) = environment else {
-            report_wrong_environment_coordinate(&name, coordinate, hop, "the environment chain ends");
-        };
-        let Some(declarative_environment) = current_environment.as_declarative_environment() else {
-            report_wrong_environment_coordinate(&name, coordinate, hop, "the environment is not declarative");
-        };
-        if hop == coordinate.hops {
-            if declarative_environment.binding_index(&name) != Some(coordinate.index as usize) {
-                report_wrong_environment_coordinate(
-                    &name,
-                    coordinate,
-                    hop,
-                    "the environment has no binding at the index",
-                );
-            }
-            break;
-        }
-        if current_environment.has_binding(vm, &name, None).must() {
-            report_wrong_environment_coordinate(&name, coordinate, hop, "a closer environment binds the name");
-        }
-        environment = current_environment.outer_environment();
-        hop += 1;
-    }
-
-    SlowPathControl::continue_at(pc + op::VerifyEnvironmentCoordinate::LENGTH)
-}
-
-pub fn create_variable_slow_path(
-    vm: &Vm,
-    pc: u32,
-    instruction: &op::CreateVariable,
-    _values: &mut op::CreateVariableValues,
-) -> SlowPathControl {
-    let name = get_identifier(vm, &instruction.identifier);
-    asm_try!(
-        vm,
-        pc,
-        create_variable(
-            vm,
-            &name,
-            environment_mode_of(instruction.mode),
-            instruction.is_global,
-            instruction.is_immutable,
-            instruction.is_strict,
-        )
-    );
-    SlowPathControl::continue_at(pc + op::CreateVariable::LENGTH)
-}
-
-pub fn enter_object_environment(
-    vm: &Vm,
-    pc: u32,
-    _instruction: &op::EnterObjectEnvironment,
-    values: &mut op::EnterObjectEnvironmentValues,
-) -> SlowPathControl {
+pub fn enter_object_environment(vm: &Vm, pc: u32, values: &mut op::EnterObjectEnvironmentValues) -> SlowPathControl {
     let object = asm_try!(vm, pc, values.object.to_object(vm));
-    let context = running_execution_context(vm);
+    let context = vm.running_execution_context_ref();
     let old_environment = context.lexical_environment.get();
     let new_environment = new_object_environment(vm, object, true, old_environment);
     values.dst = Value::from_environment(new_environment);
@@ -1530,105 +904,43 @@ pub fn enter_object_environment(
     SlowPathControl::continue_at(pc + op::EnterObjectEnvironment::LENGTH)
 }
 
-pub fn create_immutable_binding(
-    vm: &Vm,
-    pc: u32,
-    instruction: &op::CreateImmutableBinding,
-    values: &mut op::CreateImmutableBindingValues,
-) -> SlowPathControl {
-    let environment = values.environment.as_environment();
-    asm_try!(
-        vm,
-        pc,
-        environment.create_immutable_binding(
-            vm,
-            &get_identifier(vm, &instruction.identifier),
-            instruction.strict_binding
-        )
-    );
-    SlowPathControl::continue_at(pc + op::CreateImmutableBinding::LENGTH)
-}
-
-pub fn create_mutable_binding(
-    vm: &Vm,
-    pc: u32,
-    instruction: &op::CreateMutableBinding,
-    values: &mut op::CreateMutableBindingValues,
-) -> SlowPathControl {
-    let environment = values.environment.as_environment();
-    asm_try!(
-        vm,
-        pc,
-        environment.create_mutable_binding(
-            vm,
-            &get_identifier(vm, &instruction.identifier),
-            instruction.can_be_deleted
-        )
-    );
-    SlowPathControl::continue_at(pc + op::CreateMutableBinding::LENGTH)
-}
-
-pub fn create_lexical_environment_slow_path(
+pub fn create_lexical_environment(
     vm: &Vm,
     pc: u32,
     instruction: &op::CreateLexicalEnvironment,
     values: &mut op::CreateLexicalEnvironmentValues,
 ) -> SlowPathControl {
     let parent = values.parent.as_environment();
-    let executable = current_executable(vm);
-    let environment = create_lexical_environment(
-        vm,
-        parent,
-        executable.environment_shape_cache(instruction.shape_cache),
-        instruction.capacity,
-        instruction.is_catch_environment,
-    );
+    let executable = vm.current_executable();
+    let environment =
+        DeclarativeEnvironment::create_with_shape(vm, Some(parent), executable.environment_shape(instruction.layout));
     values.dst = Value::from_environment(environment);
-    running_execution_context(vm)
+    vm.running_execution_context_ref()
         .lexical_environment
         .set(Some(environment.upcast()));
     SlowPathControl::continue_at(pc + op::CreateLexicalEnvironment::LENGTH)
 }
 
-pub fn create_private_environment(
-    vm: &Vm,
-    pc: u32,
-    _instruction: &op::CreatePrivateEnvironment,
-    _values: &mut op::CreatePrivateEnvironmentValues,
-) -> SlowPathControl {
-    let running_execution_context = running_execution_context(vm);
+pub fn create_private_environment(vm: &Vm, pc: u32) -> SlowPathControl {
+    let running_execution_context = vm.running_execution_context_ref();
     let outer_private_environment = running_execution_context.private_environment();
     running_execution_context.set_private_environment(Some(new_private_environment(vm, outer_private_environment)));
     SlowPathControl::continue_at(pc + op::CreatePrivateEnvironment::LENGTH)
 }
 
-/// The var environment shape cache of the active function's shared data, when `capacity` is its var binding count:
-/// Vm::active_shared_function_data() with SharedFunctionInstanceData::var_environment_bindings_count() and
-/// var_environment_shape_cache(). Only code that runs without a function object has no shared data.
-/// The active function's var environment shape cache, if this environment is the one its shared data describes.
-fn var_environment_shape_cache_of_active_function(vm: &Vm, capacity: u32) -> Option<EnvironmentShapeCache> {
-    let shared_data = vm.active_shared_function_data()?;
-    (capacity as usize == shared_data.var_environment_bindings_count())
-        .then(|| shared_data.var_environment_shape_cache())
-}
-
-pub fn create_variable_environment_slow_path(
+pub fn create_variable_environment(
     vm: &Vm,
     pc: u32,
     instruction: &op::CreateVariableEnvironment,
-    _values: &mut op::CreateVariableEnvironmentValues,
+    values: &mut op::CreateVariableEnvironmentValues,
 ) -> SlowPathControl {
-    let running_execution_context = running_execution_context(vm);
-    let shape_cache = var_environment_shape_cache_of_active_function(vm, instruction.capacity);
-    let var_environment = create_variable_environment(
+    let running_execution_context = vm.running_execution_context_ref();
+    let var_environment = DeclarativeEnvironment::create_with_shape(
         vm,
-        running_execution_context
-            .lexical_environment
-            .get()
-            .expect("the running execution context has a lexical environment"),
-        shape_cache,
-        instruction.capacity,
+        Some(running_lexical_environment(vm)),
+        vm.current_executable().environment_shape(instruction.layout),
     );
+    values.dst = Value::from_environment(var_environment);
     running_execution_context.set_variable_environment(Some(var_environment.upcast()));
     running_execution_context
         .lexical_environment
@@ -1649,13 +961,8 @@ pub fn delete_variable(
     SlowPathControl::continue_at(pc + op::DeleteVariable::LENGTH)
 }
 
-pub fn resolve_this_binding(
-    vm: &Vm,
-    pc: u32,
-    _instruction: &op::ResolveThisBinding,
-    _values: &mut op::ResolveThisBindingValues,
-) -> SlowPathControl {
-    let running_execution_context = running_execution_context(vm);
+pub fn resolve_this_binding(vm: &Vm, pc: u32) -> SlowPathControl {
+    let running_execution_context = vm.running_execution_context_ref();
     let cached_this_value = running_execution_context.register(register::THIS_VALUE);
     if !cached_this_value.get().is_empty() {
         return SlowPathControl::continue_at(pc + op::ResolveThisBinding::LENGTH);

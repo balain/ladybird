@@ -64,8 +64,15 @@ struct DNSOverUDP {
     u16 port;
     bool validate_dnssec_locally;
 };
+struct DNSOverHTTPS {
+    ByteString server_address;
+    u16 port;
+    // Where the server takes queries, such as "/dns-query".
+    ByteString path;
+    bool validate_dnssec_locally;
+};
 
-using DNSSettings = Variant<SystemDNS, DNSOverTLS, DNSOverUDP>;
+using DNSSettings = Variant<SystemDNS, DNSOverTLS, DNSOverUDP, DNSOverHTTPS>;
 
 constexpr inline u16 default_devtools_port = 6000;
 
@@ -75,6 +82,11 @@ enum class EnableContentBlocker {
 };
 
 enum class DisableSandbox {
+    No,
+    Yes,
+};
+
+enum class DisableZygote {
     No,
     Yes,
 };
@@ -112,6 +124,7 @@ struct BrowserOptions {
     Optional<u16> devtools_port;
     EnableContentBlocker enable_content_blocker { EnableContentBlocker::Yes };
     DisableSandbox disable_sandbox { DisableSandbox::No };
+    DisableZygote disable_zygote { DisableZygote::No };
     ForceVideoDecoderServer force_video_decoder_server { ForceVideoDecoderServer::No };
     Vector<ByteString> content_blocker_list_paths {};
     // How much memory a WebContent process may use before it is ended. Zero means that there is no limit, and no value

@@ -11,10 +11,11 @@ use std::rc::Rc;
 use ak::{ScopeGuard, Utf16FlyString};
 use libgc_api::Trace;
 
+use crate::ast::ExportEntryKind;
 use crate::ast::ProgramType;
 use crate::bytecode::executable::Executable;
 use crate::compile::{CompiledModule, ModuleDeclarations, ParsedProgram, compile_module, parse};
-use crate::fast_hash::HashSet;
+use crate::compile::{ModuleExportEntry, ModuleImportEntry};
 use crate::gc::class::{GcCell, define_cell};
 use crate::gc::foreign::ForeignCellSlot;
 use crate::gc::gc_ref_cell::GcRefCell;
@@ -33,43 +34,27 @@ use crate::runtime::cyclic_module::{CYCLIC_MODULE_METHODS, CyclicModule, ModuleS
 use crate::runtime::declarative_environment::DeclarativeEnvironment;
 use crate::runtime::ecmascript_function_object::EcmascriptFunctionObject;
 use crate::runtime::environment::{Environment, InitializeBindingHint};
+use crate::runtime::environment_shape::EnvironmentShape;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::module::{
     ExportStarSet, Module, ModuleMethods, ResolveSet, ResolvedBinding, ResolvedBindingType, copy_of_resolve_set,
 };
-use crate::runtime::module_entry::{ExportEntry, ExportEntryKind, ImportEntry};
-use crate::runtime::module_environment::ModuleEnvironment;
+use crate::runtime::module_environment::{ExportTarget, ModuleEnvironment};
 use crate::runtime::module_request::ModuleRequest;
 use crate::runtime::private_environment::PrivateEnvironment;
 use crate::runtime::promise_capability::PromiseCapability;
 use crate::runtime::shared_function_instance_data::{FunctionKind, SharedFunctionInstanceData};
 use crate::source_code::SourceCode;
-use crate::utf16::Utf16View;
-
-/// SourceTextModule::FunctionToInitialize.
-#[derive(Trace)]
-pub struct FunctionToInitialize {
-    pub shared_data: Gc<SharedFunctionInstanceData>,
-    pub name: Utf16FlyString,
-}
-
-/// SourceTextModule::LexicalBinding: `function_index` refers to the function it is initialized with.
-#[derive(Clone, Trace)]
-pub struct LexicalBinding {
-    pub name: Utf16FlyString,
-    pub is_constant: bool,
-    pub function_index: Option<usize>,
-}
 
 /// The binding an import entry resolves to, which GetImport reads.
-#[derive(Clone, Default, Trace)]
-struct ImportedBinding {
-    namespace: Option<Gc<Object>>,
-    module: Option<Gc<Module>>,
-    binding_name: Utf16FlyString,
-    environment: Option<Gc<ModuleEnvironment>>,
-    binding_index: u32,
+#[derive(Clone, Trace)]
+enum ImportedBinding {
+    Unresolved {
+        module: Gc<Module>,
+        binding_name: Utf16FlyString,
+    },
+    Resolved(ExportTarget),
 }
 
 // 16.2.1.6 Source Text Module Records, https://tc39.es/ecma262/#sec-source-text-module-records
@@ -80,24 +65,20 @@ pub struct SourceTextModule {
     execution_context: OwnedExecutionContext, // [[Context]]
     import_meta: Cell<Option<Gc<Object>>>,    // [[ImportMeta]]
     #[gc(untraced)]
-    import_entries: Vec<ImportEntry>, // [[ImportEntries]]
+    import_entries: Vec<ModuleImportEntry>, // [[ImportEntries]]
     #[gc(untraced)]
-    local_export_entries: Vec<ExportEntry>, // [[LocalExportEntries]]
+    local_export_entries: Vec<ModuleExportEntry>, // [[LocalExportEntries]]
     #[gc(untraced)]
-    indirect_export_entries: Vec<ExportEntry>, // [[IndirectExportEntries]]
+    indirect_export_entries: Vec<ModuleExportEntry>, // [[IndirectExportEntries]]
     #[gc(untraced)]
-    star_export_entries: Vec<ExportEntry>, // [[StarExportEntries]]
+    star_export_entries: Vec<ModuleExportEntry>, // [[StarExportEntries]]
 
     // The binding each import entry resolves to, indexed like import_entries.
     imported_bindings: GcRefCell<Vec<ImportedBinding>>,
 
-    // Pre-computed module declaration instantiation data.
-    // These are extracted from the AST at construction time so that
-    // initialize_environment() can run without walking the AST.
-    var_declared_names: Vec<Utf16FlyString>,
-    lexical_bindings: Vec<LexicalBinding>,
-    functions_to_initialize: Vec<FunctionToInitialize>,
-    default_export_binding_name: Option<Utf16FlyString>,
+    // A failed link can retry with the same shape and fresh binding values.
+    environment_shape: Option<Gc<EnvironmentShape>>,
+    functions_to_initialize: Vec<(usize, Gc<SharedFunctionInstanceData>)>,
 
     executable: Cell<Option<Gc<Executable>>>,
     tla_shared_data: Option<Gc<SharedFunctionInstanceData>>,
@@ -133,22 +114,6 @@ fn as_source_text_module(module: &Module) -> &SourceTextModule {
     module
         .downcast_ref::<SourceTextModule>()
         .expect("only Source Text Module Records have the methods of source text modules")
-}
-
-fn fly_string_of(name: &ak::Utf16String) -> Utf16FlyString {
-    Utf16View::of_string(name).to_utf16_fly_string()
-}
-
-fn export_entries_of(entries: &[crate::compile::ModuleExportEntry]) -> Vec<ExportEntry> {
-    entries
-        .iter()
-        .map(|entry| ExportEntry {
-            kind: entry.kind,
-            export_name: entry.export_name.as_ref().map(fly_string_of),
-            local_or_import_name: entry.local_or_import_name.as_ref().map(fly_string_of),
-            module_request: ModuleRequest::of_entry_from_frontend(entry.module_request.as_ref()),
-        })
-        .collect()
 }
 
 impl SourceTextModule {
@@ -223,48 +188,21 @@ impl SourceTextModule {
         let ModuleDeclarations {
             has_top_level_await,
             import_entries,
-            default_export_binding_name,
             local_export_entries,
             indirect_export_entries,
             star_export_entries,
-            var_names,
+            environment_layout,
             functions_to_initialize,
-            lexical_bindings,
             requested_modules,
         } = &*declarations;
         let has_top_level_await = *has_top_level_await;
 
-        let import_entries = import_entries
-            .iter()
-            .map(|entry| ImportEntry {
-                import_name: entry.import_name.as_ref().map(fly_string_of),
-                local_name: fly_string_of(&entry.local_name),
-                module_request: ModuleRequest::of_entry_from_frontend(Some(&entry.module_request)),
-            })
-            .collect();
-
         // The functions stay rooted until the module that holds them is allocated.
         let rooted_shared_data = MarkedVec::with_capacity(vm, functions_to_initialize.len());
-        let mut function_names = Vec::with_capacity(functions_to_initialize.len());
-        for function in functions_to_initialize {
-            let description = &function.description;
-            rooted_shared_data.push(SharedFunctionInstanceData::create(
-                vm,
-                description,
-                description.strict,
-                Some(&source_code),
-            ));
-            function_names.push(fly_string_of(&function.name));
+        for (slot, description) in functions_to_initialize {
+            let shared_data = SharedFunctionInstanceData::create(vm, description, true, Some(&source_code));
+            rooted_shared_data.push((*slot, shared_data));
         }
-
-        let lexical_bindings = lexical_bindings
-            .iter()
-            .map(|binding| LexicalBinding {
-                name: fly_string_of(&binding.name),
-                is_constant: binding.is_constant,
-                function_index: binding.function_index,
-            })
-            .collect();
 
         let requested_modules = requested_modules.iter().map(ModuleRequest::from_frontend).collect();
         let executable = Executable::create_with_source_code(vm, executable, Some(&source_code));
@@ -275,6 +213,9 @@ impl SourceTextModule {
             (Some(executable), None)
         };
 
+        let environment_shape = environment_layout
+            .as_ref()
+            .map(|layout| EnvironmentShape::create(vm, layout));
         let module = vm.heap().allocate(|defer_gc| SourceTextModule {
             base: CyclicModule::new(
                 defer_gc,
@@ -287,20 +228,13 @@ impl SourceTextModule {
             ),
             execution_context: OwnedExecutionContext::create(0, 0, 0),
             import_meta: Cell::new(None),
-            import_entries,
-            local_export_entries: export_entries_of(local_export_entries),
-            indirect_export_entries: export_entries_of(indirect_export_entries),
-            star_export_entries: export_entries_of(star_export_entries),
+            import_entries: import_entries.clone(),
+            local_export_entries: local_export_entries.clone(),
+            indirect_export_entries: indirect_export_entries.clone(),
+            star_export_entries: star_export_entries.clone(),
             imported_bindings: GcRefCell::new(Vec::new()),
-            var_declared_names: var_names.iter().map(fly_string_of).collect(),
-            lexical_bindings,
-            functions_to_initialize: rooted_shared_data
-                .values()
-                .iter()
-                .zip(function_names)
-                .map(|(&shared_data, name)| FunctionToInitialize { shared_data, name })
-                .collect(),
-            default_export_binding_name: default_export_binding_name.as_ref().map(fly_string_of),
+            environment_shape,
+            functions_to_initialize: rooted_shared_data.to_vec(),
             executable: Cell::new(executable),
             tla_shared_data,
             source_code,
@@ -327,7 +261,6 @@ impl SourceTextModule {
             true,
             true,
             true,
-            Vec::new(),
         );
         tla_shared_data.set_is_module_wrapper(true);
         tla_shared_data.set_uses_this(true);
@@ -350,9 +283,11 @@ impl SourceTextModule {
         self.executable.get()
     }
 
-    /// The shared data of the async function whose executable is the body of a module with top-level await.
-    pub fn top_level_await_shared_data(&self) -> Option<Gc<SharedFunctionInstanceData>> {
-        self.tla_shared_data
+    /// The source code that the module's top-level code was compiled from, or None for a module with top-level await,
+    /// whose body is compiled as an async function instead.
+    pub fn top_level_source_code(&self) -> Option<Rc<SourceCode>> {
+        self.cached_executable()
+            .and_then(|executable| executable.source_code.clone())
     }
 
     // 16.2.1.7.2.1 GetExportedNames ( [ exportStarSet ] ), https://tc39.es/ecma262/#sec-getexportednames
@@ -404,12 +339,10 @@ impl SourceTextModule {
         }
 
         // 8. For each ExportEntry Record e of module.[[StarExportEntries]], do
-        for entry_index in 0..self.star_export_entries.len() {
-            let module_request = self.star_export_entries[entry_index].module_request().clone();
-
+        for entry in &self.star_export_entries {
             // a. Assert: e.[[ModuleRequest]] is not null.
             // b. Let requestedModule be GetImportedModule(module, e.[[ModuleRequest]]).
-            let requested_module = self.get_imported_module(&module_request);
+            let requested_module = self.get_imported_module(&self.requested_modules()[entry.module_request_index()]);
 
             // c. Let starNames be requestedModule.GetExportedNames(exportStarSet).
             let star_names = requested_module.get_exported_names_with_export_star_set(vm, export_star_set);
@@ -462,7 +395,11 @@ impl SourceTextModule {
         let realm = self.realm();
 
         // 5. Let env be NewModuleEnvironment(realm.[[GlobalEnv]]).
-        let environment = ModuleEnvironment::create(vm, Some(realm.global_environment().upcast()));
+        // OPTIMIZATION: The layout performs steps 19-21 and 24.a.i-ii at allocation.
+        // No module code runs during linking. Vars start out undefined and lexical
+        // bindings stay uninitialized until their own InitializeBinding step.
+        let environment =
+            ModuleEnvironment::create_with_shape(vm, Some(realm.global_environment().upcast()), self.environment_shape);
 
         // 6. Set module.[[Environment]] to env.
         self.set_environment(environment);
@@ -475,11 +412,24 @@ impl SourceTextModule {
         }
 
         // 7. For each ImportEntry Record in of module.[[ImportEntries]], do
-        for entry_index in 0..self.import_entries.len() {
-            let import_entry = self.import_entries[entry_index].clone();
-
+        let bind_namespace = |local_name: &Utf16FlyString, namespace| {
+            environment.create_immutable_binding(vm, local_name, true).must();
+            environment
+                .initialize_binding(
+                    vm,
+                    local_name,
+                    Value::from_object(namespace),
+                    InitializeBindingHint::Normal,
+                )
+                .must();
+            self.imported_bindings
+                .borrow_mut(vm)
+                .push(ImportedBinding::Resolved(ExportTarget::Namespace(namespace)));
+        };
+        for import_entry in &self.import_entries {
             // a. Let importedModule be GetImportedModule(module, in.[[ModuleRequest]]).
-            let imported_module = self.get_imported_module(import_entry.module_request());
+            let imported_module =
+                self.get_imported_module(&self.requested_modules()[import_entry.module_request_index]);
 
             // b. If in.[[ImportName]] is NAMESPACE-OBJECT, then
             let Some(import_name) = &import_entry.import_name else {
@@ -488,11 +438,7 @@ impl SourceTextModule {
 
                 // ii. Perform ! env.CreateImmutableBinding(in.[[LocalName]], true).
                 // iii. Perform ! env.InitializeBinding(in.[[LocalName]], namespace, normal).
-                // AD-HOC: Both steps are performed after step 24.
-                self.imported_bindings.borrow_mut(vm).push(ImportedBinding {
-                    namespace: Some(namespace),
-                    ..ImportedBinding::default()
-                });
+                bind_namespace(&import_entry.local_name, namespace);
                 continue;
             };
 
@@ -518,27 +464,20 @@ impl SourceTextModule {
 
                 // 2. Perform ! env.CreateImmutableBinding(in.[[LocalName]], true).
                 // 3. Perform ! env.InitializeBinding(in.[[LocalName]], namespace, normal).
-                // AD-HOC: Both steps are performed after step 24.
-                self.imported_bindings.borrow_mut(vm).push(ImportedBinding {
-                    namespace: Some(namespace),
-                    ..ImportedBinding::default()
-                });
+                bind_namespace(&import_entry.local_name, namespace);
             }
             // iv. Else,
             else {
                 // 1. Perform env.CreateImportBinding(in.[[LocalName]], resolution.[[Module]], resolution.[[BindingName]]).
-                environment
-                    .create_import_binding(
-                        vm,
-                        import_entry.local_name.clone(),
-                        Some(resolved_module),
-                        resolution.export_name.clone(),
-                    )
-                    .must();
-                self.imported_bindings.borrow_mut(vm).push(ImportedBinding {
-                    module: Some(resolved_module),
+                environment.create_import_binding(
+                    vm,
+                    import_entry.local_name.clone(),
+                    resolved_module,
+                    resolution.export_name.clone(),
+                );
+                self.imported_bindings.borrow_mut(vm).push(ImportedBinding::Unresolved {
+                    module: resolved_module,
                     binding_name: resolution.export_name,
-                    ..ImportedBinding::default()
                 });
             }
         }
@@ -577,103 +516,31 @@ impl SourceTextModule {
 
         // 18. Let code be module.[[ECMAScriptCode]].
 
-        // 19. Let varDeclarations be the VarScopedDeclarations of code.
-        // 20. Let declaredVarNames be a new empty List.
-        // OPTIMIZATION: A set, as a bundled module can declare tens of thousands of names.
-        let mut declared_var_names =
-            HashSet::with_capacity_and_hasher(self.var_declared_names.len(), Default::default());
-
-        // 21. For each element d of varDeclarations, do
-        // a. For each element dn of the BoundNames of d, do
-        for name in &self.var_declared_names {
-            // i. If dn is not an element of declaredVarNames, then
-            if !declared_var_names.contains(name) {
-                // 1. Perform ! env.CreateMutableBinding(dn, false).
-                environment.create_mutable_binding(vm, name, false).must();
-
-                // 2. Perform ! env.InitializeBinding(dn, undefined, normal).
-                environment
-                    .initialize_binding(vm, name, Value::UNDEFINED, InitializeBindingHint::Normal)
-                    .must();
-
-                // 3. Append dn to declaredVarNames.
-                declared_var_names.insert(name.clone());
-            }
-        }
+        // 19-21. Create the distinct var bindings and initialize them to undefined.
+        // OPTIMIZATION: Performed by the environment layout in step 5.
 
         // 22. Let lexDeclarations be the LexicallyScopedDeclarations of code.
         // 23. Let privateEnv be null.
         let private_environment: Option<Gc<PrivateEnvironment>> = None;
 
         // 24. For each element d of lexDeclarations, do
-        for binding_index in 0..self.lexical_bindings.len() {
-            let binding = self.lexical_bindings[binding_index].clone();
-
-            // a. For each element dn of the BoundNames of d, do
-            // i. If IsConstantDeclaration of d is true, then
-            if binding.is_constant {
-                // 1. Perform ! env.CreateImmutableBinding(dn, true).
-                environment.create_immutable_binding(vm, &binding.name, true).must();
-            }
-            // ii. Else,
-            else {
-                // 1. Perform ! env.CreateMutableBinding(dn, false).
-                environment.create_mutable_binding(vm, &binding.name, false).must();
-            }
-
+        // a. For each element dn of the BoundNames of d, do
+        // i-ii. Create an immutable or mutable binding for dn.
+        // OPTIMIZATION: Step 5 created these bindings. Only the function declarations remain.
+        for &(slot, shared_data) in &self.functions_to_initialize {
             // iii. If d is a FunctionDeclaration, a GeneratorDeclaration, an AsyncFunctionDeclaration, or an AsyncGeneratorDeclaration, then
-            if let Some(function_index) = binding.function_index {
-                let shared_data = self.functions_to_initialize[function_index].shared_data;
+            // 1. Let fo be InstantiateFunctionObject of d with arguments env and privateEnv.
+            let function = EcmascriptFunctionObject::create_from_function_data(
+                vm,
+                realm,
+                shared_data,
+                Some(environment.upcast()),
+                private_environment,
+            );
 
-                // 1. Let fo be InstantiateFunctionObject of d with arguments env and privateEnv.
-                let function = EcmascriptFunctionObject::create_from_function_data(
-                    vm,
-                    realm,
-                    shared_data,
-                    Some(environment.upcast()),
-                    private_environment,
-                );
-
-                // 2. Perform ! env.InitializeBinding(dn, fo, normal).
-                environment
-                    .initialize_binding(
-                        vm,
-                        &binding.name,
-                        Value::from_object(function),
-                        InitializeBindingHint::Normal,
-                    )
-                    .must();
-            }
-        }
-
-        // NOTE: The default export name is also part of the local lexical declarations but instead of making that a special
-        //       case in the parser we just check it here. This is only needed for things which are not declarations. For more
-        //       info check Parser::parse_export_statement. Furthermore, that declaration is not constant. so we take 24.a.ii.
-        if let Some(default_export_binding_name) = &self.default_export_binding_name {
+            // 2. Perform ! env.InitializeBinding(dn, fo, normal).
             environment
-                .create_mutable_binding(vm, default_export_binding_name, false)
-                .must();
-        }
-
-        // AD-HOC: Steps 7.b.ii-iii and 7.c.iii.2-3 are performed here. The bytecode generator places the module's own
-        //         declarations first in the module environment, since it cannot know which imports are namespaces.
-        for entry_index in 0..self.import_entries.len() {
-            let Some(namespace) = self.imported_bindings.borrow()[entry_index].namespace else {
-                continue;
-            };
-            let local_name = &self.import_entries[entry_index].local_name;
-
-            // Perform ! env.CreateImmutableBinding(in.[[LocalName]], true).
-            environment.create_immutable_binding(vm, local_name, true).must();
-
-            // Perform ! env.InitializeBinding(in.[[LocalName]], namespace, normal).
-            environment
-                .initialize_binding(
-                    vm,
-                    local_name,
-                    Value::from_object(namespace),
-                    InitializeBindingHint::Normal,
-                )
+                .initialize_binding_direct(vm, slot, Value::from_object(function), InitializeBindingHint::Normal)
                 .must();
         }
 
@@ -684,46 +551,25 @@ impl SourceTextModule {
         Ok(())
     }
 
-    pub fn get_imported_binding_value(
-        &self,
-        vm: &Vm,
-        import_index: u32,
-        local_name: &Utf16FlyString,
-    ) -> ThrowCompletionOr<Value> {
+    /// What the import entry `import_index` reads, or None while the module that it imports from has no environment.
+    pub(crate) fn import_target(&self, vm: &Vm, import_index: u32) -> Option<ExportTarget> {
         let import_index = import_index as usize;
-        assert!(self.import_entries[import_index].local_name == *local_name);
         let imported_binding = self.imported_bindings.borrow()[import_index].clone();
-        if let Some(namespace) = imported_binding.namespace {
-            return Ok(Value::from_object(namespace));
-        }
-
-        let (environment, binding_index) = match imported_binding.environment {
-            Some(environment) => (environment, imported_binding.binding_index),
-            None => {
-                let Some(target_environment) = imported_binding
-                    .module
-                    .expect("a direct import binding has a module")
-                    .environment()
-                else {
-                    return vm.throw_completion(ErrorKind::ReferenceError, ErrorType::ModuleNoEnvironment, &[]);
-                };
-
-                let mut binding_index = None;
-                target_environment
-                    .has_binding(&imported_binding.binding_name, Some(&mut binding_index))
-                    .must();
-                let binding_index = u32::try_from(binding_index.expect("the target module binds the name directly"))
-                    .expect("the binding index fits in u32");
-                {
-                    let mut imported_bindings = self.imported_bindings.borrow_mut(vm);
-                    imported_bindings[import_index].environment = Some(target_environment);
-                    imported_bindings[import_index].binding_index = binding_index;
-                }
-                (target_environment, binding_index)
+        match imported_binding {
+            ImportedBinding::Resolved(target) => Some(target),
+            ImportedBinding::Unresolved { module, binding_name } => {
+                let target = ExportTarget::binding(module.environment()?, &binding_name);
+                self.imported_bindings.borrow_mut(vm)[import_index] = ImportedBinding::Resolved(target);
+                Some(target)
             }
-        };
+        }
+    }
 
-        environment.get_binding_value_direct(vm, binding_index as usize)
+    pub fn get_imported_binding_value(&self, vm: &Vm, import_index: u32) -> ThrowCompletionOr<Value> {
+        let Some(target) = self.import_target(vm, import_index) else {
+            return vm.throw_completion(ErrorKind::ReferenceError, ErrorType::ModuleNoEnvironment, &[]);
+        };
+        target.value(vm)
     }
 
     // 16.2.1.7.2.2 ResolveExport ( exportName [ , resolveSet ] ), https://tc39.es/ecma262/#sec-resolveexport
@@ -775,9 +621,7 @@ impl SourceTextModule {
         }
 
         // 5. For each ExportEntry Record e of module.[[IndirectExportEntries]], do
-        for entry_index in 0..self.indirect_export_entries.len() {
-            let entry = self.indirect_export_entries[entry_index].clone();
-
+        for entry in &self.indirect_export_entries {
             // a. If e.[[ExportName]] is exportName, then
             if entry.export_name.as_ref() != Some(export_name) {
                 continue;
@@ -785,7 +629,7 @@ impl SourceTextModule {
 
             // i. Assert: e.[[ModuleRequest]] is not null.
             // ii. Let importedModule be GetImportedModule(module, e.[[ModuleRequest]]).
-            let imported_module = self.get_imported_module(entry.module_request());
+            let imported_module = self.get_imported_module(&self.requested_modules()[entry.module_request_index()]);
 
             // iii. If e.[[ImportName]] is all, then
             if entry.kind == ExportEntryKind::ModuleRequestAll {
@@ -806,8 +650,9 @@ impl SourceTextModule {
             // 2. Return importedModule.ResolveExport(e.[[ImportName]], resolveSet).
             return imported_module.resolve_export_with_resolve_set(
                 vm,
-                &entry
+                entry
                     .local_or_import_name
+                    .as_ref()
                     .expect("an indirect export of a binding has an import name"),
                 copy_of_resolve_set(vm, &resolve_set),
             );
@@ -828,12 +673,10 @@ impl SourceTextModule {
         let mut star_resolution = ResolvedBinding::null();
 
         // 9. For each ExportEntry Record e of module.[[StarExportEntries]], do
-        for entry_index in 0..self.star_export_entries.len() {
-            let module_request = self.star_export_entries[entry_index].module_request().clone();
-
+        for entry in &self.star_export_entries {
             // a. Assert: e.[[ModuleRequest]] is not null.
             // b. Let importedModule be GetImportedModule(module, e.[[ModuleRequest]]).
-            let imported_module = self.get_imported_module(&module_request);
+            let imported_module = self.get_imported_module(&self.requested_modules()[entry.module_request_index()]);
 
             // c. Let resolution be importedModule.ResolveExport(exportName, resolveSet).
             let resolution =
@@ -988,13 +831,8 @@ impl SourceTextModule {
 
             // b. Perform AsyncBlockStart(capability, module.[[ECMAScriptCode]], moduleContext).
 
-            // AD-HOC: We implement asynchronous execution via synthetic generator functions,
-            //         so we fake "AsyncBlockStart" here by creating an async function to wrap
-            //         the top-level module code.
-            // FIXME: Improve this situation, so we can match the spec better.
-
-            // NOTE: Like AsyncBlockStart, we need to push/pop the moduleContext around the function construction to ensure that
-            //       the async execution context captures the module execution context.
+            // NB: The compiler wraps a module with top-level await in an async function. Create it in the module's
+            //     context so the function captures the module environment.
             vm.push_execution_context(module_context);
 
             let module_wrapper_function = EcmascriptFunctionObject::create_from_function_data(
@@ -1010,7 +848,6 @@ impl SourceTextModule {
 
             let result = call(vm, Value::from_object(module_wrapper_function), Value::UNDEFINED, &[]);
 
-            // AD-HOC: This is basically analogous to what AsyncBlockStart would do.
             match result {
                 Err(error) => {
                     call_function_object(vm, capability.reject(), Value::UNDEFINED, &[error.value()]).must();

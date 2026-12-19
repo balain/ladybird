@@ -638,7 +638,7 @@ void Heap::will_allocate(size_t size, TriggersCollection triggers_collection)
     m_allocated_bytes_since_last_gc += size;
     m_total_allocated_bytes += size;
 
-    if (m_block_sweeps_in_progress == 0 && triggers_collection == TriggersCollection::Yes)
+    if (m_incremental_sweep_active && m_block_sweeps_in_progress == 0 && triggers_collection == TriggersCollection::Yes) [[unlikely]]
         sweep_in_step_with_allocation();
 
     // Keep the idle GC timer armed while allocation is happening, so a proactive collection runs once the mutator's
@@ -1975,23 +1975,34 @@ NO_SANITIZE_ADDRESS void Heap::gather_conservative_roots(ConservativeScanOrigin 
         Vector<FlatPtr> frame_starts;
         std::vector<cpptrace::frame_ptr> return_addresses;
 
-        FlatPtr current_fp = bit_cast<FlatPtr>(__builtin_frame_address(0));
-        AK::unwind_stack_from_frame_pointer(
-            current_fp,
-            [&](FlatPtr address) -> Optional<FlatPtr> {
-                if (address < stack_reference || address >= stack_top)
-                    return {};
-                return *reinterpret_cast<FlatPtr*>(address);
-            },
-            [&](AK::StackFrame frame) -> IterationDecision {
-                // Ensure the previous FP is above the current one (stack grows downward).
-                if (frame.previous_frame_pointer != 0 && frame.previous_frame_pointer <= current_fp)
-                    return IterationDecision::Break;
-                frame_starts.append(current_fp);
-                return_addresses.push_back(static_cast<cpptrace::frame_ptr>(frame.return_address) - 1);
-                current_fp = frame.previous_frame_pointer;
-                return IterationDecision::Continue;
-            });
+        struct ScannedStack {
+            FlatPtr start;
+            FlatPtr end;
+        };
+        ScannedStack scanned_stack { stack_reference, stack_top };
+        auto read_words = [](void* context, FlatPtr address, FlatPtr* words) {
+            auto const& stack = *static_cast<ScannedStack const*>(context);
+            if (address < stack.start || address > stack.end || stack.end - address < 2 * sizeof(FlatPtr))
+                return false;
+            auto const* words_on_stack = reinterpret_cast<FlatPtr const*>(address);
+            words[0] = words_on_stack[0];
+            words[1] = words_on_stack[1];
+            return true;
+        };
+
+        // The walk starts at the entry point's frame, which is the lowest one that the scan below covers. Its code is
+        // the collector's, which needs no program counter to find its caller.
+        AK::StackFrameWalk walk { 0, stack_reference, read_words, &scanned_stack };
+        // A walk follows the frame record of a call to another stack wherever it leads, so overwritten records can take
+        // it round in circles. Without them, it takes no more steps than the scanned stack has words.
+        auto maximum_steps = (stack_top - stack_reference) / sizeof(FlatPtr);
+        for (size_t step = 0; step < maximum_steps; ++step) {
+            auto frame_start = walk.frame_pointer();
+            if (!walk.move_to_caller())
+                break;
+            frame_starts.append(frame_start);
+            return_addresses.push_back(static_cast<cpptrace::frame_ptr>(walk.program_counter()));
+        }
 
         if (!frame_starts.is_empty()) {
             auto resolved = cpptrace::raw_trace { move(return_addresses) }.resolve();
@@ -2201,17 +2212,27 @@ void Heap::mark_cell_allocated_during_incremental_sweep(Cell& cell)
 
 void Heap::finalize_unmarked_cells()
 {
-    for_each_block([&](auto& block) {
-        auto* finalize = block.type_info().finalize;
+    auto const cells_offset = HeapBlock::cells_offset();
+    for (auto& allocator : m_all_cell_allocators) {
+        auto* finalize = allocator.type_info().finalize;
         if (!finalize)
+            continue;
+        allocator.for_each_block([&](auto& block) {
+            auto const& descriptor = block_descriptor_for(&block);
+            auto const first_cell = bit_cast<FlatPtr>(&block) + cells_offset;
+            auto const cell_size = static_cast<size_t>(descriptor.cell_size);
+            auto const first_index = static_cast<size_t>(descriptor.first_cell_index);
+            for (size_t word = 0; word < FFI::CELL_BITMAP_WORDS; ++word) {
+                u64 unmarked = descriptor.allocated[word] & ~__atomic_load_n(&descriptor.marked[word], __ATOMIC_RELAXED);
+                while (unmarked != 0) {
+                    size_t index = word * 64 + count_trailing_zeroes(unmarked);
+                    unmarked &= unmarked - 1;
+                    finalize(bit_cast<Cell*>(first_cell + (index - first_index) * cell_size));
+                }
+            }
             return IterationDecision::Continue;
-        auto& descriptor = block_descriptor_for(&block);
-        for_each_allocated_cell(block, [&](Cell* cell) {
-            if (!is_marked(descriptor, cell))
-                finalize(cell);
         });
-        return IterationDecision::Continue;
-    });
+    }
 }
 
 void Heap::sweep_weak_blocks()
@@ -2311,15 +2332,12 @@ bool Heap::sweep_next_block()
 
     // Find the next allocator that has blocks pending sweep.
     while (auto* allocator = m_allocators_to_sweep.first()) {
-        auto start_ns = MonotonicTime::now().nanoseconds();
         FFI::SweepStats stats {};
         if (FFI::rust_gc_allocator_sweep_next_block(allocator->rust_allocator({}), true, &stats)) {
-            did_sweep(stats.swept_blocks, MonotonicTime::now().nanoseconds() - start_ns);
-            if (!allocator->has_blocks_pending_sweep())
-                allocator->m_sweep_list_node.remove();
+            m_blocks_swept += stats.swept_blocks;
             return false;
         }
-        // Allocator was drained by allocation-directed sweeping.
+        // Allocator has no more blocks pending sweep (either finished here or drained by allocation-directed sweeping).
         allocator->m_sweep_list_node.remove();
     }
 
@@ -2398,6 +2416,7 @@ void Heap::finish_pending_incremental_sweep()
     while (m_incremental_sweep_active) {
         if (sweep_next_block()) {
             auto elapsed = MonotonicTime::now() - start_time;
+            did_sweep(0, elapsed.to_nanoseconds());
             record_incremental_sweep_batch(blocks_swept, elapsed.to_microseconds(), true);
             finish_incremental_sweep();
             break;
@@ -2408,7 +2427,7 @@ void Heap::finish_pending_incremental_sweep()
 
 void Heap::sweep_in_step_with_allocation()
 {
-    if (!m_incremental_sweep_active || is_gc_deferred())
+    if (is_gc_deferred())
         return;
 
     // Keep the share of blocks swept ahead of the share of the allocation allowance used since the collection. The
@@ -2428,13 +2447,17 @@ void Heap::sweep_in_step_with_allocation()
     auto start_time = MonotonicTime::now();
     while (!is_ahead()) {
         if (sweep_next_block()) {
-            record_incremental_sweep_batch(blocks_swept, (MonotonicTime::now() - start_time).to_microseconds(), false);
+            auto elapsed = MonotonicTime::now() - start_time;
+            did_sweep(0, elapsed.to_nanoseconds());
+            record_incremental_sweep_batch(blocks_swept, elapsed.to_microseconds(), false);
             finish_incremental_sweep();
             return;
         }
         ++blocks_swept;
     }
-    record_incremental_sweep_batch(blocks_swept, (MonotonicTime::now() - start_time).to_microseconds(), false);
+    auto elapsed = MonotonicTime::now() - start_time;
+    did_sweep(0, elapsed.to_nanoseconds());
+    record_incremental_sweep_batch(blocks_swept, elapsed.to_microseconds(), false);
 }
 
 void Heap::start_incremental_sweep_timer()
@@ -2465,9 +2488,10 @@ void Heap::sweep_on_timer()
     bool finished_sweep = false;
     auto start_time = MonotonicTime::now();
     auto deadline = start_time + AK::Duration::from_milliseconds(GC_INCREMENTAL_SWEEP_SLICE_MS);
-    while (MonotonicTime::now() < deadline) {
+    while ((blocks_swept & 15) != 0 || MonotonicTime::now() < deadline) {
         if (sweep_next_block()) {
             auto elapsed = MonotonicTime::now() - start_time;
+            did_sweep(0, elapsed.to_nanoseconds());
             record_incremental_sweep_batch(blocks_swept, elapsed.to_microseconds(), false);
             finish_incremental_sweep();
             finished_sweep = true;
@@ -2478,6 +2502,7 @@ void Heap::sweep_on_timer()
 
     if (blocks_swept > 0 && !finished_sweep) {
         auto elapsed = MonotonicTime::now() - start_time;
+        did_sweep(0, elapsed.to_nanoseconds());
         record_incremental_sweep_batch(blocks_swept, elapsed.to_microseconds(), false);
         dbgln_if(INCREMENTAL_SWEEP_DEBUG, "[sweep] Timer slice: {} blocks in {}ms",
             blocks_swept, elapsed.to_milliseconds());

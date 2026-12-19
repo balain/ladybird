@@ -33,13 +33,38 @@ struct CookieStorageKey {
     Utf16String partition_key;
 };
 
+// A change of a cookie of a jar: a cookie that the jar took or removed, and why.
+struct CookieChange {
+    enum class Cause : u8 {
+        // The cookie was set or removed by a page, a response or the browser.
+        Explicit,
+        // The cookie was removed as another one with its name, domain and path replaced it.
+        Overwrite,
+        // The cookie was removed as it expired.
+        Expired,
+        // The cookie was removed as an expired one with its name, domain and path replaced it.
+        ExpiredOverwrite,
+    };
+
+    bool removed { false };
+    Cause cause { Cause::Explicit };
+};
+
+using OnCookieChange = Function<void(HTTP::Cookie::Cookie const&, CookieChange)>;
+
 class WEBVIEW_API CookieJar {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
     static ErrorOr<Database::MigrationOutcome> migrate_schema(Database::Database&, Database::MigrationMode = Database::MigrationMode::Apply);
 
-    static ErrorOr<NonnullOwnPtr<CookieJar>> create(Database::Database&);
+    enum class PreviousSessionCookies {
+        Discard,
+        Restore,
+        Ignore,
+    };
+
+    static ErrorOr<NonnullOwnPtr<CookieJar>> create(Database::Database&, PreviousSessionCookies = PreviousSessionCookies::Discard);
     static NonnullOwnPtr<CookieJar> create(IsPrivate = IsPrivate::No);
 
     ~CookieJar();
@@ -48,6 +73,9 @@ public:
     // only uses the cookies set in a third-party context under the same top-level site. See HTTP::Cookie::PartitionContext.
     String get_cookie(URL::URL const& url, HTTP::Cookie::Source source, Optional<HTTP::Cookie::PartitionContext> const&, HTTP::Cookie::SameSiteContext);
     void set_cookie(URL::URL const& url, HTTP::Cookie::ParsedCookie const& parsed_cookie, HTTP::Cookie::Source source, Optional<HTTP::Cookie::PartitionContext> const&, HTTP::Cookie::SameSiteContext);
+    // Returns the cookie that the jar took, if it did not ignore it. One that expired already only removed the cookie it
+    // replaced.
+    Optional<HTTP::Cookie::Cookie> set_cookie_and_return_it(URL::URL const& url, HTTP::Cookie::ParsedCookie const& parsed_cookie, HTTP::Cookie::Source source, Optional<HTTP::Cookie::PartitionContext> const&, HTTP::Cookie::SameSiteContext);
     void update_cookie(HTTP::Cookie::Cookie);
     ErrorOr<void> set_cookie_from_devtools(URL::URL const&, Optional<CookieStorageKey> old_key, HTTP::Cookie::Cookie);
     bool delete_cookie(CookieStorageKey const&);
@@ -61,11 +89,14 @@ public:
     void expire_cookies_accessed_since(UnixDateTime since);
     Requests::CacheSizes estimate_storage_size_accessed_since(UnixDateTime since) const;
 
+    // Calls the function with each cookie that the jar takes or removes.
+    void set_on_cookie_change(OnCookieChange on_change) { m_transient_storage.set_on_cookie_change(move(on_change)); }
+
 private:
     struct Statements {
         Database::StatementID insert_cookie { 0 };
         Database::StatementID expire_cookie { 0 };
-        Database::StatementID select_all_cookies { 0 };
+        Database::StatementID select_cookies { 0 };
     };
 
     class WEBVIEW_API TransientStorage {
@@ -75,7 +106,7 @@ private:
         explicit TransientStorage(IsPrivate);
 
         void set_cookies(Cookies);
-        void set_cookie(CookieStorageKey, HTTP::Cookie::Cookie);
+        void set_cookie(CookieStorageKey, HTTP::Cookie::Cookie, CookieChange::Cause cause_of_removal_by_expired_cookie = CookieChange::Cause::Explicit);
         Optional<HTTP::Cookie::Cookie const&> get_cookie(CookieStorageKey const&);
 
         size_t size() const { return m_cookies.size(); }
@@ -86,6 +117,8 @@ private:
         Requests::CacheSizes estimate_storage_size_accessed_since(UnixDateTime since) const;
 
         auto take_dirty_cookies() { return move(m_dirty_cookies); }
+
+        void set_on_cookie_change(OnCookieChange on_change) { m_on_cookie_change = move(on_change); }
         void restore_dirty_cookie(CookieStorageKey, HTTP::Cookie::Cookie);
 
         template<typename Callback>
@@ -111,14 +144,17 @@ private:
         IsPrivate m_is_private { IsPrivate::No };
         Cookies m_cookies;
         Cookies m_dirty_cookies;
+        OnCookieChange m_on_cookie_change;
     };
 
     struct WEBVIEW_API PersistedStorage {
         ErrorOr<void> insert_cookie(HTTP::Cookie::Cookie const& cookie);
-        TransientStorage::Cookies select_all_cookies();
+        bool discard_previous_session_cookies_if_needed();
+        TransientStorage::Cookies select_cookies();
 
         NonnullRefPtr<Database::Database> database;
         Statements statements;
+        PreviousSessionCookies previous_session_cookies;
         RefPtr<Core::Timer> synchronization_timer {};
     };
 

@@ -4,11 +4,11 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::css::css_pixels::CssPixels;
+use crate::css::css_pixels::{CssPixelSize, CssPixels};
 use crate::layout::node_data::NodeSlotId;
 use crate::painting::display_list::commands::DisplayListResourceId;
 use crate::painting::host::{FfiLayerImageList, FfiVectorImageRenderRequest};
-use libgfx_rust::{FloatRect, FloatSize, IntSize};
+use libgfx_rust::{AffineTransform, FloatRect, FloatSize, IntSize};
 
 pub(crate) const VECTOR_IMAGE_PLACEHOLDER_TAG: u64 = 1 << 63;
 
@@ -80,20 +80,31 @@ impl VectorImageRenderRequest {
         f32::from_bits(self.raster_scale_bits)
     }
 
-    pub(crate) fn to_ffi(self) -> FfiVectorImageRenderRequest {
-        let (owner, is_replaced_content, list, computed_index) = match self.source {
+    /// The request as the host reads it, which finds the image data of a layer's image among the style images of
+    /// `host_tables`.
+    pub(crate) fn to_ffi(self, host_tables: Option<&crate::layout::HostTables>) -> FfiVectorImageRenderRequest {
+        let (owner, is_replaced_content, layer_image_data) = match self.source {
             VectorImageSource::Layer {
                 owner,
                 list,
                 computed_index,
-            } => (owner, false, list, computed_index),
-            VectorImageSource::ReplacedContent { owner } => (owner, true, FfiLayerImageList::Background, 0),
+            } => {
+                let image_data = host_tables
+                    .and_then(|tables| {
+                        let style_images = tables.style_images.borrow();
+                        style_images
+                            .get(&owner)
+                            .map(|images| images.layer_image_data(list, computed_index))
+                    })
+                    .unwrap_or(core::ptr::null_mut());
+                (owner, false, image_data)
+            }
+            VectorImageSource::ReplacedContent { owner } => (owner, true, core::ptr::null_mut()),
         };
         FfiVectorImageRenderRequest {
             owner,
             is_replaced_content,
-            list,
-            computed_index,
+            layer_image_data,
             css_width: CssPixels::from_raw(self.css_width_raw),
             css_height: CssPixels::from_raw(self.css_height_raw),
             raster_scale: self.raster_scale(),
@@ -110,6 +121,24 @@ pub(crate) struct VectorImageRenderGeometry {
     pub list_size: IntSize,
 }
 
+impl VectorImageRenderGeometry {
+    pub(super) fn fit_view_box_to_object(&mut self, size: CssPixelSize) {
+        let width = size.width.to_float();
+        let height = size.height.to_float();
+        if size.is_empty() || width * self.list_size.height as f32 == height * self.list_size.width as f32 {
+            return;
+        }
+        let scale = self.list_size.width.max(self.list_size.height) as f32 / width.max(height);
+        let viewport_dimension = |length: f32| {
+            CssPixels::nearest_value_for_f32(length * scale / self.raster_scale).max(CssPixels::from_raw(1))
+        };
+        self.css_width = viewport_dimension(width);
+        self.css_height = viewport_dimension(height);
+        self.list_size.width = raster_dimension(self.css_width.to_float(), self.raster_scale);
+        self.list_size.height = raster_dimension(self.css_height.to_float(), self.raster_scale);
+    }
+}
+
 const MAXIMUM_RASTER_DIMENSION: i32 = 16384;
 
 fn positive_scale_or_one(scale: f32) -> f32 {
@@ -118,6 +147,18 @@ fn positive_scale_or_one(scale: f32) -> f32 {
 
 fn raster_dimension(local_size: f32, scale: f32) -> i32 {
     ((local_size * positive_scale_or_one(scale)).round() as i32).clamp(1, MAXIMUM_RASTER_DIMENSION)
+}
+
+pub(super) fn viewport_to_raster_transform(viewport: CssPixelSize, scale: f32) -> AffineTransform {
+    let ratio = |length: CssPixels| {
+        let extent = length.to_float() * scale;
+        if extent > 0.0 && extent.fract() != 0.0 {
+            raster_dimension(length.to_float(), scale) as f32 / extent
+        } else {
+            1.0
+        }
+    };
+    AffineTransform::identity().scaled(ratio(viewport.width), ratio(viewport.height))
 }
 
 /// The geometry to render a vector image with, for a destination in CSS pixels and the scale from those to the

@@ -7,8 +7,6 @@
 #pragma once
 
 #include <AK/Utf16String.h>
-#include <LibJS/Script.h>
-#include <LibJS/ScriptCompilation.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/Scripting/Script.h>
@@ -27,31 +25,26 @@ public:
         No,
         Yes,
     };
-    static GC::Ref<ClassicScript> create(ByteString filename, Utf16String source, EnvironmentSettingsObject&, URL::URL base_url, size_t source_line_number = 1, MutedErrors = MutedErrors::No, ScriptRegistry::IsInlineSource = ScriptRegistry::IsInlineSource::No);
-    static GC::Ref<ClassicScript> create_from_pre_parsed(ByteString filename, NonnullRefPtr<JS::SourceCode const> source_code, EnvironmentSettingsObject&, URL::URL base_url, JS::ParsedProgram, MutedErrors = MutedErrors::No);
-    static GC::Ref<ClassicScript> create_from_pre_compiled(ByteString filename, NonnullRefPtr<JS::SourceCode const> source_code, EnvironmentSettingsObject&, URL::URL base_url, JS::CompiledProgram, MutedErrors = MutedErrors::No);
+    // NB: A script of world_realm, the realm of a wrapper world other than the main one whose settings object is the
+    //     given one, has its record in that realm, and reports its errors to the global object of that realm.
+    static GC::Ref<ClassicScript> create(ByteString filename, Utf16String source, EnvironmentSettingsObject&, URL::URL base_url, size_t source_line_number = 1, MutedErrors = MutedErrors::No, ScriptRegistry::IsInlineSource = ScriptRegistry::IsInlineSource::No, GC::Ptr<GC::Cell> world_realm = {});
 
-    GC::Ptr<JS::Script> script_record() { return m_script_record; }
-    GC::Ptr<JS::Script const> script_record() const { return m_script_record; }
+    // Runs the script with rethrow errors set to false, and returns whether its evaluation status is a normal
+    // completion.
+    bool run();
 
-    enum class RethrowErrors {
-        No,
-        Yes,
-    };
-    JS::Completion run(RethrowErrors = RethrowErrors::No, GC::Ptr<JS::Environment> lexical_environment_override = {});
+    // Runs the script with rethrow errors set to false, and returns the value of its evaluation status if that is a
+    // normal completion whose value is a String.
+    Optional<Utf16String> run_for_string_result();
 
     MutedErrors muted_errors() const { return m_muted_errors; }
 
 private:
-    ClassicScript(URL::URL base_url, ByteString filename, EnvironmentSettingsObject&);
-    ClassicScript(URL::URL base_url, ByteString filename, Utf16String display_filename, EnvironmentSettingsObject&);
+    ClassicScript(URL::URL base_url, Utf16String filename, EnvironmentSettingsObject&, MutedErrors);
 
     virtual bool is_classic_script() const final { return true; }
 
-    virtual void visit_edges(Cell::Visitor&) override;
-
-    GC::Ptr<JS::Script> m_script_record;
-    MutedErrors m_muted_errors { MutedErrors::No };
+    MutedErrors m_muted_errors;
 };
 
 }

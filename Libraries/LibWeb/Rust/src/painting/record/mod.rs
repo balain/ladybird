@@ -12,6 +12,7 @@ pub mod async_scroll_metadata;
 pub(crate) mod change_ticks;
 pub(crate) mod frame_inputs;
 pub mod hit_test_items;
+pub(crate) mod image_draw_scales;
 pub(crate) mod ink_bounds;
 pub(crate) mod inputs;
 pub(crate) mod order_tree;
@@ -32,9 +33,9 @@ use crate::css::css_pixels::CssPixelRect;
 use crate::layout::node_data::{NodeFlag, NodeSlotId};
 use crate::painting::border_radii::BorderRadii;
 use crate::painting::display_list::builder::{PendingInlineClip, RecordedDisplayList};
-use crate::painting::display_list::commands::{ContextRef, SpatialNodeIndex};
+use crate::painting::display_list::commands::{ContextRef, SpatialNodeIndex, VISUAL_VIEWPORT_NODE_INDEX};
 use crate::painting::display_list::device_pixels::DevicePixelConverter;
-use crate::painting::display_list::recorder::DisplayListRecorder;
+use crate::painting::display_list::recorder::{DisplayListRecorder, ImageBlend};
 use crate::painting::paintable_data::{InlineBoxPieceRecord, PaintableData};
 use crate::painting::record::frame_inputs::FrameInputs;
 use crate::painting::record::svg_resources::SvgResourceWalk;
@@ -66,8 +67,6 @@ pub struct RecordingOutput {
     /// The chunks of the display list in paint order: the canvas, recorded outside the walked scopes, the chunks of
     /// those, and the inspector's overlays.
     pub(crate) chunks: Arc<[Arc<order_tree::RecordedChunk>]>,
-    /// The display list's tape: its chunks one after another.
-    pub display_list: Arc<RecordedDisplayList>,
     /// The scopes the recording walked, with what each part of them recorded, which the next recording reuses its
     /// clean output by.
     pub(crate) recorded_root: Option<Arc<order_tree::RecordedScope>>,
@@ -82,6 +81,9 @@ pub struct RecordingOutput {
     // reflects. None where no producer read one.
     pub(crate) accumulated_scales: Option<u64>,
     pub(crate) capture_log: Option<trace::CaptureLog>,
+    /// How large the display list draws the images that the host decodes at the size their draws need, one for each
+    /// image.
+    pub(crate) image_draw_scales: Arc<[image_draw_scales::ImageDrawScale]>,
     /// The SVG images the recording draws, which the host rendered, and the ids of their records.
     pub(crate) vector_image_ids_by_request: Vec<(vector_images::VectorImageRenderRequest, u64)>,
     /// What the display list draws besides its tape.
@@ -95,6 +97,15 @@ pub struct RecordingOutput {
     pub async_scrolling_metadata: Option<libcompositing_rust::ipc_types::Compositing_AsyncScrollingMetadata>,
     /// Where the records of the tape come from, by their offsets in it, for a recording that notes it.
     pub(crate) record_notes: Option<Arc<crate::painting::display_list::recorder::RecordNotes>>,
+}
+
+impl RecordingOutput {
+    /// The display list's tape: its chunks one after another, each as the publication of the recording left it.
+    // NB: Nothing that runs each frame reads the list as one tape, so it is made when asked rather than kept beside the
+    //     chunks, which would hold every byte of the list twice for as long as the recording lives.
+    pub fn display_list(&self) -> RecordedDisplayList {
+        RecordedDisplayList::of_chunks(self.chunks.iter().map(|chunk| &**chunk.latest()))
+    }
 }
 
 pub(crate) struct RecordingResult {
@@ -141,6 +152,8 @@ pub struct PaintRecorder<'a, O: Observer> {
     // Set while a run records a placeholder for the records of an SVG image, which its chunk holds until the
     // publication of the recording finishes it.
     run_draws_vector_image_placeholders: bool,
+    // The run's draws of images that the host decodes at the size their draws need, which its chunk keeps.
+    run_image_draws: Vec<image_draw_scales::ImageDraw>,
     // Set while a producer records output that must record again every frame.
     live_producer: bool,
     // Set while a producer records output that depends on whether the window is focused.
@@ -231,6 +244,43 @@ impl<O: Observer> PaintRecorder<'_, O> {
         self.resources.note_image_frame(frame)
     }
 
+    /// Notes that the recording draws `frame` so that `image_source_size` of its image's own pixels cover `device_size`
+    /// of the current space, where the host decodes the image at the size its draws need.
+    pub(crate) fn note_image_draw(
+        &mut self,
+        frame: &libgfx_rust::image_frame::ImageFrameHandle,
+        image_source_size: (f32, f32),
+        device_size: (f32, f32),
+        image_rendering: u8,
+    ) {
+        let Some(image_id) = frame.image_id() else {
+            return;
+        };
+        if image_source_size.0 <= 0.0 || image_source_size.1 <= 0.0 {
+            return;
+        }
+        // An SVG mask, pattern or clip path is rastered at a scale the recording does not follow, and pixels drawn
+        // without smoothing show each of the image's own: both need the image at its full size, an infinite scale that
+        // no transform changes, so such a draw is noted in the root space.
+        let draw = if self.svg_resource_walk.is_some() || !paint::background::image_rendering_smooths(image_rendering) {
+            image_draw_scales::ImageDraw {
+                image_id,
+                space: VISUAL_VIEWPORT_NODE_INDEX,
+                scale: image_draw_scales::INFINITE_SCALE,
+            }
+        } else {
+            image_draw_scales::ImageDraw {
+                image_id,
+                space: self.recorder.accumulated_visual_context().spatial,
+                scale: libgfx_rust::FloatSize {
+                    width: device_size.0 / image_source_size.0,
+                    height: device_size.1 / image_source_size.1,
+                },
+            }
+        };
+        self.run_image_draws.push(draw);
+    }
+
     /// The color scheme an SVG image the box `owner` draws renders in: the box's own where it or its document opts into
     /// `light` or `dark`, and otherwise the preferred one.
     pub(crate) fn vector_image_color_scheme(&self, owner: crate::layout::node_data::NodeSlotId) -> u8 {
@@ -273,13 +323,14 @@ impl<O: Observer> PaintRecorder<'_, O> {
         content_identity: u64,
         has_active_view_box: bool,
         dest_rect: libgfx_rust::FloatRect,
-        accumulated_scale: libgfx_rust::FloatSize,
-        compositing_and_blending_operator: libgfx_rust::CompositingAndBlendingOperator,
+        object_size: Option<crate::css::css_pixels::CssPixelSize>,
+        blend: ImageBlend,
     ) {
         use libgfx_rust::CompositingAndBlendingOperator;
         // NB: The destination is in device pixels, and the accumulated scale doesn't include the device pixel ratio.
         let device_scale = self.inputs.device_pixels_per_css_pixel as f32;
-        let geometry = vector_images::vector_image_render_geometry(
+        let accumulated_scale = self.accumulated_2d_scale_at(self.recorder.accumulated_visual_context().spatial);
+        let mut geometry = vector_images::vector_image_render_geometry(
             libgfx_rust::FloatRect::new(
                 0.0,
                 0.0,
@@ -293,6 +344,9 @@ impl<O: Observer> PaintRecorder<'_, O> {
             has_active_view_box,
             device_scale,
         );
+        if has_active_view_box && let Some(size) = object_size {
+            geometry.fit_view_box_to_object(size);
+        }
         let display_list_id = self.vector_image_placeholder(vector_images::VectorImageRenderRequest::new(
             source,
             geometry.css_width,
@@ -302,7 +356,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
             self.vector_image_color_scheme(source.owner()),
             self.vector_image_classifies_for_force_dark(),
         ));
-        if compositing_and_blending_operator != CompositingAndBlendingOperator::Normal {
+        if blend.operator != CompositingAndBlendingOperator::Normal {
             let dest_device_rect = libgfx_rust::enclosing_int_rect(dest_rect);
             if dest_device_rect.is_empty() {
                 return;
@@ -326,7 +380,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
                     height: dest_device_rect.height as f32,
                 },
                 libgfx_rust::ScalingMode::Bilinear,
-                compositing_and_blending_operator,
+                blend,
                 crate::painting::display_list::commands::Repeat { x: false, y: false },
             );
             return;
@@ -801,11 +855,13 @@ impl<O: Observer> PaintRecorder<'_, O> {
             tile_surface_size_bits: [tile_surface_rect.width.to_bits(), tile_surface_rect.height.to_bits()],
             force_dark: self.recorder.force_dark_settings().is_some(),
         };
-        if let Some((records, draws_vector_image_placeholders)) = self.scratch.pattern_tile_records.get(&key) {
-            self.run_draws_vector_image_placeholders |= *draws_vector_image_placeholders;
-            return records.clone();
+        if let Some(tile) = self.scratch.pattern_tile_records.get(&key) {
+            self.run_draws_vector_image_placeholders |= tile.draws_vector_image_placeholders;
+            self.run_image_draws.extend_from_slice(&tile.image_draws);
+            return tile.records.clone();
         }
         let run_draws_vector_image_placeholders = std::mem::take(&mut self.run_draws_vector_image_placeholders);
+        let run_image_draws = std::mem::take(&mut self.run_image_draws);
         let detached = self.recorder.begin_detached_records();
         // Pattern tiles exclude the root's own transform: patternTransform reaches the replay-side
         // tile shader instead, so the tiling grid repeats under it rather than the content scaling
@@ -814,11 +870,14 @@ impl<O: Observer> PaintRecorder<'_, O> {
             this.walk_svg_resource(pattern, root_transform, false, false, tile_surface_rect);
         });
         let records = Arc::new(self.recorder.finish_detached_records(detached));
-        let tile_draws_vector_image_placeholders = self.run_draws_vector_image_placeholders;
+        let tile = scratch::PatternTileRecords {
+            records: records.clone(),
+            draws_vector_image_placeholders: self.run_draws_vector_image_placeholders,
+            image_draws: self.run_image_draws.clone(),
+        };
         self.run_draws_vector_image_placeholders |= run_draws_vector_image_placeholders;
-        self.scratch
-            .pattern_tile_records
-            .insert(key, (records.clone(), tile_draws_vector_image_placeholders));
+        self.run_image_draws.extend(run_image_draws);
+        self.scratch.pattern_tile_records.insert(key, tile);
         records
     }
 }

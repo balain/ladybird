@@ -16,10 +16,12 @@
 #include <LibCore/StandardPaths.h>
 #include <LibURL/InternalURLs.h>
 #include <LibURL/Parser.h>
+#include <LibUnicode/IDNA.h>
 #include <LibUnicode/Locale.h>
 #include <LibWebCommon/Loader/ContentBlocking.h>
 #include <LibWebCommon/Loader/UserAgent.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/BrowsingSession.h>
 #include <LibWebView/Settings.h>
 #include <LibWebView/Utilities.h>
 
@@ -35,6 +37,7 @@ static constexpr auto TRANSLATION_PREFERS_HIGHER_QUALITY_KEY = "translationPrefe
 static constexpr auto APPEARANCE_KEY = "appearance"sv;
 static constexpr auto SHOW_ALL_TABS_BUTTON_KEY = "showAllTabsButton"sv;
 static constexpr auto SHOW_SIDEBAR_BUTTON_KEY = "showSidebarButton"sv;
+static constexpr auto SHOW_HOME_BUTTON_KEY = "showHomeButton"sv;
 static constexpr auto SHOW_MENU_BAR_KEY = "showMenuBar"sv;
 static constexpr auto ALWAYS_SHOW_SCROLLBARS_KEY = "alwaysShowScrollbars"sv;
 static constexpr auto SHOW_BOOKMARKS_BAR_KEY = "showBookmarksBar"sv;
@@ -58,14 +61,17 @@ static constexpr auto ZOOM_PER_HOST_KEY = "zoomPerHost"sv;
 static constexpr auto ENABLE_FORCE_DARK_KEY = "enableForceDark"sv;
 
 static constexpr auto TAB_SETTINGS_KEY = "tabs"sv;
+static constexpr auto HORIZONTAL_TAB_MIN_WIDTH_PRESET_KEY = "horizontalTabSize"sv;
 static constexpr auto VERTICAL_TABS_ENABLED_KEY = "verticalTabsEnabled"sv;
 static constexpr auto VERTICAL_TABS_EXPANDED_KEY = "verticalTabsExpanded"sv;
 static constexpr auto VERTICAL_TABS_EXPAND_ON_HOVER_KEY = "verticalTabsExpandOnHover"sv;
 static constexpr auto VERTICAL_TABS_POSITION_KEY = "verticalTabsPosition"sv;
+static constexpr auto EXTENSION_SIDE_PANEL_WIDTH_KEY = "extensionSidePanelWidth"sv;
 static constexpr auto VERTICAL_TABS_EXPANDED_WIDTH_KEY = "verticalTabsExpandedWidth"sv;
 static constexpr auto EVERYTHING_IN_SIDEBAR_KEY = "everythingInSidebar"sv;
 static constexpr auto DISCARD_HIDDEN_TABS_AFTER_MINUTES_KEY = "discardHiddenTabsAfterMinutes"sv;
 static constexpr auto TAB_PROCESSES_KEY = "tabProcesses"sv;
+static constexpr auto KEEP_SPARE_WEB_CONTENT_PROCESS_KEY = "keepSpareWebContentProcess"sv;
 
 static constexpr auto BROWSING_BEHAVIOR_KEY = "browsingBehavior"sv;
 static constexpr auto ENABLE_AUTOSCROLL_KEY = "enableAutoscroll"sv;
@@ -216,6 +222,14 @@ static auto const& CONFIG_VARIABLE_DEFINITIONS = *new Array<ConfigVariableDefini
         .array_element_type = {},
     },
     {
+        .id = ConfigVariableID::AllowUnsignedExtensions,
+        .name = "extensions.allow_unsigned"sv,
+        .title = "Allow unsigned extensions"sv,
+        .description = "You’ll need to confirm each installation. Turn this off and restart Ladybird to block unsigned extensions."sv,
+        .default_value = false,
+        .array_element_type = {},
+    },
+    {
         .id = ConfigVariableID::OfferToTrustSelfSignedCertificates,
         .name = "security.certificates.offer_to_trust_self_signed"sv,
         .title = "Offer to trust self-signed certificates"sv,
@@ -232,6 +246,16 @@ static auto const& CONFIG_VARIABLE_DEFINITIONS = *new Array<ConfigVariableDefini
         .array_element_type = {},
         .depends_on = ConfigVariableID::OfferToTrustSelfSignedCertificates,
     },
+#if defined(AK_OS_MACOS)
+    {
+        .id = ConfigVariableID::IgnorePointerInBackgroundWindows,
+        .name = "ui.window.ignore_pointer_in_background_windows"sv,
+        .title = "Ignore the pointer in background windows"sv,
+        .description = "Stops background windows showing changes to hovered elements when the cursor moves, and prevents clicks that bring the window forward from activating anything. Disable this to allow interaction with windows in the background."sv,
+        .default_value = true,
+        .array_element_type = {},
+    },
+#endif
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
     {
         .id = ConfigVariableID::UpdateCheckInterval,
@@ -353,6 +377,30 @@ static constexpr Optional<ColorTheme> color_theme_from_string(StringView theme)
         return ColorTheme::name;
     ENUMERATE_COLOR_THEMES(__ENUMERATE_COLOR_THEME)
 #undef __ENUMERATE_COLOR_THEME
+    return {};
+}
+
+static constexpr StringView horizontal_tab_min_width_preset_to_string(HorizontalTabMinWidthPreset preset)
+{
+    switch (preset) {
+    case HorizontalTabMinWidthPreset::Small:
+        return "small"sv;
+    case HorizontalTabMinWidthPreset::Medium:
+        return "medium"sv;
+    case HorizontalTabMinWidthPreset::Large:
+        return "large"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+static constexpr Optional<HorizontalTabMinWidthPreset> horizontal_tab_min_width_preset_from_string(StringView name)
+{
+    if (name == "small"sv)
+        return HorizontalTabMinWidthPreset::Small;
+    if (name == "medium"sv)
+        return HorizontalTabMinWidthPreset::Medium;
+    if (name == "large"sv)
+        return HorizontalTabMinWidthPreset::Large;
     return {};
 }
 
@@ -617,8 +665,14 @@ void Settings::load_from_json(JsonValue const& json_value)
             m_custom_content_blocker_filters = *filters;
     }
 
-    if (auto dns_settings = json.get(DNS_SETTINGS_KEY); dns_settings.has_value())
+    if (auto dns_settings = json.get(DNS_SETTINGS_KEY); dns_settings.has_value()) {
         m_dns_settings = parse_dns_settings(*dns_settings);
+        if (dns_settings->is_object()) {
+            m_dns_settings_are_automatic = !m_dns_settings.has<SystemDNS>() && dns_settings->as_object().get_bool("auto"sv).value_or(false);
+            if (auto exceptions = dns_settings->as_object().get("exceptions"sv); exceptions.has_value())
+                m_dns_exceptions = parse_dns_exceptions(*exceptions);
+        }
+    }
 
     if (auto config_variables = json.get_object(CONFIG_VARIABLES_KEY); config_variables.has_value()) {
         for (auto const& variable : config_variable_definitions()) {
@@ -873,6 +927,7 @@ JsonValue Settings::serialize_json() const
     JsonObject appearance;
     appearance.set(SHOW_ALL_TABS_BUTTON_KEY, m_appearance.show_all_tabs_button);
     appearance.set(SHOW_SIDEBAR_BUTTON_KEY, m_appearance.show_sidebar_button);
+    appearance.set(SHOW_HOME_BUTTON_KEY, m_appearance.show_home_button);
     appearance.set(SHOW_MENU_BAR_KEY, m_appearance.show_menu_bar);
     appearance.set(ALWAYS_SHOW_SCROLLBARS_KEY, m_appearance.always_show_scrollbars);
     appearance.set(SHOW_BOOKMARKS_BAR_KEY, show_bookmarks_bar_to_string(m_appearance.show_bookmarks_bar));
@@ -896,15 +951,19 @@ JsonValue Settings::serialize_json() const
     settings.set(CONTENT_SETTINGS_KEY, move(content_settings));
 
     JsonObject tab_settings;
+    tab_settings.set(HORIZONTAL_TAB_MIN_WIDTH_PRESET_KEY, horizontal_tab_min_width_preset_to_string(m_tab_settings.horizontal_tab_min_width_preset));
     tab_settings.set(VERTICAL_TABS_ENABLED_KEY, m_tab_settings.vertical_tabs_enabled);
     tab_settings.set(VERTICAL_TABS_EXPANDED_KEY, m_tab_settings.vertical_tabs_expanded);
     tab_settings.set(VERTICAL_TABS_EXPAND_ON_HOVER_KEY, m_tab_settings.vertical_tabs_expand_on_hover);
     tab_settings.set(VERTICAL_TABS_POSITION_KEY, vertical_tabs_position_to_string(m_tab_settings.vertical_tabs_position));
     if (m_tab_settings.vertical_tabs_expanded_width.has_value())
         tab_settings.set(VERTICAL_TABS_EXPANDED_WIDTH_KEY, *m_tab_settings.vertical_tabs_expanded_width);
+    if (m_tab_settings.extension_side_panel_width.has_value())
+        tab_settings.set(EXTENSION_SIDE_PANEL_WIDTH_KEY, *m_tab_settings.extension_side_panel_width);
     tab_settings.set(EVERYTHING_IN_SIDEBAR_KEY, m_tab_settings.everything_in_sidebar);
     tab_settings.set(DISCARD_HIDDEN_TABS_AFTER_MINUTES_KEY, m_tab_settings.discard_hidden_tabs_after_minutes);
     tab_settings.set(TAB_PROCESSES_KEY, tab_processes_to_string(m_tab_settings.tab_processes));
+    tab_settings.set(KEEP_SPARE_WEB_CONTENT_PROCESS_KEY, m_tab_settings.keep_spare_web_content_process);
     settings.set(TAB_SETTINGS_KEY, move(tab_settings));
 
     JsonObject browsing_behavior;
@@ -1007,8 +1066,9 @@ JsonValue Settings::serialize_json() const
     content_blockers.set(CONTENT_BLOCKER_CUSTOM_FILTERS_KEY, m_custom_content_blocker_filters);
     settings.set(CONTENT_BLOCKERS_KEY, move(content_blockers));
 
-    // dnsSettings :: ({ mode: "system" } | { mode: "custom", server: string, port: u16, type: "udp" | "tls", forciblyEnabled: bool, dnssec: bool })
-    //                & { proxy?: { server: string, resolvesAllHostnames: bool } }
+    // dnsSettings :: ({ mode: "system" } | { mode: "custom", server: string, port: u16, type: "udp" | "tls" | "https", path?: string, auto: bool, forciblyEnabled: bool, dnssec: bool })
+    //                & { exceptions: [string], proxy?: { server: string, resolvesAllHostnames: bool } }
+    // The path is where a server of type "https" takes queries.
     JsonObject dns_settings;
     m_dns_settings.visit(
         [&](SystemDNS) {
@@ -1029,7 +1089,24 @@ JsonValue Settings::serialize_json() const
             dns_settings.set("type"sv, "udp"sv);
             dns_settings.set("dnssec"sv, dns.validate_dnssec_locally);
             dns_settings.set("forciblyEnabled"sv, m_dns_override_by_command_line);
+        },
+        [&](DNSOverHTTPS const& doh) {
+            dns_settings.set("mode"sv, "custom"sv);
+            dns_settings.set("server"sv, doh.server_address.view());
+            dns_settings.set("port"sv, doh.port);
+            dns_settings.set("type"sv, "https"sv);
+            dns_settings.set("path"sv, doh.path.view());
+            dns_settings.set("dnssec"sv, doh.validate_dnssec_locally);
+            dns_settings.set("forciblyEnabled"sv, m_dns_override_by_command_line);
         });
+
+    if (!m_dns_settings.has<SystemDNS>())
+        dns_settings.set("auto"sv, m_dns_settings_are_automatic);
+
+    JsonArray dns_exceptions;
+    for (auto const& domain : m_dns_exceptions)
+        dns_exceptions.must_append(domain);
+    dns_settings.set("exceptions"sv, move(dns_exceptions));
 
     // Proxy-side resolution bypasses our DNS server and DNSSEC settings.
     // Settings exist without an application in tests, which have no proxies to speak of.
@@ -1115,6 +1192,19 @@ void Settings::set_new_tab_page_url(URL::URL new_tab_page_url)
         observer.new_tab_page_url_changed();
 }
 
+bool Settings::is_builtin_new_tab_page(URL::URL const& url) const
+{
+    if (url.scheme() != "about"sv)
+        return false;
+    if (url == URL::about_newtab())
+        return true;
+    // Web content can write into about:blank and about:srcdoc, so a page there may not be empty, even when one of them
+    // is chosen as the new tab page.
+    if (url.serialize_path().is_one_of("blank"sv, "srcdoc"sv))
+        return false;
+    return url == m_new_tab_page_url;
+}
+
 void Settings::set_restore_previous_session(bool restore_previous_session)
 {
     m_restore_previous_session = restore_previous_session;
@@ -1169,6 +1259,8 @@ Appearance Settings::parse_appearance(JsonValue const& settings)
         appearance.show_all_tabs_button = *show_all_tabs_button;
     if (auto show_sidebar_button = settings.as_object().get_bool(SHOW_SIDEBAR_BUTTON_KEY); show_sidebar_button.has_value())
         appearance.show_sidebar_button = *show_sidebar_button;
+    if (auto show_home_button = settings.as_object().get_bool(SHOW_HOME_BUTTON_KEY); show_home_button.has_value())
+        appearance.show_home_button = *show_home_button;
     if (auto show_menu_bar = settings.as_object().get_bool(SHOW_MENU_BAR_KEY); show_menu_bar.has_value())
         appearance.show_menu_bar = *show_menu_bar;
     if (auto always_show_scrollbars = settings.as_object().get_bool(ALWAYS_SHOW_SCROLLBARS_KEY); always_show_scrollbars.has_value())
@@ -1257,6 +1349,80 @@ void Settings::set_force_dark_for_host(String const& host, bool enabled)
         observer.content_settings_changed();
 }
 
+bool Settings::force_dark_for_host(StringView host, IsPrivate is_private) const
+{
+    if (is_private == IsPrivate::Yes) {
+        if (auto enabled = m_private_force_dark_per_host.get(host); enabled.has_value())
+            return *enabled;
+    }
+    return force_dark_for_host(host);
+}
+
+void Settings::set_force_dark_for_host(String const& host, bool enabled, IsPrivate is_private)
+{
+    if (is_private == IsPrivate::No) {
+        set_force_dark_for_host(host, enabled);
+        return;
+    }
+    if (host.is_empty() || m_private_force_dark_per_host.get(host) == enabled)
+        return;
+    m_private_force_dark_per_host.set(host, enabled);
+    if (on_private_force_dark_change)
+        on_private_force_dark_change(host, enabled);
+    for (auto& observer : m_observers)
+        observer.content_settings_changed();
+}
+
+HashMap<String, bool> Settings::force_dark_per_host(IsPrivate is_private) const
+{
+    auto per_host = m_content_settings.force_dark_per_host;
+    if (is_private == IsPrivate::Yes) {
+        for (auto const& [host, enabled] : m_private_force_dark_per_host)
+            per_host.set(host, enabled);
+    }
+    return per_host;
+}
+
+void Settings::reset_private_force_dark_for_host(StringView host)
+{
+    if (!m_private_force_dark_per_host.remove(host))
+        return;
+    if (on_private_force_dark_change)
+        on_private_force_dark_change(MUST(String::from_utf8(host)), {});
+    for (auto& observer : m_observers)
+        observer.content_settings_changed();
+}
+
+double Settings::zoom_for_host(StringView host, IsPrivate is_private) const
+{
+    if (is_private == IsPrivate::Yes) {
+        if (auto zoom_level = m_private_zoom_per_host.get(host); zoom_level.has_value())
+            return *zoom_level;
+    }
+    return zoom_for_host(host);
+}
+
+void Settings::set_zoom_for_host(String const& host, double zoom_level, IsPrivate is_private)
+{
+    if (is_private == IsPrivate::No) {
+        set_zoom_for_host(host, zoom_level);
+        return;
+    }
+    if (host.is_empty() || m_private_zoom_per_host.get(host) == zoom_level)
+        return;
+    m_private_zoom_per_host.set(host, zoom_level);
+    for (auto& observer : m_observers)
+        observer.content_settings_changed();
+}
+
+void Settings::forget_private_host_settings()
+{
+    m_private_force_dark_per_host.clear();
+    m_private_zoom_per_host.clear();
+    if (on_private_host_settings_forgotten)
+        on_private_host_settings_forgotten();
+}
+
 void Settings::reset_host_setting(HostSetting setting, Optional<StringView> host)
 {
     auto reset = [&](auto& overrides) {
@@ -1321,6 +1487,10 @@ TabSettings Settings::parse_tab_settings(JsonValue const& settings)
 
     TabSettings tab_settings;
 
+    if (auto preset_name = settings.as_object().get_string(HORIZONTAL_TAB_MIN_WIDTH_PRESET_KEY); preset_name.has_value()) {
+        if (auto preset = horizontal_tab_min_width_preset_from_string(*preset_name); preset.has_value())
+            tab_settings.horizontal_tab_min_width_preset = *preset;
+    }
     if (auto vertical_tabs_enabled = settings.as_object().get_bool(VERTICAL_TABS_ENABLED_KEY); vertical_tabs_enabled.has_value())
         tab_settings.vertical_tabs_enabled = *vertical_tabs_enabled;
     if (auto vertical_tabs_expanded = settings.as_object().get_bool(VERTICAL_TABS_EXPANDED_KEY); vertical_tabs_expanded.has_value())
@@ -1333,6 +1503,7 @@ TabSettings Settings::parse_tab_settings(JsonValue const& settings)
     }
     if (auto vertical_tabs_expanded_width = settings.as_object().get_integer<u16>(VERTICAL_TABS_EXPANDED_WIDTH_KEY); vertical_tabs_expanded_width.has_value())
         tab_settings.vertical_tabs_expanded_width = *vertical_tabs_expanded_width;
+    tab_settings.extension_side_panel_width = settings.as_object().get_integer<u16>(EXTENSION_SIDE_PANEL_WIDTH_KEY);
     if (auto everything_in_sidebar = settings.as_object().get_bool(EVERYTHING_IN_SIDEBAR_KEY); everything_in_sidebar.has_value())
         tab_settings.everything_in_sidebar = *everything_in_sidebar;
     if (auto minutes = settings.as_object().get_integer<u32>(DISCARD_HIDDEN_TABS_AFTER_MINUTES_KEY); minutes.has_value())
@@ -1341,6 +1512,8 @@ TabSettings Settings::parse_tab_settings(JsonValue const& settings)
         if (auto parsed_tab_processes = tab_processes_from_string(*tab_processes); parsed_tab_processes.has_value())
             tab_settings.tab_processes = *parsed_tab_processes;
     }
+    if (auto keep_spare_web_content_process = settings.as_object().get_bool(KEEP_SPARE_WEB_CONTENT_PROCESS_KEY); keep_spare_web_content_process.has_value())
+        tab_settings.keep_spare_web_content_process = *keep_spare_web_content_process;
 
     return tab_settings;
 }
@@ -1589,6 +1762,9 @@ DNSSettings Settings::parse_dns_settings(JsonValue const& dns_settings)
                     return DNSOverTLS { .server_address = server->to_byte_string(), .port = *port, .validate_dnssec_locally = validate_dnssec_locally.value_or(false) };
                 if (*type == "udp"sv)
                     return DNSOverUDP { .server_address = server->to_byte_string(), .port = *port, .validate_dnssec_locally = validate_dnssec_locally.value_or(false) };
+                // RFC 8484, 4.1. The HTTP Request: the server takes queries at the path of its URI.
+                if (auto path = dns_settings_object.get_string("path"sv); *type == "https"sv && path.has_value() && path->starts_with('/'))
+                    return DNSOverHTTPS { .server_address = server->to_byte_string(), .port = *port, .path = path->to_byte_string(), .validate_dnssec_locally = validate_dnssec_locally.value_or(false) };
             }
         }
     }
@@ -1727,9 +1903,56 @@ void Settings::set_custom_content_blocker_filters(String filters)
         observer.content_blocker_settings_changed();
 }
 
-void Settings::set_dns_settings(DNSSettings const& dns_settings, bool override_by_command_line)
+Vector<String> Settings::parse_dns_exceptions(JsonValue const& exceptions)
+{
+    Vector<String> domains;
+    if (!exceptions.is_array())
+        return domains;
+
+    exceptions.as_array().for_each([&](JsonValue const& exception) {
+        if (!exception.is_string())
+            return;
+
+        // "*.example.com", ".example.com" and "example.com." all mean example.com and the names within it.
+        auto domain = exception.as_string().bytes_as_string_view().trim_whitespace();
+        if (domain.starts_with("*."sv))
+            domain = domain.substring_view(2);
+        domain = domain.trim("."sv);
+
+        // A name in another script is looked up by its ASCII form, which is what the resolver compares these to.
+        // NB: Names that hosts have without being hostnames, such as ones with an underscore, are as good here.
+        auto ascii_domain = Unicode::IDNA::to_ascii(Utf8View { domain }, { .check_hyphens = Unicode::IDNA::CheckHyphens::No, .verify_dns_length = Unicode::IDNA::VerifyDnsLength::No });
+        if (ascii_domain.is_error())
+            return;
+        // NB: Some full stops, such as U+3002, only become ones here.
+        domain = ascii_domain.value().bytes_as_string_view().trim("."sv);
+
+        auto is_domain = !domain.is_empty() && all_of(domain, [](char c) { return is_ascii_alphanumeric(c) || c == '-' || c == '_' || c == '.'; }) && !domain.contains(".."sv);
+        if (!is_domain)
+            return;
+
+        auto lowercase_domain = domain.to_ascii_lowercase_string();
+        if (!domains.contains_slow(lowercase_domain))
+            domains.append(move(lowercase_domain));
+    });
+    return domains;
+}
+
+void Settings::set_dns_exceptions(Vector<String> exceptions)
+{
+    if (m_dns_exceptions == exceptions)
+        return;
+    m_dns_exceptions = move(exceptions);
+    persist_settings();
+
+    for (auto& observer : m_observers)
+        observer.dns_settings_changed();
+}
+
+void Settings::set_dns_settings(DNSSettings const& dns_settings, bool override_by_command_line, bool is_automatic)
 {
     m_dns_settings = dns_settings;
+    m_dns_settings_are_automatic = is_automatic && !dns_settings.has<SystemDNS>();
     m_dns_override_by_command_line = override_by_command_line;
 
     if (!override_by_command_line)

@@ -1,39 +1,37 @@
-$cf992826 super-evaluation-order.js:1:1
+$417fdde1 super-evaluation-order.js:1:1
   Registers: 11
   Blocks:    1
+  Environment layout 0:
+    [0] `A` StrictImmutable = <Empty>
   Constants:
     [0] = Undefined
-    [1] = String("read")
-    [2] = String("write")
-    [3] = String("update")
 
 block0:
   [   0] Enter
   [   1] GetLexicalEnvironment dst:reg4
   [   3] Mov dst:reg5, src:Undefined
-  [   6] CreateLexicalEnvironment dst:reg7, parent:reg4, capacity:1, is_catch_environment:false
-  [  12] CreateVariable `A`, is_immutable:true, is_global:false, is_strict:true
-  [  19] GetGlobal value_feedback:0, dst:reg9, `Object`
-  [  21] GetClassProtoParent dst:reg10, super_class:reg9
-  [  24] SetLexicalEnvironment environment:reg4
-  [  26] NewClass dst:reg6, super_class:reg9, proto_parent:reg10, class_environment:reg7, class_blueprint_index:0, element_keys_are_in_array:false, element_keys:[element_keys:String("read"), element_keys:String("write"), element_keys:String("update")]
-  [  37] DynamicInitializeLexicalBinding `A`, src:reg6
-  [  3d] GetGlobal value_feedback:1, dst:reg6, `A`
-  [  45] CallConstruct call_feedback:0, dst:reg6, callee:reg6
-  [  4b] GetById dst:reg7, base:reg6, `read`
-  [  52] Call call_feedback:1, dst:reg5, callee:reg7, this_value:reg6
-  [  59] GetGlobal value_feedback:2, dst:reg6, `A`
-  [  61] CallConstruct call_feedback:2, dst:reg6, callee:reg6
-  [  67] GetById dst:reg7, base:reg6, `write`
-  [  6e] Call call_feedback:3, dst:reg5, callee:reg7, this_value:reg6
-  [  75] GetGlobal value_feedback:3, dst:reg6, `A`
-  [  7d] CallConstruct call_feedback:4, dst:reg6, callee:reg6
-  [  83] GetById dst:reg7, base:reg6, `update`
-  [  8a] Call call_feedback:5, dst:reg5, callee:reg7, this_value:reg6
-  [  91] End value:reg5
+  [   6] CreateLexicalEnvironment dst:reg7, parent:reg4, layout:0
+  [   d] GetGlobal value_feedback:0, dst:reg9, `Object`
+  [  15] GetClassProtoParent dst:reg10, super_class:reg9
+  [  18] SetLexicalEnvironment environment:reg4
+  [  1a] NewClass dst:reg6, super_class:reg9, proto_parent:reg10, class_environment:reg7, class_blueprint_index:0, element_keys_are_in_array:false
+  [  28] DynamicInitializeLexicalBinding `A`, src:reg6
+  [  2e] GetGlobal value_feedback:1, dst:reg6, `A`
+  [  36] CallConstruct call_feedback:0, dst:reg6, callee:reg6
+  [  3c] GetById dst:reg7, base:reg6, `read`
+  [  43] Call call_feedback:1, dst:reg5, callee:reg7, this_value:reg6
+  [  4a] GetGlobal value_feedback:2, dst:reg6, `A`
+  [  52] CallConstruct call_feedback:2, dst:reg6, callee:reg6
+  [  58] GetById dst:reg7, base:reg6, `write`
+  [  5f] Call call_feedback:3, dst:reg5, callee:reg7, this_value:reg6
+  [  66] GetGlobal value_feedback:3, dst:reg6, `A`
+  [  6e] CallConstruct call_feedback:4, dst:reg6, callee:reg6
+  [  74] GetById dst:reg7, base:reg6, `update`
+  [  7b] Call call_feedback:5, dst:reg5, callee:reg7, this_value:reg6
+  [  82] End value:reg5
 
 
-A$f6c9e738 super-evaluation-order.js:1:1
+A$46f62649 super-evaluation-order.js:1:1
   Registers: 7
   Blocks:    1
 
@@ -41,22 +39,22 @@ block0:
   [   0] Enter
   [   1] GetSuperConstructor dst:reg5
   [   3] SuperCallWithForwardedArguments call_feedback:0, dst:reg6, super_constructor:reg5
-  [   8] BindThisFromSuperCall result:reg6
-  [   a] Return value:reg6
+  [   8] BindThisFromSuperCall result:reg6, initializes_instance_elements:false
+  [   b] Return value:reg6
 
 
 read$4b849658 super-evaluation-order.js:3:9
-  Registers: 7
+  Registers: 6
   Blocks:    1
 
 block0:
   [   0] Enter
   [   1] ResolveSuperBase dst:reg5
-  [   3] GetByIdWithThis dst:reg6, base:reg5, `x`, this_value:this
-  [   b] Return value:reg6
+  [   3] GetByIdWithThis dst:reg5, base:reg5, `x`, this_value:this
+  [   b] Return value:reg5
 
 
-write$16eb1bc4 super-evaluation-order.js:6:20
+write$076fd8f7 super-evaluation-order.js:6:20
   Registers: 6
   Blocks:    1
   Constants:
@@ -66,11 +64,11 @@ write$16eb1bc4 super-evaluation-order.js:6:20
 block0:
   [   0] Enter
   [   1] ResolveSuperBase dst:reg5
-  [   3] PutByIdWithThis base:reg5, this_value:this, `x`, src:Int32(42), kind:Normal
-  [   c] End value:Undefined
+  [   3] PutByIdWithThis base:reg5, this_value:this, `x`, src:Int32(42)
+  [   b] End value:Undefined
 
 
-update$914a4af7 super-evaluation-order.js:9:16
+update$a0c58dc4 super-evaluation-order.js:9:16
   Registers: 7
   Blocks:    1
   Constants:
@@ -81,5 +79,5 @@ block0:
   [   1] ResolveSuperBase dst:reg5
   [   3] GetByIdWithThis dst:reg6, base:reg5, `x`, this_value:this
   [   b] Increment arith_feedback:0, dst:reg6
-  [   f] PutByIdWithThis base:reg5, this_value:this, `x`, src:reg6, kind:Normal
-  [  18] End value:Undefined
+  [   f] PutByIdWithThis base:reg5, this_value:this, `x`, src:reg6
+  [  17] End value:Undefined

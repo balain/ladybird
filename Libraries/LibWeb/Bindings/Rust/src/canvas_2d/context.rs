@@ -21,7 +21,9 @@ use libgfx_rust::path::Path;
 use libgfx_rust::{AffineTransform, Color, CompositingAndBlendingOperator, FloatRect, IntRect, IntSize, WindingRule};
 use libjs_rust::api::{DeferGc, ForeignCellSlot, Gc, GcRefCell, GcRefMut, Realm, Trace, Visitor, Vm};
 
-use super::canvas::{Canvas, FontMetricsSource, FontSelection, ResolvedFont, StyleValue, parse_color};
+use libweb_rust::canvas_values::{CanvasFontMetrics, CanvasParsedFont, CanvasStyleValue, parse_color};
+
+use super::canvas::{Canvas, FontSelection, ResolvedFont, font_metrics_of};
 use super::drawing_state::{CanvasColor, DrawingState, FillOrStrokeStyle};
 use super::host::CompositorTransport;
 use crate::bindings::interface::Wrappable;
@@ -115,12 +117,24 @@ struct CachedReadback {
 /// entry with neither is a parse failure.
 struct ColorCacheEntry {
     input: Utf16String,
-    parsed_value: Option<StyleValue>,
+    parsed_value: Option<CanvasStyleValue>,
     resolved_color: Option<CanvasColor>,
 }
 
 const MAX_COLOR_CACHE_SIZE: usize = 8;
 const MAX_COLOR_CACHE_INPUT_LENGTH: usize = 128;
+
+/// A value of the font attribute, parsed. An entry without a parsed value is a parse failure. A font that depends on
+/// the style of the canvas is resolved on every use, so only a font that does not is stored, with the text drawing
+/// styles that it was resolved with.
+struct FontCacheEntry {
+    input: Utf16String,
+    parsed_value: Option<CanvasParsedFont>,
+    resolved_font: Option<(FontSelection, ResolvedFont)>,
+}
+
+const MAX_FONT_CACHE_SIZE: usize = 16;
+const MAX_FONT_CACHE_INPUT_LENGTH: usize = 256;
 
 /// What a context is created with.
 pub(crate) struct ContextParameters {
@@ -132,7 +146,7 @@ pub(crate) struct ContextParameters {
 #[derive(Trace)]
 pub(crate) struct ContextState {
     canvas_cell: ForeignCellSlot,
-    #[gc(untraced)]
+    #[gc(untraced = "canvas_cell keeps the canvas alive")]
     canvas: Canvas,
     #[gc(untraced)]
     pub(crate) context_attributes: CanvasRenderingContext2DSettings,
@@ -163,6 +177,8 @@ pub(crate) struct ContextState {
     cached_readback: RefCell<Option<CachedReadback>>,
     #[gc(untraced)]
     color_cache: RefCell<Vec<ColorCacheEntry>>,
+    #[gc(untraced)]
+    font_cache: RefCell<Vec<FontCacheEntry>>,
 }
 
 fn empty_path() -> Path {
@@ -170,11 +186,12 @@ fn empty_path() -> Path {
 }
 
 /// The paint of a draw with the style in a context of the color space, with the image of a pattern added to the stream
-/// of the recorder.
+/// of the recorder. A pattern samples its image smoothly where the context has image smoothing enabled.
 pub(crate) fn paint_of<'a>(
     recorder: &CanvasRecorder,
     style: &'a FillOrStrokeStyle,
     color_space: PredefinedColorSpace,
+    image_smoothing_enabled: bool,
 ) -> Paint<'a> {
     match style {
         FillOrStrokeStyle::Color(color) => Paint::Color(color.in_color_space),
@@ -184,6 +201,7 @@ pub(crate) fn paint_of<'a>(
             image: pattern.image().map(|frame| recorder.add_image_frame(frame)),
             repetition: pattern.repetition(),
             transform: pattern.transform(),
+            smoothing_enabled: image_smoothing_enabled,
         },
     }
 }
@@ -192,7 +210,7 @@ impl ContextState {
     pub(crate) fn new(_: &DeferGc<'_>, parameters: ContextParameters) -> Self {
         let canvas_cell = ForeignCellSlot::empty();
         // SAFETY: The canvas is a live cell of the heap that the runtime allocates from.
-        unsafe { canvas_cell.set(Some(parameters.canvas.cell)) };
+        unsafe { canvas_cell.set(Some(parameters.canvas.cell())) };
         Self {
             canvas_cell,
             canvas: parameters.canvas,
@@ -206,6 +224,7 @@ impl ContextState {
             backing_storage: RefCell::new(None),
             cached_readback: RefCell::new(None),
             color_cache: RefCell::new(Vec::new()),
+            font_cache: RefCell::new(Vec::new()),
         }
     }
 
@@ -548,8 +567,8 @@ impl ContextState {
 
     /// What the font of the current drawing state is resolved with, for the CSS values that are resolved against the
     /// canvas.
-    pub(crate) fn font_metrics_source(&self) -> FontMetricsSource {
-        FontMetricsSource::of(self.drawing_state().font.as_ref())
+    pub(crate) fn font_metrics(&self) -> CanvasFontMetrics {
+        font_metrics_of(self.drawing_state().font.as_ref())
     }
 
     /// https://drafts.csswg.org/css-color-4/#parse-a-css-color-value
@@ -622,9 +641,9 @@ impl ContextState {
         //         lengths are absolutized (i.e. using the canvas' font rather than the element's) in other canvas values
         //         (e.g. letterSpacing) so we instead use a computation context based on the drawing state. See
         //         https://github.com/whatwg/html/issues/12505.
-        let used_color =
-            self.canvas
-                .resolve_color(&color, self.font_metrics_source(), self.context_attributes.color_space);
+        let used_color = self
+            .canvas
+            .resolve_color(&color, self.font_metrics(), self.context_attributes.color_space);
 
         // 3. Return used color.
         Some(used_color)
@@ -633,9 +652,66 @@ impl ContextState {
     /// Sets the font of the current drawing state, unless the value is not a CSS font.
     pub(crate) fn assign_font(&self, vm: &Vm, font: &Utf16String) {
         let font_selection = FontSelection::of(&self.drawing_state());
-        if let Some(font) = self.canvas.resolve_font(font, font_selection) {
-            self.drawing_state_mut(vm).font = Some(font);
+
+        // OPTIMIZATION: Text renderers often assign the font before every glyph, and alternate between a few fonts.
+        let input_is_cacheable = font.length_in_code_units() <= MAX_FONT_CACHE_INPUT_LENGTH;
+        let mut cached = None;
+        if input_is_cacheable {
+            let mut font_cache = self.font_cache.borrow_mut();
+            if let Some(index) = font_cache.iter().rposition(|entry| entry.input == *font) {
+                let entry = font_cache.remove(index);
+                cached = Some((entry.parsed_value.clone(), entry.resolved_font.clone()));
+                font_cache.push(entry);
+            }
         }
+
+        let (parsed_value, resolved_font) = match cached {
+            Some(cached) => cached,
+            None => {
+                let parsed_value = self.canvas.parse_font(font);
+                if input_is_cacheable {
+                    let mut font_cache = self.font_cache.borrow_mut();
+                    if font_cache.len() == MAX_FONT_CACHE_SIZE {
+                        font_cache.remove(0);
+                    }
+                    font_cache.push(FontCacheEntry {
+                        input: font.clone(),
+                        parsed_value: parsed_value.clone(),
+                        resolved_font: None,
+                    });
+                }
+                (parsed_value, None)
+            }
+        };
+        let Some(parsed_value) = parsed_value else {
+            return;
+        };
+
+        // NB: A font is only as good as the font environment that chose it, and the text drawing styles it was
+        //     resolved with.
+        if let Some((resolved_font_selection, resolved_font)) = resolved_font {
+            self.canvas.update_style_for_font();
+            if resolved_font.environment_generation != self.canvas.font_environment_generation() {
+                // NB: Every font of the old environment is stale now, and would only keep its font data alive.
+                for entry in self.font_cache.borrow_mut().iter_mut() {
+                    entry.resolved_font = None;
+                }
+            } else if resolved_font_selection == font_selection {
+                self.drawing_state_mut(vm).font = Some(resolved_font);
+                return;
+            }
+        }
+
+        let Some(resolved_font) = self.canvas.resolve_font(&parsed_value, font_selection) else {
+            return;
+        };
+        if resolved_font.is_context_independent
+            && let Some(entry) = self.font_cache.borrow_mut().last_mut()
+            && entry.input == *font
+        {
+            entry.resolved_font = Some((font_selection, resolved_font.clone()));
+        }
+        self.drawing_state_mut(vm).font = Some(resolved_font);
     }
 
     /// Whether the direction of text is 'rtl', as step 7 of the text preparation algorithm determines it,
@@ -669,9 +745,7 @@ impl ContextState {
     pub(crate) fn resolved_word_spacing(&self) -> f32 {
         let word_spacing = self.drawing_state().word_spacing.clone();
         match word_spacing {
-            Some(word_spacing) => self
-                .canvas
-                .resolve_length(&word_spacing.length, self.font_metrics_source()),
+            Some(word_spacing) => self.canvas.resolve_length(&word_spacing.length, self.font_metrics()),
             None => 0.0,
         }
     }
@@ -707,9 +781,7 @@ impl ContextState {
     pub(crate) fn resolved_letter_spacing(&self) -> f32 {
         let letter_spacing = self.drawing_state().letter_spacing.clone();
         match letter_spacing {
-            Some(letter_spacing) => self
-                .canvas
-                .resolve_length(&letter_spacing.length, self.font_metrics_source()),
+            Some(letter_spacing) => self.canvas.resolve_length(&letter_spacing.length, self.font_metrics()),
             None => 0.0,
         }
     }
@@ -746,7 +818,9 @@ impl ContextState {
     pub(crate) fn compositing(state: &DrawingState) -> Compositing<'_> {
         Compositing {
             filter: state.filter.as_deref(),
-            filter_in_bitmap_space: false,
+            // https://html.spec.whatwg.org/multipage/canvas.html#filters
+            // Filter coordinates are not affected by the current transformation matrix.
+            filter_in_bitmap_space: state.filter.is_some() && !state.transform.is_identity(),
             global_alpha: state.global_alpha,
             compositing_and_blending_operator: state.current_compositing_and_blending_operator,
             shadow: Self::shadow_of(state),
@@ -799,7 +873,12 @@ impl ContextState {
         {
             let state = self.drawing_state();
             self.record_draw(&state, |recorder, compositing| {
-                let paint = paint_of(recorder, &state.fill_style, self.context_attributes.color_space);
+                let paint = paint_of(
+                    recorder,
+                    &state.fill_style,
+                    self.context_attributes.color_space,
+                    state.image_smoothing_enabled,
+                );
                 recorder.fill_path(path, &paint, winding_rule, compositing);
             });
         }
@@ -830,7 +909,12 @@ impl ContextState {
                 dash_offset: state.line_dash_offset,
             };
             self.record_draw(&state, |recorder, compositing| {
-                let paint = paint_of(recorder, &state.stroke_style, self.context_attributes.color_space);
+                let paint = paint_of(
+                    recorder,
+                    &state.stroke_style,
+                    self.context_attributes.color_space,
+                    state.image_smoothing_enabled,
+                );
                 recorder.stroke_path(path, &paint, &stroke, compositing);
             });
         }
@@ -877,7 +961,7 @@ pub(crate) fn multiply_transforms(transform: AffineTransform, other: AffineTrans
     )
 }
 
-/// The transform rotated by the angle in radians, as Gfx::AffineTransform::rotate_radians().
+/// The transform rotated by the angle in radians.
 pub(crate) fn rotated(transform: AffineTransform, radians: f32) -> AffineTransform {
     let (sin, cos) = math::sincos(radians);
     multiply_transforms(transform, AffineTransform::new(cos, sin, -sin, cos, 0.0, 0.0))

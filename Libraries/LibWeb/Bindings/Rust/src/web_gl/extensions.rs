@@ -5,14 +5,14 @@
  */
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, GcWeak, Object, Trace, Vm};
+use libjs_rust::api::{Gc, Object, Trace, Vm};
 
 use super::canvas::expose_experimental_interfaces;
 use super::gl_string::ascii_bytes;
 use super::state::{ContextState, WebGLVersion};
-use crate::bindings::CallContext;
 use crate::bindings::interface::{Ref, create_dictionary_object, wrap};
-use crate::bindings::realm_data::{WrapperWorld, wrapper_world_of};
+use crate::bindings::setlike::WorldEntries;
+use crate::bindings::world::BrandedCallContext;
 
 macro_rules! enums_of_extension_interfaces {
     ($($module:ident :: $interface:ident),+ $(,)?) => {
@@ -37,7 +37,7 @@ macro_rules! enums_of_extension_interfaces {
         }
 
         impl ExtensionObject {
-            fn wrap(self, cx: &CallContext) -> Gc<Object> {
+            fn wrap(self, cx: &BrandedCallContext<'_>) -> Gc<Object> {
                 match self {
                     $(Self::$interface(extension) => wrap(cx, extension),)+
                 }
@@ -51,17 +51,20 @@ macro_rules! enums_of_extension_interfaces {
 //     enum ExtensionInterface { ANGLEInstancedArrays, .. }
 //     impl ExtensionInterface { fn create(self, vm: &Vm, context: &ContextState) -> ExtensionObject { .. } }
 //     pub(crate) enum ExtensionObject { ANGLEInstancedArrays(Ref<ANGLEInstancedArrays>), .. }
-//     impl ExtensionObject { fn wrap(self, cx: &CallContext) -> Gc<Object> { .. } }
+//     impl ExtensionObject { fn wrap(self, cx: &BrandedCallContext<'_>) -> Gc<Object> { .. } }
 enums_of_extension_interfaces! {
     angle_instanced_arrays::ANGLEInstancedArrays,
     ext_blend_min_max::EXTBlendMinMax,
     ext_color_buffer_float::EXTColorBufferFloat,
+    ext_color_buffer_half_float::EXTColorBufferHalfFloat,
     ext_render_snorm::EXTRenderSnorm,
     ext_texture_filter_anisotropic::EXTTextureFilterAnisotropic,
     ext_texture_norm16::EXTTextureNorm16,
+    khr_parallel_shader_compile::KHRParallelShaderCompile,
     oes_element_index_uint::OESElementIndexUint,
     oes_standard_derivatives::OESStandardDerivatives,
     oes_texture_float::OESTextureFloat,
+    oes_texture_half_float::OESTextureHalfFloat,
     oes_vertex_array_object::OESVertexArrayObject,
     web_gl_compressed_texture_s3tc::WebGLCompressedTextureS3tc,
     web_gl_compressed_texture_s3tc_srgb::WebGLCompressedTextureS3tcSrgb,
@@ -97,7 +100,7 @@ static AVAILABLE_WEBGL_EXTENSIONS: [Extension; 53] = [
     Extension { name: "OES_standard_derivatives", required_angle_extensions: &["GL_OES_standard_derivatives"], kind: Kind::Interface(ExtensionInterface::OESStandardDerivatives), only_for_webgl_version: Some(WebGLVersion::WebGL1) },
     Extension { name: "EXT_float_blend", required_angle_extensions: &["GL_EXT_float_blend"], kind: Kind::EmptyObject, only_for_webgl_version: None },
     Extension { name: "EXT_frag_depth", required_angle_extensions: &["GL_EXT_frag_depth"], kind: Kind::NotImplemented, only_for_webgl_version: Some(WebGLVersion::WebGL1) },
-    Extension { name: "EXT_color_buffer_half_float", required_angle_extensions: &["GL_EXT_color_buffer_half_float"], kind: Kind::NotImplemented, only_for_webgl_version: None },
+    Extension { name: "EXT_color_buffer_half_float", required_angle_extensions: &["GL_EXT_color_buffer_half_float"], kind: Kind::Interface(ExtensionInterface::EXTColorBufferHalfFloat), only_for_webgl_version: None },
     Extension { name: "EXT_sRGB", required_angle_extensions: &["GL_EXT_sRGB"], kind: Kind::NotImplemented, only_for_webgl_version: Some(WebGLVersion::WebGL1) },
     Extension { name: "WEBGL_compressed_texture_astc", required_angle_extensions: &["KHR_texture_compression_astc_hdr", "KHR_texture_compression_astc_ldr"], kind: Kind::NotImplemented, only_for_webgl_version: None },
     Extension { name: "WEBGL_depth_texture", required_angle_extensions: &["GL_ANGLE_depth_texture"], kind: Kind::NotImplemented, only_for_webgl_version: Some(WebGLVersion::WebGL1) },
@@ -111,8 +114,8 @@ static AVAILABLE_WEBGL_EXTENSIONS: [Extension; 53] = [
     Extension { name: "WEBGL_clip_cull_distance", required_angle_extensions: &["GL_EXT_clip_cull_distance"], kind: Kind::NotImplemented, only_for_webgl_version: Some(WebGLVersion::WebGL2) },
     Extension { name: "ANGLE_instanced_arrays", required_angle_extensions: &["GL_ANGLE_instanced_arrays"], kind: Kind::Interface(ExtensionInterface::ANGLEInstancedArrays), only_for_webgl_version: Some(WebGLVersion::WebGL1) },
     Extension { name: "EXT_shader_texture_lod", required_angle_extensions: &["GL_EXT_shader_texture_lod"], kind: Kind::NotImplemented, only_for_webgl_version: Some(WebGLVersion::WebGL1) },
-    Extension { name: "OES_texture_half_float", required_angle_extensions: &["GL_OES_texture_half_float"], kind: Kind::NotImplemented, only_for_webgl_version: Some(WebGLVersion::WebGL1) },
-    Extension { name: "KHR_parallel_shader_compile", required_angle_extensions: &["GL_KHR_parallel_shader_compile"], kind: Kind::NotImplemented, only_for_webgl_version: None },
+    Extension { name: "OES_texture_half_float", required_angle_extensions: &["GL_OES_texture_half_float"], kind: Kind::Interface(ExtensionInterface::OESTextureHalfFloat), only_for_webgl_version: Some(WebGLVersion::WebGL1) },
+    Extension { name: "KHR_parallel_shader_compile", required_angle_extensions: &["GL_KHR_parallel_shader_compile"], kind: Kind::Interface(ExtensionInterface::KHRParallelShaderCompile), only_for_webgl_version: None },
     Extension { name: "WEBGL_compressed_texture_pvrtc", required_angle_extensions: &["GL_IMG_texture_compression_pvrtc"], kind: Kind::NotImplemented, only_for_webgl_version: None },
     Extension { name: "EXT_clip_control", required_angle_extensions: &["GL_EXT_clip_control"], kind: Kind::NotImplemented, only_for_webgl_version: None },
     Extension { name: "EXT_blend_minmax", required_angle_extensions: &["GL_EXT_blend_minmax"], kind: Kind::Interface(ExtensionInterface::EXTBlendMinMax), only_for_webgl_version: Some(WebGLVersion::WebGL1) },
@@ -122,7 +125,7 @@ static AVAILABLE_WEBGL_EXTENSIONS: [Extension; 53] = [
     Extension { name: "WEBGL_debug_shaders", required_angle_extensions: &[], kind: Kind::NotImplemented, only_for_webgl_version: None },
     Extension { name: "OES_shader_multisample_interpolation", required_angle_extensions: &["GL_OES_shader_multisample_interpolation"], kind: Kind::NotImplemented, only_for_webgl_version: Some(WebGLVersion::WebGL2) },
     Extension { name: "EXT_color_buffer_float", required_angle_extensions: &["GL_EXT_color_buffer_float"], kind: Kind::Interface(ExtensionInterface::EXTColorBufferFloat), only_for_webgl_version: Some(WebGLVersion::WebGL2) },
-    Extension { name: "OES_texture_half_float_linear", required_angle_extensions: &["GL_OES_texture_half_float_linear"], kind: Kind::NotImplemented, only_for_webgl_version: Some(WebGLVersion::WebGL1) },
+    Extension { name: "OES_texture_half_float_linear", required_angle_extensions: &["GL_OES_texture_half_float_linear"], kind: Kind::EmptyObject, only_for_webgl_version: Some(WebGLVersion::WebGL1) },
     Extension { name: "EXT_texture_compression_rgtc", required_angle_extensions: &["GL_EXT_texture_compression_rgtc"], kind: Kind::NotImplemented, only_for_webgl_version: None },
     Extension { name: "EXT_render_snorm", required_angle_extensions: &["GL_EXT_render_snorm"], kind: Kind::Interface(ExtensionInterface::EXTRenderSnorm), only_for_webgl_version: Some(WebGLVersion::WebGL2) },
     Extension { name: "WEBGL_blend_func_extended", required_angle_extensions: &["GL_EXT_blend_func_extended"], kind: Kind::NotImplemented, only_for_webgl_version: None },
@@ -151,7 +154,7 @@ pub(crate) struct EnabledExtension {
 
 pub(crate) struct EnabledEmptyExtension {
     name: &'static str,
-    objects: Vec<(WrapperWorld, GcWeak<Object>)>,
+    objects: WorldEntries<Object>,
 }
 
 fn is_supported(context: &ContextState, extension: &Extension) -> bool {
@@ -182,7 +185,7 @@ impl ContextState {
     }
 
     /// https://registry.khronos.org/webgl/specs/latest/1.0/#5.14.14
-    pub(crate) fn extension(&self, cx: &CallContext, name: &Utf16String) -> Option<Gc<Object>> {
+    pub(crate) fn extension(&self, cx: &BrandedCallContext<'_>, name: &Utf16String) -> Option<Gc<Object>> {
         // Returns an object if, and only if, name is an ASCII case-insensitive match [HTML] for one of the names
         // returned from getSupportedExtensions; otherwise, returns null. The object returned from getExtension
         // contains any constants or functions provided by the extension. A returned object may have no constants or
@@ -204,14 +207,12 @@ impl ContextState {
         if let Some(object) = enabled_object {
             return Some(object.wrap(cx));
         }
-        let wrapper_world = wrapper_world_of(cx.vm(), cx.realm());
         let enabled_empty_object = self
             .enabled_empty_extensions
             .borrow()
             .iter()
             .find(|enabled| enabled.name == extension.name)
-            .and_then(|enabled| enabled.objects.iter().find(|(world, _)| *world == wrapper_world))
-            .and_then(|(_, object)| object.get());
+            .and_then(|enabled| enabled.objects.get(cx));
         if let Some(object) = enabled_empty_object {
             return Some(object);
         }
@@ -221,6 +222,18 @@ impl ContextState {
         }
         for required_extension in extension.required_angle_extensions {
             self.proxy.request_extension_angle(required_extension.as_bytes());
+        }
+
+        // https://registry.khronos.org/webgl/extensions/EXT_float_blend/
+        // On supported systems, this extension is implicitly enabled when any of the following extensions are enabled:
+        // EXT_color_buffer_float
+        // OES_texture_float
+        // WEBGL_color_buffer_float
+        if matches!(
+            extension.name,
+            "EXT_color_buffer_float" | "OES_texture_float" | "WEBGL_color_buffer_float"
+        ) {
+            self.extension(cx, &Utf16String::from_ascii(b"EXT_float_blend"));
         }
 
         match extension.kind {
@@ -236,11 +249,15 @@ impl ContextState {
                 if interface == ExtensionInterface::OESTextureFloat {
                     self.extension(cx, &Utf16String::from_ascii(b"WEBGL_color_buffer_float"));
                 }
+                // https://registry.khronos.org/webgl/extensions/OES_texture_half_float/
+                // Upon activation of this extension, implementations supporting EXT_color_buffer_half_float shall
+                // implicitly enable it.
+                if interface == ExtensionInterface::OESTextureHalfFloat {
+                    self.extension(cx, &Utf16String::from_ascii(b"EXT_color_buffer_half_float"));
+                }
                 Some(object.wrap(cx))
             }
             Kind::EmptyObject => {
-                let object = create_dictionary_object(cx);
-                let weak_object = GcWeak::new(cx.vm().heap(), object);
                 let mut enabled_empty_extensions = self.enabled_empty_extensions.borrow_mut();
                 let index = match enabled_empty_extensions
                     .iter()
@@ -250,15 +267,16 @@ impl ContextState {
                     None => {
                         enabled_empty_extensions.push(EnabledEmptyExtension {
                             name: extension.name,
-                            objects: Vec::new(),
+                            objects: WorldEntries::default(),
                         });
                         enabled_empty_extensions.len() - 1
                     }
                 };
-                let objects = &mut enabled_empty_extensions[index].objects;
-                objects.retain(|(world, _)| *world != wrapper_world);
-                objects.push((wrapper_world, weak_object));
-                Some(object)
+                Some(
+                    enabled_empty_extensions[index]
+                        .objects
+                        .get_or_create(cx, || create_dictionary_object(cx)),
+                )
             }
             Kind::NotImplemented => unreachable!("returned above"),
         }

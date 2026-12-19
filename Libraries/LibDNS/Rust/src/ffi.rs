@@ -311,6 +311,7 @@ pub unsafe extern "C" fn dns_resolver_lookup(
         let options = LookupOptions {
             validate_dnssec_locally,
             query_aaaa_without_global_ipv6,
+            ..LookupOptions::default()
         };
         let now = resolver.instant(now_ms);
         resolver.resolver.lookup(&name, Class(class), &types, options, now)
@@ -437,7 +438,8 @@ pub unsafe extern "C" fn dns_resolver_take_action(resolver: &mut DnsResolver, ac
                 action.connect_kind = match kind {
                     ConnectKind::Udp => FfiConnectKind::Udp,
                     ConnectKind::Tcp => FfiConnectKind::Tcp,
-                    ConnectKind::Tls => FfiConnectKind::Tls,
+                    // NB: The FFI never configures HTTPS servers, so Https is unreachable here.
+                    ConnectKind::Tls | ConnectKind::Https => FfiConnectKind::Tls,
                 };
                 action.address = socket_address(*address);
                 action.server_name = FfiBytes::of(server_name.as_bytes());

@@ -31,11 +31,6 @@ ParsingParams::ParsingParams(ValueParsingContext value_context)
 {
 }
 
-ParsingParams::ParsingParams(IsUAStyleSheet is_ua_style_sheet)
-    : is_ua_style_sheet(is_ua_style_sheet)
-{
-}
-
 ParsingParams::ParsingParams(DOM::Document const& document, ParsingMode mode)
     : document(&document)
     , mode(mode)
@@ -45,7 +40,6 @@ ParsingParams::ParsingParams(DOM::Document const& document, ParsingMode mode)
 Parser::Parser(ParsingParams context)
     : m_document(context.document)
     , m_parsing_mode(context.mode)
-    , m_is_ua_style_sheet(context.is_ua_style_sheet)
     , m_value_context(move(context.value_context))
     , m_rule_context(move(context.rule_context))
     , m_declared_namespaces(move(context.declared_namespaces))
@@ -128,7 +122,7 @@ NonnullRefPtr<StyleValue const> Parser::parse_as_sizes_attribute(Utf16View sourc
     Optional<MediaEnvironmentSnapshot> media_environment;
     if (m_document)
         media_environment.emplace(*m_document);
-    auto ffi_environment = media_environment.map([](auto const& environment) { return environment.ffi_environment(); });
+    auto ffi_environment = media_environment.map([](auto const& environment) { return environment.ffi_environment(nullptr); });
     auto const* parsed = ValueParserFFI::rust_parse_sizes_attribute(ffi_utf16_view(source), &context.context, ffi_environment.has_value() ? &*ffi_environment : nullptr, auto_width.has_value() ? &*auto_width : nullptr);
     VERIFY(parsed);
     return StyleValue::adopt_rust_style_value_data(static_cast<StyleValueFFI::StyleValueData const*>(parsed));

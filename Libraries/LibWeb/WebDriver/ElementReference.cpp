@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibJS/Runtime/Object.h>
 #include <LibWeb/Crypto/Crypto.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
@@ -17,7 +16,6 @@
 #include <LibWeb/HTML/HTMLTextAreaElement.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/Layout/Node.h>
-#include <LibWeb/Layout/Viewport.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/WebDriver/ElementReference.h>
@@ -26,11 +24,9 @@ namespace Web::WebDriver {
 
 // https://w3c.github.io/webdriver/#dfn-web-element-identifier
 static auto const& web_element_identifier = *new String("element-6066-11e4-a52e-4f735466cecf"_string);
-static auto const& web_element_identifier_key = *new JS::PropertyKey(Utf16FlyString::from_utf8(web_element_identifier));
 
 // https://w3c.github.io/webdriver/#dfn-shadow-root-identifier
 static auto const& shadow_root_identifier = *new String("shadow-6066-11e4-a52e-4f735466cecf"_string);
-static auto const& shadow_root_identifier_key = *new JS::PropertyKey(Utf16FlyString::from_utf8(shadow_root_identifier));
 
 // NB: Every process hosting part of a tab hands out node ids, so the ids of this process share a prefix unique to it.
 static String const& node_id_prefix()
@@ -163,52 +159,6 @@ bool represents_a_web_element(JsonValue const& value)
         return false;
 
     return value.as_object().has(web_element_identifier);
-}
-
-// https://w3c.github.io/webdriver/#dfn-represents-a-web-element
-bool represents_a_web_element(JS::Value value)
-{
-    // An ECMAScript Object represents a web element if it has a web element identifier own property.
-    if (!value.is_object())
-        return false;
-
-    auto result = value.as_object().has_own_property(web_element_identifier_key);
-    return !result.is_error() && result.value();
-}
-
-// https://w3c.github.io/webdriver/#dfn-deserialize-a-web-element
-ErrorOr<GC::Ref<Web::DOM::Element>, WebDriver::Error> deserialize_web_element(Web::HTML::BrowsingContext const& browsing_context, JsonObject const& object)
-{
-    // 1. If object has no own property web element identifier, return error with error code invalid argument.
-    if (!object.has_string(web_element_identifier))
-        return WebDriver::Error::from_code(WebDriver::ErrorCode::InvalidArgument, "Object is not a web element"sv);
-
-    // 2. Let reference be the result of getting the web element identifier property from object.
-    auto reference = extract_web_element_reference(object);
-
-    // 3. Let element be the result of trying to get a known element with session and reference.
-    auto element = TRY(get_known_element(browsing_context, reference));
-
-    // 4. Return success with data element.
-    return element;
-}
-
-// https://w3c.github.io/webdriver/#dfn-deserialize-a-web-element
-ErrorOr<GC::Ref<Web::DOM::Element>, WebDriver::Error> deserialize_web_element(Web::HTML::BrowsingContext const& browsing_context, JS::Object const& object)
-{
-    // 1. If object has no own property web element identifier, return error with error code invalid argument.
-    auto property = object.get(web_element_identifier_key);
-    if (property.is_error() || !property.value().is_string())
-        return WebDriver::Error::from_code(WebDriver::ErrorCode::InvalidArgument, "Object is not a web element"sv);
-
-    // 2. Let reference be the result of getting the web element identifier property from object.
-    auto reference = property.value().as_string().utf16_string_view().to_utf8_but_should_be_ported_to_utf16();
-
-    // 3. Let element be the result of trying to get a known element with session and reference.
-    auto element = TRY(get_known_element(browsing_context, reference));
-
-    // 4. Return success with data element.
-    return element;
 }
 
 String extract_web_element_reference(JsonObject const& object)
@@ -405,6 +355,13 @@ bool is_element_obscured(ReadonlySpan<GC::Ref<Web::DOM::Element>> paint_tree, We
     return paint_tree.is_empty() || !paint_tree.first()->is_shadow_including_inclusive_descendant_of(element);
 }
 
+CSSPixelRect bounding_client_rect(DOM::Element const& element)
+{
+    CSSPixelRect rect;
+    DOM::RustFFI::rust_dom_element_bounding_client_rect(&element, &rect);
+    return rect;
+}
+
 // https://w3c.github.io/webdriver/#dfn-pointer-interactable-paint-tree
 GC::RootVector<GC::Ref<Web::DOM::Element>> pointer_interactable_tree(Web::HTML::BrowsingContext& browsing_context, Web::DOM::Element& element)
 {
@@ -413,7 +370,8 @@ GC::RootVector<GC::Ref<Web::DOM::Element>> pointer_interactable_tree(Web::HTML::
         return GC::RootVector<GC::Ref<Web::DOM::Element>> {};
 
     // 2. Let rectangles be the DOMRect sequence returned by calling getClientRects().
-    auto rectangles = element.get_client_rects();
+    Vector<CSSPixelRect> rectangles;
+    Web::DOM::RustFFI::rust_dom_element_client_rects(&element, &rectangles, [](void* rects, CSSPixelRect rect) { static_cast<Vector<CSSPixelRect>*>(rects)->append(rect); });
 
     // 3. If rectangles has the length of 0, return an empty sequence.
     if (rectangles.is_empty())
@@ -426,7 +384,11 @@ GC::RootVector<GC::Ref<Web::DOM::Element>> pointer_interactable_tree(Web::HTML::
     auto center_point = center_point_or_error.release_value();
 
     // 5. Return the elements from point given the coordinates center point.
-    return browsing_context.active_document()->elements_from_point(center_point.x().to_double(), center_point.y().to_double());
+    GC::RootVector<GC::Ref<Web::DOM::Element>> elements;
+    Web::DOM::RustFFI::rust_dom_elements_from_point(browsing_context.active_document(), center_point.x().to_double(), center_point.y().to_double(), &elements, [](void* elements, Web::DOM::Node const* element) {
+        static_cast<GC::RootVector<GC::Ref<Web::DOM::Element>>*>(elements)->append(const_cast<Web::DOM::Element&>(as<Web::DOM::Element>(*element)));
+    });
+    return elements;
 }
 
 // https://w3c.github.io/webdriver/#dfn-get-or-create-a-shadow-root-reference
@@ -451,62 +413,6 @@ JsonObject shadow_root_reference_object(HTML::BrowsingContext const& browsing_co
     JsonObject object;
     object.set(identifier, move(reference));
     return object;
-}
-
-// https://w3c.github.io/webdriver/#dfn-represents-a-shadow-root
-bool represents_a_shadow_root(JsonValue const& value)
-{
-    // An ECMAScript Object represents a shadow root if it has a shadow root identifier own property.
-    if (!value.is_object())
-        return false;
-
-    return value.as_object().has(shadow_root_identifier);
-}
-
-// https://w3c.github.io/webdriver/#dfn-represents-a-shadow-root
-bool represents_a_shadow_root(JS::Value value)
-{
-    // An ECMAScript Object represents a shadow root if it has a shadow root identifier own property.
-    if (!value.is_object())
-        return false;
-
-    auto result = value.as_object().has_own_property(shadow_root_identifier_key);
-    return !result.is_error() && result.value();
-}
-
-// https://w3c.github.io/webdriver/#dfn-deserialize-a-shadow-root
-ErrorOr<GC::Ref<Web::DOM::ShadowRoot>, WebDriver::Error> deserialize_shadow_root(Web::HTML::BrowsingContext const& browsing_context, JsonObject const& object)
-{
-    // 1. If object has no own property shadow root identifier, return error with error code invalid argument.
-    if (!object.has_string(shadow_root_identifier))
-        return WebDriver::Error::from_code(WebDriver::ErrorCode::InvalidArgument, "Object is not a Shadow Root"sv);
-
-    // 2. Let reference be the result of getting the shadow root identifier property from object.
-    auto const& reference = object.get_string(shadow_root_identifier).release_value();
-
-    // 3. Let shadow be the result of trying to get a known shadow root with session and reference.
-    auto shadow = TRY(get_known_shadow_root(browsing_context, reference));
-
-    // 4. Return success with data shadow.
-    return shadow;
-}
-
-// https://w3c.github.io/webdriver/#dfn-deserialize-a-shadow-root
-ErrorOr<GC::Ref<Web::DOM::ShadowRoot>, WebDriver::Error> deserialize_shadow_root(Web::HTML::BrowsingContext const& browsing_context, JS::Object const& object)
-{
-    // 1. If object has no own property shadow root identifier, return error with error code invalid argument.
-    auto property = object.get(shadow_root_identifier_key);
-    if (property.is_error() || !property.value().is_string())
-        return WebDriver::Error::from_code(WebDriver::ErrorCode::InvalidArgument, "Object is not a Shadow Root"sv);
-
-    // 2. Let reference be the result of getting the shadow root identifier property from object.
-    auto reference = property.value().as_string().utf16_string_view().to_utf8_but_should_be_ported_to_utf16();
-
-    // 3. Let shadow be the result of trying to get a known shadow root with session and reference.
-    auto shadow = TRY(get_known_shadow_root(browsing_context, reference));
-
-    // 4. Return success with data shadow.
-    return shadow;
 }
 
 // https://w3c.github.io/webdriver/#dfn-get-a-known-shadow-root
@@ -557,7 +463,8 @@ ErrorOr<CSSPixelPoint, WebDriver::Error> in_view_center_point(DOM::Element const
     auto viewport = element.document().viewport_rect();
 
     // 1. Let rectangle be the first element of the DOMRect sequence returned by calling getClientRects() on element.
-    auto rects = element.get_client_rects();
+    Vector<CSSPixelRect> rects;
+    DOM::RustFFI::rust_dom_element_client_rects(&element, &rects, [](void* rects, CSSPixelRect rect) { static_cast<Vector<CSSPixelRect>*>(rects)->append(rect); });
     if (rects.is_empty())
         return WebDriver::Error::from_code(WebDriver::ErrorCode::ElementNotInteractable, "Element has no client rects"_string);
     auto rectangle = rects.first();

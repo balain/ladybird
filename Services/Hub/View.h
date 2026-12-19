@@ -25,10 +25,15 @@ public:
         Core::AnonymousBuffer system_theme;
         Optional<ScreenRects> screen_rects;
         Optional<u64> owner_view_id;
+        // The page host that the view belongs to from the start, so that its page never presents frames for anything
+        // else first.
+        Optional<u64> page_host_id;
         bool websites_prefer_dark { false };
         // The view of a tab can open others and ask the user about things, unlike that of a Picture-in-Picture window.
         bool is_tab { true };
         bool scales_frames_to_fit { false };
+        bool is_extension_popup { false };
+        Optional<u64> extension_sidebar_window {};
     };
 
     explicit View(InitialState);
@@ -54,6 +59,9 @@ public:
     void set_wants_frame_notifications(bool wants_frame_notifications) { m_wants_frame_notifications = wants_frame_notifications; }
     void did_install_backing_stores_in_ui();
 
+    // Whether the view is that of a tab, rather than of a window that is part of one.
+    bool is_tab() const { return m_is_tab; }
+
     using ViewImplementation::rect_fitting_frame;
     using ViewImplementation::set_page_background_color_to_system_canvas;
 
@@ -78,10 +86,8 @@ private:
     virtual void did_accept_presented_backing_store(i32 bitmap_id, Gfx::IntRect damage_rect) override;
     // NB: The UI hands a backing store back, once it no longer shows what is in it.
     virtual void release_backing_store(i32) override { }
-    virtual void did_create_remote_layer(Compositing::RemoteLayerHostHandle) override;
+    virtual void did_change_how_page_host_shows_view() override;
     virtual void did_present_frame_in_remote_layer(Gfx::IntSize, double device_pixel_ratio) override;
-    virtual void did_hold_synchronized_resize_frame(u64 token) override;
-    virtual void did_commit_synchronized_resize(u64 token) override;
 
     void forward_callbacks_to_ui(bool is_tab);
 
@@ -92,7 +98,6 @@ private:
     bool m_is_tab { true };
     ByteBuffer m_last_state_pushed_to_ui;
     bool m_wants_frame_notifications { false };
-    bool m_ui_hosts_remote_layer { false };
     bool m_ui_awaits_first_frame_in_remote_layer { false };
 
     // What the view waits to hear from the user, through the UI.

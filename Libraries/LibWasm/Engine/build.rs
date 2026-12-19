@@ -5,7 +5,7 @@
  */
 
 //! Compiles the interpreter, Libraries/LibWasm/Interpreter/interpreter.flap, against the layout constants of
-//! ../Module/src/abi.rs, and assembles it into the crate. Also generates the C++ header of the C ABI in src/capi.rs.
+//! ../Module/src/abi.rs, and assembles it into the crate.
 
 use std::env;
 use std::fs;
@@ -30,20 +30,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", interpreter_source.display());
     println!("cargo::rustc-check-cfg=cfg(wasm_interpreter)");
     println!("cargo::rustc-check-cfg=cfg(wasm_suspendable_calls)");
-    println!("cargo:rerun-if-changed=cbindgen.toml");
-    println!("cargo:rerun-if-changed=src/capi.rs");
-    println!("cargo:rerun-if-changed=src/runtime/heap.rs");
 
-    // The bindings only cover the C ABI, so they are generated from that file alone.
-    let bindings = cbindgen::Builder::new()
-        .with_config(cbindgen::Config::from_file(manifest_directory.join("cbindgen.toml")).expect("read cbindgen.toml"))
-        .with_src(manifest_directory.join("src/capi.rs"))
-        .with_src(manifest_directory.join("src/runtime/heap.rs"))
-        .generate()
-        .expect("generate the C ABI header");
-    bindings.write_to_file(output_directory.join("RustFFI.h"));
-
-    println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     let architecture = env::var("CARGO_CFG_TARGET_ARCH").expect("CARGO_CFG_TARGET_ARCH");
     let os = env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS");
     let object_format = match os.as_str() {
@@ -63,7 +50,7 @@ fn main() {
     // `secondary_stack` in AK/Rust/src/lib.rs).
     let pointer_width = env::var("CARGO_CFG_TARGET_POINTER_WIDTH").expect("CARGO_CFG_TARGET_POINTER_WIDTH");
     let is_miri = env::var_os("CARGO_CFG_MIRI").is_some();
-    if matches!(os.as_str(), "linux" | "macos") && pointer_width == "64" && !is_miri {
+    if matches!(os.as_str(), "linux" | "macos" | "windows") && pointer_width == "64" && !is_miri {
         println!("cargo:rustc-cfg=wasm_suspendable_calls");
     }
 
@@ -72,11 +59,13 @@ fn main() {
     write_if_changed(&layout_path, &layout);
 
     // The interpreter counts zeros with LZCNT and TZCNT where the build targets CPUs that have them (see
-    // `check_cpu_features()`), and with bit scans everywhere else.
+    // `check_cpu_features()`), and with bit scans everywhere else. Likewise, its atomics use the LSE instructions where
+    // the build targets CPUs that have them, and loops of exclusive loads and stores everywhere else.
     let target_features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
     let has_target_feature = |feature: &str| target_features.split(',').any(|candidate| candidate == feature);
     let has_lzcnt = architecture == flapc::Architecture::X86_64 && has_target_feature("lzcnt");
     let has_bmi1 = architecture == flapc::Architecture::X86_64 && has_target_feature("bmi1");
+    let has_lse = architecture == flapc::Architecture::Aarch64 && has_target_feature("lse");
 
     let source = fs::read_to_string(&interpreter_source).expect("read interpreter.flap");
     let source_name = interpreter_source.display().to_string();
@@ -88,6 +77,7 @@ fn main() {
         has_jscvt: false,
         has_lzcnt,
         has_bmi1,
+        has_lse,
         enable_assertions: true,
         profiling: false,
         profile: flapc::Profile::WebAssembly,
@@ -110,7 +100,7 @@ fn main() {
     let mut build = cc::Build::new();
     build.file(&assembly_path);
     if os == "macos"
-        && let Some(deployment_target) = rust_macos_deployment_target()
+        && let Some(deployment_target) = ladybird_build_support::macos_deployment_target()
     {
         build.flag(format!("-mmacosx-version-min={deployment_target}"));
     }
@@ -132,22 +122,4 @@ fn main() {
         build.flag_if_supported("-malign-branch=fused,jcc");
     }
     build.compile("libwasm_interpreter");
-}
-
-/// The minimum macOS version rustc builds the crate's own code for, which the assembled interpreter has to match.
-fn rust_macos_deployment_target() -> Option<String> {
-    if let Ok(target) = env::var("MACOSX_DEPLOYMENT_TARGET") {
-        return Some(target);
-    }
-    let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
-    let target = env::var("TARGET").ok()?;
-    let output = std::process::Command::new(rustc)
-        .args(["--print", "deployment-target", "--target", &target])
-        .output()
-        .ok()?;
-    String::from_utf8(output.stdout)
-        .ok()?
-        .trim()
-        .strip_prefix("MACOSX_DEPLOYMENT_TARGET=")
-        .map(str::to_string)
 }

@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<button id="target"></button>
+<script>
+    // Script of one world never sees the frames of another world's code: a stack of an error leaves them out, without
+    // a placeholder, and no function has a caller of another world.
+    asyncTest(async done => {
+        removeTestErrorHandler();
+        const inWorld = source => internals.evaluateInWorld("extension", source);
+        const target = document.getElementById("target");
+        const frameCount = stack => stack.split("\n").filter(line => line.includes("@") || line.includes(" at ")).length;
+
+        // The world clicks, and a listener of the main world captures stacks.
+        let stack = "";
+        let thrownStack = "";
+        let capturedStack = "";
+        let caller = "unset";
+        function mainListener() {
+            stack = new Error().stack;
+            try {
+                null.property;
+            } catch (error) {
+                thrownStack = error.stack;
+            }
+            const object = {};
+            Error.captureStackTrace(object);
+            capturedStack = object.stack;
+            caller = mainListener.caller;
+        }
+        target.addEventListener("click", mainListener);
+        inWorld(`
+            function extensionClicker() {
+                document.getElementById("target").click();
+            }
+            extensionClicker();
+        `);
+        target.removeEventListener("click", mainListener);
+        println(`main listener stack has main frames: ${stack.includes("mainListener")}`);
+        println(`main listener stack has extension frames: ${stack.includes("extensionClicker")}`);
+        println(`main listener stack frame count: ${frameCount(stack)}`);
+        println(`main thrown error stack has extension frames: ${thrownStack.includes("extensionClicker")}`);
+        println(`main captureStackTrace has extension frames: ${capturedStack.includes("extensionClicker")}`);
+        println(`main listener caller: ${caller}`);
+
+        // The main world clicks, and a listener of the world captures stacks and then throws.
+        inWorld(`
+            var lines = [];
+            window.onerror = (message, source, line, column, error) => {
+                lines.push("extension onerror stack has main frames: " + error.stack.includes("mainClicker"));
+                lines.push("extension onerror stack has extension frames: " + error.stack.includes("extensionListener"));
+                return true;
+            };
+            function extensionListener() {
+                const stack = new Error().stack;
+                lines.push("extension listener stack has extension frames: " + stack.includes("extensionListener"));
+                lines.push("extension listener stack has main frames: " + stack.includes("mainClicker"));
+                const object = {};
+                Error.captureStackTrace(object);
+                lines.push("extension captureStackTrace has main frames: " + object.stack.includes("mainClicker"));
+                lines.push("extension listener caller: " + extensionListener.caller);
+                null.property;
+            }
+            document.getElementById("target").addEventListener("click", extensionListener, { once: true });
+        `);
+        function mainClicker() {
+            target.click();
+        }
+        mainClicker();
+        println(inWorld(`lines.join("\\n")`));
+
+        // A stack that Error.stackTraceLimit cuts looks the same whether the frames below the listener are of the main
+        // world or of another world, whose frames it leaves out.
+        const functionNames = stack => stack.split("\n").map(line => line.trim()).filter(line => line.startsWith("at ")).map(line => line.split(" ")[1].includes(":") ? "(anonymous)" : line.split(" ")[1]).join(", ");
+        let limitedStack = "";
+        let listenerRan = () => {};
+        function limitedListener() {
+            limitedStack = new Error().stack;
+            listenerRan();
+        }
+        const stackOfClickFromTimer = startTimer => new Promise(resolve => {
+            listenerRan = () => {
+                listenerRan = () => {};
+                resolve(functionNames(limitedStack));
+            };
+            startTimer();
+        });
+        function mainLimitedClicker() {
+            target.click();
+        }
+        inWorld(`
+            function extensionLimitedClicker() {
+                document.getElementById("target").click();
+            }
+        `);
+        target.addEventListener("click", limitedListener);
+        const defaultLimit = Error.stackTraceLimit;
+        for (const limit of [0, 1, 2, 3, defaultLimit, 100]) {
+            Error.stackTraceLimit = limit;
+            mainLimitedClicker();
+            const mainStack = functionNames(limitedStack);
+            inWorld(`extensionLimitedClicker()`);
+            const extensionStack = functionNames(limitedStack);
+            println(`limit ${limit}, called by the main world: [${mainStack}], called by the extension: [${extensionStack}]`);
+            // NB: The outermost frame of a click from a timer of the extension is one of the extension.
+            const mainTimerStack = await stackOfClickFromTimer(() => setTimeout(mainLimitedClicker, 0));
+            const extensionTimerStack = await stackOfClickFromTimer(() => inWorld(`setTimeout(extensionLimitedClicker, 0)`));
+            println(`limit ${limit}, from a timer of the main world: [${mainTimerStack}], of the extension: [${extensionTimerStack}]`);
+        }
+        Error.stackTraceLimit = defaultLimit;
+        target.removeEventListener("click", limitedListener);
+        done();
+    });
+</script>

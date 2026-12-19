@@ -17,16 +17,12 @@ use flapc::metadata::ParameterMode;
 use flapc::metadata::SlowPathAbi as FlapSlowPathAbi;
 use flapc::metadata::SlowPathLayout;
 use flapc::metadata::field_type_info;
-use flapc::metadata::user_fields;
-use flapc::rust_bytecode::ArrayFields;
 use flapc::rust_bytecode::InstructionSet;
 use flapc::rust_bytecode::count_field_name;
 use flapc::rust_bytecode::generate_encode_method;
-use flapc::rust_bytecode::generate_encoded_size_method;
 use flapc::rust_bytecode::generate_field_reads;
 use flapc::rust_bytecode::generate_instruction_enum;
 use flapc::rust_bytecode::generate_instruction_length_from_bytes;
-use flapc::rust_bytecode::generate_is_terminator_method;
 use flapc::rust_bytecode::generate_num_opcodes_const;
 use flapc::rust_bytecode::generate_opcode_enum;
 use flapc::rust_bytecode::generate_opcode_method;
@@ -50,14 +46,10 @@ fn is_operand_type(ty: &str) -> bool {
     ty == "Operand" || ty == "Optional<Operand>"
 }
 
-fn is_label_type(ty: &str) -> bool {
-    ty == "Label" || ty == "Optional<Label>"
-}
-
 /// Binds the fields selected by `bind` by name and ignores the others.
 fn binding_pattern(op: &InstructionDefinition, bind: impl Fn(&Field) -> bool) -> String {
-    let fields = user_fields(op);
-    if !fields.iter().any(|field| bind(field)) {
+    let fields = &op.fields;
+    if !fields.iter().any(&bind) {
         return wildcard_pattern(op);
     }
     let bindings = fields
@@ -103,10 +95,23 @@ fn generate_opcode_impl(mut w: impl Write, ops: &[InstructionDefinition]) -> Gen
     writeln!(w, "    pub fn can_fall_through(self) -> bool {{")?;
     let enders = ops
         .iter()
-        .filter(|op| op.is_terminator && !op.falls_through)
+        .filter(|op| !op.can_fall_through())
         .map(|op| format!("OpCode::{}", op.name))
         .collect::<Vec<_>>();
     writeln!(w, "        !matches!(self, {})", enders.join(" | "))?;
+    writeln!(w, "    }}")?;
+    writeln!(w)?;
+    writeln!(
+        w,
+        "    /// This instruction counts a loop iteration in the interpreter."
+    )?;
+    writeln!(w, "    pub fn is_loop_back_edge(self) -> bool {{")?;
+    let back_edges = ops
+        .iter()
+        .filter(|op| op.loop_variant_of.is_some())
+        .map(|op| format!("OpCode::{}", op.name))
+        .collect::<Vec<_>>();
+    writeln!(w, "        matches!(self, {})", back_edges.join(" | "))?;
     writeln!(w, "    }}")?;
     writeln!(w)?;
     writeln!(w, "    pub fn name(self) -> &'static str {{")?;
@@ -137,13 +142,13 @@ fn generate_decode_function(mut w: impl Write, ops: &[InstructionDefinition]) ->
     )?;
     writeln!(w, "    match opcode {{")?;
     for (i, op) in ops.iter().enumerate() {
-        let fields = user_fields(op);
+        let fields = &op.fields;
         writeln!(w, "        {i} => {{ // {}", op.name)?;
         generate_field_reads(&mut w, op, READER)?;
         for field in fields.iter().filter(|field| field.is_array) {
             let name = rust_field_name(&field.name);
             let count_name = rust_field_name(count_field_name(op, field));
-            let offset = op.layout.field_offsets[&field.name];
+            let offset = field.offset;
             let element_size = field_type_info(&field.ty).size;
             writeln!(w, "            let {name}_len = {count_name} as usize;")?;
             writeln!(
@@ -209,8 +214,9 @@ fn generate_for_each_operand_method(mut w: impl Write, ops: &[InstructionDefinit
     writeln!(w, "        match self {{")?;
     for op in ops {
         let pattern = binding_pattern(op, |field| is_operand_type(&field.ty));
-        let operand_fields = user_fields(op)
-            .into_iter()
+        let operand_fields = op
+            .fields
+            .iter()
             .filter(|field| is_operand_type(&field.ty))
             .collect::<Vec<_>>();
         if operand_fields.is_empty() {
@@ -260,11 +266,8 @@ fn generate_for_each_jump_target_method(mut w: impl Write, ops: &[InstructionDef
     )?;
     writeln!(w, "        match self {{")?;
     for op in ops {
-        let pattern = binding_pattern(op, |field| is_label_type(&field.ty));
-        let label_fields = user_fields(op)
-            .into_iter()
-            .filter(|field| is_label_type(&field.ty))
-            .collect::<Vec<_>>();
+        let pattern = binding_pattern(op, |field| field.ty == "Label");
+        let label_fields = op.fields.iter().filter(|field| field.ty == "Label").collect::<Vec<_>>();
         if label_fields.is_empty() {
             writeln!(w, "            {pattern} => {{}}")?;
             continue;
@@ -272,14 +275,10 @@ fn generate_for_each_jump_target_method(mut w: impl Write, ops: &[InstructionDef
         writeln!(w, "            {pattern} => {{")?;
         for field in label_fields {
             let name = rust_field_name(&field.name);
-            match (field.is_array, field.ty == "Optional<Label>") {
-                (true, true) => writeln!(
-                    w,
-                    "                for label in {name}.iter().flatten() {{ visitor(*label); }}"
-                )?,
-                (true, false) => writeln!(w, "                for label in *{name} {{ visitor(*label); }}")?,
-                (false, true) => writeln!(w, "                if let Some(label) = {name} {{ visitor(*label); }}")?,
-                (false, false) => writeln!(w, "                visitor(*{name});")?,
+            if field.is_array {
+                writeln!(w, "                for label in *{name} {{ visitor(*label); }}")?;
+            } else {
+                writeln!(w, "                visitor(*{name});")?;
             }
         }
         writeln!(w, "            }}")?;
@@ -299,11 +298,7 @@ fn generate_slow_path_layout_function(
 ) -> GeneratorResult {
     writeln!(
         w,
-        "/// How the interpreter passes the operands of `opcode` to a slow path that"
-    )?;
-    writeln!(
-        w,
-        "/// takes its `Op` record (`JS_DECLARE_SLOW_PATH_<Op>` in the generated Op.h)."
+        "/// How the slow path of `opcode` receives its operands, if it is a `SlowPathCall::Record`."
     )?;
     writeln!(w, "pub fn slow_path_layout(opcode: OpCode) -> SlowPathLayout {{")?;
     writeln!(w, "    match opcode {{")?;
@@ -319,18 +314,17 @@ fn generate_slow_path_layout_function(
             .iter()
             .map(|field| {
                 format!(
-                    "SlowPathField {{ instruction_offset: {}, role: {}, optional: {} }}",
+                    "SlowPathField {{ instruction_offset: {}, role: {} }}",
                     field.instruction_offset,
-                    operand_role(field.mode),
-                    field.optional
+                    operand_role(field.mode)
                 )
             })
             .collect::<Vec<_>>()
             .join(", ");
         let array = match layout.array {
             Some(array) => format!(
-                "Some(SlowPathArray {{ instruction_offset: {}, count_offset: {}, optional: {} }})",
-                array.instruction_offset, array.count_offset, array.optional
+                "Some(SlowPathArray {{ instruction_offset: {}, count_offset: {} }})",
+                array.instruction_offset, array.count_offset
             ),
             None => "None".to_string(),
         };
@@ -342,6 +336,87 @@ fn generate_slow_path_layout_function(
     }
     writeln!(w, "    }}")?;
     writeln!(w, "}}")?;
+    writeln!(w)?;
+    Ok(())
+}
+
+/// Whether the slow path takes `lhs` and `rhs`, which In and InstanceOf instead pass in their record.
+fn takes_values(op: &InstructionDefinition) -> bool {
+    op.fields.iter().any(|field| field.ty == "ArithFeedbackIndex")
+        && ["lhs", "rhs"].iter().all(|name| has_field(op, name))
+}
+
+fn has_field(op: &InstructionDefinition, name: &str) -> bool {
+    op.fields.iter().any(|field| rust_field_name(&field.name) == name)
+}
+
+fn value_source(op: &InstructionDefinition, name: &str) -> String {
+    let field = op
+        .fields
+        .iter()
+        .find(|field| rust_field_name(&field.name) == name)
+        .expect("the instruction has the operand");
+    let variant = match field.ty.as_str() {
+        "Operand" => "Slot",
+        "i32" => "Int32",
+        ty => panic!("{} has a value of type {ty}", op.name),
+    };
+    format!("ValueSource::{variant}(*{name})")
+}
+
+fn generate_value_operand_predicates(mut w: impl Write, ops: &[InstructionDefinition]) -> GeneratorResult {
+    writeln!(w, "impl OpCode {{")?;
+    for (name, field) in [("binary", "dst"), ("jump", "true_target")] {
+        let opcodes = ops
+            .iter()
+            .filter(|op| takes_values(op) && has_field(op, field))
+            .map(|op| format!("OpCode::{}", op.name))
+            .collect::<Vec<_>>();
+        writeln!(w, "    pub fn has_{name}_operands(self) -> bool {{")?;
+        writeln!(w, "        matches!(self, {})", opcodes.join(" | "))?;
+        writeln!(w, "    }}")?;
+    }
+    writeln!(w, "}}")?;
+    writeln!(w)?;
+    Ok(())
+}
+
+fn generate_value_operand_methods(mut w: impl Write, ops: &[InstructionDefinition]) -> GeneratorResult {
+    writeln!(
+        w,
+        "    pub fn binary_operands(&self) -> Option<(Operand, ValueSource, ValueSource)> {{"
+    )?;
+    writeln!(w, "        match self {{")?;
+    for op in ops.iter().filter(|op| takes_values(op) && has_field(op, "dst")) {
+        writeln!(
+            w,
+            "            Instruction::{} {{ dst, lhs, rhs, .. }} => Some((*dst, {}, {})),",
+            op.name,
+            value_source(op, "lhs"),
+            value_source(op, "rhs")
+        )?;
+    }
+    writeln!(w, "            _ => None,")?;
+    writeln!(w, "        }}")?;
+    writeln!(w, "    }}")?;
+    writeln!(w)?;
+    writeln!(
+        w,
+        "    pub fn jump_operands(&self) -> Option<(ValueSource, ValueSource, u32, u32)> {{"
+    )?;
+    writeln!(w, "        match self {{")?;
+    for op in ops.iter().filter(|op| takes_values(op) && has_field(op, "true_target")) {
+        writeln!(
+            w,
+            "            Instruction::{} {{ lhs, rhs, true_target, false_target, .. }} => Some(({}, {}, true_target.0, false_target.0)),",
+            op.name,
+            value_source(op, "lhs"),
+            value_source(op, "rhs")
+        )?;
+    }
+    writeln!(w, "            _ => None,")?;
+    writeln!(w, "        }}")?;
+    writeln!(w, "    }}")?;
     writeln!(w)?;
     Ok(())
 }
@@ -363,8 +438,9 @@ fn generate_feedback_slots_method(mut w: impl Write, ops: &[InstructionDefinitio
     writeln!(w, "    pub fn feedback_slots(&self) -> FeedbackSlots {{")?;
     writeln!(w, "        match self {{")?;
     for op in ops {
-        let feedback_fields = user_fields(op)
-            .into_iter()
+        let feedback_fields = op
+            .fields
+            .iter()
             .filter_map(|field| {
                 FEEDBACK_KINDS
                     .iter()
@@ -418,8 +494,9 @@ fn generate_feedback_slots_from_bytes_function(mut w: impl Write, ops: &[Instruc
     writeln!(w, "    match opcode {{")?;
     for (i, op) in ops.iter().enumerate() {
         // NB: Every kind of feedback slot index, cache indices too, takes two bytes in the bytecode.
-        let slots = user_fields(op)
-            .into_iter()
+        let slots = op
+            .fields
+            .iter()
             .filter_map(|field| {
                 FEEDBACK_KINDS.iter().find(|(ty, _)| *ty == field.ty).map(|(_, kind)| {
                     assert_eq!(
@@ -427,7 +504,7 @@ fn generate_feedback_slots_from_bytes_function(mut w: impl Write, ops: &[Instruc
                         2,
                         "feedback slot indices take two bytes"
                     );
-                    let offset = op.layout.field_offsets[&field.name];
+                    let offset = field.offset;
                     format!("{kind}: Some({READER}read_u16(bytes, at + {offset}))")
                 })
             })
@@ -457,7 +534,8 @@ fn generate_rust_code(mut w: impl Write, ops: &[InstructionDefinition], record_f
     generate_opcode_enum(&mut w, ops)?;
     generate_num_opcodes_const(&mut w, ops)?;
     generate_opcode_impl(&mut w, ops)?;
-    generate_instruction_enum(&mut w, ops, "Debug, Clone, Copy, PartialEq, Eq", ArrayFields::Borrowed)?;
+    generate_value_operand_predicates(&mut w, ops)?;
+    generate_instruction_enum(&mut w, ops, "Debug, Clone, Copy, PartialEq, Eq")?;
     generate_instruction_length_from_bytes(&mut w, ops, "DecodeErrorKind")?;
     generate_decode_function(&mut w, ops)?;
     generate_feedback_slots_from_bytes_function(&mut w, ops)?;
@@ -465,10 +543,10 @@ fn generate_rust_code(mut w: impl Write, ops: &[InstructionDefinition], record_f
 
     writeln!(w, "impl Instruction<'_> {{")?;
     generate_opcode_method(&mut w, ops)?;
-    generate_is_terminator_method(&mut w, ops)?;
     generate_for_each_operand_method(&mut w, ops)?;
     generate_for_each_jump_target_method(&mut w, ops)?;
     generate_feedback_slots_method(&mut w, ops)?;
+    generate_value_operand_methods(&mut w, ops)?;
     writeln!(w, "}}")?;
     writeln!(w)?;
 
@@ -476,8 +554,7 @@ fn generate_rust_code(mut w: impl Write, ops: &[InstructionDefinition], record_f
     writeln!(w, "#[cfg(test)]")?;
     writeln!(w, "#[allow(dead_code)]")?;
     writeln!(w, "impl Instruction<'_> {{")?;
-    generate_encode_method(&mut w, ops, "encode_with", "TestEncoder<'_>", ArrayFields::Borrowed)?;
-    generate_encoded_size_method(&mut w, ops)?;
+    generate_encode_method(&mut w, ops, "encode_with", "TestEncoder<'_>")?;
     writeln!(
         w,
         "    pub fn encode(&self, bytes: &mut Vec<u8>) {{ self.encode_with(&mut TestEncoder {{ bytes }}); }}"

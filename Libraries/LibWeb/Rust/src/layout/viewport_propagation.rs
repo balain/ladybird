@@ -58,13 +58,18 @@ fn has_any_containment(style: ComputedValuesView<'_>) -> bool {
     // https://drafts.csswg.org/css-conditional-5/#valdef-container-type-inline-size
     // Applies style containment and inline-size containment to the principal box, and establishes an independent
     // formatting context.
-    values.size_containment
+    let has_style_containment = values.style_containment || values.is_size_container || values.is_inline_size_container;
+    // https://drafts.csswg.org/css-contain-2/#containment-types
+    // Size, layout and paint containment have no effect on a non-atomic inline-level box, but style containment does.
+    let display = style.display();
+    if display.is_inline_outside() && display.is_flow_inside() {
+        return has_style_containment;
+    }
+    has_style_containment
+        || values.size_containment
         || values.inline_size_containment
         || values.layout_containment
-        || values.style_containment
         || values.paint_containment
-        || values.is_size_container
-        || values.is_inline_size_container
 }
 
 /// The document element, which is the first DOM child of the style node the viewport box was
@@ -166,42 +171,45 @@ pub(crate) fn root_background_source(arena: &LayoutNodeArena) -> crate::painting
     arena.with_style_store(|engine| {
         // The document's body is the first child of its <html> document element that is a <body>
         // or a <frameset>.
-        let root_is_html_html_element =
-            engine.element_construction_facts(root_element) & element_construction_fact::IS_HTML_HTML_ELEMENT != 0;
-        let body_or_frameset =
-            element_adjustment_fact::IS_HTML_BODY_ELEMENT | element_adjustment_fact::IS_HTML_FRAMESET_ELEMENT;
-        if root_is_html_html_element
-            && let Some(body) = engine
-                .dom_children(root_element)
-                .find(|&child| engine.element_adjustment_facts(child) & body_or_frameset != 0)
-        {
-            source.body_layout_node = arena.bound_row(body);
+        if engine.element_construction_facts(root_element) & element_construction_fact::IS_HTML_HTML_ELEMENT == 0 {
+            return;
         }
+        let Some((body, is_body)) = engine.dom_children(root_element).find_map(|child| {
+            let facts = engine.element_adjustment_facts(child);
+            let is_body = facts & element_adjustment_fact::IS_HTML_BODY_ELEMENT != 0;
+            (is_body || facts & element_adjustment_fact::IS_HTML_FRAMESET_ELEMENT != 0).then_some((child, is_body))
+        }) else {
+            return;
+        };
+        source.body_layout_node = arena.bound_row(body);
 
         // https://drafts.csswg.org/css-contain-2/#contain-property
         // Additionally, when any containments are active on either the HTML <html> or <body> elements, propagation of
         // properties from the <body> element to the initial containing block, the viewport, or the canvas background,
         // is disabled.
-        if source.root_layout_node.is_invalid() || !root_is_html_html_element {
+        if source.root_layout_node.is_invalid() {
             return;
         }
         let Some(root_style) = published_style(engine, root_element) else {
             return;
         };
-        if has_any_containment(root_style) {
-            return;
-        }
-        let Some(body_element) = first_html_body_child(engine, root_element) else {
-            return;
-        };
-        if arena.bound_row(body_element).is_invalid()
-            || published_style(engine, body_element).is_none_or(has_any_containment)
+        if root_style.background_color() != 0
+            || has_any_containment(root_style)
+            || crate::painting::style_queries::background_layers_have_image(root_style)
         {
             return;
         }
+        // Containment concerns the first <body> even if a <frameset> preceded it.
+        let (body, row) = if is_body {
+            (body, source.body_layout_node)
+        } else {
+            let Some(body) = first_html_body_child(engine, root_element) else {
+                return;
+            };
+            (body, arena.bound_row(body))
+        };
         source.use_body_background_properties =
-            !crate::painting::style_queries::background_layers_have_image(root_style)
-                && root_style.background_color() == 0;
+            !row.is_invalid() && published_style(engine, body).is_some_and(|style| !has_any_containment(style));
     });
     source
 }

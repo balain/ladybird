@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<div id="container"></div>
+<script src="../include.js"></script>
+<script>
+    test(() => {
+        const markups = [
+            `<input type="checkbox" value="a\nb">`,
+            `<input value="a\nb" type="checkbox">`,
+            `<input class="x" type="checkbox" checked value="a\nb">`,
+        ];
+        for (const markup of markups) {
+            container.innerHTML = markup.repeat(5);
+            println(JSON.stringify(markup));
+            for (const input of container.querySelectorAll("input")) {
+                println(
+                    `  type=${input.type} value=${JSON.stringify(input.value)} value attribute=${JSON.stringify(input.getAttribute("value"))} checked=${input.checked}`
+                );
+            }
+        }
+
+        // A new control with no value or checked attribute still follows changes to its defaults.
+        for (const markup of ["<input>", '<input type="text">', '<input type="checkbox">']) {
+            container.innerHTML = markup.repeat(5);
+            const input = container.lastElementChild;
+            println(JSON.stringify([input.type, input.value, input.checked]));
+            input.defaultValue = "a\nb";
+            input.defaultChecked = true;
+            println(JSON.stringify([input.type, input.value, input.checked]));
+        }
+
+        // A shared list can supply the initial type. Later changes to the type and checkedness are per input.
+        container.innerHTML = '<input class="choice" type="checkbox">'.repeat(6);
+        const first = container.firstElementChild;
+        const last = container.lastElementChild;
+        first.removeAttribute("type");
+        last.click();
+        println(JSON.stringify([first.type, first.checked, last.type, last.checked, last.value]));
+
+        for (const attributes of ['checked value="a\nb"', 'value="a\nb" checked type="checkbox"', 'checked type="checkbox" value="a\nb"']) {
+            container.innerHTML = `<input class="x" ${attributes}>`.repeat(6);
+            container.firstElementChild.defaultValue = "changed";
+            container.firstElementChild.defaultChecked = false;
+            const input = container.lastElementChild;
+            println(JSON.stringify([input.type, input.value, input.defaultValue, input.checked]));
+        }
+    });
+</script>

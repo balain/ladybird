@@ -11,9 +11,11 @@ use core::ffi::c_void;
 use ak::Utf16String;
 use libjs_rust::api::{Gc, Realm, Trace, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::{Inherits, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::dom::document::CppDocument;
 use crate::fetch::infrastructure::fetch_timing_info::CppFetchTimingInfo;
 use crate::performance_timeline::performance_entry::AnyPerformanceEntry;
@@ -102,70 +104,70 @@ impl PerformanceNavigationTiming {
     }
 
     // https://w3c.github.io/navigation-timing/#dom-performancenavigationtiming-unloadeventstart
-    pub(crate) fn unload_event_start(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn unload_event_start(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         // The unloadEventStart getter steps are to return this's previous document unload timing's unload event start
         // time.
         Ok(self.document.previous_document_unload_timing().unload_event_start_time)
     }
 
     // https://w3c.github.io/navigation-timing/#dom-performancenavigationtiming-unloadeventend
-    pub(crate) fn unload_event_end(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn unload_event_end(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         // The unloadEventEnd getter steps are to return this's previous document unload timing's unload event end time.
         Ok(self.document.previous_document_unload_timing().unload_event_end_time)
     }
 
     // https://w3c.github.io/navigation-timing/#dom-performancenavigationtiming-dominteractive
-    pub(crate) fn dom_interactive(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn dom_interactive(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         // The domInteractive getter steps are to return this's document load timing's DOM interactive time.
         Ok(self.document.load_timing_info().dom_interactive_time)
     }
 
     // https://w3c.github.io/navigation-timing/#dom-performancenavigationtiming-domcontentloadedeventstart
-    pub(crate) fn dom_content_loaded_event_start(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn dom_content_loaded_event_start(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         // The domContentLoadedEventStart getter steps are to return this's document load timing's DOM content loaded
         // event start time.
         Ok(self.document.load_timing_info().dom_content_loaded_event_start_time)
     }
 
     // https://w3c.github.io/navigation-timing/#dom-performancenavigationtiming-domcontentloadedeventend
-    pub(crate) fn dom_content_loaded_event_end(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn dom_content_loaded_event_end(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         // The domContentLoadedEventEnd getter steps are to return this's document load timing's DOM content loaded event
         // end time.
         Ok(self.document.load_timing_info().dom_content_loaded_event_end_time)
     }
 
     // https://w3c.github.io/navigation-timing/#dom-performancenavigationtiming-domcomplete
-    pub(crate) fn dom_complete(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn dom_complete(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         // The domComplete getter steps are to return this's document load timing's DOM complete time.
         Ok(self.document.load_timing_info().dom_complete_time)
     }
 
     // https://w3c.github.io/navigation-timing/#dom-performancenavigationtiming-loadeventstart
-    pub(crate) fn load_event_start(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn load_event_start(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         // The loadEventStart getter steps are to return this's document load timing's load event start time.
         Ok(self.document.load_timing_info().load_event_start_time)
     }
 
     // https://w3c.github.io/navigation-timing/#dom-performancenavigationtiming-loadeventend
-    pub(crate) fn load_event_end(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn load_event_end(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         // The loadEventEnd getter steps are to return this's document load timing's load event end time.
         Ok(self.document.load_timing_info().load_event_end_time)
     }
 
     // https://w3c.github.io/navigation-timing/#dom-performancenavigationtiming-type
-    pub(crate) fn r#type(&self, _: &mut CallContext) -> WebIdlResult<NavigationTimingType> {
+    pub(crate) fn r#type(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<NavigationTimingType> {
         // The type getter steps are to run the this's navigation type.
         Ok(self.navigation_type)
     }
 
     // https://w3c.github.io/navigation-timing/#dom-performancenavigationtiming-redirectcount
-    pub(crate) fn redirect_count(&self, _: &mut CallContext) -> WebIdlResult<u16> {
+    pub(crate) fn redirect_count(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u16> {
         // The redirectCount getter steps are to return this's redirect count.
         Ok(self.redirect_count)
     }
 
     // https://w3c.github.io/navigation-timing/#dom-performancenavigationtiming-criticalchrestart
-    pub(crate) fn critical_ch_restart(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn critical_ch_restart(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         // The criticalCHRestart getter steps are to return this's `Critical-CH` restart time.
         // FIXME: Implement the `Critical-CH` restart time.
         Ok(0.0)
@@ -241,7 +243,7 @@ fn create_the_navigation_timing_entry(
 /// type of `body_info` raw AK::Utf16Strings that LibWeb hands over.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_navigation_timing_create_the_navigation_timing_entry(
-    realm: Gc<Realm>,
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
     document: &LentCppCell<cpp_class::Document>,
     document_url: Utf16String,
     timing_info: *mut c_void,
@@ -251,8 +253,8 @@ pub unsafe extern "C" fn web_rust_navigation_timing_create_the_navigation_timing
     body_info: ResponseBodyInfoAbi,
     response_status: u16,
 ) {
-    // SAFETY: The caller passes a live realm.
-    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
+    let vm = settings.vm();
+    let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
     // SAFETY: The caller passes a live Document, hands over the timing info and the strings.
     unsafe {
         create_the_navigation_timing_entry(

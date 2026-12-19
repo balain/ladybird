@@ -29,6 +29,14 @@ endfunction()
 
 include(fuzzers.cmake)
 
+import_rust_crate(MANIFEST_PATH MatroskaReader/Cargo.toml CRATE_NAME fuzz_matroska_reader FEATURES allocator)
+# The crate calls into the C++ that the MediaServer crate calls into.
+target_link_libraries(fuzz_matroska_reader INTERFACE LibAudio LibCore LibIPC LibMediaCodecs)
+if (APPLE)
+    target_link_libraries(fuzz_matroska_reader INTERFACE "-framework IOSurface")
+endif()
+import_rust_crate(MANIFEST_PATH WasmParser/Cargo.toml CRATE_NAME fuzz_wasm_parser FEATURES allocator)
+
 foreach(target IN LISTS FUZZER_TARGETS)
   add_simple_fuzzer("Fuzz${target}" "${FUZZER_DEPENDENCIES_${target}}")
 endforeach()

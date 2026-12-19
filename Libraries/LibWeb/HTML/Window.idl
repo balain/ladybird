@@ -2,14 +2,15 @@
 [Global=Window, Exposed=Window, LegacyUnenumerableNamedProperties]
 interface Window : EventTarget {
     // the current browsing context
-    [LegacyUnforgeable, ImplementedIn=Rust, ReturnsJSValue] readonly attribute WindowProxy window;
+    [LegacyUnforgeable, CachedAttribute, ImplementedIn=Rust, ReturnsJSValue] readonly attribute WindowProxy window;
     [Replaceable, ImplementedIn=Rust, ReturnsJSValue] readonly attribute WindowProxy self;
     [LegacyUnforgeable, CachedAttribute, ImplementedIn=Rust, ReturnsJSValue] readonly attribute Document document;
     [ImplementedIn=Rust] attribute DOMString name;
     [PutForwards=href, LegacyUnforgeable, ImplementedIn=Rust, ReturnsJSValue] readonly attribute Location location;
     [ImplementedIn=Rust, ReturnsJSValue] readonly attribute History history;
     [Replaceable, ImplementedIn=Rust, ReturnsJSValue] readonly attribute Navigation navigation;
-    [ImplementedIn=Rust] readonly attribute CustomElementRegistry customElements;
+    // AD-HOC: Nullable, as script of a wrapper world other than the main one gets null, see custom_elements().
+    [ImplementedIn=Rust] readonly attribute CustomElementRegistry? customElements;
     [Replaceable, ImplementedIn=Rust, ReturnsJSValue] readonly attribute BarProp locationbar;
     [Replaceable, ImplementedIn=Rust, ReturnsJSValue] readonly attribute BarProp menubar;
     [Replaceable, ImplementedIn=Rust, ReturnsJSValue] readonly attribute BarProp personalbar;

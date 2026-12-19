@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibGC/WeakInlines.h>
 #include <LibWeb/MediaCapture/EncodedVideoSource.h>
 #include <LibWeb/MediaCapture/MediaStreamTrack.h>
 
@@ -40,7 +41,7 @@ void EncodedVideoSource::deliver(EncodedVideoFrame const& frame)
     auto tracks = m_tracks;
     for (auto const& track : tracks) {
         if (track)
-            track->deliver_video_frame(frame);
+            track->media().deliver_video_frame(frame);
     }
 }
 

@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    // An extension may be loaded from a packed file, a ZIP archive such as an .xpi file. A page may load the files that
+    // it makes web-accessible, and no others.
+    const base = "moz-extension://c0ffee00-0000-4000-8000-000000000002";
+
+    function loadScript(path) {
+        return new Promise(resolve => {
+            const script = document.createElement("script");
+            script.src = `${base}${path}`;
+            script.onload = () => resolve("loaded");
+            script.onerror = () => resolve("error");
+            document.head.appendChild(script);
+        });
+    }
+
+    promiseTest(async () => {
+        for (const path of ["/war/exposed.js", "/private.txt", "/war/../private.txt", "/war/%2e%2e/private.txt"])
+            println(`script ${path}: ${await loadScript(path)}`);
+        println(`exposed script ran: ${window.packedScriptRan === true}`);
+
+        for (const path of [
+            "/war/exposed.txt",
+            "/private.txt",
+            "/missing.txt",
+            "/WAR/exposed.txt",
+            "/war//exposed.txt",
+            "/war%2fexposed.txt",
+            "/manifest.json",
+        ]) {
+            const result = await fetch(`${base}${path}`).then(
+                async response => `${response.status} ${response.headers.get("Content-Type")} ${(await response.text()).trim()}`,
+                error => error.name
+            );
+            println(`fetch ${path}: ${result}`);
+        }
+
+        // The content scripts of a packed extension run, and import its modules.
+        const server = httpTestServer();
+        // NB: Other copies of this test may run at the same time, so each copy names its page with an ID of its own.
+        const url = new URL(
+            await server.createEcho("GET", `/packed-${crypto.randomUUID()}`, {
+                status: 200,
+                headers: { "Cache-Control": "no-store", "Content-Type": "text/html" },
+                body: "<!DOCTYPE html>",
+            })
+        );
+        url.hostname = "packed.localhost";
+        const report = new Promise(resolve =>
+            addEventListener("message", event => {
+                if (event.data?.script === "packed") resolve(event.data.line);
+            })
+        );
+        const popup = window.open(url.href);
+        println(`content script: ${await report}`);
+        popup.close();
+    });
+</script>

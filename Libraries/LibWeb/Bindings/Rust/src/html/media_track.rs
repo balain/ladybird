@@ -13,7 +13,6 @@
 
 use core::cell::RefCell;
 use core::ffi::c_void;
-use core::ptr::NonNull;
 
 use ak::Utf16String;
 use libjs_rust::api::{GcRefCell, Trace};
@@ -26,26 +25,25 @@ use crate::media_source_extensions::media_source::attached_media_source;
 use crate::media_source_extensions::source_buffer::SourceBuffer;
 
 unsafe extern "C" {
-    fn web_media_track_destroy(track: NonNull<c_void>);
     fn web_html_media_element_queue_track_list_change_event(element: *mut c_void, list: *mut c_void);
     pub(crate) fn web_html_media_element_update_representation(element: *mut c_void);
 }
 
-/// A Media::Track of the playback manager, which the object owns.
-pub(crate) struct PlaybackTrack(NonNull<c_void>);
-
-impl Drop for PlaybackTrack {
-    fn drop(&mut self) {
-        // SAFETY: The object owns the track, which nothing else frees.
-        unsafe { web_media_track_destroy(self.0) };
-    }
+/// The track of the playback manager that an AudioTrack or a VideoTrack stands for, and the size of its pictures if it
+/// is a video track. HTML/MediaTrackBase.h defines the same structure.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TrackInPlaybackManager {
+    pub identifier: u64,
+    pub video_pixel_width: u64,
+    pub video_pixel_height: u64,
 }
 
 #[derive(Trace)]
 pub(crate) struct MediaTrackBase {
     media_element: CppCell,
-    #[gc(untraced = "a C++ value holds no cells")]
-    track_in_playback_manager: PlaybackTrack,
+    #[gc(untraced = "a track of the playback manager holds no cells")]
+    track_in_playback_manager: TrackInPlaybackManager,
 
     // https://html.spec.whatwg.org/multipage/media.html#dom-audiotrack-id
     // https://html.spec.whatwg.org/multipage/media.html#dom-videotrack-id
@@ -86,7 +84,7 @@ const KIND_STRINGS: [&[u8]; 11] = [
 impl MediaTrackBase {
     pub(crate) fn new(
         media_element: CppCell,
-        track_in_playback_manager: NonNull<c_void>,
+        track_in_playback_manager: TrackInPlaybackManager,
         id: Utf16String,
         kind: u8,
         label: Utf16String,
@@ -94,7 +92,7 @@ impl MediaTrackBase {
     ) -> Self {
         Self {
             media_element,
-            track_in_playback_manager: PlaybackTrack(track_in_playback_manager),
+            track_in_playback_manager,
             id: RefCell::new(id),
             kind: core::cell::Cell::new(kind),
             label,
@@ -177,10 +175,10 @@ pub extern "C" fn web_rust_media_track_media_element(track: &InterfaceCell) -> *
     base_of(track).media_element_ptr()
 }
 
-/// The Media::Track of the track, an AudioTrack or a VideoTrack.
+/// The track of the playback manager of the track, an AudioTrack or a VideoTrack.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_media_track_track_in_playback_manager(track: &InterfaceCell) -> *mut c_void {
-    base_of(track).track_in_playback_manager.0.as_ptr()
+pub extern "C" fn web_rust_media_track_track_in_playback_manager(track: &InterfaceCell) -> TrackInPlaybackManager {
+    base_of(track).track_in_playback_manager
 }
 
 #[unsafe(no_mangle)]

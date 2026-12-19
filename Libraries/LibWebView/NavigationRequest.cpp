@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/NeverDestroyed.h>
 #include <LibFetch/HTML/Scripting/RemoteEnvironmentSettings.h>
 #include <LibHTTP/Header.h>
 #include <LibWebCommon/ContentSecurityPolicy/PolicyList.h>
@@ -17,6 +18,7 @@
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
 #include <LibWebView/NavigationRequest.h>
+#include <LibWebView/ServiceWorkerRegistry.h>
 
 namespace WebView {
 
@@ -116,6 +118,7 @@ NonnullRefPtr<Web::Fetch::Infrastructure::ClientContextSnapshot const> navigatio
         .is_window_of_a_top_level_navigable = source_navigable.parent() ? Web::Fetch::Infrastructure::ClientContext::IsWindowOfATopLevelNavigable::No : Web::Fetch::Infrastructure::ClientContext::IsWindowOfATopLevelNavigable::Yes,
         .is_window_of_a_decoded_svg_image = Web::Fetch::Infrastructure::ClientContext::IsWindowOfADecodedSVGImage::No,
         .is_part_of_the_browser = Web::HTML::is_url_of_an_about_page_of_the_browser(document.creation_url()) ? Web::Fetch::Infrastructure::ClientContext::IsPartOfTheBrowser::Yes : Web::Fetch::Infrastructure::ClientContext::IsPartOfTheBrowser::No,
+        .is_service_worker = Web::Fetch::Infrastructure::ClientContext::IsServiceWorker::No,
         .has_cross_site_ancestor = source_navigable.active_document_has_cross_site_ancestor() ? Web::Fetch::Infrastructure::HasCrossSiteAncestor::Yes : Web::Fetch::Infrastructure::HasCrossSiteAncestor::No,
         .cross_origin_isolated_capability = fetch_client.cross_origin_isolated_capability,
         .is_secure_context = is_secure_context(*top_level_creation_url),
@@ -124,6 +127,10 @@ NonnullRefPtr<Web::Fetch::Infrastructure::ClientContextSnapshot const> navigatio
         .time_origin = fetch_client.time_origin,
         .navigable_id = source_navigable.id(),
         .top_level_traversable_id = source_navigable.top_level_traversable().id(),
+        .document_id = document.id(),
+        .id = settings_object.id(),
+        // A navigation request is not a subresource request, which alone reads this.
+        .active_service_worker = {},
         .referrer_source = move(referrer_source),
         .content_blocker_source_url = source_navigable.active_document_url(),
         .keepalive_quota_accountant = Web::Fetch::Infrastructure::KeepaliveQuotaAccountant::create(),
@@ -308,6 +315,36 @@ ErrorOr<NonnullRefPtr<Web::Fetch::Infrastructure::Request>> create_a_navigation_
     return request;
 }
 
+static Vector<Web::HTML::EnvironmentId>& reserved_clients()
+{
+    static NeverDestroyed<Vector<Web::HTML::EnvironmentId>> reserved_clients;
+    return *reserved_clients;
+}
+
+ReservedClientLifetime::ReservedClientLifetime(Web::HTML::EnvironmentId id)
+    : m_id(move(id))
+{
+    reserved_clients().append(m_id);
+}
+
+bool ReservedClientLifetime::is_reserved(Web::HTML::EnvironmentId const& id)
+{
+    return reserved_clients().contains_slow(id);
+}
+
+void ReservedClientLifetime::did_become_window() const
+{
+    m_became_window = true;
+    reserved_clients().remove_first_matching([&](auto const& id) { return id == m_id; });
+}
+
+ReservedClientLifetime::~ReservedClientLifetime()
+{
+    reserved_clients().remove_first_matching([&](auto const& id) { return id == m_id; });
+    if (!m_became_window)
+        ServiceWorkerRegistry::environment_was_discarded(m_id);
+}
+
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching
 NavigationReservedClient create_a_navigation_reserved_client(CanonicalNavigable const& navigable, URL::URL const& current_url)
 {
@@ -347,9 +384,11 @@ NavigationReservedClient create_a_navigation_reserved_client(CanonicalNavigable 
         };
     }
     auto is_secure = is_secure_context(*top_level_creation_url);
+    auto id = Web::HTML::EnvironmentId::generate();
     return NavigationReservedClient {
-        .id = Web::HTML::EnvironmentId::generate(),
+        .id = id,
         .context = make_ref_counted<Web::Fetch::Infrastructure::ReservedClientContextSnapshot>(Context {
+            .id = id,
             .environment = {
                 .creation_url = current_url,
                 .top_level_creation_url = move(top_level_creation_url),
@@ -358,6 +397,7 @@ NavigationReservedClient create_a_navigation_reserved_client(CanonicalNavigable 
             .is_secure_context = is_secure,
             .kind = move(environment),
         }),
+        .lifetime = ReservedClientLifetime::create(id),
     };
 }
 

@@ -32,6 +32,8 @@ ladybird_test("TestFullscreenDebounce.cpp" UI/Qt
     LIBS LibThreading ladybird_impl
 )
 
+ladybird_test("TestKeyEventModifiers.cpp" UI/Qt LIBS ladybird_impl)
+
 set(TEST_SOURCES
     TestBackingStoreRelease.cpp
     TestBookmarkStore.cpp
@@ -44,7 +46,10 @@ set(TEST_SOURCES
     TestLocationEdit.cpp
     TestNativeTextEditingLineEdit.cpp
     TestNativeWindowContainerFocus.cpp
+    TestPasskeyPopover.cpp
     TestPermissionPromptPopover.cpp
+    TestPopoverFading.cpp
+    TestPopoverScrolling.cpp
     TestProcessManagerWindow.cpp
     TestScreenshotSelectionOverlay.cpp
     TestScreenshotViewer.cpp
@@ -54,8 +59,10 @@ set(TEST_SOURCES
     TestSiteSettingsPopover.cpp
     TestStringUtils.cpp
     TestSync.cpp
+    TestTabBar.cpp
     TestWebCompatReportReview.cpp
     TestWebContentViewInputMethod.cpp
+    TestWheelInput.cpp
     TestWindowCloseCoordinator.cpp
 )
 
@@ -97,6 +104,13 @@ if (TARGET Qt6::QOffscreenIntegrationPlugin)
 
     # FIXME: On Windows, UBSan stops browser startup when Qt stores a captureless action callback.
     if (APPLE OR LINUX)
+        ladybird_test("TestBrowserUI.cpp" UI/Qt CUSTOM_MAIN LibMain LIBS ladybird_impl)
+        ladybird_import_qt_plugin(TestBrowserUI QOffscreenIntegrationPlugin)
+        add_dependencies(TestBrowserUI ladybird_build_resource_files ${ladybird_helper_processes})
+        if (APPLE)
+            target_compile_definitions(TestBrowserUI PRIVATE LADYBIRD_BINARY_PATH="$<TARGET_FILE_DIR:ladybird>")
+        endif()
+
         target_sources(TestUIQt PRIVATE TestNewPrivateWindow.cpp)
         set_property(SOURCE TestNewPrivateWindow.cpp APPEND PROPERTY COMPILE_DEFINITIONS LADYBIRD_EXECUTABLE="$<TARGET_FILE:ladybird>")
         add_dependencies(TestUIQt ladybird)
@@ -104,6 +118,9 @@ if (TARGET Qt6::QOffscreenIntegrationPlugin)
 endif()
 
 if (APPLE)
+    target_sources(TestUIQt PRIVATE TestMacWindow.mm)
+    ladybird_test("TestAppKitView.mm" UI/Qt LIBS ladybird_impl)
+
     add_library(NativeTextEditingTestMain OBJECT
         NativeTextEditingTestMain.mm
         "${LADYBIRD_SOURCE_DIR}/Libraries/LibTest/AssertionHandler.cpp"
@@ -127,6 +144,9 @@ if (APPLE AND LADYBIRD_ENABLE_SPARKLE)
     find_package(unofficial-sparkle CONFIG REQUIRED)
     get_target_property(sparkle_framework unofficial::sparkle::Sparkle IMPORTED_LOCATION)
     get_filename_component(sparkle_frameworks_directory "${sparkle_framework}" DIRECTORY)
-    set_property(TARGET TestUIQt TestEventLoopImplementation TestFullscreenDebounce
+    set_property(TARGET TestUIQt TestEventLoopImplementation TestFullscreenDebounce TestAppKitView TestKeyEventModifiers
         APPEND PROPERTY BUILD_RPATH "${sparkle_frameworks_directory}")
+    if (TARGET TestBrowserUI)
+        set_property(TARGET TestBrowserUI APPEND PROPERTY BUILD_RPATH "${sparkle_frameworks_directory}")
+    endif()
 endif()

@@ -20,26 +20,28 @@ use libjs_rust::api::{
 };
 use liburl_rust::url::ExcludeFragment;
 use liburl_rust::{RustUrl, Url};
-use libweb_rust::dom::bindings::HookException;
+use libweb_rust::dom::bindings::{self as dom_bindings, HookException, OnMainThreadByContract};
 
 use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::dom_node::hook_exception_in_realm;
 use crate::bindings::environment_settings_object::relevant_settings_object;
-use crate::bindings::event_target::{CppEvent, CppEventTarget, GetTheParent};
+use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::{
     InterfaceCell, Ref, Wrappable, allocate, cell_from_abi, cell_into_abi, with_temporary_execution_context,
     with_temporary_execution_context_and_callbacks, wrap,
 };
-use crate::bindings::promise::{
-    TaskSource, WebIdlPromise, create_promise, create_rejected_promise, create_resolved_promise, exception_value,
-    mark_promise_as_handled, queue_a_global_task, reject_promise, resolve_promise, wait_for_all,
-};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::promise::{TaskSource, create_promise, exception_value, queue_a_global_task, wait_for_all};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::with_call_context;
+use crate::bindings::world::{StoredPromise, StoredValue};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::abort_controller::AbortController;
 use crate::dom::document::CppDocument;
+use crate::dom::event::Event;
 use crate::dom::event::EventInit;
+use crate::dom::event::EventInterface;
 use crate::html::exception_reporting::extract_error_information;
 use crate::html::navigate_event::{InterceptionState, NavigateEvent, NavigateEventFields, dom_exception};
 use crate::html::navigation_activation::NavigationActivation;
@@ -51,14 +53,11 @@ use crate::html::navigation_transition::NavigationTransition;
 use crate::html::navigation_type::NavigationType;
 use crate::html::session_history_entry::SessionHistoryEntry;
 use crate::html::structured_serialize::structured_serialize_for_storage;
-use crate::webidl::dom_exception::DOMExceptionFields;
-use crate::webidl::quota_exceeded_error::{self, QuotaExceededErrorFields};
+use crate::webidl::quota_exceeded_error;
 use crate::xhr::form_data::FormData;
 
 unsafe extern "C" {
     fn web_html_window_navigation(window: *mut c_void) -> *mut c_void;
-    fn web_html_navigation_document_unload_counter_is_positive(document: *mut c_void) -> bool;
-    fn web_html_navigation_document_is_initial_about_blank(document: *mut c_void) -> bool;
     fn web_html_navigation_is_too_deeply_nested_to_load(document: *mut c_void, url: *const RustUrl) -> bool;
     fn web_html_navigation_must_be_a_replace(document: *mut c_void, url: *const RustUrl) -> bool;
     fn web_html_navigation_can_have_its_url_rewritten(document: *mut c_void, url: *const RustUrl) -> bool;
@@ -118,35 +117,35 @@ pub(crate) enum NavigationHistoryBehavior {
 
 /// The dictionary NavigationUpdateCurrentEntryOptions of HTML/Navigation.idl.
 pub(crate) struct NavigationUpdateCurrentEntryOptions {
-    pub(crate) state: Value,
+    pub(crate) state: StoredValue,
 }
 
 /// The dictionary NavigationOptions of HTML/Navigation.idl.
 pub(crate) struct NavigationOptions {
-    pub(crate) info: Option<Value>,
+    pub(crate) info: Option<StoredValue>,
 }
 
 /// The dictionary NavigationNavigateOptions of HTML/Navigation.idl.
 pub(crate) struct NavigationNavigateOptions {
     pub(crate) parent: NavigationOptions,
     pub(crate) history: NavigationHistoryBehavior,
-    pub(crate) state: Option<Value>,
+    pub(crate) state: Option<StoredValue>,
 }
 
 /// The dictionary NavigationReloadOptions of HTML/Navigation.idl.
 pub(crate) struct NavigationReloadOptions {
     pub(crate) parent: NavigationOptions,
-    pub(crate) state: Option<Value>,
+    pub(crate) state: Option<StoredValue>,
 }
 
 /// The dictionary NavigationResult of HTML/Navigation.idl.
 pub(crate) struct NavigationResult {
-    pub(crate) committed: Option<WebIdlPromise>,
-    pub(crate) finished: Option<WebIdlPromise>,
+    pub(crate) committed: Option<StoredPromise>,
+    pub(crate) finished: Option<StoredPromise>,
 }
 
 impl NavigationResult {
-    fn from_promises(committed: WebIdlPromise, finished: WebIdlPromise) -> Self {
+    fn from_promises(committed: StoredPromise, finished: StoredPromise) -> Self {
         Self {
             committed: Some(committed),
             finished: Some(finished),
@@ -206,12 +205,12 @@ pub(crate) struct NavigationApiMethodTracker {
     navigation: Ref<Navigation>,
     #[gc(untraced = "a string holds no cells")]
     key: Option<Utf16String>,
-    info: Cell<Value>,
+    info: Cell<StoredValue>,
     #[gc(untraced = "serialized state holds no cells")]
     serialized_state: RefCell<Option<Vec<u8>>>,
     committed_to_entry: Cell<Option<Ref<NavigationHistoryEntry>>>,
-    committed_promise: WebIdlPromise,
-    finished_promise: WebIdlPromise,
+    committed_promise: StoredPromise,
+    finished_promise: StoredPromise,
     #[gc(untraced)]
     pending: Cell<bool>,
 }
@@ -346,32 +345,28 @@ pub(crate) fn perform_url_and_history_update_steps(
 }
 
 /// StructuredSerializeForStorage of the state of a session history entry.
-pub(crate) fn structured_serialize_session_history_state(cx: &CallContext, value: Value) -> WebIdlResult<Vec<u8>> {
+pub(crate) fn structured_serialize_session_history_state(
+    cx: &BrandedCallContext<'_>,
+    value: Value,
+) -> WebIdlResult<Vec<u8>> {
     // AD-HOC: The spec puts no limit on the state a session history entry holds. But a navigable's same-origin entries
     //         go to its process in one message, states included, which must stay within what IPC can carry.
     const MAXIMUM_SIZE: usize = 16 * 1024 * 1024;
 
     let serialized = structured_serialize_for_storage(cx, value)?;
     if serialized.len() > MAXIMUM_SIZE {
-        let fields = QuotaExceededErrorFields {
-            dom_exception: DOMExceptionFields {
-                name: Utf16String::from_utf8("QuotaExceededError"),
-                message: Utf16String::from_utf8(&format!(
-                    "Serialized state is {} bytes, more than the {MAXIMUM_SIZE} bytes a session history entry can hold",
-                    serialized.len()
-                )),
-            },
-            quota: None,
-            requested: None,
-        };
-        let error = quota_exceeded_error::create(cx.realm(), &fields);
+        let message = Utf16String::from_utf8(&format!(
+            "Serialized state is {} bytes, more than the {MAXIMUM_SIZE} bytes a session history entry can hold",
+            serialized.len()
+        ));
+        let error = quota_exceeded_error::create(cx.realm(), message);
         return Err(Exception::Thrown(Throw::new(Value::from_object(error))));
     }
     Ok(serialized)
 }
 
 fn serialize_null_or_undefined_for_storage(vm: &Vm, realm: Gc<Realm>, value: Value) -> Vec<u8> {
-    structured_serialize_for_storage(&CallContext::new(vm, realm), value)
+    with_call_context(vm, realm, |cx| structured_serialize_for_storage(cx, value))
         .unwrap_or_else(|_| unreachable!("null and undefined always serialize"))
 }
 
@@ -438,7 +433,7 @@ impl Navigation {
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-navigation-entries
     pub(crate) fn entries<'vm>(
         &self,
-        cx: &mut CallContext<'vm>,
+        cx: &BrandedCallContext<'vm>,
     ) -> WebIdlResult<MarkedVec<'vm, Ref<NavigationHistoryEntry>>> {
         // The entries() method steps are:
         let entries = MarkedVec::new(cx.vm());
@@ -473,7 +468,10 @@ impl Navigation {
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-navigation-currententry
-    pub(crate) fn current_entry(&self, _: &mut CallContext) -> WebIdlResult<Option<Ref<NavigationHistoryEntry>>> {
+    pub(crate) fn current_entry(
+        &self,
+        _: &BrandedCallContext<'_>,
+    ) -> WebIdlResult<Option<Ref<NavigationHistoryEntry>>> {
         // The currentEntry getter steps are to return the current entry of self.
         Ok(self.current_entry_of())
     }
@@ -481,7 +479,7 @@ impl Navigation {
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-navigation-updatecurrententry
     pub(crate) fn update_current_entry(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         options: NavigationUpdateCurrentEntryOptions,
     ) -> WebIdlResult<()> {
         // The updateCurrentEntry(options) method steps are:
@@ -496,7 +494,7 @@ impl Navigation {
         };
 
         // 3. Let serializedState be StructuredSerializeForStorage(options["state"]), rethrowing any exceptions.
-        let serialized_state = structured_serialize_session_history_state(cx, options.state)?;
+        let serialized_state = structured_serialize_session_history_state(cx, options.state.raw())?;
 
         // 4. Set current's session history entry's navigation API state to serializedState.
         current
@@ -539,23 +537,23 @@ impl Navigation {
             navigation_type,
             from,
         );
-        self.event_target.dispatch_event(event.event());
+        self.event_target.dispatch_event(event);
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-navigation-transition
-    pub(crate) fn transition(&self, _: &mut CallContext) -> WebIdlResult<Option<Ref<NavigationTransition>>> {
+    pub(crate) fn transition(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<NavigationTransition>>> {
         // The transition getter steps are to return this's transition.
         Ok(self.transition.get())
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-navigation-activation
-    pub(crate) fn activation(&self, _: &mut CallContext) -> WebIdlResult<Option<Ref<NavigationActivation>>> {
+    pub(crate) fn activation(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<NavigationActivation>>> {
         // The activation getter steps are to return this's activation.
         Ok(self.activation.get())
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-navigation-cangoback
-    pub(crate) fn can_go_back(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn can_go_back(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         // The canGoBack getter steps are:
 
         // 1. If this has entries and events disabled, then return false.
@@ -572,7 +570,7 @@ impl Navigation {
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-navigation-cangoforward
-    pub(crate) fn can_go_forward(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn can_go_forward(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         // The canGoForward getter steps are:
 
         // 1. If this has entries and events disabled, then return false.
@@ -591,7 +589,7 @@ impl Navigation {
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-navigation-navigate
     pub(crate) fn navigate(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         url: UsvString,
         options: NavigationNavigateOptions,
     ) -> WebIdlResult<NavigationResult> {
@@ -635,7 +633,7 @@ impl Navigation {
         }
 
         // 6. Let state be options["state"], if it exists; otherwise, undefined.
-        let state = options.state.unwrap_or(Value::UNDEFINED);
+        let state = options.state.map_or(Value::UNDEFINED, StoredValue::raw);
 
         // 7. Let serializedState be StructuredSerializeForStorage(state). If this throws an exception, then return an early
         //    error result for that exception.
@@ -652,8 +650,7 @@ impl Navigation {
         }
 
         // 9. If document's unload counter is greater than 0, then return an early error result for an "InvalidStateError" DOMException.
-        // SAFETY: The Document is live.
-        if unsafe { web_html_navigation_document_unload_counter_is_positive(document.as_ptr()) } {
+        if dom_bindings::document_unload_counter(cx, document.cell()) > 0 {
             return Ok(self.early_error_result(vm, dom_exception("InvalidStateError", "Document already unloaded")));
         }
 
@@ -664,7 +661,7 @@ impl Navigation {
         }
 
         // 10. Let info be options["info"], if it exists; otherwise, undefined.
-        let info = options.parent.info.unwrap_or(Value::UNDEFINED);
+        let info = options.parent.info.unwrap_or(StoredValue::UNDEFINED);
 
         // 11. Let apiMethodTracker be the result of setting up a navigate/reload API method tracker for this given info
         //     and serializedState.
@@ -708,7 +705,7 @@ impl Navigation {
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-navigation-reload
     pub(crate) fn reload(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         options: NavigationReloadOptions,
     ) -> WebIdlResult<NavigationResult> {
         let vm = cx.vm();
@@ -725,7 +722,7 @@ impl Navigation {
         //    this throws an exception, then return an early error result for that exception.
         // NOTE: It is important to perform this step early, since serialization can invoke web developer code, which in
         //       turn might change various things we check in later steps.
-        if let Some(state) = options.state {
+        if let Some(state) = options.state.map(StoredValue::raw) {
             serialized_state = match structured_serialize_session_history_state(cx, state) {
                 Ok(serialized_state) => serialized_state,
                 Err(exception) => return Ok(self.early_error_result(vm, exception)),
@@ -746,13 +743,12 @@ impl Navigation {
         }
 
         // 6. If document's unload counter is greater than 0, then return an early error result for an "InvalidStateError" DOMException.
-        // SAFETY: The Document is live.
-        if unsafe { web_html_navigation_document_unload_counter_is_positive(document.as_ptr()) } {
+        if dom_bindings::document_unload_counter(cx, document.cell()) > 0 {
             return Ok(self.early_error_result(vm, dom_exception("InvalidStateError", "Document already unloaded")));
         }
 
         // 7. Let info be options["info"], if it exists; otherwise, undefined.
-        let info = options.parent.info.unwrap_or(Value::UNDEFINED);
+        let info = options.parent.info.unwrap_or(StoredValue::UNDEFINED);
 
         // 8. Let apiMethodTracker be the result of setting up a navigate/reload API method tracker for this given info
         //    and serializedState.
@@ -777,7 +773,7 @@ impl Navigation {
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-navigation-traverseto
     pub(crate) fn traverse_to(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         key: Utf16String,
         options: NavigationOptions,
     ) -> WebIdlResult<NavigationResult> {
@@ -816,7 +812,11 @@ impl Navigation {
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-navigation-back
-    pub(crate) fn back(&self, cx: &mut CallContext, options: NavigationOptions) -> WebIdlResult<NavigationResult> {
+    pub(crate) fn back(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        options: NavigationOptions,
+    ) -> WebIdlResult<NavigationResult> {
         // The back(options) method steps are:
 
         // 1. If this's current entry index is −1 or 0, then return an early error result for an "InvalidStateError" DOMException.
@@ -842,7 +842,11 @@ impl Navigation {
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-navigation-forward
-    pub(crate) fn forward(&self, cx: &mut CallContext, options: NavigationOptions) -> WebIdlResult<NavigationResult> {
+    pub(crate) fn forward(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        options: NavigationOptions,
+    ) -> WebIdlResult<NavigationResult> {
         // The forward(options) method steps are:
 
         // 1. If this's current entry index is −1 or is equal to this's entry list's size − 1,
@@ -881,8 +885,8 @@ impl Navigation {
         }
 
         // 3. If document's is initial about:blank is true, then return true.
-        // SAFETY: The Document is live.
-        if unsafe { web_html_navigation_document_is_initial_about_blank(document.as_ptr()) } {
+        // SAFETY: Navigation objects live on the main thread.
+        if dom_bindings::document_is_initial_about_blank(unsafe { OnMainThreadByContract::new() }, document.cell()) {
             return true;
         }
 
@@ -925,8 +929,8 @@ impl Navigation {
         let realm = self.realm();
         let reason = exception_value(vm, realm, exception);
         NavigationResult::from_promises(
-            create_rejected_promise(vm, realm, reason),
-            create_rejected_promise(vm, realm, reason),
+            StoredPromise::create_rejected(vm, realm, reason),
+            StoredPromise::create_rejected(vm, realm, reason),
         )
     }
 
@@ -956,15 +960,15 @@ impl Navigation {
     fn set_up_a_navigate_reload_api_method_tracker(
         &self,
         vm: &Vm,
-        info: Value,
+        info: StoredValue,
         serialized_state: Option<Vec<u8>>,
     ) -> TrackerRef {
         // To set up a navigate/reload API method tracker given a Navigation navigation, a JavaScript value info, and a
         // serialized state-or-null serializedState:
 
         // 1. Let committedPromise and finishedPromise be new promises created in navigation's relevant realm.
-        let committed_promise = create_promise(vm, self.realm());
-        let finished_promise = create_promise(vm, self.realm());
+        let committed_promise = StoredPromise::create(vm, self.realm());
+        let finished_promise = StoredPromise::create(vm, self.realm());
 
         // 2. Mark as handled finishedPromise.
         // NOTE: The web developer doesn’t necessarily care about finishedPromise being rejected:
@@ -976,7 +980,7 @@ impl Navigation {
         //       - They might prefer to listen to other transition-failure signals instead of finishedPromise, e.g.,
         //         the navigateerror event, or the navigation.transition.finished promise.
         //       As such, we mark it as handled to ensure that it never triggers unhandledrejection events.
-        mark_promise_as_handled(vm, finished_promise);
+        finished_promise.mark_as_handled(vm);
 
         // 3. Return a new navigation API method tracker with:
         //     navigation object:  navigation
@@ -1005,18 +1009,18 @@ impl Navigation {
         &self,
         vm: &Vm,
         destination_key: Utf16String,
-        info: Value,
+        info: StoredValue,
     ) -> TrackerRef {
         // To add an upcoming traverse API method tracker given a Navigation navigation, a string destinationKey, and a JavaScript value info:
 
         // 1. Let committedPromise and finishedPromise be new promises created in navigation's relevant realm.
-        let committed_promise = create_promise(vm, self.realm());
-        let finished_promise = create_promise(vm, self.realm());
+        let committed_promise = StoredPromise::create(vm, self.realm());
+        let finished_promise = StoredPromise::create(vm, self.realm());
 
         // 2. Mark as handled finishedPromise.
         // NOTE: See the previous discussion about why this is done
         //       https://html.spec.whatwg.org/multipage/nav-history-apis.html#note-mark-as-handled-navigation-api-finished
-        mark_promise_as_handled(vm, finished_promise);
+        finished_promise.mark_as_handled(vm);
 
         // 3. Let apiMethodTracker be a new navigation API method tracker with:
         //     navigation object: navigation
@@ -1050,7 +1054,7 @@ impl Navigation {
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#performing-a-navigation-api-traversal
     fn perform_a_navigation_api_traversal(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         key: Utf16String,
         options: NavigationOptions,
     ) -> NavigationResult {
@@ -1067,8 +1071,7 @@ impl Navigation {
         }
 
         // 3. If document's unload counter is greater than 0, then return an early error result for an "InvalidStateError" DOMException.
-        // SAFETY: The Document is live.
-        if unsafe { web_html_navigation_document_unload_counter_is_positive(document.as_ptr()) } {
+        if dom_bindings::document_unload_counter(cx, document.cell()) > 0 {
             return self.early_error_result(vm, dom_exception("InvalidStateError", "Document already unloaded"));
         }
 
@@ -1082,8 +1085,8 @@ impl Navigation {
         if key == current.session_history_entry().navigation_api_key() {
             let current = Value::from_object(wrap(cx, current));
             return NavigationResult::from_promises(
-                create_resolved_promise(vm, cx.realm(), current),
-                create_resolved_promise(vm, cx.realm(), current),
+                StoredPromise::create_resolved(vm, cx.realm(), current),
+                StoredPromise::create_resolved(vm, cx.realm(), current),
             );
         }
 
@@ -1099,7 +1102,7 @@ impl Navigation {
         }
 
         // 7. Let info be options["info"], if it exists; otherwise, undefined.
-        let info = options.info.unwrap_or(Value::UNDEFINED);
+        let info = options.info.unwrap_or(StoredValue::UNDEFINED);
 
         // 8. Let apiMethodTracker be the result of adding an upcoming traverse API method tracker for navigation given key and info.
         let api_method_tracker = self.add_an_upcoming_traverse_api_method_tracker(vm, key.clone(), info);
@@ -1149,8 +1152,9 @@ impl Navigation {
             .unwrap_or_else(|| exception_value(vm, self.realm(), dom_exception("AbortError", "Navigation aborted")));
 
         // 6. If event's dispatch flag is set, then set event's canceled flag to true.
-        if event.event().dispatched() {
-            event.event().set_canceled();
+        // AD-HOC: Only when event's cancelable attribute value is true. See https://github.com/whatwg/html/pull/13321
+        if event.event().core().dispatch() && event.event().core().cancelable() {
+            event.event().core().set_canceled();
         }
 
         // 7. Abort event given error.
@@ -1193,7 +1197,7 @@ impl Navigation {
             //    according to errorInfo.
             let error_info = extract_error_information(vm, reason);
             let event = error_info.create_error_event(vm, realm, "navigateerror", false);
-            self.event_target.dispatch_event(event.event());
+            self.event_target.dispatch_event(event);
 
             // 8. If navigation's transition is null, then return.
             let Some(transition) = self.transition.get() else {
@@ -1201,10 +1205,10 @@ impl Navigation {
             };
 
             // 9. Reject navigation's transition's committed promise with reason.
-            reject_promise(vm, transition.committed_promise(), reason);
+            transition.committed_promise().reject(vm, reason);
 
             // 10. Reject navigation's transition's finished promise with reason.
-            reject_promise(vm, transition.finished_promise(), reason);
+            transition.finished_promise().reject(vm, reason);
 
             // 11. Set navigation's transition to null.
             self.transition.set(None);
@@ -1244,17 +1248,13 @@ impl Navigation {
         // 1. Reject apiMethodTracker's committed promise with exception.
         // NOTE: This will do nothing if apiMethodTracker's committed promise was previously resolved
         //       via notify about the committed-to entry.
-        reject_promise(vm, api_method_tracker.committed_promise, exception);
+        api_method_tracker.committed_promise.reject(vm, exception);
 
         // 2. Reject apiMethodTracker's finished promise with exception.
-        reject_promise(vm, api_method_tracker.finished_promise, exception);
+        api_method_tracker.finished_promise.reject(vm, exception);
 
         // 3. Clean up apiMethodTracker.
         self.clean_up(vm, api_method_tracker);
-    }
-
-    fn wrap_entry(&self, vm: &Vm, entry: Ref<NavigationHistoryEntry>) -> Value {
-        Value::from_object(wrap(&CallContext::new(vm, self.realm()), entry))
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#resolve-the-finished-promise
@@ -1266,11 +1266,7 @@ impl Navigation {
             .expect("a finished navigation has a committed-to entry");
 
         // 2. Resolve apiMethodTracker's finished promise with its committed-to entry.
-        resolve_promise(
-            vm,
-            api_method_tracker.finished_promise,
-            self.wrap_entry(vm, committed_to_entry),
-        );
+        api_method_tracker.finished_promise.resolve(vm, committed_to_entry);
 
         // 3. Clean up apiMethodTracker.
         self.clean_up(vm, api_method_tracker);
@@ -1297,7 +1293,7 @@ impl Navigation {
 
         // 3. Resolve apiMethodTracker's committed promise with nhe.
         with_temporary_execution_context(self.realm(), || {
-            resolve_promise(vm, api_method_tracker.committed_promise, self.wrap_entry(vm, nhe));
+            api_method_tracker.committed_promise.resolve(vm, nhe);
         });
     }
 
@@ -1319,7 +1315,7 @@ impl Navigation {
         let promises_list = MarkedVec::new(vm);
         let mut index = 0;
         while let Some(handler) = event.navigation_handler(index) {
-            promises_list.push(handler.invoke(vm, None, &[]));
+            promises_list.push(handler.invoke(vm, (), ()).raw());
             index += 1;
         }
 
@@ -1331,7 +1327,7 @@ impl Navigation {
         //       (Some of the events and promises involved include: navigatesuccess / navigateerror, currententrychange,
         //       dispose, apiMethodTracker's promises, and the navigation.transition.finished promise.)
         if promises_list.is_empty() {
-            promises_list.push(create_resolved_promise(vm, realm, Value::UNDEFINED));
+            promises_list.push(StoredPromise::create_resolved(vm, realm, Value::UNDEFINED).raw());
         }
 
         // 4. Wait for all of promisesList, with the following success steps:
@@ -1370,12 +1366,12 @@ impl Navigation {
                 event.finish(vm, true);
 
                 // 7. Fire an event named navigatesuccess at navigation.
-                let navigatesuccess = CppEvent::create(navigation.realm(), "navigatesuccess", false, false, false);
-                navigation.event_target.dispatch_event(&navigatesuccess);
+                let navigatesuccess = Event::create(navigation.realm(), "navigatesuccess", false, false, false);
+                navigation.event_target.dispatch_event(navigatesuccess);
 
                 // 8. If navigation's transition is not null, then resolve navigation's transition's finished promise with undefined.
                 if let Some(transition) = navigation.transition.get() {
-                    resolve_promise(vm, transition.finished_promise(), Value::UNDEFINED);
+                    transition.finished_promise().resolve(vm, ());
                 }
 
                 // 9. Set navigation's transition to null.
@@ -1537,8 +1533,8 @@ impl Navigation {
         // 14. If apiMethodTracker is not null, then initialize event's info to apiMethodTracker's info. Otherwise, initialize it to undefined.
         // NOTE: At this point apiMethodTracker's info is no longer needed and can be nulled out instead of keeping it alive for the lifetime of the navigation API method tracker.
         let info = match api_method_tracker {
-            Some(tracker) => tracker.info.replace(Value::UNDEFINED),
-            None => Value::UNDEFINED,
+            Some(tracker) => tracker.info.replace(StoredValue::UNDEFINED),
+            None => StoredValue::UNDEFINED,
         };
 
         // FIXME: 15. Initialize event's hasUAVisualTransition to true if a visual transition, to display a cached rendered state
@@ -1620,7 +1616,7 @@ impl Navigation {
             .set(false);
 
         // 27. Let dispatchResult be the result of dispatching event at navigation.
-        let dispatch_result = self.event_target.dispatch_event(event.event());
+        let dispatch_result = self.event_target.dispatch_event(event);
 
         // 28. If dispatchResult is false:
         if !dispatch_result {
@@ -1637,6 +1633,16 @@ impl Navigation {
 
             // 3. Return false.
             return false;
+        }
+
+        // AD-HOC: If event's abort controller's signal is aborted, inform the navigation API about aborting
+        //         navigation in navigable and return true, so an uncancelable traversal proceeds without creating a
+        //         navigation transition or acting on the ongoing navigate event of a navigation started while aborting.
+        //         See https://github.com/whatwg/html/pull/13321
+        if event.abort_controller_signal_is_aborted() {
+            // SAFETY: The Document is live.
+            unsafe { web_html_navigation_inform_the_navigation_api_about_aborting_navigation(document.as_ptr()) };
+            return true;
         }
 
         // 29. If event's interception state is not "none":
@@ -1668,10 +1674,10 @@ impl Navigation {
 
                 // 4. Mark as handled navigation's transition's finished promise.
                 // NOTE: See the discussion about other finished promises to understand why this is done.
-                mark_promise_as_handled(vm, transition.finished_promise());
+                transition.finished_promise().mark_as_handled(vm);
 
                 // 5. Mark as handled navigation's transition's committed promise.
-                mark_promise_as_handled(vm, transition.committed_promise());
+                transition.committed_promise().mark_as_handled(vm);
             });
         }
 
@@ -1688,7 +1694,7 @@ impl Navigation {
                 //    whose event is event.
                 let precommit_controller = NavigationPrecommitController::create(vm, event);
                 let precommit_controller_value =
-                    Value::from_object(wrap(&CallContext::new(vm, realm), precommit_controller));
+                    Value::from_object(with_call_context(vm, realm, |cx| wrap(cx, precommit_controller)));
 
                 // 2. Let precommitPromisesList be an empty list.
                 // 3. For each handler of event's navigation precommit handler list:
@@ -1696,7 +1702,7 @@ impl Navigation {
                 let precommit_promises_list = MarkedVec::new(vm);
                 let mut index = 0;
                 while let Some(handler) = event.navigation_precommit_handler(index) {
-                    precommit_promises_list.push(handler.invoke(vm, None, &[precommit_controller_value]));
+                    precommit_promises_list.push(handler.invoke(vm, (), (precommit_controller_value,)).raw());
                     index += 1;
                 }
 
@@ -1860,7 +1866,7 @@ impl Navigation {
 
             // 8. If navigation's transition is not null, then resolve navigation's transition's committed promise with undefined.
             if let Some(transition) = self.transition.get() {
-                resolve_promise(vm, transition.committed_promise(), Value::UNDEFINED);
+                transition.committed_promise().resolve(vm, ());
             }
 
             // 9. If endResultIsSameDocument is false and apiMethodTracker is non-null, then clean up apiMethodTracker.
@@ -2202,8 +2208,8 @@ impl Navigation {
             for index in 0..disposed_nhes.len() {
                 let disposed_nhe = disposed_nhes.get(index).expect("the index is in bounds");
                 // 1. Fire an event named dispose at disposedNHE.
-                let dispose = CppEvent::create(realm, "dispose", false, false, false);
-                disposed_nhe.event_target().dispatch_event(&dispose);
+                let dispose = Event::create(realm, "dispose", false, false, false);
+                disposed_nhe.event_target().dispatch_event(dispose);
             }
 
             // 14. Run the navigate event intercept commit handler steps given navigation, navigateEvent, and apiMethodTracker.

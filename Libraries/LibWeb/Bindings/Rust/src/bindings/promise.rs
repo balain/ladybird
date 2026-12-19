@@ -19,7 +19,13 @@ use libjs_rust::api::{
 };
 
 use crate::bindings::cpp_cell::CppCell;
+use crate::bindings::dom_node::DomNode;
+use crate::bindings::environment_settings_object::{relevant_settings_object, settings_object_of_realm};
 use crate::bindings::interface::{with_temporary_execution_context, with_temporary_execution_context_and_callbacks};
+use crate::bindings::realm_data::is_of_another_world;
+use crate::bindings::services::web_bindings_relevant_settings_object_of_node_document;
+use crate::bindings::world::{BrandedCallContext, StoredValue, value_for_world_of_realm};
+use crate::bindings::world_boundary::verify_value_is_of_world_of_realm;
 use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::html::microtask_queue::queue_a_microtask_to_call;
 
@@ -32,32 +38,30 @@ unsafe extern "C" {
     /// Performs the steps of a wait for all, a GC::Function<void()>.
     fn web_webidl_run_wait_for_all_steps(steps: *mut c_void);
 
-    /// Calls the steps with the cell in parallel: later, outside of any task, while an execution context of
-    /// the realm is on the stack. The cell lives until then.
-    fn web_bindings_run_in_parallel(realm: *mut c_void, cell: *mut c_void, steps: unsafe extern "C" fn(*mut c_void));
-
     /// Queues a task on the task source, an HTML::Task::Source, that calls the steps with the cell, as
     /// HTML::queue_a_task() queues one without a document. The cell lives until then.
     fn web_bindings_queue_a_task(task_source: u8, cell: *mut c_void, steps: unsafe extern "C" fn(*mut c_void));
 
-    /// Queues a global task on the task source, an HTML::Task::Source, with the global object, that calls the steps with
-    /// the cell, as HTML::queue_global_task() queues one. The cell lives until then. Returns the task's
-    /// HTML::TaskID.
+    /// Queues a global task on the task source, an HTML::Task::Source, with the global object of the settings object,
+    /// that calls the steps with the cell, as HTML::queue_global_task() queues one. The cell lives until then. Returns
+    /// the task's HTML::TaskID.
     fn web_bindings_queue_a_global_task(
-        global_object: *mut c_void,
+        global_settings_object: *mut c_void,
         task_source: u8,
+        priority: TaskPriority,
         cell: *mut c_void,
         steps: unsafe extern "C" fn(*mut c_void),
     ) -> u64;
 
-    /// Removes the tasks with the HTML::TaskIDs from the task queue of the event loop of the realm's agent.
-    fn web_bindings_remove_tasks(realm: *mut c_void, task_ids: ak::Span<'_, u64>);
+    /// Removes the tasks with the HTML::TaskIDs from the task queue of the event loop of the agent of the settings
+    /// object's realm.
+    fn web_bindings_remove_tasks(settings_object: *mut c_void, task_ids: ak::Span<'_, u64>);
 
-    /// The HTML::TaskID of the task that the event loop of the realm's agent is running.
-    fn web_bindings_currently_running_task(realm: *mut c_void) -> u64;
+    /// The HTML::TaskID of the task that the event loop of the agent of the settings object's realm is running.
+    fn web_bindings_currently_running_task(settings_object: *mut c_void) -> u64;
 
     /// Spins the event loop until the promise, a Promise, is no longer pending.
-    fn web_bindings_spin_until_promise_is_settled(promise: *mut c_void);
+    fn web_bindings_spin_until(cell: *mut c_void, condition: unsafe extern "C" fn(*mut c_void) -> bool);
 }
 
 /// The task sources of HTML::Task::Source that the bindings queue tasks on.
@@ -68,14 +72,17 @@ pub(crate) enum TaskSource {
     DOMManipulation = 1,
     UserInteraction = 2,
     Networking = 3,
+    IdleTask = 5,
     PostedMessage = 6,
     TimerTask = 8,
     JavaScriptEngine = 9,
     Geolocation = 10,
+    BitmapTask = 11,
     NavigationAndTraversal = 12,
     FileReading = 13,
     IntersectionObserver = 14,
     PerformanceTimeline = 15,
+    CanvasBlobSerializationTask = 16,
     Clipboard = 17,
     Permissions = 18,
     FontLoading = 19,
@@ -91,6 +98,14 @@ pub(crate) enum TaskSource {
 // SAFETY: A task source holds no cells.
 unsafe impl Trace for TaskSource {
     fn trace(&self, _: &mut Visitor) {}
+}
+
+/// The priority of a task, HTML::Task::Priority.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum TaskPriority {
+    Normal = 0,
+    Idle = 1,
 }
 
 /// A task that queue_a_global_task() queued, an HTML::TaskID.
@@ -161,7 +176,9 @@ pub(crate) fn create_rejected_promise_from_exception(vm: &Vm, realm: Gc<Realm>, 
 /// The value of an exception that is created in the realm.
 pub(crate) fn exception_value(vm: &Vm, realm: Gc<Realm>, exception: Exception) -> Value {
     let _type_error_realm = vm.type_error_realm_scope(realm);
-    with_temporary_execution_context(realm, || exception.throw(&CallContext::new(vm, realm)).value())
+    with_temporary_execution_context(realm, || {
+        CallContext::new(vm, realm).with_brand(|cx| exception.throw(cx)).value()
+    })
 }
 
 /// The realm of the promise's [[Promise]], which its reactions run in.
@@ -169,10 +186,51 @@ pub(crate) fn promise_realm(promise: WebIdlPromise) -> Gc<Realm> {
     promise.promise().shape().realm()
 }
 
+/// The value that settles the promise, as script of the world of the promise's realm sees it: the value itself if it is
+/// no object or an object of that world, and else the promise of the realm that mirrors it if it is a promise, or what
+/// value_for_world_of_call() gives for any other object.
+///
+/// NB: Steps that pass on what one promise settled with to another, as the reason of a handler that script gave
+///     NavigateEvent.intercept() to the promises of the navigation, can take a value of another world to a promise.
+#[inline(always)]
+fn value_for_world_of_promise(vm: &Vm, promise: WebIdlPromise, value: Value) -> Value {
+    if !value.is_object() {
+        return value;
+    }
+    let realm = promise_realm(promise);
+    let value_realm = value.as_object().shape().realm();
+    if value_realm == realm || !is_of_another_world(vm, realm, value_realm) {
+        return value;
+    }
+    value_of_another_world_for_promise(vm, realm, value)
+}
+
+#[cold]
+#[inline(never)]
+fn value_of_another_world_for_promise(vm: &Vm, realm: Gc<Realm>, value: Value) -> Value {
+    // NB: Cloning the value runs the getters of its objects, so it runs with an execution context of the realm.
+    with_temporary_execution_context_and_callbacks(realm, || {
+        // NB: A promise that settles another is script's own, which its world may still handle or report as
+        //     unhandled, so the mirror leaves what that world observes of it alone, as for a stored promise.
+        CallContext::new(vm, realm).with_brand(|cx| StoredValue::from(value).load_mirroring_a_promise(cx).raw())
+    })
+}
+
 /// Resolves the promise with the value, https://webidl.spec.whatwg.org/#resolve
+#[track_caller]
 pub(crate) fn resolve_promise(vm: &Vm, promise: WebIdlPromise, value: Value) {
     // 1. If x is not given, then let it be the undefined value.
     // 2. Let value be the result of converting x to an ECMAScript value.
+    let value = value_for_world_of_promise(vm, promise, value);
+
+    verify_value_is_of_world_of_realm(
+        vm,
+        promise_realm(promise),
+        value,
+        "the value of a promise",
+        &String::new,
+    );
+
     // 3. Perform ! Call(p.[[Resolve]], undefined, « value »).
     // AD-HOC: We perform SafePromiseResolve instead, which never runs script.
     //         See https://github.com/whatwg/webidl/pull/1645
@@ -180,7 +238,18 @@ pub(crate) fn resolve_promise(vm: &Vm, promise: WebIdlPromise, value: Value) {
 }
 
 /// Rejects the promise with the reason, https://webidl.spec.whatwg.org/#reject
+#[track_caller]
 pub(crate) fn reject_promise(vm: &Vm, promise: WebIdlPromise, reason: Value) {
+    let reason = value_for_world_of_promise(vm, promise, reason);
+
+    verify_value_is_of_world_of_realm(
+        vm,
+        promise_realm(promise),
+        reason,
+        "the reason of a promise",
+        &String::new,
+    );
+
     // 1. Perform ! Call(p.[[Reject]], undefined, « r »).
     call(
         vm,
@@ -198,7 +267,7 @@ pub(crate) fn reject_promise_with_exception(vm: &Vm, promise: WebIdlPromise, exc
 }
 
 /// The steps that a reaction to a promise performs given what the reaction captures and the value or the reason.
-pub(crate) type ReactionSteps<C> = fn(&CallContext, C, Value) -> WebIdlResult<Value>;
+pub(crate) type ReactionSteps<C> = fn(&BrandedCallContext<'_>, C, Value) -> WebIdlResult<Value>;
 
 /// What a native function that runs steps given by a plain function captures: the state that the steps are given, and
 /// the steps, which the native function's behaviour itself cannot capture.
@@ -224,7 +293,7 @@ pub(crate) fn react_to_promise<C: Trace + Copy + 'static>(
     on_rejected: Option<ReactionSteps<C>>,
 ) -> WebIdlPromise {
     let realm = promise_realm(promise);
-    let name = PropertyKey::from_utf8("");
+    let name = const { PropertyKey::from_constant_string("") };
 
     // 1. Let onFulfilledSteps be the following steps given argument V:
     let on_fulfilled_steps = |vm: &Vm, function: &NativeSteps<(C, Gc<Realm>), Option<ReactionSteps<C>>>| {
@@ -237,7 +306,9 @@ pub(crate) fn react_to_promise<C: Trace + Copy + 'static>(
         // 2. If there is a set of steps to be run if the promise was fulfilled, then let result be the result of
         //    performing them, given value if T is not undefined. Otherwise, let result be value.
         let result = match function.steps {
-            Some(steps) => steps(&cx, captures, value).map_err(|exception| exception.throw(&cx))?,
+            Some(steps) => cx
+                .with_brand(|cx| steps(cx, captures, value))
+                .map_err(|exception| cx.with_brand(|cx| exception.throw(cx)))?,
             None => value,
         };
 
@@ -271,7 +342,9 @@ pub(crate) fn react_to_promise<C: Trace + Copy + 'static>(
         // 2. If there is a set of steps to be run if the promise was rejected, then let result be the result of
         //    performing them, given reason. Otherwise, let result be a promise rejected with reason.
         let result = match function.steps {
-            Some(steps) => steps(&cx, captures, reason).map_err(|exception| exception.throw(&cx))?,
+            Some(steps) => cx
+                .with_brand(|cx| steps(cx, captures, reason))
+                .map_err(|exception| cx.with_brand(|cx| exception.throw(cx)))?,
             None => Value::from_object(create_rejected_promise(vm, realm, reason).promise()),
         };
 
@@ -533,7 +606,7 @@ fn wait_for_all_with_steps(
     promises: &[WebIdlPromise],
     make_steps: impl FnOnce(&DeferGc<'_>) -> WaitForAllSteps,
 ) {
-    let name = PropertyKey::from_utf8("");
+    let name = const { PropertyKey::from_constant_string("") };
 
     // 1. Let fullfilledCount be 0.
     // 2. Let rejected be false.
@@ -561,7 +634,9 @@ fn wait_for_all_with_steps(
         state.rejected.set(true);
 
         // 3. Perform failureSteps given arg.
-        state.failure_steps(vm, vm.argument(0));
+        // NB: A promise waited for can be of another world than the realm, whose script gets the reason as its own
+        //     world sees it.
+        state.failure_steps(vm, value_for_world_of_realm(vm, state.realm, vm.argument(0)));
         Ok(Value::UNDEFINED)
     };
 
@@ -589,9 +664,11 @@ fn wait_for_all_with_steps(
             let (state, promise_index) = *captures;
 
             // 1. Set result[promiseIndex] to arg.
+            // NB: As the reason of failureSteps, the value is as script of the world of the realm sees it.
             if let WaitForAllSteps::SettlePromise { result, .. } = &state.steps {
+                let value = value_for_world_of_realm(vm, state.realm, vm.argument(0));
                 result
-                    .create_data_property(vm, &PropertyKey::from(promise_index), vm.argument(0), None, None)
+                    .create_data_property(vm, &PropertyKey::from(promise_index), value, None, None)
                     .must();
             }
 
@@ -640,7 +717,7 @@ pub(crate) fn queue_a_microtask<C: Trace + Copy + 'static>(vm: &Vm, realm: Gc<Re
             Ok(Value::UNDEFINED)
         },
         0,
-        &PropertyKey::from_utf8(""),
+        const { &PropertyKey::from_constant_string("") },
         Some(realm),
         None,
         None,
@@ -672,6 +749,26 @@ impl<C: Trace + Clone + 'static> DeferredSteps for CapturedSteps<C> {
     }
 }
 
+/// Captured steps that run with an execution context of the realm on the stack.
+struct CapturedStepsInRealm<C> {
+    realm: Gc<Realm>,
+    steps: CapturedSteps<C>,
+}
+
+// SAFETY: The realm and what the steps capture are all the cells this holds.
+unsafe impl<C: Trace> Trace for CapturedStepsInRealm<C> {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        self.realm.trace(visitor);
+        self.steps.trace(visitor);
+    }
+}
+
+impl<C: Trace + Clone + 'static> DeferredSteps for CapturedStepsInRealm<C> {
+    fn run(&self, vm: &Vm) {
+        with_temporary_execution_context_and_callbacks(self.realm, || self.steps.run(vm));
+    }
+}
+
 /// The cell that keeps deferred steps and what they capture alive until they run.
 struct PendingSteps(RefCell<Option<Box<dyn DeferredSteps>>>);
 
@@ -691,14 +788,28 @@ impl EmbedderValue for PendingSteps {
     const CLASS: &'static EmbedderClass<Self> = &PENDING_STEPS_CLASS;
 }
 
-pub(crate) fn pending_steps<C: Trace + Clone + 'static>(vm: &Vm, captures: C, steps: fn(&Vm, C)) -> *mut c_void {
-    PENDING_STEPS_CLASS
-        .allocate(vm, |_| {
+/// Steps and what they capture, which run once, on the stack of whoever runs them, and without an execution context of
+/// their own.
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct OnceSteps(Gc<EmbedderCell<PendingSteps>>);
+
+impl OnceSteps {
+    pub(crate) fn new<C: Trace + Clone + 'static>(vm: &Vm, captures: C, steps: fn(&Vm, C)) -> Self {
+        Self(PENDING_STEPS_CLASS.allocate(vm, |_| {
             let steps: Box<dyn DeferredSteps> = Box::new(CapturedSteps { captures, steps });
             PendingSteps(RefCell::new(Some(steps)))
-        })
-        .as_ptr()
-        .cast()
+        }))
+    }
+
+    pub(crate) fn run(self, vm: &Vm) {
+        // NB: The cell keeps what the steps capture alive while they run, and lets go of it once they have.
+        self.0.0.borrow().as_ref().expect("deferred steps run once").run(vm);
+        self.0.0.take();
+    }
+}
+
+pub(crate) fn pending_steps<C: Trace + Clone + 'static>(vm: &Vm, captures: C, steps: fn(&Vm, C)) -> *mut c_void {
+    OnceSteps::new(vm, captures, steps).0.as_ptr().cast()
 }
 
 pub(crate) unsafe extern "C" fn run_pending_steps(cell: *mut c_void) {
@@ -709,9 +820,7 @@ pub(crate) unsafe extern "C" fn run_pending_steps(cell: *mut c_void) {
             Gc::from_non_null(NonNull::new_unchecked(cell.cast::<EmbedderCell<PendingSteps>>())),
         )
     };
-    // NB: The cell keeps what the steps capture alive while they run, and lets go of it once they have.
-    cell.0.borrow().as_ref().expect("deferred steps run once").run(vm);
-    cell.0.take();
+    OnceSteps(cell).run(vm);
 }
 
 /// Defers steps to the event loop without pushing an execution context.
@@ -723,10 +832,18 @@ pub(crate) fn deferred_invoke<C: Trace + Clone + 'static>(vm: &Vm, captures: C, 
 
 /// Performs the steps with the captures in parallel, https://html.spec.whatwg.org/multipage/infrastructure.html#in-parallel,
 /// with an execution context of the realm on the stack.
+// NB: The context is of the realm itself, not of the realm of its settings object, which for a realm of a wrapper world
+//     other than the main one is the principal realm of the main world.
 pub(crate) fn in_parallel<C: Trace + Clone + 'static>(vm: &Vm, realm: Gc<Realm>, captures: C, steps: fn(&Vm, C)) {
-    let cell = pending_steps(vm, captures, steps);
-    // SAFETY: The realm and the cell are live.
-    unsafe { web_bindings_run_in_parallel(realm.as_ptr().cast(), cell, run_pending_steps) };
+    let cell = PENDING_STEPS_CLASS.allocate(vm, |_| {
+        let steps: Box<dyn DeferredSteps> = Box::new(CapturedStepsInRealm {
+            realm,
+            steps: CapturedSteps { captures, steps },
+        });
+        PendingSteps(RefCell::new(Some(steps)))
+    });
+    // SAFETY: The cell is live.
+    unsafe { web_bindings_deferred_invoke(cell.as_ptr().cast(), run_pending_steps) };
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#queue-a-task
@@ -751,34 +868,90 @@ pub(crate) fn queue_a_global_task<C: Trace + Clone + 'static>(
     captures: C,
     steps: fn(&Vm, C),
 ) -> TaskId {
+    queue_a_global_task_with_priority(vm, global, task_source, TaskPriority::Normal, captures, steps)
+}
+
+/// Queues a global task as queue_a_global_task() does, with the priority.
+pub(crate) fn queue_a_global_task_with_priority<C: Trace + Clone + 'static>(
+    vm: &Vm,
+    global: Gc<Object>,
+    task_source: TaskSource,
+    priority: TaskPriority,
+    captures: C,
+    steps: fn(&Vm, C),
+) -> TaskId {
     let cell = pending_steps(vm, captures, steps);
-    // SAFETY: The global object and the cell are live.
+    let global_settings_object = relevant_settings_object(global);
+    // SAFETY: The settings object and the cell are live.
     TaskId(unsafe {
-        web_bindings_queue_a_global_task(global.as_ptr().cast(), task_source as u8, cell, run_pending_steps)
+        web_bindings_queue_a_global_task(
+            global_settings_object.as_ptr(),
+            task_source as u8,
+            priority,
+            cell,
+            run_pending_steps,
+        )
     })
+}
+
+/// Queues an element task on the task source given the element, that performs the steps with the captures,
+/// https://html.spec.whatwg.org/multipage/webappapis.html#queue-an-element-task. As with queue_a_task(), the steps run
+/// with no execution context of their own on the stack.
+pub(crate) fn queue_an_element_task<C: Trace + Clone + 'static>(
+    vm: &Vm,
+    element: &DomNode,
+    task_source: TaskSource,
+    captures: C,
+    steps: fn(&Vm, C),
+) {
+    // 1. Let global be element's relevant global object.
+    // NB: The relevant settings object of the node document only names the global object that the task is queued for,
+    //     which every world shares.
+    // SAFETY: The element is live, and LibWeb returns the live relevant settings object of its node document.
+    let global_settings_object = unsafe { web_bindings_relevant_settings_object_of_node_document(element.as_ptr()) };
+
+    // 2. Queue a global task given source, global, and steps.
+    let cell = pending_steps(vm, captures, steps);
+    // SAFETY: The settings object and the cell are live.
+    unsafe {
+        web_bindings_queue_a_global_task(
+            global_settings_object,
+            task_source as u8,
+            TaskPriority::Normal,
+            cell,
+            run_pending_steps,
+        )
+    };
 }
 
 /// Removes the tasks from the task queue of the event loop of the realm's agent.
 pub(crate) fn remove_tasks(realm: Gc<Realm>, tasks: &[TaskId]) {
     let task_ids: Vec<u64> = tasks.iter().map(|task| task.0).collect();
-    // SAFETY: The realm is live, and the task IDs are lent for the call.
-    unsafe { web_bindings_remove_tasks(realm.as_ptr().cast(), ak::Span::new(&task_ids)) };
+    let settings_object = settings_object_of_realm(Vm::of_this_thread(), realm);
+    // SAFETY: The settings object is live, and the task IDs are lent for the call.
+    unsafe { web_bindings_remove_tasks(settings_object.as_ptr(), ak::Span::new(&task_ids)) };
 }
 
 /// The task that the event loop of the realm's agent is running.
 pub(crate) fn currently_running_task(realm: Gc<Realm>) -> TaskId {
-    // SAFETY: The realm is live.
-    TaskId(unsafe { web_bindings_currently_running_task(realm.as_ptr().cast()) })
+    let settings_object = settings_object_of_realm(Vm::of_this_thread(), realm);
+    // SAFETY: The settings object is live.
+    TaskId(unsafe { web_bindings_currently_running_task(settings_object.as_ptr()) })
 }
 
 /// Spins the event loop until the promise is fulfilled or rejected.
 pub(crate) fn spin_until_promise_is_settled(promise: WebIdlPromise) {
+    unsafe extern "C" fn is_settled(promise: *mut c_void) -> bool {
+        // SAFETY: The event loop lends the condition the promise, which it keeps alive while it spins.
+        let promise = unsafe { Gc::<Promise>::from_non_null(NonNull::new_unchecked(promise.cast())) };
+        promise.state() != PromiseState::Pending
+    }
     // SAFETY: The promise is live.
-    unsafe { web_bindings_spin_until_promise_is_settled(promise_object(promise).as_ptr().cast()) };
+    unsafe { web_bindings_spin_until(promise_object(promise).as_ptr().cast(), is_settled) };
 }
 
 /// The [[Promise]] of a promise capability that LibWeb created, which is a Promise.
-fn promise_object(promise: WebIdlPromise) -> Gc<Promise> {
+pub(crate) fn promise_object(promise: WebIdlPromise) -> Gc<Promise> {
     promise
         .promise()
         .downcast::<Promise>()

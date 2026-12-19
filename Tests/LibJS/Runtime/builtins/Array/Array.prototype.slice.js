@@ -192,6 +192,20 @@ describe("species", () => {
         expect(Object.getPrototypeOf([1].slice())).toBe(Array.prototype);
     });
 
+    test("a species constructor that returns a longer array", () => {
+        const source = [1, 2, 3, 4];
+        const destination = [5, 6, 7, 8, 9];
+        source.constructor = {
+            [Symbol.species]: function () {
+                return destination;
+            },
+        };
+        expect(source.slice(1, 3)).toBe(destination);
+        expect(destination).toEqual([2, 3]);
+        expect(source.slice(4, 1)).toBe(destination);
+        expect(destination).toEqual([]);
+    });
+
     test("a species constructor that returns the array itself", () => {
         const array = [1, 2, 3, 4];
         array.constructor = {
@@ -203,4 +217,52 @@ describe("species", () => {
         expect(result).toBe(array);
         expect(Array.from(result)).toEqual([2, 3]);
     });
+});
+
+test("an inherited has trap can install a property on the receiver before the read", () => {
+    const calls = [];
+    const prototype = new Proxy(
+        {},
+        {
+            has(target, key) {
+                calls.push("has " + key);
+                if (key === "1") {
+                    array[1] = undefined;
+                    return true;
+                }
+                return false;
+            },
+            get(target, key) {
+                calls.push("get " + key);
+                return 42;
+            },
+        }
+    );
+    const array = Object.assign(Object.create(prototype), { length: 3, 0: 7 });
+    const result = Array.prototype.slice.call(array);
+    expect(result.length).toBe(3);
+    expect(result[0]).toBe(7);
+    expect(Object.hasOwn(result, 1)).toBeTrue();
+    expect(result[1]).toBeUndefined();
+    expect(Object.hasOwn(result, 2)).toBeFalse();
+    expect(calls).toEqual(["has 1", "has 2"]);
+});
+
+test("inherited indexed getters can change later elements", () => {
+    const prototype = [];
+    Object.defineProperty(prototype, 0, {
+        get() {
+            expect(this).toBe(array);
+            delete this[1];
+            this[2] = 17;
+            return 9;
+        },
+    });
+    const array = [, 8, ,];
+    Object.setPrototypeOf(array, prototype);
+    const result = array.slice();
+    expect(result.length).toBe(3);
+    expect(result[0]).toBe(9);
+    expect(Object.hasOwn(result, 1)).toBeFalse();
+    expect(result[2]).toBe(17);
 });

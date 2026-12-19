@@ -73,6 +73,7 @@ pub struct FfiFontSnapshot {
     pub line_gap: f32,
     pub x_height: f32,
     pub cap_height: f32,
+    pub alphabetic_baseline: f32,
     pub zero_advance: f32,
     pub average_character_advance: f32,
     pub maximum_character_advance: f32,
@@ -99,6 +100,8 @@ pub struct FontFacts {
     pub line_gap: f32,
     pub x_height: f32,
     pub cap_height: f32,
+    /// How far the font's alphabetic baseline sits above the baseline its glyphs are drawn on, in pixels.
+    pub alphabetic_baseline: f32,
     pub zero_advance: f32,
     /// The average and maximum horizontal advances in pixels. A missing metric is zero.
     pub character_advances: (f32, f32),
@@ -327,6 +330,7 @@ impl FontHandle {
                 line_gap: snapshot.line_gap,
                 x_height: snapshot.x_height,
                 cap_height: snapshot.cap_height,
+                alphabetic_baseline: snapshot.alphabetic_baseline,
                 zero_advance: snapshot.zero_advance,
                 character_advances: (snapshot.average_character_advance, snapshot.maximum_character_advance),
                 pixel_size: snapshot.pixel_size,
@@ -401,6 +405,7 @@ impl FontHandle {
             0.0,
             crate::text_layout::JoiningContext::default(),
             false,
+            crate::text_layout::ShapingLanguage::default(),
         )
     }
 
@@ -566,6 +571,7 @@ unsafe extern "C" {
     fn ladybird_gfx_pending_face_font_release(font: *mut c_void);
     fn ladybird_gfx_system_fallback_font(
         code_point: u32,
+        base_font: *const c_void,
         weight: u16,
         width: u16,
         slope: u8,
@@ -573,7 +579,9 @@ unsafe extern "C" {
         point_size: f32,
         features: *const FfiShapeFeature,
         feature_count: usize,
-        allows_small_caps_synthesis: bool,
+        variations: *const FfiVariationAxis,
+        variation_count: usize,
+        synthesis: FfiFallbackSynthesis,
     ) -> *const c_void;
     fn ladybird_gfx_font_invisible_variant(font: *const c_void) -> *const c_void;
     fn ladybird_gfx_font_synthetic_small_caps_variant(font: *const c_void, case_language: u8) -> *const c_void;
@@ -607,8 +615,26 @@ pub struct FfiCascadeSnapshot {
     pub system_fallback_weight: u16,
     pub system_fallback_width: u16,
     pub system_fallback_slope: u8,
-    pub system_fallback_allows_small_caps_synthesis: bool,
+    pub system_fallback_variations: *const FfiVariationAxis,
+    pub system_fallback_variation_count: usize,
+    pub system_fallback_synthesis: FfiFallbackSynthesis,
     pub has_system_fallback: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FfiVariationAxis {
+    pub tag: u32,
+    pub value: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FfiFallbackSynthesis {
+    pub oblique_angle: f32,
+    pub allows_weight: bool,
+    pub allows_style: bool,
+    pub allows_small_caps: bool,
 }
 
 /// A `Gfx::ShapeFeature`: an OpenType feature tag, its value, whether font-feature-settings set it, and whether
@@ -633,6 +659,7 @@ pub struct FfiCascadeSnapshotEntry {
     /// Zero unless the entry is a face that waits on its load: the number the document knows the face by.
     pub face_id: u64,
     pub pending_state: u8,
+    pub is_generic: bool,
     /// What makes the font of such a face once it has loaded, or null. The list takes it over.
     pub pending_font: *mut c_void,
 }
@@ -674,6 +701,7 @@ struct UnicodeRange {
 
 /// One entry of a frozen cascade, in the order the lookup visits it.
 struct FrozenEntry {
+    is_generic: bool,
     /// The font this entry contributes, or `None` for a face still waiting on its load.
     font: Option<FontHandle>,
     /// The entry's `unicode-range` as an index range into [`FrozenFontList::ranges`]. An empty
@@ -698,12 +726,16 @@ struct FrozenEntry {
 /// the font that it made. The list owns it.
 struct PendingFaceFont {
     make: NonNull<c_void>,
+    /// Held while `make` runs. `make` is an `AK::Function`, whose count of the calls running in
+    /// it is not atomic, so two threads must not call it at once.
+    making: std::sync::Mutex<()>,
     font: std::sync::OnceLock<FontHandle>,
 }
 
 // SAFETY: Making a font reads the typeface that the face publishes under a lock, and makes the
-// font through `Gfx::Typeface::font()`, which takes a lock too. What `make` holds is counted
-// atomically, so it may be released on any thread.
+// font through `Gfx::Typeface::font()`, which takes a lock too. Only one thread at a time calls
+// `make`, see `making`. What `make` holds is counted atomically, so it may be released on any
+// thread.
 unsafe impl Send for PendingFaceFont {}
 // SAFETY: See the Send implementation above.
 unsafe impl Sync for PendingFaceFont {}
@@ -719,6 +751,7 @@ impl Drop for PendingFaceFont {
 /// waits on a load.
 #[derive(Clone, Copy)]
 struct EntrySelection<'a> {
+    is_generic: bool,
     font: Option<&'a FontHandle>,
     pending: Option<(u64, PendingFontState)>,
     ranges: &'a [UnicodeRange],
@@ -733,7 +766,8 @@ struct SystemFallbackStyle {
     slope: u8,
     /// The features the cascade's request asks of every font, which the system fallback font applies as well.
     features: Box<[FfiShapeFeature]>,
-    allows_small_caps_synthesis: bool,
+    variations: Box<[FfiVariationAxis]>,
+    synthesis: FfiFallbackSynthesis,
 }
 
 /// The index of the first entry with a font and the ASCII code points it resolves, where one does.
@@ -1000,6 +1034,14 @@ impl FrozenEntry {
         if let Some(font) = pending_font.font.get() {
             return Some(font);
         }
+        let _making = pending_font
+            .making
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // NB: Another thread may have made the font while this one waited.
+        if let Some(font) = pending_font.font.get() {
+            return Some(font);
+        }
         // SAFETY: The list owns `make`, which answers with a live font and a reference for the caller, or with null.
         let font = unsafe { ladybird_gfx_pending_face_font(pending_font.make.as_ptr()) };
         if font.is_null() {
@@ -1018,6 +1060,7 @@ impl FrozenEntry {
     fn selection<'a>(&'a self, ranges: &'a [UnicodeRange]) -> EntrySelection<'a> {
         EntrySelection {
             font: self.font(),
+            is_generic: self.is_generic,
             pending: self.pending(),
             ranges: &ranges[self.ranges.clone()],
         }
@@ -1032,7 +1075,10 @@ fn selections_resolve_alike<'a>(
     let mut has_earlier_pending_selection = false;
     entries.len() == other_entries.len()
         && entries.zip(other_entries).all(|(entry, other_entry)| {
-            if entry.font != other_entry.font || entry.ranges != other_entry.ranges {
+            if entry.font != other_entry.font
+                || entry.ranges != other_entry.ranges
+                || entry.is_generic != other_entry.is_generic
+            {
                 return false;
             }
             if entry.font.is_some() {
@@ -1148,7 +1194,7 @@ impl FrozenFontList {
     /// The arrays and the fonts that the snapshot names must be live.
     unsafe fn from_snapshot(snapshot: &FfiCascadeSnapshot) -> Self {
         // SAFETY: The caller guarantees that the arrays are live.
-        let (ffi_entries, ffi_ranges, ffi_fallback_entries, ffi_fallback_ranges, system_fallback_features) = unsafe {
+        let (ffi_entries, ffi_ranges, ffi_fallback_entries, ffi_fallback_ranges, system_fallback_features, variations) = unsafe {
             (
                 ak::slice_from_raw_parts(snapshot.entries, snapshot.entry_count),
                 ak::slice_from_raw_parts(snapshot.ranges, snapshot.range_count),
@@ -1157,6 +1203,10 @@ impl FrozenFontList {
                 ak::slice_from_raw_parts(
                     snapshot.system_fallback_features,
                     snapshot.system_fallback_feature_count,
+                ),
+                ak::slice_from_raw_parts(
+                    snapshot.system_fallback_variations,
+                    snapshot.system_fallback_variation_count,
                 ),
             )
         };
@@ -1199,6 +1249,7 @@ impl FrozenFontList {
                     );
                     FrozenEntry {
                         font,
+                        is_generic: entry.is_generic,
                         ranges: range_span,
                         enclosing: if entry.range_count == 0 {
                             UnicodeRange::EVERYTHING
@@ -1212,6 +1263,7 @@ impl FrozenFontList {
                             .flatten(),
                         pending_font: NonNull::new(entry.pending_font).map(|make| PendingFaceFont {
                             make,
+                            making: std::sync::Mutex::new(()),
                             font: std::sync::OnceLock::new(),
                         }),
                         wanted: std::sync::atomic::AtomicBool::new(false),
@@ -1238,7 +1290,8 @@ impl FrozenFontList {
                 width: snapshot.system_fallback_width,
                 slope: snapshot.system_fallback_slope,
                 features: system_fallback_features.into(),
-                allows_small_caps_synthesis: snapshot.system_fallback_allows_small_caps_synthesis,
+                variations: variations.into(),
+                synthesis: snapshot.system_fallback_synthesis,
             }),
             fonts: fonts.into_boxed_slice(),
             ascii_cache: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
@@ -1298,10 +1351,6 @@ impl FrozenFontList {
         self.fill_generation.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub fn has_pending_faces(&self) -> bool {
-        self.entries.iter().any(|entry| entry.pending().is_some())
-    }
-
     fn invisible_variant(&self, font: &FontHandle) -> FontHandle {
         let mut variants = self
             .invisible_variants
@@ -1317,12 +1366,19 @@ impl FrozenFontList {
             .clone()
     }
 
-    fn system_fallback_font(&self, code_point: u32, presentation: EmojiPresentation) -> Option<FontHandle> {
+    fn system_fallback_font(&self, code_point: u32, presentation: EmojiPresentation, live: bool) -> Option<FontHandle> {
         let style = self.system_fallback.as_ref()?;
-        // SAFETY: The service answers with a font it transfers one reference to, or with null.
+        let base_font = if live {
+            self.live_first_available_font()
+        } else {
+            self.first_available_font()
+        };
+        // SAFETY: The first available font stays live for the call. The service answers with a font it transfers one
+        // reference to, or with null.
         let raw = unsafe {
             ladybird_gfx_system_fallback_font(
                 code_point,
+                base_font.as_raw(),
                 style.weight,
                 style.width,
                 style.slope,
@@ -1330,7 +1386,9 @@ impl FrozenFontList {
                 style.point_size,
                 style.features.as_ptr(),
                 style.features.len(),
-                style.allows_small_caps_synthesis,
+                style.variations.as_ptr(),
+                style.variations.len(),
+                style.synthesis,
             )
         };
         // SAFETY: A non-null answer carries the reference this handle takes over.
@@ -1569,7 +1627,8 @@ impl FrozenFontList {
                 continue;
             }
             let font = entry.font().expect("an entry with a glyph has a font");
-            if !presentation.forced || presentation_matches(font) {
+            let prefer_emoji = entry.is_generic && presentation.is_emoji;
+            if !(presentation.forced || prefer_emoji) || presentation_matches(font) {
                 selected = Some(font);
                 break;
             }
@@ -1597,7 +1656,7 @@ impl FrozenFontList {
             return finish(Cow::Borrowed(font));
         }
 
-        if let Some(fallback) = self.system_fallback_font(code_point, presentation)
+        if let Some(fallback) = self.system_fallback_font(code_point, presentation, live)
             && (presentation_matches(&fallback) || (author_glyph_match.is_none() && fallback_glyph_match.is_none()))
         {
             return finish(Cow::Owned(fallback));

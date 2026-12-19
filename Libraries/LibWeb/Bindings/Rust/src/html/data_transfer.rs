@@ -12,15 +12,17 @@ use std::rc::Rc;
 
 use ak::{Utf16FlyString, Utf16String};
 use libgfx_rust::IntPoint;
-use libjs_rust::api::{GcRefCell, Must, Object, Trace, Utf16View, Value, Vm};
+use libjs_rust::api::{GcRefCell, MarkedVec, Must, Object, Trace, Utf16View, Value, Vm};
 
 use super::data_transfer_item::DataTransferItem;
 use super::data_transfer_item_list::DataTransferItemList;
 use super::drag_data_store::{DragDataStore, DragImage, Mode};
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::{CppInterface, ToJs, frozen_array_to_js, sequence_to_js};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::setlike::WorldEntries;
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::file_api::file::File;
 use crate::file_api::file_list::FileList;
 
 #[derive(Trace)]
@@ -33,6 +35,9 @@ pub(crate) struct DataTransfer {
     effect_allowed: RefCell<Utf16FlyString>,
     items: Cell<Option<Ref<DataTransferItemList>>>,
     item_list: GcRefCell<Vec<Ref<DataTransferItem>>>,
+    files: Cell<Option<Ref<FileList>>>,
+    /// The file items in the drag data store that `files` holds the files of, with their File objects.
+    item_files: GcRefCell<Vec<(Ref<DataTransferItem>, Ref<File>)>>,
     #[gc(untraced)]
     types: RefCell<Vec<Utf16String>>,
     types_arrays: WorldEntries<Object>,
@@ -47,10 +52,12 @@ impl DataTransfer {
         let count = store.len();
         let transfer = allocate(vm, |_| Self {
             store: RefCell::new(Some(store)),
-            drop_effect: RefCell::new(Utf16FlyString::from_utf8("none")),
-            effect_allowed: RefCell::new(Utf16FlyString::from_utf8("none")),
+            drop_effect: RefCell::new(ak::fly_string!("none")),
+            effect_allowed: RefCell::new(ak::fly_string!("none")),
             items: Cell::default(),
             item_list: GcRefCell::new(Vec::with_capacity(count)),
+            files: Cell::default(),
+            item_files: GcRefCell::new(Vec::new()),
             types: RefCell::default(),
             types_arrays: WorldEntries::default(),
             was_constructed: Cell::new(false),
@@ -64,7 +71,7 @@ impl DataTransfer {
     }
 
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer
-    pub(crate) fn construct(cx: &mut CallContext) -> WebIdlResult<Ref<Self>> {
+    pub(crate) fn construct(cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<Self>> {
         // 1. Set the drag data store's item list to be an empty list.
         // 2. Set the drag data store's mode to read/write mode.
         let store = DragDataStore::create();
@@ -78,11 +85,11 @@ impl DataTransfer {
     }
 
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-dropeffect
-    pub(crate) fn drop_effect(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn drop_effect(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(Utf16String::from(&*self.drop_effect.borrow()))
     }
 
-    pub(crate) fn set_drop_effect(&self, _: &mut CallContext, effect: Utf16String) -> WebIdlResult<()> {
+    pub(crate) fn set_drop_effect(&self, _: &BrandedCallContext<'_>, effect: Utf16String) -> WebIdlResult<()> {
         self.set_drop_effect_value(Utf16FlyString::from_utf16_string(&effect));
         Ok(())
     }
@@ -97,11 +104,11 @@ impl DataTransfer {
     }
 
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-effectallowed
-    pub(crate) fn effect_allowed(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn effect_allowed(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(Utf16String::from(&*self.effect_allowed.borrow()))
     }
 
-    pub(crate) fn set_effect_allowed(&self, _: &mut CallContext, effect: Utf16String) -> WebIdlResult<()> {
+    pub(crate) fn set_effect_allowed(&self, _: &BrandedCallContext<'_>, effect: Utf16String) -> WebIdlResult<()> {
         // On setting, if the drag data store's mode is the read/write mode and the new value is one of "none", "copy",
         // "copyLink", "copyMove", "link", "linkMove", "move", "all", or "uninitialized", then the attribute's current
         // value must be set to the new value. Otherwise, it must be left unchanged.
@@ -139,7 +146,7 @@ impl DataTransfer {
     }
 
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-items
-    pub(crate) fn items(this: &Ref<Self>, cx: &mut CallContext) -> WebIdlResult<Ref<DataTransferItemList>> {
+    pub(crate) fn items(this: &Ref<Self>, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<DataTransferItemList>> {
         // The items attribute must return a DataTransferItemList object associated with the DataTransfer object.
         Ok(this.items.get().unwrap_or_else(|| {
             let items = DataTransferItemList::create(cx.vm(), *this);
@@ -149,7 +156,13 @@ impl DataTransfer {
     }
 
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-setdragimage
-    pub(crate) fn set_drag_image(&self, _: &mut CallContext, image: CppInterface, x: i32, y: i32) -> WebIdlResult<()> {
+    pub(crate) fn set_drag_image(
+        &self,
+        _: &BrandedCallContext<'_>,
+        image: CppInterface,
+        x: i32,
+        y: i32,
+    ) -> WebIdlResult<()> {
         // 1. If the DataTransfer object is no longer associated with a drag data store, return. Nothing happens.
         let store = self.store.borrow();
         let Some(store) = store.as_ref() else {
@@ -169,10 +182,8 @@ impl DataTransfer {
         // 3. If image is an img element, then set the drag data store bitmap to the element's image (at its natural
         //    size); otherwise, set the drag data store bitmap to an image generated from the given element (the exact
         //    mechanism for doing so is not currently specified).
-        store.set_bitmap(DragImage::generate_from(image));
-
         // 4. Set the drag data store hot spot coordinate to the given x, y coordinate.
-        store.set_hot_spot_coordinate(IntPoint { x, y });
+        store.set_bitmap(DragImage::of_element(image, IntPoint { x, y }));
         Ok(())
     }
 
@@ -184,9 +195,10 @@ impl DataTransfer {
         self.effect_allowed.borrow().clone()
     }
 
-    pub(super) fn disassociate_from_store(&self) {
+    pub(super) fn disassociate_from_store(&self, vm: &Vm) {
         self.store.borrow_mut().take();
         self.update_types();
+        self.refresh_files(vm);
     }
 
     pub(super) fn store(&self) -> Option<cell::Ref<'_, DragDataStore>> {
@@ -198,7 +210,7 @@ impl DataTransfer {
     }
 
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-types
-    pub(crate) fn types(&self, cx: &mut CallContext) -> WebIdlResult<Value> {
+    pub(crate) fn types(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Value> {
         // The types attribute must return this DataTransfer object's types array.
         let array = self.types_arrays.get_or_create(cx, || {
             let types = self.types.borrow().clone();
@@ -209,7 +221,7 @@ impl DataTransfer {
     }
 
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-getdata
-    pub(crate) fn get_data(&self, _: &mut CallContext, format: Utf16String) -> WebIdlResult<Utf16String> {
+    pub(crate) fn get_data(&self, _: &BrandedCallContext<'_>, format: Utf16String) -> WebIdlResult<Utf16String> {
         // 1. If the DataTransfer object is no longer associated with a drag data store, then return the empty string.
         let store = self.store.borrow();
         let Some(store) = store.as_ref() else {
@@ -251,7 +263,7 @@ impl DataTransfer {
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-setdata
     pub(crate) fn set_data(
         this: &Ref<Self>,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         format: Utf16String,
         data: Utf16String,
     ) -> WebIdlResult<()> {
@@ -290,7 +302,7 @@ impl DataTransfer {
     }
 
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-cleardata
-    pub(crate) fn clear_data(&self, cx: &mut CallContext, format: Option<Utf16String>) -> WebIdlResult<()> {
+    pub(crate) fn clear_data(&self, cx: &BrandedCallContext<'_>, format: Option<Utf16String>) -> WebIdlResult<()> {
         // 1. If the DataTransfer object is no longer associated with a drag data store, return. Nothing happens.
         let store = self.store.borrow();
         let Some(store) = store.as_ref() else {
@@ -322,35 +334,70 @@ impl DataTransfer {
     }
 
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-files
-    pub(crate) fn files(&self, cx: &mut CallContext) -> WebIdlResult<Ref<FileList>> {
+    // NB: The attribute is [SameObject], so the same FileList is returned each time. It is live: every change to the
+    //     drag data store refreshes it.
+    pub(crate) fn files(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<FileList>> {
         let vm = cx.vm();
+        let files = self.files.get().unwrap_or_else(|| {
+            let files = allocate(vm, |defer_gc| FileList::new(defer_gc, &[]));
+            self.files.set(Some(files));
+            files
+        });
+        self.refresh_files(vm);
+        Ok(files)
+    }
+
+    /// Refreshes the FileList the files attribute returned, if any, to the files of the drag data store. The file of an
+    /// item keeps its File object for as long as the item stays in the store.
+    fn refresh_files(&self, vm: &Vm) {
+        let Some(files) = self.files.get() else {
+            // NB: Without a FileList to refresh, the cached files of the items still in the drag data store are kept
+            //     for when the attribute is first read, and those of the others let go.
+            let mut item_files = self.item_files.borrow_mut(vm);
+            if self.store.borrow().is_none() {
+                item_files.clear();
+            } else {
+                item_files.retain(|(item, _)| !item.was_removed());
+            }
+            return;
+        };
+        let item_files = MarkedVec::new(vm);
 
         // 1. Start with an empty list L.
-        let files = allocate(vm, |defer_gc| FileList::new(defer_gc, &[]));
-
         // 2. If the DataTransfer object is no longer associated with a drag data store, the FileList is empty. Return
         //    the empty list L.
-        let store = self.store.borrow();
-        let Some(store) = store.as_ref() else {
-            return Ok(files);
-        };
-
         // 3. If the drag data store's mode is the protected mode, return the empty list L.
-        if store.mode() == Mode::Protected {
-            return Ok(files);
-        }
-
-        // 4. For each item in the drag data store item list whose kind is File, add the item's data (the file, in
-        //    particular its name and contents, as well as its type) to the list L.
-        for index in 0..store.len() {
-            let (is_file, _, _) = store.item(index);
-            if is_file {
-                files.add_file(vm, store.create_file(vm, index));
+        let store = self.store.borrow();
+        if let Some(store) = store.as_ref().filter(|store| store.mode() != Mode::Protected) {
+            // 4. For each item in the drag data store item list whose kind is File, add the item's data (the file, in
+            //    particular its name and contents, as well as its type) to the list L.
+            // NB: The cached files are of a subsequence of the items in the same order, as items are only appended or
+            //     removed, so one pass over both finds the file of each item that still has one.
+            let cached = self.item_files.borrow();
+            let mut cached = cached.iter().peekable();
+            for (index, &item) in self.item_list.borrow().iter().enumerate() {
+                if !store.item(index).0 {
+                    continue;
+                }
+                while cached
+                    .next_if(|(cached_item, _)| *cached_item != item && cached_item.was_removed())
+                    .is_some()
+                {}
+                let file = match cached.next_if(|(cached_item, _)| *cached_item == item) {
+                    Some(&(_, file)) => file,
+                    None => store.create_file(vm, index),
+                };
+                item_files.push((item, file));
             }
         }
+        drop(store);
 
         // 5. The files found by these steps are those in the list L.
-        Ok(files)
+        files.clear(vm);
+        for index in 0..item_files.len() {
+            files.add_file(vm, item_files.get(index).expect("the index is in range").1);
+        }
+        *self.item_files.borrow_mut(vm) = item_files.to_vec();
     }
 
     fn append_item(this: &Ref<Self>, vm: &Vm, index: usize) -> Ref<DataTransferItem> {
@@ -363,6 +410,19 @@ impl DataTransfer {
         let index = this.item_list.borrow().len();
         let item = Self::append_item(this, vm, index);
         this.update_types();
+        this.refresh_files(vm);
+        item
+    }
+
+    /// Adds the item of the file `file` that script added to the drag data store, which the files attribute shows as
+    /// that same File object.
+    // INTEROP: Other engines return the very File that script added, rather than a new one with the same data.
+    pub(super) fn did_add_file_item(this: &Ref<Self>, vm: &Vm, file: Ref<File>) -> Ref<DataTransferItem> {
+        let index = this.item_list.borrow().len();
+        let item = Self::append_item(this, vm, index);
+        this.item_files.borrow_mut(vm).push((item, file));
+        this.update_types();
+        this.refresh_files(vm);
         item
     }
 
@@ -376,6 +436,7 @@ impl DataTransfer {
         }
         drop(items);
         self.update_types();
+        self.refresh_files(vm);
     }
 
     fn remove_text_items(&self, vm: &Vm, store: &DragDataStore, matches: impl Fn(&Utf16FlyString) -> bool) {

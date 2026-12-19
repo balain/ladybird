@@ -3,8 +3,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 
 # The Rust expressions that convert JS values to IDL values, https://webidl.spec.whatwg.org/#js-type-mapping, for the
-# Rust bindings of the interfaces implemented in Rust, as to_idl_value.py writes the C++ ones. The conversions run in
-# the order of the C++ bindings and throw their errors, so that an interface behaves the same in either language.
+# Rust bindings, which convert the JS values of every interface, whether it is implemented in Rust or in C++.
 
 from dataclasses import dataclass
 from dataclasses import field
@@ -14,6 +13,7 @@ from typing import TextIO
 from typing import Union
 
 from Generators.libweb_bindings.context import GenerationContext
+from Generators.libweb_bindings.property_keys import rust_property_key
 from Generators.libweb_bindings.rust_names import rust_identifier
 from Generators.libweb_bindings.rust_names import rust_local_name
 from Generators.libweb_bindings.rust_types import DECIMAL_LITERAL
@@ -26,10 +26,10 @@ from Generators.libweb_bindings.rust_types import cpp_interface
 from Generators.libweb_bindings.rust_types import cpp_interface_name_constant
 from Generators.libweb_bindings.rust_types import dictionary_holds_sequence_of_cells
 from Generators.libweb_bindings.rust_types import dom_node_interface
-from Generators.libweb_bindings.rust_types import dom_range_interface
 from Generators.libweb_bindings.rust_types import holds_cells
 from Generators.libweb_bindings.rust_types import inheriting_interfaces
 from Generators.libweb_bindings.rust_types import is_callback_interface
+from Generators.libweb_bindings.rust_types import is_event_interface
 from Generators.libweb_bindings.rust_types import is_named_union
 from Generators.libweb_bindings.rust_types import is_promise_type
 from Generators.libweb_bindings.rust_types import is_record_of_cells
@@ -38,7 +38,6 @@ from Generators.libweb_bindings.rust_types import is_unnamed_union_of_cpp_interf
 from Generators.libweb_bindings.rust_types import is_window_proxy
 from Generators.libweb_bindings.rust_types import member_other_than_undefined
 from Generators.libweb_bindings.rust_types import node_class_name
-from Generators.libweb_bindings.rust_types import range_interface_name
 from Generators.libweb_bindings.rust_types import resolved_dictionary
 from Generators.libweb_bindings.rust_types import runtime_union_type
 from Generators.libweb_bindings.rust_types import rust_any_interface_path
@@ -51,6 +50,8 @@ from Generators.libweb_bindings.rust_types import rust_interface_path
 from Generators.libweb_bindings.rust_types import rust_type
 from Generators.libweb_bindings.rust_types import rust_union_path
 from Generators.libweb_bindings.rust_types import rust_union_variant
+from Generators.libweb_bindings.rust_types import stores_script_values
+from Generators.libweb_bindings.rust_types import typed_callback_return_type
 from Generators.libweb_bindings.rust_types import union_holds_sequence_of_cells
 from Generators.libweb_bindings.rust_types import union_member_types
 from Utils.webidl_parser import Dictionary
@@ -168,6 +169,8 @@ def rust_to_idl_value(
             return f"record_from_js(vm, {value}, MarkedVec::new(vm), |key| {key}, |value| {record_value})"
         return rust_record_to_idl_value(idl_type, value, identifier, context, what)
     if isinstance(idl_type, IDLParameterizedType) and idl_type.name == "Promise":
+        if stores_script_values():
+            return f"to_promise(vm, {value}).map(crate::bindings::world::StoredPromise::from)"
         return f"to_promise(vm, {value})"
     if isinstance(idl_type, IDLParameterizedType):
         raise UnsupportedByRustBindings(
@@ -183,6 +186,10 @@ def rust_to_idl_value(
         return f"to_byte_string(vm, {value})"
     if name == "boolean":
         return f"to_boolean({value})"
+    if name == "any" and stores_script_values():
+        return f"ThrowCompletionOr::<Value>::Ok({value}).map(crate::bindings::world::StoredValue::from)"
+    if name == "object" and stores_script_values():
+        return f"to_object(vm, {value}).map(|object| crate::bindings::world::StoredValue::from(Value::from_object(object)))"
     if name == "any":
         return f"ThrowCompletionOr::<Value>::Ok({value})"
     if name == "object":
@@ -217,6 +224,14 @@ def rust_to_idl_value(
     enumeration = context.enumeration(idl_type)
     if enumeration is not None:
         return f"<{rust_enumeration_path(enumeration, context)}>::from_js(vm, {value})"
+    return_type = typed_callback_return_type(idl_type, context)
+    if return_type is not None and rust_type(idl_type, context, what).startswith("crate::bindings::callback::Typed"):
+        # NB: The callback converts its result with the conversion to its return type, in the realm of the callback.
+        convert = f"|vm, value| {rust_to_idl_value(return_type, {}, 'value', 'value', context, what)}"
+        if context.callback_function(idl_type) is not None:
+            return f"crate::bindings::callback::TypedCallbackFunction::from_js(vm, {value}, {convert})"
+        operation = context.interfaces[idl_type.name].regular_operations[0]
+        return f'crate::bindings::callback::TypedCallbackInterface::from_js(vm, {value}, "{operation.name}", {convert})'
     callback_function = context.callback_function(idl_type)
     if callback_function is not None:
         if is_promise_type(callback_function.return_type):
@@ -234,11 +249,6 @@ def rust_to_idl_value(
     interface = dom_node_interface(idl_type, context)
     if interface is not None:
         return f'to_dom_node(vm, {value}, NodeClassId::{node_class_name(interface, context)}, "{interface.name}")'
-    interface = dom_range_interface(idl_type, context)
-    if interface is not None:
-        return (
-            f'to_dom_range(vm, {value}, RangeInterface::{range_interface_name(interface, context)}, "{interface.name}")'
-        )
     interface = cpp_interface(idl_type, context)
     if interface is not None:
         return f'to_cpp_interface(vm, {value}, {cpp_interface_name_constant(interface)}, "{interface.name}")'
@@ -441,7 +451,10 @@ def rust_default_value(
     if member.type.nullable and default_value == "null":
         return "None"
     if name == "any" and default_value in ("null", "undefined"):
-        return "Value::NULL" if default_value == "null" else "Value::UNDEFINED"
+        constant = "NULL" if default_value == "null" else "UNDEFINED"
+        if stores_script_values():
+            return f"crate::bindings::world::StoredValue::{constant}"
+        return f"Value::{constant}"
     if isinstance(member.type, IDLParameterizedType) and name == "sequence" and default_value == "[]":
         if is_sequence_of_cells(member.type, context):
             return "MarkedVec::new(vm)"
@@ -510,7 +523,6 @@ def write_dictionary_from_js(out: TextIO, context: GenerationContext, dictionary
     one that does not match the members of the dictionary does not compile."""
     path = rust_dictionary_path(dictionary, context)
     holds_sequence_of_cells = dictionary_holds_sequence_of_cells(dictionary, context)
-    keys = []
     conversions = []
     empty_fields = []
     parent_field = []
@@ -531,10 +543,6 @@ def write_dictionary_from_js(out: TextIO, context: GenerationContext, dictionary
     for member in dictionary.members:
         what = f"{dictionary.name}.{member.name}"
         local = rust_local_name(member.name)
-        key = f"{rust_identifier(member.name).removeprefix('r#').rstrip('_').upper()}_KEY"
-        keys.append(
-            f'            static {key}: LazyLock<PropertyKey> = LazyLock::new(|| PropertyKey::from_utf8("{member.name}"));\n'
-        )
         conversion = rust_to_idl_value(
             member.type,
             member.extended_attributes,
@@ -560,7 +568,7 @@ def write_dictionary_from_js(out: TextIO, context: GenerationContext, dictionary
             present = f"Some({conversion}?)"
             empty_fields.append(f"{rust_identifier(member.name)}: None")
         conversions.append(
-            f"""            let {local} = match dictionary_member(vm, object, &{key})? {{
+            f"""            let {local} = match dictionary_member(vm, object, {rust_property_key(member.name)})? {{
                 Some(member) => {present},
                 None => {missing},
             }};
@@ -589,7 +597,7 @@ def write_dictionary_from_js(out: TextIO, context: GenerationContext, dictionary
     /// whose struct keeps the sequences of its members alive for as long as the reference to the VM lives.
     impl<'vm> {path}<'vm> {{
         pub(crate) fn from_js(vm: &'vm Vm, value: Value) -> ThrowCompletionOr<Self> {{
-{"".join(keys)}            let {object} = dictionary_object(vm, value, "{dictionary.name}")?;
+            let {object} = dictionary_object(vm, value, "{dictionary.name}")?;
 {parent_conversion}{"".join(conversions)}            Ok(Self {{ {fields} }})
         }}
 {empty}    }}
@@ -601,7 +609,7 @@ def write_dictionary_from_js(out: TextIO, context: GenerationContext, dictionary
     /// The conversion of a JS value to the dictionary {dictionary.name}, https://webidl.spec.whatwg.org/#js-dictionary
     impl FromJs for {path} {{
         fn from_js(vm: &Vm, value: Value) -> ThrowCompletionOr<Self> {{
-{"".join(keys)}            let {object} = dictionary_object(vm, value, "{dictionary.name}")?;
+            let {object} = dictionary_object(vm, value, "{dictionary.name}")?;
 {parent_conversion}{"".join(conversions)}            Ok(Self {{ {fields} }})
         }}
     }}
@@ -646,6 +654,7 @@ def write_any_interface_from_js(out: TextIO, interface: Interface, context: Gene
     """The conversion of a JS value to the enum of an object of an interface that others inherit from,
     rust_any_interface_path(), whose variant is the interface of the object."""
     interface_path = rust_interface_path(interface)
+    any_interface_path = rust_any_interface_path(interface)
     arms = "".join(
         f"""                if let Some(object) = implementation_if::<{rust_interface_path(implementing)}>(value.as_object()) {{
                     return Ok(Self::{implementing.name}(object));
@@ -653,17 +662,21 @@ def write_any_interface_from_js(out: TextIO, interface: Interface, context: Gene
 """
         for implementing in [interface] + inheriting_interfaces(interface, context)
     )
+    arms += """                unreachable!("a wrapper of the interface wraps an object of it or of an interface that inherits from it");
+"""
+    if is_event_interface(interface, context):
+        arms = f"""                return Ok({any_interface_path}::of_wrapper(value.as_object()));
+"""
     out.write(
         f"""
     /// The conversion of a JS value to an object of the interface {interface.name} or of one that inherits from it,
     /// https://webidl.spec.whatwg.org/#js-interface
-    impl FromJs for {rust_any_interface_path(interface)} {{
+    impl FromJs for {any_interface_path} {{
         fn from_js(vm: &Vm, value: Value) -> ThrowCompletionOr<Self> {{
             // 1. If V implements I, then return the IDL interface type value that represents a reference to that
             //    platform object.
             if value.is_object() && is_host_instance_of(&value.as_object(), <{interface_path} as Interface>::wrapper_class()) {{
-{arms}                unreachable!("a wrapper of the interface wraps an object of it or of an interface that inherits from it");
-            }}
+{arms}            }}
             // 2. Throw a TypeError.
             vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAnObjectOfType, &[&"{interface.name}"])
         }}
@@ -729,8 +742,6 @@ def write_union_from_js(out: TextIO, context: GenerationContext, union_type: IDL
                 )
                 continue
             interface = context.interfaces[interface_type.name]
-            if dom_range_interface(interface_type, context) is not None:
-                raise UnsupportedByRustBindings(f"{union_type} holds a range, which the Rust bindings do not convert")
             if dom_node_interface(interface_type, context) is not None:
                 steps.append(
                     f"""                if let Some(node) = DomNode::of_wrapper(&value.as_object(), NodeClassId::{node_class_name(interface, context)}) {{
@@ -937,8 +948,9 @@ def write_union_from_js(out: TextIO, context: GenerationContext, union_type: IDL
         steps.append(
             """            // 11. If V is an Object, then:
             //     7. If types includes object, then return the IDL value that is a reference to the object V.
+            // NB: The union keeps the object as a StoredValue, as it is of the world of the call that converts it.
             if value.is_object() {
-                return Ok(Self::Object(value.as_object()));
+                return Ok(Self::Object(crate::bindings::world::StoredValue::from(value)));
             }
 """
         )

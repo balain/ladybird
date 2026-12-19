@@ -6,7 +6,7 @@
 
 use crate::css_pixels::CssPixels;
 use crate::css_pixels::{CssPixelPoint, CssPixelRect, CssPixelSize};
-use libgfx_rust::{IntPoint, IntRect, IntSize};
+use libgfx_rust::{FloatPoint, FloatSize, IntPoint, IntRect, IntSize};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DevicePixelConverter {
@@ -37,8 +37,32 @@ impl DevicePixelConverter {
         to_device_pixels((css_pixels.to_double() * self.device_pixels_per_css_pixel).ceil())
     }
 
+    /// A width snapped as a border width is a whole number of device pixels, which the nearest CSS pixel value only
+    /// approximates, so it rounds to them rather than enclosing them; a nonzero width still covers at least one.
+    pub fn border_width_device_pixels(&self, css_pixels: CssPixels) -> i32 {
+        let device_pixels = self.rounded_device_pixels(css_pixels);
+        if device_pixels == 0 && css_pixels > CssPixels::default() {
+            return 1;
+        }
+        device_pixels
+    }
+
     pub fn floored_device_pixels(&self, css_pixels: CssPixels) -> i32 {
         to_device_pixels((css_pixels.to_double() * self.device_pixels_per_css_pixel).floor())
+    }
+
+    pub fn float_device_point(&self, point: CssPixelPoint) -> FloatPoint {
+        FloatPoint {
+            x: (point.x.to_double() * self.device_pixels_per_css_pixel) as f32,
+            y: (point.y.to_double() * self.device_pixels_per_css_pixel) as f32,
+        }
+    }
+
+    pub fn float_device_size(&self, size: CssPixelSize) -> FloatSize {
+        FloatSize {
+            width: (size.width.to_double() * self.device_pixels_per_css_pixel) as f32,
+            height: (size.height.to_double() * self.device_pixels_per_css_pixel) as f32,
+        }
     }
 
     pub fn rounded_device_point(&self, point: CssPixelPoint) -> IntPoint {

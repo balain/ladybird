@@ -35,10 +35,6 @@ static int memfd_create(char const* name, unsigned int flags)
 }
 #endif
 
-#if defined(AK_OS_LINUX)
-#    include <sys/sendfile.h>
-#endif
-
 #if defined(AK_OS_MACOS) || defined(AK_OS_IOS)
 #    include <mach-o/dyld.h>
 #    include <mach/vm_statistics.h>
@@ -738,6 +734,14 @@ ErrorOr<AddressInfoVector> getaddrinfo(char const* nodename, char const* servnam
     struct addrinfo* results = nullptr;
 
     int const rc = ::getaddrinfo(nodename, servname, &hints, &results);
+    // Some systems return EAI_NONAME for both missing names and missing address families.
+    // Others use EAI_NODATA for the latter.
+    if (rc == EAI_NONAME)
+        return AddressInfoVector { {}, nullptr };
+#ifdef EAI_NODATA
+    if (rc == EAI_NODATA)
+        return AddressInfoVector { {}, nullptr };
+#endif
     if (rc != 0) {
         if (rc == EAI_SYSTEM) {
             return Error::from_syscall("getaddrinfo"sv, errno);
@@ -1010,39 +1014,6 @@ ErrorOr<void> set_close_on_exec(Handle const& handle, bool enabled)
 ErrorOr<void> set_close_on_exec(SocketHandle const& socket, bool enabled)
 {
     return set_close_on_exec(socket.fd(), enabled);
-}
-
-ErrorOr<size_t> transfer_file_through_socket(int source_fd, int target_fd, size_t source_offset, size_t source_length)
-{
-#if defined(AK_OS_LINUX)
-    auto sent = ::sendfile(target_fd, source_fd, reinterpret_cast<off_t*>(&source_offset), source_length);
-    if (sent < 0)
-        return Error::from_syscall("sendfile"sv, errno);
-    return sent;
-#elif defined(AK_OS_MACOS)
-    auto sent_length = static_cast<off_t>(source_length);
-    if (sent_length == 0)
-        return 0;
-    auto result = ::sendfile(source_fd, target_fd, static_cast<off_t>(source_offset), &sent_length, nullptr, 0);
-    if (result != 0) {
-        if ((errno != EAGAIN && errno != EINTR) || sent_length == 0)
-            return Error::from_syscall("sendfile"sv, errno);
-    }
-    return sent_length;
-#else
-    static auto page_size = PAGE_SIZE;
-
-    // mmap requires the offset to be page-aligned, so we must handle that here.
-    auto aligned_source_offset = (source_offset / page_size) * page_size;
-    auto offset_adjustment = source_offset - aligned_source_offset;
-    auto mapped_source_length = source_length + offset_adjustment;
-
-    // FIXME: We could use MappedFile here if we update it to support offsets and not auto-close the source fd.
-    auto* mapped = TRY(mmap(nullptr, mapped_source_length, PROT_READ, MAP_SHARED, source_fd, aligned_source_offset));
-    ScopeGuard guard { [&]() { (void)munmap(mapped, mapped_source_length); } };
-
-    return write(target_fd, { static_cast<u8*>(mapped) + offset_adjustment, source_length });
-#endif
 }
 
 }

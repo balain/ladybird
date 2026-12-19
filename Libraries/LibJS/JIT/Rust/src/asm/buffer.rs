@@ -75,7 +75,10 @@ impl FixupKind {
 
     /// Whether a reference of this kind starting at `from` reaches `to`.
     pub const fn reaches(self, from: usize, to: usize) -> bool {
-        let distance = to as i64 - self.origin(from) as i64;
+        self.encodes(to as i64 - self.origin(from) as i64)
+    }
+
+    const fn encodes(self, distance: i64) -> bool {
         distance <= self.max_forward_distance() && -distance <= self.max_backward_distance()
     }
 
@@ -242,20 +245,23 @@ impl<'a> CodeBuffer<'a> {
         *state = LabelState::Bound(Self::offset_u32(offset));
         let mut fixup_id = first_fixup;
         while fixup_id != NO_FIXUP {
-            let fixup = self.fixups[fixup_id as usize];
-            if !fixup.resolved {
-                self.patch(fixup.at as usize, fixup.kind, offset);
-                self.fixups[fixup_id as usize].resolved = true;
-            }
+            let fixup = &mut self.fixups[fixup_id as usize];
             fixup_id = fixup.next;
+            if !fixup.resolved {
+                fixup.resolved = true;
+                let (at, kind) = (fixup.at, fixup.kind);
+                self.patch(at as usize, kind, offset);
+            }
         }
     }
 
     /// Records a reference of `kind` at `at` to `label`. If the label is
     /// already bound, the reference is patched immediately. Returns the
     /// fixup's id if it is still pending.
+    #[inline]
     pub fn add_fixup(&mut self, label: Label, at: usize, kind: FixupKind) -> Option<u32> {
-        match self.labels[label.0 as usize] {
+        let state = &mut self.labels[label.0 as usize];
+        match *state {
             LabelState::Bound(target) => {
                 self.patch(at, kind, target as usize);
                 None
@@ -269,7 +275,7 @@ impl<'a> CodeBuffer<'a> {
                     next: first_fixup,
                     resolved: false,
                 });
-                self.labels[label.0 as usize] = LabelState::Unbound { first_fixup: id };
+                *state = LabelState::Unbound { first_fixup: id };
                 Some(id)
             }
         }
@@ -289,10 +295,11 @@ impl<'a> CodeBuffer<'a> {
     /// Patches a pending fixup to point at `target` instead of its label (a
     /// veneer that will itself branch to the label).
     pub fn redirect_fixup(&mut self, id: u32, target: usize) {
-        let fixup = self.fixups[id as usize];
+        let fixup = &mut self.fixups[id as usize];
         assert!(!fixup.resolved, "redirecting a resolved fixup");
-        self.patch(fixup.at as usize, fixup.kind, target);
-        self.fixups[id as usize].resolved = true;
+        fixup.resolved = true;
+        let (at, kind) = (fixup.at, fixup.kind);
+        self.patch(at as usize, kind, target);
     }
 
     pub fn checkpoint(&self) -> Checkpoint {
@@ -353,16 +360,21 @@ impl<'a> CodeBuffer<'a> {
         if self.lost != 0 {
             return;
         }
-        if !kind.reaches(at, target) {
-            self.set_error(AsmError::BranchOutOfRange);
-            return;
-        }
         let distance = target as i64 - kind.origin(at) as i64;
         match kind {
-            FixupKind::X86Rel8 => self.bytes[at] = distance as i8 as u8,
-            FixupKind::X86Rel32 => {
-                self.bytes[at..at + 4].copy_from_slice(&(distance as i32).to_le_bytes());
+            FixupKind::X86Rel8 => {
+                let Ok(distance) = i8::try_from(distance) else {
+                    return self.set_error(AsmError::BranchOutOfRange);
+                };
+                self.bytes[at] = distance as u8;
             }
+            FixupKind::X86Rel32 => {
+                let Ok(distance) = i32::try_from(distance) else {
+                    return self.set_error(AsmError::BranchOutOfRange);
+                };
+                self.bytes[at..at + 4].copy_from_slice(&distance.to_le_bytes());
+            }
+            _ if !kind.encodes(distance) => self.set_error(AsmError::BranchOutOfRange),
             FixupKind::A64Branch26 => {
                 let word = self.read_u32(at) & !0x03ff_ffff;
                 self.write_u32(at, word | ((distance >> 2) as u32 & 0x03ff_ffff));
@@ -458,6 +470,32 @@ mod tests {
         buffer.emit_bytes(&[0x90; 128]);
         buffer.bind(label);
         assert_eq!(buffer.finish(), Err(AsmError::BranchOutOfRange));
+    }
+
+    #[test]
+    fn patch_checks_the_displacement_before_writing() {
+        for kind in [
+            FixupKind::X86Rel8,
+            FixupKind::X86Rel32,
+            FixupKind::A64Branch26,
+            FixupKind::A64Branch19,
+            FixupKind::A64Branch14,
+            FixupKind::A64Adr21,
+        ] {
+            let (mut code, work) = (crate::asm::test_code(), crate::asm::test_work());
+            let mut buffer = CodeBuffer::new(&mut code, &work);
+            buffer.emit_u32(0);
+
+            let last = kind.origin(0) + kind.max_forward_distance() as usize;
+            buffer.patch(0, kind, last);
+            assert!(buffer.error.is_none());
+            let patched = buffer.read_u32(0);
+            assert_ne!(patched, 0);
+
+            buffer.patch(0, kind, last + 1);
+            assert_eq!(buffer.read_u32(0), patched);
+            assert_eq!(buffer.finish(), Err(AsmError::BranchOutOfRange));
+        }
     }
 
     #[test]

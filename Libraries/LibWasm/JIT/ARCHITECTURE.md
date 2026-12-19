@@ -143,10 +143,11 @@ identities, constants to the right, `eqz` of a comparison as the inverted compar
 by constants that cannot trap. Floats are not folded, since NaN payloads are observable.
 
 Pure nodes are value numbered in a table whose entries are undone when the construct that made them
-ends, so every hit dominates its use. Constants are numbered function-wide. Global values are
-numbered too, keyed by epochs that `global.set` of the global and calls advance; a loop advances
-them at its header, since its body may write any global before the header runs again, and
-`global.set` makes the stored value the global's known value.
+ends, so every hit dominates its use. Constants are numbered function-wide. A mutable global's key
+includes its index and an epoch that `global.set` advances. Imported globals share an epoch because
+two imports can refer to the same global. Each defined global has its own epoch. A store makes the
+stored value known only for the index it writes. Calls and loop headers invalidate all mutable
+globals, since a loop body may write any global before the header runs again.
 
 The builder's maps are `table::Table`s, whose emptying costs nothing, so that small functions after
 a large one do not pay for its capacity.
@@ -166,7 +167,8 @@ These are the only pure variadic nodes but phis: they are made after value numbe
 
 `passes/licm.rs` finds, for each node in a loop, the outermost loop it is invariant in: a pure node
 none of whose inputs that loop defines (or each of which moves out of it too), or the value of a
-global the loop does not set. Pure nodes never trap, so they may run where the loop would not have.
+global the loop does not set. A write to any imported global keeps reads of all mutable imports in
+the loop. Pure nodes never trap, so they may run where the loop would not have.
 Memory loads stay, since one could trap. Loops that call keep everything: a call clobbers every
 register, so a value computed before the loop would be reloaded from its slot in every iteration,
 which costs what computing it again does.
@@ -411,6 +413,20 @@ the interpreter and the host. The JIT is on by default; `LIBWASM_JIT` configures
   (opcode 0xEF), which traps like the interpreter does: out of the innermost interpreter entry,
   past the compiled frames and the helpers' frames. Memory faults in compiled code go to the trap
   exit too: the fault handler knows the code spaces from a lock-free range set (`CODE_RANGES`).
+- **Stack walks.** The frames of WebAssembly code have their caller's frame pointer and return
+  address in their header, below the frame pointer, where a walk that follows frame pointers does
+  not look for them. From an interpreted frame, the saved frame pointers lead to the frame the
+  runtime entered the interpreter with. That frame's header has a return address of 0 and names
+  the interpreter's own frame, a native frame, as its caller. In ELF and Mach-O objects, the
+  interpreter's unwind information follows those headers (see `frame_links.rs` in Flap), and
+  compiled code and the stubs have no unwind information. On Windows, the unwind codes cannot
+  follow the headers, and the JIT registers function tables for compiled code and the stubs.
+  `runtime/stack_walk.rs` tells a walk that follows frame pointers, like a crash handler's, the
+  caller of an interpreted frame, of a compiled frame and of a stub's frame. The entry trampoline
+  has a native frame on AArch64. The walk takes the wrong caller for a frame while the code is
+  setting that frame up, taking it down or moving it for a tail call: in the first two
+  instructions of the x86-64 entry trampoline, for example, or in TrapFromNative before it leaves
+  the frame that trapped.
 
 ## 11. Testing
 

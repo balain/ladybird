@@ -7,16 +7,16 @@
 
 //! ClipboardEvent, https://w3c.github.io/clipboard-apis/#clipboardevent
 
-use core::ffi::c_void;
-use core::ptr::NonNull;
+use core::mem::offset_of;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Realm, Trace, Vm};
+use libjs_rust::api::{Trace, Vm};
 
-use crate::bindings::event_target::CppEvent;
-use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
-use crate::dom::event::EventInit;
+use crate::bindings::WebIdlResult;
+use crate::bindings::event_target::current_high_resolution_time;
+use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::world::BrandedCallContext;
+use crate::dom::event::{Event, EventInit};
 use crate::html::data_transfer::DataTransfer;
 
 /// The dictionary ClipboardEventInit of Clipboard/ClipboardEvent.idl.
@@ -27,56 +27,49 @@ pub(crate) struct ClipboardEventInit {
 
 // https://w3c.github.io/clipboard-apis/#clipboardevent
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct ClipboardEvent {
-    event: CppEvent,
+    event: Event,
     clipboard_data: Option<Ref<DataTransfer>>,
 }
 
-impl Wrappable for ClipboardEvent {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.event.as_cpp_parent()
+impl Inherits<Event> for ClipboardEvent {
+    const PARENT_IS_AT_START: bool = offset_of!(Self, event) == 0;
+
+    fn parent(&self) -> &Event {
+        &self.event
     }
 }
+
+impl Wrappable for ClipboardEvent {}
 
 impl ClipboardEvent {
     pub(crate) fn create(
         vm: &Vm,
-        realm: Gc<Realm>,
+        time_stamp: f64,
         event_name: &Utf16String,
         event_init: &EventInit,
         clipboard_data: Option<Ref<DataTransfer>>,
     ) -> Ref<ClipboardEvent> {
-        let event = CppEvent::create_for_owner(
-            realm,
-            event_name,
-            event_init.bubbles,
-            event_init.cancelable,
-            event_init.composed,
-        );
-        let object = allocate(vm, |_| ClipboardEvent { event, clipboard_data });
-        object.event.set_owner(object);
-        object
+        let event = Event::new_at::<ClipboardEvent>(time_stamp, event_name, event_init);
+        allocate(vm, |_| ClipboardEvent { event, clipboard_data })
     }
 
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: ClipboardEventInit,
     ) -> WebIdlResult<Ref<ClipboardEvent>> {
         Ok(Self::create(
             cx.vm(),
-            cx.realm(),
+            current_high_resolution_time(cx.realm()),
             &r#type,
             &event_init_dict.parent,
             event_init_dict.clipboard_data,
         ))
     }
 
-    pub(crate) fn event(&self) -> &CppEvent {
-        &self.event
-    }
-
-    pub(crate) fn clipboard_data(&self, _: &mut CallContext) -> WebIdlResult<Option<Ref<DataTransfer>>> {
+    pub(crate) fn clipboard_data(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<DataTransfer>>> {
         Ok(self.clipboard_data)
     }
 }

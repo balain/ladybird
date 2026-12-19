@@ -1,0 +1,2 @@
+TypeError: an error of the filter, of this world, an Error: true, a DOMException: false
+DataError: a DOMException of the filter, of this world, an Error: true, a DOMException: true

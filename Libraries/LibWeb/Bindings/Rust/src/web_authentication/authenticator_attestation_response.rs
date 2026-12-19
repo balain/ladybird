@@ -10,14 +10,16 @@ use ak::Utf16String;
 use libjs_rust::api::{ArrayBuffer, Gc, Trace};
 
 use super::authenticator_response::{AuthenticatorResponse, array_buffer_from_bytes};
+use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Inherits, Wrappable};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::webidl::world_bytes::{WorldBytes, WorldBytesRef};
 
 #[derive(Trace)]
 pub(crate) struct AuthenticatorAttestationResponse {
     authenticator_response: AuthenticatorResponse,
     // https://w3c.github.io/webauthn/#dom-authenticatorattestationresponse-attestationobject
-    attestation_object: Gc<ArrayBuffer>,
+    attestation_object: WorldBytesRef,
     // https://w3c.github.io/webauthn/#dom-authenticatorattestationresponse-transports-slot
     transports: Vec<Utf16String>,
     /// The authenticator data contained within attestationObject.
@@ -39,8 +41,8 @@ impl Inherits<AuthenticatorResponse> for AuthenticatorAttestationResponse {
 
 impl AuthenticatorAttestationResponse {
     pub(crate) fn new(
-        client_data_json: Gc<ArrayBuffer>,
-        attestation_object: Gc<ArrayBuffer>,
+        client_data_json: WorldBytesRef,
+        attestation_object: WorldBytesRef,
         transports: Vec<Utf16String>,
         authenticator_data: Vec<u8>,
         public_key: Option<Vec<u8>>,
@@ -56,7 +58,7 @@ impl AuthenticatorAttestationResponse {
         }
     }
 
-    pub(crate) fn attestation_object_buffer(&self) -> Gc<ArrayBuffer> {
+    pub(crate) fn attestation_object_bytes(&self) -> WorldBytesRef {
         self.attestation_object
     }
 
@@ -77,24 +79,24 @@ impl AuthenticatorAttestationResponse {
     }
 
     // https://w3c.github.io/webauthn/#dom-authenticatorattestationresponse-attestationobject
-    pub(crate) fn attestation_object(&self, _: &mut CallContext) -> WebIdlResult<Gc<ArrayBuffer>> {
-        Ok(self.attestation_object)
+    pub(crate) fn attestation_object(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Gc<ArrayBuffer>> {
+        Ok(WorldBytes::array_buffer(self.attestation_object, cx))
     }
 
     // https://w3c.github.io/webauthn/#dom-authenticatorattestationresponse-gettransports
-    pub(crate) fn get_transports(&self, _: &mut CallContext) -> WebIdlResult<Vec<Utf16String>> {
+    pub(crate) fn get_transports(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Vec<Utf16String>> {
         // This operation returns the value of [[transports]].
         Ok(self.transports.clone())
     }
 
     // https://w3c.github.io/webauthn/#dom-authenticatorattestationresponse-getauthenticatordata
-    pub(crate) fn get_authenticator_data(&self, cx: &mut CallContext) -> WebIdlResult<Gc<ArrayBuffer>> {
+    pub(crate) fn get_authenticator_data(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Gc<ArrayBuffer>> {
         // This operation returns the authenticator data contained within attestationObject.
         Ok(array_buffer_from_bytes(cx.vm(), cx.realm(), &self.authenticator_data))
     }
 
     // https://w3c.github.io/webauthn/#dom-authenticatorattestationresponse-getpublickey
-    pub(crate) fn get_public_key(&self, cx: &mut CallContext) -> WebIdlResult<Option<Gc<ArrayBuffer>>> {
+    pub(crate) fn get_public_key(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<Gc<ArrayBuffer>>> {
         // This operation returns the DER SubjectPublicKeyInfo of the new credential, or null if this is not available.
         Ok(self
             .public_key
@@ -103,7 +105,7 @@ impl AuthenticatorAttestationResponse {
     }
 
     // https://w3c.github.io/webauthn/#dom-authenticatorattestationresponse-getpublickeyalgorithm
-    pub(crate) fn get_public_key_algorithm(&self, _: &mut CallContext) -> WebIdlResult<i32> {
+    pub(crate) fn get_public_key_algorithm(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
         // This operation returns the COSEAlgorithmIdentifier of the new credential.
         Ok(self.public_key_algorithm)
     }

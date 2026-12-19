@@ -18,6 +18,7 @@ use crate::layout::svg_formatting_context::SvgGeometry;
 use crate::layout::used_transform::TransformGeometry;
 use crate::layout::used_values::FfiCssPixelSize;
 use crate::painting::paint_read::{GeometryRead, PaintRead, PaintRow};
+use crate::painting::record::change_ticks::RowPaintChange;
 use crate::painting::scrollable_overflow::physical_overflow_directions_of_style;
 use crate::painting::visual_context::node_values;
 use crate::painting::{node_painting, scroll_snap, style_queries};
@@ -31,6 +32,9 @@ pub(crate) struct FragmentScrollableOverflow {
 }
 
 fn inflated_by(rect: CssPixelRect, sides: Sides) -> CssPixelRect {
+    if sides == Sides::default() {
+        return rect;
+    }
     rect.inflated(sides.top, sides.right, sides.bottom, sides.left)
 }
 
@@ -46,7 +50,6 @@ struct BoxesRelativeToOwnPaddingBox {
     content_size: FfiCssPixelSize,
     padding_box: CssPixelRect,
     content_box: CssPixelRect,
-    border_box: CssPixelRect,
 }
 
 impl BoxesRelativeToOwnPaddingBox {
@@ -59,7 +62,6 @@ impl BoxesRelativeToOwnPaddingBox {
             content_size,
             padding_box,
             content_box,
-            border_box: inflated_by(padding_box, fragment.sides.border_box_edges()),
         }
     }
 }
@@ -87,6 +89,7 @@ impl ContainedBoxesRelativeToContainerPaddingBox {
 struct ContainedBoxTransformGeometry<'boxes> {
     contained: &'boxes ContainedBoxesRelativeToContainerPaddingBox,
     container: &'boxes BoxesRelativeToOwnPaddingBox,
+    container_border: Sides,
     svg: Option<&'boxes SvgPayload>,
 }
 
@@ -112,7 +115,7 @@ impl TransformGeometry for ContainedBoxTransformGeometry<'_> {
         match coord_box {
             keyword::CONTENT_BOX | keyword::FILL_BOX => self.container.content_box,
             keyword::PADDING_BOX => self.container.padding_box,
-            _ => self.container.border_box,
+            _ => inflated_by(self.container.padding_box, self.container_border),
         }
     }
 
@@ -181,8 +184,8 @@ fn hidden_content_is_scrollable_overflow(
     let mut ancestor = arena.node_parent_if_live(hidden_box);
     while let Some(node) = ancestor {
         if node == fragment_being_built.node {
-            if fragment_being_built.line_clamp.has_line_clamp_point {
-                return fragment_being_built.line_clamp.clamped_content_is_scrollable_overflow;
+            if fragment_being_built.line_clamp.has_line_clamp_point() {
+                return fragment_being_built.line_clamp.clamped_content_is_scrollable_overflow();
             }
         } else if let Some(keeps_clamped_content) = line_clamp_container_keeps_clamped_content_scrollable(arena, node) {
             return keeps_clamped_content;
@@ -283,8 +286,8 @@ pub(crate) fn scrollable_overflow_of<'link>(
 
     let box_is_scroll_container = node_facts::kind_and_style_make_scroll_container(kind, style);
     let line_clamp = fragment.line_clamp;
-    let line_clamp_clip =
-        (line_clamp.has_line_clamp_point && !line_clamp.clamped_content_is_scrollable_overflow).then(|| {
+    let line_clamp_clip = (line_clamp.has_line_clamp_point() && !line_clamp.clamped_content_is_scrollable_overflow())
+        .then(|| {
             Frame::of(style.map_or(writing_mode::HORIZONTAL_TB, |style| style.writing_mode()))
                 .half_plane_before_block_end(own.content_size)
                 .translated_by(own.content_box.location())
@@ -313,16 +316,15 @@ pub(crate) fn scrollable_overflow_of<'link>(
             .iter()
             .filter(|line| !line.has_block_level_box)
             .map(|line| plane.rect(line.rect));
-        let elided_content_rects = content.elided_content_rects.iter().map(|&(_, rect)| plane.rect(rect));
-        let lines_after_clamp_point = content
-            .lines_after_clamp_point_rect
-            .as_deref()
-            .map(|&rect| plane.rect(rect));
+        let elided_content_rects = content.elided_content_rects().iter().map(|&(_, rect)| plane.rect(rect));
+        let lines_after_clamp_point = content.lines_after_clamp_point_rect().map(|rect| plane.rect(rect));
         for line_rect in line_rects.chain(elided_content_rects).chain(lines_after_clamp_point) {
             let line_rect = line_rect.translated_by(origin);
             scrollable_overflow_rect.unite(line_rect);
-            in_flow_and_floated_content_bounds.unite_horizontally(line_rect);
-            in_flow_and_floated_content_bounds.unite_vertically(line_rect);
+            if box_is_scroll_container {
+                in_flow_and_floated_content_bounds.unite_horizontally(line_rect);
+                in_flow_and_floated_content_bounds.unite_vertically(line_rect);
+            }
         }
         for text_fragment in &content.fragments {
             if content.lines[text_fragment.line_index as usize].has_block_level_box {
@@ -350,7 +352,9 @@ pub(crate) fn scrollable_overflow_of<'link>(
             }
             fragment_rect = clip_in_flow(fragment_rect);
             scrollable_overflow_rect.unite(fragment_rect);
-            in_flow_and_floated_content_bounds.unite(fragment_rect);
+            if box_is_scroll_container {
+                in_flow_and_floated_content_bounds.unite(fragment_rect);
+            }
         }
     }
 
@@ -501,6 +505,7 @@ pub(crate) fn scrollable_overflow_of<'link>(
                     &ContainedBoxTransformGeometry {
                         contained: &contained,
                         container: &own,
+                        container_border: fragment.sides.border_box_edges(),
                         svg: child
                             .svg()
                             .filter(|_| style_queries::kind_is_svg_element_box(child_row.kind())),
@@ -582,8 +587,14 @@ pub(crate) fn scrollable_overflow_of<'link>(
         ));
     }
 
-    let mut has_scrollable_overflow =
-        box_is_scroll_container && !own.padding_box.contains_rect(scrollable_overflow_rect);
+    // The padding box starts at the origin. If no content expanded it, no edge can
+    // extend into an unreachable region or need rounding back to the scrollport.
+    if scrollable_overflow_rect == own.padding_box {
+        return FragmentScrollableOverflow {
+            rect_relative_to_padding_box: own.padding_box,
+            has_scrollable_overflow: false,
+        };
+    }
 
     // Additionally, due to Web-compatibility constraints (caused by authors exploiting legacy bugs to surreptitiously
     // hide content from visual readers but not search engines and/or speech output), UAs must clip any content in the
@@ -620,13 +631,45 @@ pub(crate) fn scrollable_overflow_of<'link>(
     {
         let zero = CssPixels::from_raw(0);
         scrollable_overflow_rect = CssPixelRect::new(left, top, (right - left).max(zero), (bottom - top).max(zero));
-        has_scrollable_overflow = !own.padding_box.contains_rect(scrollable_overflow_rect) && box_is_scroll_container;
+    }
+
+    if box_is_scroll_container {
+        scrollable_overflow_rect = without_overflow_that_rounds_away(
+            scrollable_overflow_rect,
+            own.padding_box,
+            style.map_or(1.0, |style| f64::from(style.effective_zoom())),
+        );
     }
 
     FragmentScrollableOverflow {
         rect_relative_to_padding_box: scrollable_overflow_rect,
-        has_scrollable_overflow,
+        has_scrollable_overflow: box_is_scroll_container && !own.padding_box.contains_rect(scrollable_overflow_rect),
     }
+}
+
+/// `overflow` with each edge that passes `scrollport` by too little to change the scroll size, once both are unzoomed
+/// and rounded to whole pixels, pulled back to the scrollport's edge. So, a fraction of a pixel of overflow leaves
+/// nothing to scroll.
+fn without_overflow_that_rounds_away(overflow: CssPixelRect, scrollport: CssPixelRect, zoom: f64) -> CssPixelRect {
+    let rounds_away =
+        |extent: CssPixels, size: CssPixels| extent.scaled(1.0 / zoom).round() <= size.scaled(1.0 / zoom).round();
+    let mut left = overflow.left();
+    let mut right = overflow.right();
+    let mut top = overflow.top();
+    let mut bottom = overflow.bottom();
+    if right > scrollport.right() && rounds_away(right - scrollport.left(), scrollport.width) {
+        right = scrollport.right();
+    }
+    if left < scrollport.left() && rounds_away(scrollport.right() - left, scrollport.width) {
+        left = scrollport.left();
+    }
+    if bottom > scrollport.bottom() && rounds_away(bottom - scrollport.top(), scrollport.height) {
+        bottom = scrollport.bottom();
+    }
+    if top < scrollport.top() && rounds_away(scrollport.bottom() - top, scrollport.height) {
+        top = scrollport.top();
+    }
+    CssPixelRect::new(left, top, right - left, bottom - top)
 }
 
 /// The boxes whose committed links a box other than their containing block holds, by the containing block they were
@@ -716,66 +759,58 @@ impl LayoutNodeArena {
         &self,
         node: NodeSlotId,
         containing_block_fragment: u32,
-        links: &mut Vec<FragmentLink>,
-    ) {
+    ) -> impl Iterator<Item = &FragmentLink> {
         let side_data = self.committed_side_data(node);
-        if side_data.containing_block_fragment == containing_block_fragment
-            && let Some(link) = self
-                .paintable_rows
-                .committed_fragment_link_cloned(node.slot_index(), node.generation())
-        {
-            links.push(link);
-        }
-        links.extend(
+        let first = if side_data.containing_block_fragment == containing_block_fragment {
+            self.paintable_rows
+                .committed_fragment_link(node.slot_index(), node.generation())
+        } else {
+            None
+        };
+        first.into_iter().chain(
             side_data
                 .box_fragments()
                 .iter()
-                .filter(|fragment| fragment.containing_block_fragment == containing_block_fragment)
-                .map(|fragment| fragment.link.clone()),
-        );
+                .filter(move |fragment| fragment.containing_block_fragment == containing_block_fragment)
+                .map(|fragment| &fragment.link),
+        )
     }
 
-    pub(crate) fn links_in_containing_block_fragment(
-        &self,
+    pub(crate) fn links_in_containing_block_fragment<'a>(
+        &'a self,
         node: NodeSlotId,
-        link: &FragmentLink,
+        link: &'a FragmentLink,
         fragment_index: u32,
-    ) -> Vec<FragmentLink> {
+    ) -> impl Iterator<Item = &'a FragmentLink> {
         let holder_fragment = self
             .committed_link_holder(node)
             .map(|(holder, _)| holder)
             .filter(|&holder| self.slot_is_live(holder))
             .and_then(|holder| {
                 self.paintable_rows
-                    .committed_fragment_link_cloned(holder.slot_index(), holder.generation())
+                    .committed_fragment_link(holder.slot_index(), holder.generation())
             })
-            .map(|holder_link| holder_link.fragment)
+            .map(|holder_link| &holder_link.fragment)
             .filter(|holder_fragment| holder_fragment.outer_links != OuterLinks::None);
         let held_apart = self.links_held_apart_from_their_containing_blocks.held_apart_from(node);
-        if link.fragment.children.is_empty() && holder_fragment.is_none() && held_apart.is_empty() {
-            return Vec::new();
-        }
-        let mut met = crate::fast_hash::FastSet::default();
-        let mut contained = Vec::new();
         let links_held_beside = holder_fragment
-            .iter()
+            .into_iter()
             .flat_map(|holder_fragment| holder_fragment.children.iter())
-            .filter(|held| held.placement.containing_block == node)
+            .filter(move |held| held.placement.containing_block == node)
             .map(|held| held.fragment.node);
         let candidates = contained_links(&link.fragment)
             .map(|contained_link| contained_link.fragment.node)
             .chain(links_held_beside)
             .chain(held_apart.iter().copied());
-        for candidate in candidates {
-            if met.insert(candidate)
-                && self.slot_is_live(candidate)
-                && self.paintable_row_is_populated(candidate)
-                && self.paintable_data(candidate).containing_block == node
-            {
-                self.committed_links_in_containing_block_fragment(candidate, fragment_index, &mut contained);
-            }
-        }
-        contained
+        let mut met = crate::fast_hash::FastSet::default();
+        candidates
+            .filter(move |&candidate| {
+                met.insert(candidate)
+                    && self.slot_is_live(candidate)
+                    && self.paintable_row_is_populated(candidate)
+                    && self.paintable_data(candidate).containing_block == node
+            })
+            .flat_map(move |candidate| self.committed_links_in_containing_block_fragment(candidate, fragment_index))
     }
 
     fn recalculated_fragment_overflow(
@@ -785,7 +820,7 @@ impl LayoutNodeArena {
         fragment_index: u32,
     ) -> FragmentScrollableOverflow {
         let contained = self.links_in_containing_block_fragment(node, link, fragment_index);
-        scrollable_overflow_of(self, &link.fragment, contained.iter())
+        scrollable_overflow_of(self, &link.fragment, contained)
     }
 
     fn has_scrollable_overflow_in_any_fragment(&self, node: NodeSlotId) -> bool {
@@ -840,7 +875,13 @@ impl LayoutNodeArena {
         }
         if changed {
             let has_scrollable_overflow = self.has_scrollable_overflow_in_any_fragment(node);
-            self.note_scrollable_overflow_change(node, had_scrollable_overflow, has_scrollable_overflow, true);
+            self.scrollable_overflow.geometry_changed = true;
+            self.note_scrollable_overflow_change(
+                node,
+                had_scrollable_overflow,
+                has_scrollable_overflow,
+                RowPaintChange::NONE,
+            );
             self.note_scroll_offset_may_leave_range(node);
         }
         changed

@@ -120,22 +120,14 @@ ErrorOr<void> AnonymousBuffer::validate_backing_size() const
 #endif
 
     auto file_status = TRY(Core::System::fstat(fd()));
+#if defined(AK_OS_MACOS)
+    // Shared memory has no file type here, and a regular file could shrink after the size check.
+    if (S_ISREG(file_status.st_mode))
+        return Error::from_string_literal("Anonymous buffer is backed by a regular file");
+#endif
     if (file_status.st_size < 0 || static_cast<u64>(file_status.st_size) < size())
         return Error::from_string_literal("Anonymous buffer is smaller than its claimed size");
     return {};
-}
-
-void AnonymousBuffer::populate_for_reading() const
-{
-    if (!is_valid() || size() == 0)
-        return;
-    auto* data = const_cast<void*>(m_impl->data());
-#if defined(AK_OS_LINUX) && defined(MADV_POPULATE_READ)
-    // Kernels before 5.14 refuse this advice.
-    (void)madvise(data, size(), MADV_POPULATE_READ);
-#else
-    (void)madvise(data, size(), MADV_WILLNEED);
-#endif
 }
 
 ErrorOr<NonnullRefPtr<AnonymousBufferImpl>> AnonymousBufferImpl::create(Handle handle, size_t size)

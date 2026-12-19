@@ -10,7 +10,8 @@ use ak::Utf16String;
 use ak::Utf16StringUnits;
 
 use crate::dom::collection;
-use crate::dom::collection::CollectionCell;
+use crate::dom::collection::Collection;
+use crate::dom::element::as_element;
 use crate::dom::element_core::INPUT_TYPE_STATE_RADIO_BUTTON;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
@@ -29,14 +30,14 @@ fn is_radio_button(node: NodeRef) -> bool {
 
 /// The value of the value attribute of the element `node`, if it has one.
 fn value_attribute<'a>(main_thread: &'a MainThread<'_>, node: NodeRef) -> Option<Utf16StringUnits<'a>> {
-    let element = node.read(main_thread).as_element().expect("the node is an element");
-    attribute(element, "value").map(|value| value.units())
+    let element = as_element(main_thread, node);
+    attribute(element, ak::fly_string_raw!("value")).map(|value| value.units())
 }
 
 /// The first element in tree order that `list` represents and for which `matches` returns true, if any.
 fn first_matching(
     main_thread: &mut MainThread<'_>,
-    list: &CollectionCell,
+    list: &Collection,
     mut matches: impl FnMut(&MainThread<'_>, NodeRef) -> bool,
 ) -> Option<NodeRef> {
     let mut index = 0;
@@ -51,7 +52,7 @@ fn first_matching(
 
 /// The getter steps of the value attribute of the RadioNodeList `list`.
 /// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#dom-radionodelist-value
-pub(crate) fn value(main_thread: &mut MainThread<'_>, list: &CollectionCell) -> Utf16String {
+pub(crate) fn value(main_thread: &mut MainThread<'_>, list: &Collection) -> Utf16String {
     // 1. Let element be the first element in tree order represented by the RadioNodeList object that is an input
     //    element whose type attribute is in the Radio Button state and whose checkedness is true. Otherwise, let it be
     //    null.
@@ -64,13 +65,14 @@ pub(crate) fn value(main_thread: &mut MainThread<'_>, list: &CollectionCell) -> 
 
     // 3. If element is an element with no value attribute, return the string "on".
     // 4. Otherwise, return the value of element's value attribute.
-    let element = element.read(main_thread).as_element().expect("the node is an element");
-    attribute(element, "value").map_or_else(|| Utf16String::from_ascii(b"on"), |value| value.to_utf16_string())
+    let element = as_element(main_thread, element);
+    attribute(element, ak::fly_string_raw!("value"))
+        .map_or_else(|| Utf16String::from_ascii(b"on"), |value| value.to_utf16_string())
 }
 
 /// The setter steps of the value attribute of the RadioNodeList `list`.
 /// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#dom-radionodelist-value
-pub(crate) fn set_value(main_thread: &mut MainThread<'_>, list: &CollectionCell, value: Utf16StringUnits<'_>) {
+pub(crate) fn set_value(main_thread: &mut MainThread<'_>, list: &Collection, value: Utf16StringUnits<'_>) {
     // 1. If the new value is the string "on": let element be the first element in tree order represented by the
     //    RadioNodeList object that is an input element whose type attribute is in the Radio Button state and whose
     //    value content attribute is either absent, or present and equal to the new value, if any. If no such element

@@ -7,6 +7,7 @@
 //! What a frame repaints of the frame painted before it, and of what each backing store holds.
 
 use super::layers::{LayerUpdate, PaintedLayers};
+use super::tile_keying::TileKeyingAttempt;
 use super::{ContextPresenting, FrameToPaint, PresentingEnvironment, rect_of_size};
 use crate::frame_inputs::FrameInputs;
 use crate::host::PendingFrame;
@@ -21,7 +22,9 @@ pub struct PaintedFrame {
     pub frame_inputs: FrameInputs,
     pub layers: PaintedLayers,
     pub viewport_size: IntSize,
+    pub raster_size: IntSize,
     allows_lcd_text: bool,
+    pub tiles_were_dropped_while_hidden: bool,
 }
 
 impl PaintedFrame {
@@ -108,9 +111,10 @@ pub struct FrameDamage {
 
 impl ContextPresenting {
     /// The live content of the context as it is now, with the canvases that the list draws.
-    pub(super) fn live_content(&self, env: &PresentingEnvironment<'_>, display_list: &DisplayList) -> LiveContent {
+    pub(super) fn live_content(&self, env: &PresentingEnvironment<'_>, frame: &FrameToPaint<'_>) -> LiveContent {
+        let summary = frame.display_list.storage().summary();
         env.raster
-            .live_content(env.context_id, &display_list.storage().summary().canvas_ids)
+            .live_content(env.context_id, &summary.canvas_ids, &summary.video_sink_handles)
     }
 
     /// Remembers a frame that is painted, or that shows nothing new: what it draws, and what it did with its layers.
@@ -128,11 +132,10 @@ impl ContextPresenting {
             display_list: display_list.clone(),
             frame_inputs,
             layers,
-            viewport_size: IntSize {
-                width: viewport_rect.width,
-                height: viewport_rect.height,
-            },
+            viewport_size: super::size_of(viewport_rect),
+            raster_size: self.raster_size(),
             allows_lcd_text,
+            tiles_were_dropped_while_hidden: false,
         });
     }
 
@@ -162,16 +165,24 @@ impl ContextPresenting {
         pending_frame: &PendingFrame,
         frame: &FrameToPaint<'_>,
         live_content: &LiveContent,
-    ) -> FrameDamage {
+        tile_keying_attempt: &mut TileKeyingAttempt<'_>,
+    ) -> Option<FrameDamage> {
         let viewport_size = IntSize {
             width: pending_frame.viewport_rect.width,
             height: pending_frame.viewport_rect.height,
         };
         let viewport_rect = rect_of_size(viewport_size);
         let raster_rect = self.raster_rect();
-        let allows_lcd_text = self.allows_lcd_text(frame.display_list, frame.frame_inputs);
+        let allows_lcd_text = self.allows_lcd_text(frame.frame_inputs);
         let repaints_store_in_full = self.repaints_store_in_full(viewport_size, frame.display_list, allows_lcd_text);
-        let (layer_update, stale_rect) = self.layer_update_for(env, frame, raster_rect, live_content, allows_lcd_text);
+        let (layer_update, stale_rect) = self.layer_update_for(
+            env,
+            frame,
+            raster_rect,
+            live_content,
+            allows_lcd_text,
+            tile_keying_attempt,
+        )?;
 
         let overlay_damage_rect = self
             .painted_frame
@@ -197,13 +208,13 @@ impl ContextPresenting {
             || self.layer_overlay.repaints_everything()
             || frame_or_frame_before_maps_raster_through_transform;
         let stale_rect = stale_rect.united(damage_of_layers_moved_by_animated_transforms.unwrap_or_default());
-        FrameDamage {
+        Some(FrameDamage {
             rect_in_raster_device_pixels: if repaints_everything {
                 raster_rect
             } else {
                 layer_update.damage_grown_over_what_composited_effects_read(overlay_damage_rect.united(stale_rect))
             },
             layers: layer_update,
-        }
+        })
     }
 }

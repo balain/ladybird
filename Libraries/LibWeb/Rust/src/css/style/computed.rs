@@ -16,15 +16,13 @@ use super::index::StyleAtomID;
 use super::installed_records::{InstalledRecord, InstalledRecordID, InstalledRecords};
 use super::tree::StyleNodeID;
 use crate::css::computed_longhand_table::DEPENDS_ON_VIEWPORT_METRICS;
-use crate::css::computed_values::computed_group_output_mask;
-use crate::css::computed_values::style_group_payloads_hold_image_values;
+use crate::css::computed_values::LonghandMask;
 use crate::css::host_shared::HostShared;
 use crate::css::style_value::RetainedStyleValueData;
 use crate::css::style_value::ShadowPayload;
-use crate::css::style_value::retained_value_depends_on_current_color;
 
 /// The record holds an `<image>` in a property whose images a layout node loads and observes.
-/// Derived from the record's payloads; see `style_group_payloads_hold_image_values`.
+/// Derived from the record's payloads; see `StyleGroups::holds_image_values`.
 pub(crate) const HOLDS_IMAGE_VALUES: u8 = 1 << 4;
 /// The record is display:none, or its inheritance parent's record is in a display:none subtree.
 pub(crate) const IN_DISPLAY_NONE_SUBTREE: u8 = 1 << 2;
@@ -37,9 +35,7 @@ pub(super) fn record_dependency_flags(
     facts: &super::pipeline::RecordFacts,
     payloads: &crate::css::computed_values::StyleGroups,
 ) -> u8 {
-    // SAFETY: The caller holds a reference to each of the payloads.
-    let holds_image_values = unsafe { style_group_payloads_hold_image_values(&payloads.pointers()) };
-    view_dependency_flags(facts, holds_image_values)
+    view_dependency_flags(facts, payloads.holds_image_values())
 }
 
 /// What a view of a record with `facts`, whose groups hold images or not, says its values depend on.
@@ -91,39 +87,44 @@ impl<'a> StyleRecordView<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct ViewLonghands<'a>(&'a super::pipeline::Record);
 
-/// The longhands two records hold the very same computed values of, being in groups the records
-/// share.
+/// The longhands whose computed values are known to agree from the records' groups and bit fields.
 #[derive(Clone, Copy)]
-pub(crate) struct SharedLonghands {
+pub(crate) struct SharedLonghands<'a> {
+    groups: [&'a crate::css::computed_values::StyleGroups; 2],
     /// The groups the records share, one bit per group.
     shared_groups: u32,
+    /// The bits that differ in the two words of longhands stored outside the groups.
+    differing_bits: u64,
 }
 
-impl SharedLonghands {
+impl SharedLonghands<'_> {
     /// Whether both records hold the very same computed value of `property`.
     pub(crate) fn holds(self, property: u16) -> bool {
         let layout = crate::css::computed_values::GroupValueLayout::get();
         let longhand = crate::css::computed_values::LonghandID::new(property);
         let place = layout.place(longhand);
-        // NB: The inherited bits are no group's: the records' values of them compare by value.
-        layout.holds_value(longhand) && place.bit_field().is_none() && self.shared_groups & (1 << place.group()) != 0
+        if let Some(field) = place.bit_field() {
+            return self.differing_bits & field.mask() == 0;
+        }
+        layout.holds_value(longhand) && self.shared_groups & (1 << place.group()) != 0
     }
 
-    /// The longhands whose values the records may hold differently, one bit per longhand from the
-    /// first: those in a group they do not share, and those that map elsewhere or hold no value of a
-    /// group.
-    pub(crate) fn longhands_to_compare(self) -> [u64; crate::css::property_metadata::LONGHAND_WORD_COUNT] {
-        use crate::css::property_metadata::LONGHAND_WORD_COUNT;
-        let group_longhands = crate::css::computed_values::GroupValueLayout::group_longhands();
-        let mut longhands = [u64::MAX; LONGHAND_WORD_COUNT];
-        for (group, group_words) in group_longhands.iter().enumerate() {
-            if self.shared_groups & (1 << group) != 0 {
-                for (word, group_word) in longhands.iter_mut().zip(group_words) {
-                    *word &= !group_word;
-                }
-            }
-        }
-        longhands
+    /// The longhands still to compare, one bit per longhand from the first.
+    pub(crate) fn longhands_to_compare(self, animated: LonghandMask) -> LonghandMask {
+        crate::css::computed_values::GroupValueLayout::longhands_to_compare(
+            self.shared_groups,
+            self.differing_bits,
+            animated,
+            |group| {
+                // Both groups keep their computed values in the same slot order. Look up a
+                // longhand and its aliases only when the two slots hold different values.
+                let [old, new] = self.groups.map(|groups| groups.group(group).group_values());
+                old.iter()
+                    .zip(new)
+                    .enumerate()
+                    .filter_map(|(slot, (old, new))| (old.pointer() != new.pointer()).then_some(slot))
+            },
+        )
     }
 }
 
@@ -156,11 +157,14 @@ impl<'a> ViewLonghands<'a> {
         std::ptr::eq(self.0, other.0)
     }
 
-    /// The longhands whose computed values these and `other` hold as one, where both are the engine
-    /// records sharing any group.
-    pub(crate) fn shared_with(self, other: Self) -> Option<SharedLonghands> {
-        let shared_groups = self.0.value_groups().shared_group_mask(other.0.value_groups());
-        (shared_groups != 0).then_some(SharedLonghands { shared_groups })
+    /// The longhands whose computed values these and `other` hold in common.
+    pub(crate) fn shared_with(self, other: Self) -> SharedLonghands<'a> {
+        let (first, second) = (self.0.value_groups(), other.0.value_groups());
+        SharedLonghands {
+            groups: [first, second],
+            shared_groups: first.shared_group_mask(second),
+            differing_bits: first.differing_bits(second),
+        }
     }
 
     /// Whether these are the longhands of `record`.
@@ -170,6 +174,22 @@ impl<'a> ViewLonghands<'a> {
 
     pub(crate) fn is_important(self, property: u16) -> bool {
         self.0.rare().table_flags.is_important(property)
+    }
+
+    /// The names this element declares `!important`. Its resolved custom property store may
+    /// be shared with its parent even when it declares the same value again.
+    pub(crate) fn important_custom_property_names(
+        self,
+        engine: &super::StyleEngine,
+    ) -> std::collections::HashSet<usize> {
+        self.0
+            .custom_declarations()
+            .into_iter()
+            .flat_map(|declarations| declarations.iter())
+            .filter(|(declaration, _)| declaration.important())
+            .filter_map(|(declaration, _)| engine.declared_custom_property_name(declaration.name))
+            .map(|name| name.raw())
+            .collect()
     }
 
     /// Whether the computed value of `property` was inherited.
@@ -232,6 +252,40 @@ impl<'a> ViewLonghands<'a> {
             .get(property)
             .filter(|entry| crate::css::animated_overlay::overlay_wins(entry, self.is_important(property)))
             .map(crate::css::animated_overlay::FfiAnimatedOverlayEntry::value_handle)
+    }
+
+    /// The packed values a group build reads, with the winning entries of the overlay applied.
+    pub(crate) fn style_bits(
+        self,
+        overlay: Option<&crate::css::animated_overlay::AnimatedOverlay>,
+    ) -> crate::css::computed_value_types::StyleBits {
+        use crate::css::computed_value_types::StyleBits;
+        use crate::css::computed_values::StyleBitField;
+
+        // A derived record keeps its source's longhands but has its own effective zoom.
+        let mut bits = self.0.value_groups().style_bits();
+        bits.inherited.effective_zoom_bits = self.effective_zoom().to_bits();
+        if let Some(overlay) = overlay {
+            for entry in overlay.entries() {
+                if let Some(field) = StyleBitField::of(entry.property)
+                    && crate::css::animated_overlay::overlay_wins(entry, self.is_important(entry.property))
+                {
+                    let value = entry.value_handle();
+                    bits = match value.optional_data() {
+                        Some(_) => bits.with_value(field, value),
+                        None => bits.with(field, StyleBits::INITIAL.get(field)),
+                    };
+                }
+            }
+        }
+        debug_assert_eq!(
+            bits,
+            StyleBits::of_values(
+                |property| self.effective_value(overlay, property),
+                self.effective_zoom()
+            )
+        );
+        bits
     }
 
     /// The value of `property` as specified: its recorded specified value where the computation did
@@ -316,17 +370,6 @@ impl<'a> ViewLonghands<'a> {
         }
     }
 
-    /// What the computation settled beside the values, which the host starts an update of the
-    /// element's style from.
-    pub(crate) fn metadata(self) -> crate::css::computed_longhand_table::FfiComputedStyleMetadata {
-        crate::css::computed_longhand_table::FfiComputedStyleMetadata {
-            display_before_box_type_transformation: self.0.rare().value_facts.display_before_box_type_transformation(),
-            effective_color_scheme: self.0.effective_color_scheme(),
-            dependency_flags: self.0.facts().dependency_flags(),
-            in_display_none_subtree: self.0.facts().in_display_none_subtree(),
-        }
-    }
-
     /// The value of `property` the element's styles read: what `overlay` composes over these
     /// longhands where it wins, else its recorded `currentcolor`-dependent specified value where
     /// the computation did not evaluate it, else its computed value, as
@@ -367,6 +410,11 @@ impl<'a> ViewLonghands<'a> {
             .map_or(self.0.facts().display(), crate::css::style_compute::display_of)
     }
 
+    /// The writing mode and direction of the base record, before animations compose.
+    pub(crate) fn flow(self) -> (u8, u8) {
+        self.0.value_groups().inherited_bits().flow()
+    }
+
     /// The computed `writing-mode` with what `overlay` composes over it.
     pub(crate) fn effective_writing_mode(
         self,
@@ -397,6 +445,12 @@ impl<'a> ViewLonghands<'a> {
 
     pub(crate) fn uncoordinated_background_value(self, property: u16) -> Option<&'a RetainedStyleValueData> {
         self.0.rare().value_facts.uncoordinated_background_value(property)
+    }
+
+    /// The groups the base style resolved against the element's color, excluding values
+    /// that hold plain `currentcolor` for their readers to resolve.
+    pub(super) fn current_color_groups(self) -> u32 {
+        self.0.rare().value_facts.current_color_groups()
     }
 
     /// The recorded specified values of the longhands whose computed values depend on what the
@@ -663,6 +717,20 @@ mod animation_overlay_slots {
             final_style_record
         }
 
+        pub(super) fn holds_no_records_opening_or_closing_quotes(&self) -> bool {
+            // NB: Bound the work of a geometry read, including slots left empty by earlier animations.
+            //     A box may pin an overlay after its target let the assignment go. Check every sampled
+            //     style, including retired records still available to readers.
+            if self.slots.len() == self.free.len() && self.retired.is_empty() {
+                return true;
+            }
+            const MAX_SLOTS_TO_CHECK: usize = 64;
+            self.slots.len() + self.retired.len() <= MAX_SLOTS_TO_CHECK
+                && !self
+                    .records()
+                    .any(|record| super::super::installed_records::record_opens_or_closes_quotes(record))
+        }
+
         pub(super) fn retired_records(&self) -> usize {
             self.retired.len()
         }
@@ -681,9 +749,12 @@ struct PseudoComputedRow {
     published: bool,
     /// The installed record the pseudo-element is assigned.
     installed: Option<InstalledRecordID>,
-    /// The slot of the animation overlay composed over `installed`.
-    installed_overlay_slot: Option<u32>,
+    /// One more than the slot of the animation overlay composed over `installed`, so that the row needs no
+    /// discriminant for it.
+    installed_overlay_slot: Option<std::num::NonZeroU32>,
 }
+
+const _: () = assert!(size_of::<PseudoComputedRow>() == 24);
 
 /// The rows of an element's pseudo-elements, of which it rarely has more than one.
 type PseudoComputedRows = smallvec::SmallVec<[PseudoComputedRow; 1]>;
@@ -722,7 +793,7 @@ impl PseudoComputedRow {
     fn new(target: super::pipeline::PseudoElementTarget) -> Self {
         Self {
             kind: target.kind,
-            highlight_name: target.highlight_name,
+            highlight_name: target.name,
             published: false,
             installed: None,
             installed_overlay_slot: None,
@@ -733,10 +804,28 @@ impl PseudoComputedRow {
         !self.published && self.installed.is_none()
     }
 
+    fn installed_overlay_slot(&self) -> Option<u32> {
+        self.installed_overlay_slot.map(|slot| slot.get() - 1)
+    }
+
+    fn set_installed_overlay_slot(&mut self, slot: Option<u32>) {
+        self.installed_overlay_slot = slot.map(|slot| {
+            slot.checked_add(1)
+                .and_then(std::num::NonZeroU32::new)
+                .expect("animation overlay slot identity space exhausted")
+        });
+    }
+
+    fn take_installed_overlay_slot(&mut self) -> Option<u32> {
+        let slot = self.installed_overlay_slot();
+        self.installed_overlay_slot = None;
+        slot
+    }
+
     fn target(&self) -> super::pipeline::PseudoElementTarget {
         super::pipeline::PseudoElementTarget {
             kind: self.kind,
-            highlight_name: self.highlight_name,
+            name: self.highlight_name,
         }
     }
 }
@@ -778,7 +867,7 @@ impl ComputedStyleTarget {
         Self {
             node,
             pseudo_kind: target.kind,
-            highlight_name: target.highlight_name,
+            highlight_name: target.name,
         }
     }
 
@@ -786,7 +875,7 @@ impl ComputedStyleTarget {
     pub(super) fn pseudo_element(self) -> super::pipeline::PseudoElementTarget {
         super::pipeline::PseudoElementTarget {
             kind: self.pseudo_kind,
-            highlight_name: self.highlight_name,
+            name: self.highlight_name,
         }
     }
 
@@ -828,54 +917,25 @@ impl PartialEq for InstalledStyle {
     }
 }
 
-/// A pseudo-element's [`InstalledStyle`], with its kind.
-#[derive(Clone, PartialEq)]
-pub(crate) struct InstalledPseudoStyle {
-    pub(super) kind: u8,
-    pub(super) style: InstalledStyle,
-}
-
 /// How many elements a chunk of the installed style columns holds.
 const INSTALLED_STYLE_CHUNK: usize = 64;
 
-/// The styles installed for an element's pseudo-elements, of which it rarely has more than one.
-type InstalledPseudoStyles = smallvec::SmallVec<[InstalledPseudoStyle; 1]>;
-
-/// The styles installed for the elements and their pseudo-elements, by element slot, as one
-/// installation left them: a published generation of the sets' columns, which later
-/// installations do not change. Publishing one costs a reference count however many elements
-/// there are, and a reader holding it keeps the records it names alive.
+/// The styles installed for the elements, by element slot, as one installation left them: a
+/// published generation of the sets' column, which later installations do not change. Publishing
+/// one costs a reference count however many elements there are, and a reader holding it keeps the
+/// records it names alive.
+// NB: No reader asks for the styles of pseudo-elements, which the sets answer themselves, so no
+//     column of them is published: one cost an allocation or two for every element with a
+//     pseudo-element.
 #[derive(Clone, Default)]
 pub(crate) struct InstalledStyles {
     elements: crate::cow_column::ColumnSnapshot<Option<InstalledStyle>, INSTALLED_STYLE_CHUNK>,
-    pseudo_elements:
-        crate::cow_column::ColumnSnapshot<Option<std::sync::Arc<InstalledPseudoStyles>>, INSTALLED_STYLE_CHUNK>,
 }
 
 impl InstalledStyles {
     /// The style installed for the element `node`, if any.
     pub(crate) fn element(&self, node: StyleNodeID) -> Option<&InstalledStyle> {
         self.elements.get(node.element_index()? as usize)?.as_ref()
-    }
-
-    /// The styles installed for the pseudo-elements of `node`, by kind, in no particular order.
-    pub(crate) fn pseudo_elements(&self, node: StyleNodeID) -> &[InstalledPseudoStyle] {
-        node.element_index()
-            .and_then(|index| {
-                self.pseudo_elements
-                    .get(index as usize)?
-                    .as_deref()
-                    .map(|styles| &**styles)
-            })
-            .unwrap_or(&[])
-    }
-
-    /// The style installed for the pseudo-element of `kind` of `node`, if any.
-    pub(crate) fn pseudo_element(&self, node: StyleNodeID, kind: u8) -> Option<&InstalledStyle> {
-        self.pseudo_elements(node)
-            .iter()
-            .find(|pseudo| pseudo.kind == kind)
-            .map(|pseudo| &pseudo.style)
     }
 }
 
@@ -887,13 +947,6 @@ pub struct ComputedGroupSets {
     installed: InstalledRecords,
     /// The installed record each element is assigned, by element index.
     installed_column: crate::cow_column::CowColumn<Option<InstalledStyle>, INSTALLED_STYLE_CHUNK>,
-    /// The installed records of each element's pseudo-elements, as the pseudo rows held them when
-    /// the column was last published, by element index. A row is one thin pointer: most elements
-    /// have none.
-    installed_pseudo_column:
-        crate::cow_column::CowColumn<Option<std::sync::Arc<InstalledPseudoStyles>>, INSTALLED_STYLE_CHUNK>,
-    /// The elements whose pseudo rows moved since the pseudo column was last published.
-    pseudo_rows_moved: crate::fork::ForkShared<Vec<StyleNodeID>>,
     /// Long-lived immutable readers pin only the records they actually read. Expired readers leave weak entries
     /// that the next lease removes, so they neither block reclamation nor need to call back into the owner.
     hover_frame_leases: std::sync::Arc<std::sync::Mutex<Vec<std::sync::Weak<HoverFrameLease>>>>,
@@ -916,6 +969,9 @@ pub struct ComputedGroupSets {
     leases: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     live_animation_overlay_assignments: usize,
     next_animation_overlay_generation: u64,
+    /// Which elements have entries in pseudo_rows_by_node. Both installation and layout check
+    /// every element, but few need to read any of the rows.
+    elements_with_pseudo_rows: super::column::BitColumn,
     pseudo_rows_by_node: crate::cow_map::CowMap<StyleNodeID, PseudoComputedRows>,
     /// How many installed records were freed since what they named was last reclaimed.
     records_freed_since_reclamation: usize,
@@ -927,8 +983,6 @@ impl Default for ComputedGroupSets {
         Self {
             installed: InstalledRecords::default(),
             installed_column: Default::default(),
-            installed_pseudo_column: Default::default(),
-            pseudo_rows_moved: Default::default(),
             hover_frame_leases: std::sync::Arc::default(),
             released_records_reading_leases: MIN_RECORDS_RELEASED_BEFORE_READING_LEASES,
             released_records_sweeping: MIN_RECORDS_RELEASED_BEFORE_SWEEPING,
@@ -940,6 +994,7 @@ impl Default for ComputedGroupSets {
             leases: std::sync::Arc::default(),
             live_animation_overlay_assignments: 0,
             next_animation_overlay_generation: 0,
+            elements_with_pseudo_rows: Default::default(),
             pseudo_rows_by_node: Default::default(),
             records_freed_since_reclamation: 0,
             next_reclamation_after: 1024,
@@ -960,13 +1015,12 @@ impl ComputedGroupSets {
         report.add(
             super::memory_report::MemoryOwner::Installed,
             self.installed_column.len() * size_of::<Option<InstalledStyle>>()
-                + self.installed_pseudo_column.len() * size_of::<Option<std::sync::Arc<InstalledPseudoStyles>>>()
-                + vec_bytes(&self.pseudo_rows_moved)
                 + self.animation_overlay_column.0.row_bytes()
                 + self.animation_overlay_slots.heap_size()
                 + self.animation_overlay_slots_by_record.heap_size()
                 + vec_bytes(&self.held_animation_overlay_slots)
                 + vec_bytes(&self.released_animation_overlay_records.records)
+                + self.elements_with_pseudo_rows.heap_size()
                 + pseudo_rows.heap_size()
                 + pseudo_rows.iter().map(|(_, rows)| small_vec_bytes(rows)).sum::<usize>(),
         );
@@ -1044,12 +1098,30 @@ impl ComputedGroupSets {
             && self.retired_animation_overlay_records() == 0
     }
 
+    /// Whether no record that an element or a box holds, and no animation overlay, opens or closes quotes in `content`.
+    pub(super) fn holds_no_records_opening_or_closing_quotes(&self) -> bool {
+        self.installed.holds_no_records_opening_or_closing_quotes()
+            && self
+                .animation_overlay_slots
+                .holds_no_records_opening_or_closing_quotes()
+    }
+
+    /// Whether no node holds any pseudo-element record.
+    pub(super) fn has_no_pseudo_rows_anywhere(&self) -> bool {
+        self.pseudo_rows_by_node.is_empty()
+    }
+
     /// Whether the node holds a record for no pseudo-element.
     pub(super) fn has_no_pseudo_rows(&self, node: StyleNodeID) -> bool {
-        self.pseudo_rows(node).is_empty()
+        let has_rows = self.elements_with_pseudo_rows.contains(node.element_slot());
+        debug_assert_eq!(has_rows, self.pseudo_rows_by_node.contains_key(&node));
+        !has_rows
     }
 
     fn pseudo_rows(&self, node: StyleNodeID) -> &[PseudoComputedRow] {
+        if self.has_no_pseudo_rows(node) {
+            return &[];
+        }
         self.pseudo_rows_by_node.get(&node).map_or(&[], |rows| rows.as_slice())
     }
 
@@ -1066,7 +1138,6 @@ impl ComputedGroupSets {
         node: StyleNodeID,
         target: super::pipeline::PseudoElementTarget,
     ) -> Option<&mut PseudoComputedRow> {
-        self.pseudo_rows_moved.push(node);
         self.pseudo_rows_by_node
             .get_mut(&node)
             .and_then(|rows| rows.iter_mut().find(|row| row.target() == target))
@@ -1077,8 +1148,11 @@ impl ComputedGroupSets {
         node: StyleNodeID,
         target: super::pipeline::PseudoElementTarget,
     ) -> &mut PseudoComputedRow {
-        self.pseudo_rows_moved.push(node);
+        let index = node.element_index().expect("only elements hold pseudo-element records") as usize;
         let rows = self.pseudo_rows_by_node.entry(node).or_default();
+        if rows.is_empty() {
+            self.elements_with_pseudo_rows.set(index, true);
+        }
         let row_index = rows.iter().position(|row| row.target() == target).unwrap_or_else(|| {
             rows.push(PseudoComputedRow::new(target));
             rows.len() - 1
@@ -1087,7 +1161,6 @@ impl ComputedGroupSets {
     }
 
     fn remove_empty_pseudo_row(&mut self, node: StyleNodeID, target: super::pipeline::PseudoElementTarget) {
-        self.pseudo_rows_moved.push(node);
         let Some(rows) = self.pseudo_rows_by_node.get(&node) else {
             return;
         };
@@ -1098,6 +1171,7 @@ impl ComputedGroupSets {
         rows.remove(row_index);
         if rows.is_empty() {
             self.pseudo_rows_by_node.remove(&node);
+            self.elements_with_pseudo_rows.set(node.element_slot(), false);
         }
     }
 
@@ -1152,20 +1226,27 @@ impl ComputedGroupSets {
     }
 
     /// Assign `node` the installed `record` in place of what it held, which it lets go of.
+    #[cfg(test)]
     pub(super) fn assign_installed_record(&mut self, node: StyleNodeID, record: FinalStyleRecordID) {
+        self.assign_installed_record_and_read(node, record, |_| ());
+    }
+
+    /// Read the record in its slot as the element takes its reference to it. A slot can
+    /// hold a local copy of a record that another fork installed first.
+    pub(super) fn assign_installed_record_and_read<T>(
+        &mut self,
+        node: StyleNodeID,
+        record: FinalStyleRecordID,
+        read: impl FnOnce(&std::sync::Arc<super::pipeline::Record>) -> T,
+    ) -> T {
         let installed = record.installed_record().expect("an installed record");
         let index = node.element_index().expect("only elements are assigned records") as usize;
-        self.installed.hold(installed);
+        let record = self.installed.hold(installed).record().clone();
+        let result = read(&record);
         if let Some(slot) = self.animation_overlay_column.take(index) {
             self.release_animation_overlay_assignment(slot);
         }
         self.installed_column.grow_to(index + 1);
-        let record = self
-            .installed
-            .get(installed)
-            .expect("an assigned record is installed")
-            .record()
-            .clone();
         let previous = self
             .installed_column
             .replace(index, Some(InstalledStyle { id: installed, record }))
@@ -1173,6 +1254,7 @@ impl ComputedGroupSets {
         if let Some(previous) = previous {
             self.installed.release(previous.id);
         }
+        result
     }
 
     /// Assign `node`'s pseudo-element of `pseudo_kind` the installed `record` in place of what it
@@ -1201,7 +1283,7 @@ impl ComputedGroupSets {
         let row = self.ensure_pseudo_row(node, target);
         row.published = true;
         let previous = row.installed.replace(installed);
-        let overlay = row.installed_overlay_slot.take();
+        let overlay = row.take_installed_overlay_slot();
         if let Some(previous) = previous {
             self.installed.release(previous);
         }
@@ -1210,43 +1292,27 @@ impl ComputedGroupSets {
         }
     }
 
-    /// The styles installed for every element and pseudo-element now, as a generation later
-    /// installations leave as it is.
+    /// The styles installed for every element now, as a generation later installations leave as
+    /// it is.
     pub(crate) fn publish_installed_styles(&mut self) -> InstalledStyles {
-        let mut moved = std::mem::take(&mut self.pseudo_rows_moved);
-        moved.sort_unstable();
-        moved.dedup();
-        for &node in moved.iter() {
-            let Some(index) = node.element_index().map(|index| index as usize) else {
-                continue;
-            };
-            let styles: InstalledPseudoStyles = self
-                .pseudo_rows(node)
-                .iter()
-                .filter(|row| row.highlight_name.is_none())
-                .filter_map(|row| {
-                    let id = row.installed?;
-                    Some(InstalledPseudoStyle {
-                        kind: row.kind,
-                        style: InstalledStyle {
-                            id,
-                            record: self.installed.get(id)?.record().clone(),
-                        },
-                    })
-                })
-                .collect();
-            let styles = (!styles.is_empty()).then(|| std::sync::Arc::new(styles));
-            if styles.is_some() {
-                self.installed_pseudo_column.grow_to(index + 1);
-            }
-            let _ = self.installed_pseudo_column.set(index, styles);
-        }
-        moved.clear();
-        self.pseudo_rows_moved = moved;
         InstalledStyles {
             elements: self.installed_column.publish(),
-            pseudo_elements: self.installed_pseudo_column.publish(),
         }
+    }
+
+    /// The record installed for the pseudo-element of `kind` of `node`, beneath any animation
+    /// overlay, if any: what [`InstalledStyles`] once published for it.
+    pub(super) fn installed_pseudo_style_record(&self, node: StyleNodeID, kind: u8) -> Option<FinalStyleRecordID> {
+        self.pseudo_rows(node)
+            .iter()
+            .filter(|row| row.highlight_name.is_none())
+            .filter_map(|row| {
+                let id = row.installed?;
+                self.installed.get(id)?;
+                Some((row.kind, id))
+            })
+            .find(|&(row_kind, _)| row_kind == kind)
+            .map(|(_, id)| FinalStyleRecordID::installed(id))
     }
 
     pub(super) fn assigned_style_record(&self, node: StyleNodeID) -> Option<FinalStyleRecordID> {
@@ -1317,7 +1383,7 @@ impl ComputedGroupSets {
     ) -> Option<(InstalledRecordID, Option<u32>)> {
         if target.is_pseudo() {
             let row = self.pseudo_row(target.node, target.pseudo_element())?;
-            return Some((row.installed?, row.installed_overlay_slot));
+            return Some((row.installed?, row.installed_overlay_slot()));
         }
         let index = target.node.element_index()? as usize;
         Some((
@@ -1364,8 +1430,17 @@ impl ComputedGroupSets {
         node: StyleNodeID,
         record: &std::sync::Arc<super::pipeline::Record>,
     ) -> Option<StyleRecordView<'_>> {
+        self.composition_if(node, || self.holds_record(node, record))
+    }
+
+    /// Check the base record only where the element has an animation overlay.
+    pub(super) fn composition_if(
+        &self,
+        node: StyleNodeID,
+        holds_base_record: impl FnOnce() -> bool,
+    ) -> Option<StyleRecordView<'_>> {
         let slot = self.animation_overlay_column.get(node.element_index()? as usize)?;
-        if !self.holds_record(node, record) {
+        if !holds_base_record() {
             return None;
         }
         let overlay = self.animation_overlay_slots.get(slot)?;
@@ -1378,7 +1453,7 @@ impl ComputedGroupSets {
                 return;
             };
             if row.installed.is_some() {
-                row.installed_overlay_slot = slot;
+                row.set_installed_overlay_slot(slot);
             }
         } else if let Some(index) = target.node.element_index().map(|index| index as usize) {
             self.animation_overlay_column.set(index, slot);
@@ -1403,8 +1478,7 @@ impl ComputedGroupSets {
         let final_style_record = self.next_animation_overlay_record();
         let installed = self.installed.get(base).expect("installed style record is live");
         let mut dependency_flags = installed.dependency_flags();
-        // SAFETY: Published style-group payloads stay live while their records do.
-        if unsafe { style_group_payloads_hold_image_values(&payloads.pointers()) } {
+        if payloads.holds_image_values() {
             dependency_flags |= HOLDS_IMAGE_VALUES;
         }
         if let Some(in_display_none_subtree) = in_display_none_subtree {
@@ -1675,7 +1749,16 @@ impl ComputedGroupSets {
         target: super::pipeline::PseudoElementTarget,
     ) -> Option<FinalStyleRecordID> {
         let row = self.pseudo_row(node, target)?;
-        Some(self.final_style_record(row.installed?, row.installed_overlay_slot))
+        Some(self.final_style_record(row.installed?, row.installed_overlay_slot()))
+    }
+
+    /// Look up the element's pseudo-elements once for both the built-in and the named
+    /// highlights. Like pseudo_style_record_of(), count only rows with an installed record.
+    pub(super) fn has_highlight_style(&self, node: StyleNodeID) -> bool {
+        self.pseudo_rows(node).iter().any(|row| {
+            row.installed.is_some()
+                && (!row.highlight_name.is_none() || super::pipeline::HIGHLIGHT_KINDS.contains(&row.kind))
+        })
     }
 
     pub(super) fn custom_highlight_records(
@@ -1688,7 +1771,7 @@ impl ComputedGroupSets {
             }
             Some((
                 row.highlight_name,
-                self.final_style_record(row.installed?, row.installed_overlay_slot),
+                self.final_style_record(row.installed?, row.installed_overlay_slot()),
             ))
         })
     }
@@ -1699,7 +1782,7 @@ impl ComputedGroupSets {
             rows.iter().filter_map(move |row| {
                 Some((
                     node,
-                    self.final_style_record(row.installed?, row.installed_overlay_slot),
+                    self.final_style_record(row.installed?, row.installed_overlay_slot()),
                 ))
             })
         })
@@ -1711,31 +1794,6 @@ impl ComputedGroupSets {
             .filter_map(|row| (row.published && row.highlight_name.is_none()).then_some(row.kind))
     }
 
-    /// The groups whose values read, from `values`, the recorded specified values of the longhands
-    /// whose computed values depend on what the element inherits, one that `depends_on_input`.
-    pub(super) fn specified_value_dependency_mask_of<'a>(
-        values: impl Iterator<Item = (u16, &'a RetainedStyleValueData)>,
-        depends_on_input: impl Fn(&RetainedStyleValueData) -> bool,
-    ) -> u32 {
-        values
-            .filter(|(_, value)| depends_on_input(value))
-            // Logical aliases retain their specified values but own no output payload. Their
-            // resolved physical longhands are recorded separately and name the actual group.
-            .filter_map(|(property, _)| computed_group_output_mask(property))
-            .fold(0, |mask, groups| mask | groups)
-    }
-
-    /// The groups whose specified values in `longhands` actually read `currentColor` while computing.
-    #[must_use]
-    pub(crate) fn current_color_dependency_mask(longhands: ViewLonghands<'_>) -> u32 {
-        Self::specified_value_dependency_mask_of(
-            longhands.inheritance_dependent_values(),
-            retained_value_depends_on_current_color,
-        ) | crate::css::table_group_builder::groups_reading_current_color_through_inherited_values(|property| {
-            longhands.value(property)
-        })
-    }
-
     /// Whether a raw final record identity still names a live installed record.
     pub fn final_style_record_is_live(&self, raw_style_record: u64) -> bool {
         FinalStyleRecordID(raw_style_record)
@@ -1745,8 +1803,7 @@ impl ComputedGroupSets {
 
     /// The raw custom-property environment identity behind a node's record.
     pub fn custom_property_environment_identity(&self, node: StyleNodeID) -> Option<u64> {
-        let installed = self.installed_column.get(node.element_index()? as usize)?.as_ref()?.id;
-        Some(self.installed.get(installed)?.custom_property_environment())
+        Some(self.held_record(node)?.custom_property_environment())
     }
 
     /// Each element holding an installed record, with the custom-property environment that names.
@@ -1784,13 +1841,13 @@ impl ComputedGroupSets {
         if let Some(slot) = self.animation_overlay_column.take(index) {
             self.release_animation_overlay_assignment(slot);
         }
-        self.pseudo_rows_moved.push(node);
         if let Some(rows) = self.pseudo_rows_by_node.remove(&node) {
+            self.elements_with_pseudo_rows.set(index, false);
             for row in rows {
                 if let Some(installed) = row.installed {
                     self.installed.release(installed);
                 }
-                if let Some(slot) = row.installed_overlay_slot {
+                if let Some(slot) = row.installed_overlay_slot() {
                     self.release_animation_overlay_assignment(slot);
                 }
             }
@@ -1804,7 +1861,7 @@ impl ComputedGroupSets {
     ) -> Option<FinalStyleRecordID> {
         let row = self.pseudo_row_mut(node, target)?;
         let installed = row.installed.take()?;
-        let overlay = row.installed_overlay_slot.take();
+        let overlay = row.take_installed_overlay_slot();
         row.published = false;
         let final_style_record = self.final_style_record(installed, overlay);
         if let Some(slot) = overlay {
@@ -1996,6 +2053,109 @@ mod tests {
         }))
     }
 
+    #[test]
+    fn overlay_bits_use_the_source_longhands_and_the_derived_zoom() {
+        use crate::css::animated_overlay::AnimatedOverlay;
+        use crate::css::computed_values::StyleBitField;
+        use crate::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID, LAST_LONGHAND_PROPERTY_ID};
+
+        let original = initial_record();
+        let base = original.payloads.style_bits();
+        let mut adjusted = base.with(StyleBitField::Visibility, 1);
+        adjusted.inherited.effective_zoom_bits = 1.5_f32.to_bits();
+        let payloads = original.payloads.clone().with_style_bits(adjusted);
+        let derived = super::super::pipeline::Record::derived(&original, &payloads);
+        let values = ViewLonghands::of_record(&derived);
+        let mut expected = base;
+        expected.inherited.effective_zoom_bits = adjusted.inherited.effective_zoom_bits;
+        assert_eq!(values.style_bits(None), expected);
+
+        let mut overlay = AnimatedOverlay::default();
+        for property in FIRST_LONGHAND_PROPERTY_ID..=LAST_LONGHAND_PROPERTY_ID {
+            let Some(field) = StyleBitField::of(property) else {
+                continue;
+            };
+            expected = expected.with(field, u8::from(base.get(field) == 0));
+            overlay.set_owned(property, expected.value(field).clone(), false, false);
+            assert_eq!(values.style_bits(Some(&overlay)), expected);
+        }
+    }
+
+    #[test]
+    fn skipping_a_longhand_requires_sharing_its_value_in_every_flow() {
+        use crate::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID, LAST_LONGHAND_PROPERTY_ID};
+        use crate::css::style_compute::{DIRECTION_COUNT, WRITING_MODE_COUNT, map_logical_alias_to_physical};
+        use crate::css::table_group_builder::group_index;
+        let record = initial_record();
+        for group in 0..=group_index::COUNT {
+            // Leave one group unshared, or just the packed longhands on the last iteration.
+            let shared = SharedLonghands {
+                groups: [record.value_groups(); 2],
+                shared_groups: !(1 << group),
+                differing_bits: if group == group_index::COUNT { u64::MAX } else { 0 },
+            };
+            let compare = crate::css::computed_values::GroupValueLayout::longhands_to_compare(
+                shared.shared_groups,
+                shared.differing_bits,
+                LonghandMask::default(),
+                |group| 0..record.value_groups().group(group).group_values().len(),
+            );
+            let mut overlay = LonghandMask::default();
+            overlay[0] = 1;
+            let animated = shared.longhands_to_compare(overlay);
+            assert_ne!(animated[0] & 1, 0);
+            for property in FIRST_LONGHAND_PROPERTY_ID..=LAST_LONGHAND_PROPERTY_ID {
+                let index = usize::from(property - FIRST_LONGHAND_PROPERTY_ID);
+                let bit = 1 << (index % 64);
+                let held = (0..WRITING_MODE_COUNT as u8).all(|mode| {
+                    (0..DIRECTION_COUNT as u8)
+                        .all(|direction| shared.holds(map_logical_alias_to_physical(property, mode, direction)))
+                });
+                assert_eq!(
+                    compare[index / 64] & bit == 0,
+                    held,
+                    "property {property}, group {group}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compares_only_the_packed_longhand_that_changed() {
+        use crate::css::css_enums::keyword;
+        use crate::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID, property_id};
+
+        let old = initial_record();
+        let same = initial_record();
+        let old = ViewLonghands::of_record(&old);
+        for (property, keyword) in [
+            (property_id::VISIBILITY, keyword::HIDDEN),
+            (property_id::POSITION, keyword::RELATIVE),
+        ] {
+            assert!(old.shared_with(ViewLonghands::of_record(&same)).holds(property));
+            let changed = super::super::pipeline::Record::of_test_values(|id| {
+                if id == property {
+                    RetainedStyleValueData::shared_keyword(keyword).clone()
+                } else {
+                    crate::css::style_compute::initial_value_handle(id).clone()
+                }
+            });
+            let changed = ViewLonghands::of_record(&changed);
+            let shared = old.shared_with(changed);
+            let compare = shared.longhands_to_compare(LonghandMask::default());
+            for other in [
+                property_id::VISIBILITY,
+                property_id::TEXT_ALIGN,
+                property_id::POSITION,
+                property_id::FLOAT,
+            ] {
+                let index = usize::from(other - FIRST_LONGHAND_PROPERTY_ID);
+                assert_eq!(shared.holds(other), other != property);
+                assert_eq!(compare[index / 64] & (1 << (index % 64)) != 0, other == property);
+            }
+        }
+    }
+
     /// Installs a record of the initial values told apart by `pseudo_element_styles`, whose view
     /// depends on `dependency_flags`.
     fn install(sets: &mut ComputedGroupSets, pseudo_element_styles: u64, dependency_flags: u8) -> FinalStyleRecordID {
@@ -2038,6 +2198,58 @@ mod tests {
             false,
         )
         .expect("the target holds a record")
+    }
+
+    #[test]
+    fn pseudo_rows_remain_until_the_last_target_leaves_each_fork() {
+        use super::super::pipeline::PseudoElementTarget;
+        use super::super::publication::pseudo_kind::BEFORE;
+
+        let mut sets = ComputedGroupSets::default();
+        let node = StyleNodeID::element(70);
+        assert!(sets.has_no_pseudo_rows(node));
+        let record = assign(&mut sets, ComputedStyleTarget::new(node, BEFORE), 0, 0);
+        let named = PseudoElementTarget::custom_highlight(super::StyleAtomID(7));
+        sets.assign_installed_pseudo_record_of(node, named, record);
+        let mut fork = sets.clone();
+
+        assert_eq!(
+            sets.remove_pseudo_of(node, PseudoElementTarget::of_kind(BEFORE)),
+            Some(record)
+        );
+        assert!(!sets.has_no_pseudo_rows(node));
+        assert_eq!(sets.remove_pseudo_of(node, named), Some(record));
+        assert!(sets.has_no_pseudo_rows(node));
+
+        assert!(!fork.has_no_pseudo_rows(node));
+        assert_eq!(fork.pseudo_style_record(node, BEFORE), Some(record));
+        fork.remove(node);
+        assert!(fork.has_no_pseudo_rows(node));
+    }
+
+    #[test]
+    fn only_installed_highlights_count_towards_an_elements_highlight_styles() {
+        use super::super::pipeline::{HIGHLIGHT_KINDS, PseudoElementTarget};
+        use super::super::publication::pseudo_kind::BEFORE;
+
+        let mut sets = ComputedGroupSets::default();
+        let node = StyleNodeID::element(1);
+        let record = assign(&mut sets, ComputedStyleTarget::new(node, BEFORE), 0, 0);
+        assert!(!sets.has_highlight_style(node));
+
+        let named = PseudoElementTarget::custom_highlight(super::StyleAtomID(7));
+        for target in HIGHLIGHT_KINDS
+            .map(PseudoElementTarget::of_kind)
+            .into_iter()
+            .chain([named])
+        {
+            sets.ensure_pseudo_row(node, target);
+            assert!(!sets.has_highlight_style(node));
+            sets.assign_installed_pseudo_record_of(node, target, record);
+            assert!(sets.has_highlight_style(node));
+            assert_eq!(sets.remove_pseudo_of(node, target), Some(record));
+            assert!(!sets.has_highlight_style(node));
+        }
     }
 
     #[test]

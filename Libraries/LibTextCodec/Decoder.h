@@ -10,7 +10,6 @@
 
 #include <AK/Forward.h>
 #include <AK/Function.h>
-#include <AK/Noncopyable.h>
 #include <AK/Optional.h>
 #include <AK/String.h>
 #include <AK/Utf16String.h>
@@ -18,16 +17,6 @@
 #include <LibTextCodec/Forward.h>
 
 namespace TextCodec {
-
-enum class IgnoreBOM {
-    Yes,
-    No,
-};
-
-enum class Flush {
-    No,
-    Yes,
-};
 
 // https://encoding.spec.whatwg.org/#concept-encoding-error-mode
 enum class ErrorMode {
@@ -58,30 +47,12 @@ private:
     StringView m_encoding;
 };
 
-class TEXTCODEC_API StreamingDecoder final {
-    AK_MAKE_NONCOPYABLE(StreamingDecoder);
-
-public:
-    AK_ALLOC_WITH_KMALLOC;
-
-    StreamingDecoder(StringView encoding, IgnoreBOM, ErrorMode);
-    ~StreamingDecoder();
-
-    ErrorOr<Utf16String> decode(ReadonlyBytes, Flush = Flush::No);
-
-private:
-    void* m_decoder { nullptr };
-};
-
 TEXTCODEC_API Optional<StringView> get_standardized_encoding(StringView encoding);
 TEXTCODEC_API Optional<StringView> get_standardized_encoding(Utf16View encoding);
 
 // https://encoding.spec.whatwg.org/#decode
 TEXTCODEC_API ErrorOr<String> decode_to_utf8(ReadonlyBytes, Decoder fallback_decoder, ErrorMode = ErrorMode::Replacement);
 TEXTCODEC_API ErrorOr<Utf16String> decode_to_utf16(ReadonlyBytes, Decoder fallback_decoder);
-
-// https://encoding.spec.whatwg.org/#utf-8-decode
-TEXTCODEC_API ErrorOr<Utf16String> utf8_decode_to_utf16(ReadonlyBytes);
 
 TEXTCODEC_API StringView get_output_encoding(StringView encoding);
 

@@ -33,6 +33,7 @@ pub(in crate::css::style) use rule_versions::RuleVersionPages;
 mod sheet_occurrences;
 mod staging;
 mod user_agent;
+use super::super::element_declarations::ElementDeclarations;
 use crate::css::declaration_block::DeclarationEntry;
 use crate::css::declaration_block::{DeclarationBlockHeader, SharedDeclarationBlock};
 pub use identities::*;
@@ -233,9 +234,37 @@ type WrittenValueChecks = super::pipeline::compute::WrittenValueChecks;
 /// allocation the block holds: whether any declaration may move layout geometry, then the checks
 /// of each longhand's written value, parallel to the block's values. It depends on the block's
 /// content alone, so every engine publishing the block shares it.
-pub(crate) struct BlockCascadeData {
+#[repr(C)]
+pub struct BlockCascadeData {
     length: u32,
     may_affect_layout_geometry: bool,
+}
+
+impl BlockCascadeData {
+    pub(crate) fn may_affect_layout_geometry(&self) -> bool {
+        self.may_affect_layout_geometry
+    }
+}
+
+/// Compile-time layout matching [`BlockCascadeData`] followed by `N` [`WrittenValueChecks`].
+#[repr(C)]
+pub struct StaticBlockCascadeData<const N: usize> {
+    pub(crate) header: BlockCascadeData,
+    #[allow(dead_code, reason = "read through the header, which the checks follow")]
+    checks: [WrittenValueChecks; N],
+}
+
+impl<const N: usize> StaticBlockCascadeData<N> {
+    pub const fn new(may_affect_layout_geometry: bool, checks: [WrittenValueChecks; N]) -> Self {
+        assert!(N <= u32::MAX as usize);
+        Self {
+            header: BlockCascadeData {
+                length: N as u32,
+                may_affect_layout_geometry,
+            },
+            checks,
+        }
+    }
 }
 
 const _: () = assert!(size_of::<BlockCascadeData>() == 8);
@@ -253,7 +282,7 @@ impl BlockCascadeData {
     }
 
     /// What the cascade reads of `block`.
-    pub(in crate::css::style) fn new(block: &DeclarationBlockHeader) -> std::ptr::NonNull<Self> {
+    pub(crate) fn new(block: &DeclarationBlockHeader) -> std::ptr::NonNull<Self> {
         let properties = block.properties();
         let length = properties.values().len();
         let may_affect_layout_geometry = !block.custom_properties().is_empty()
@@ -284,7 +313,7 @@ impl BlockCascadeData {
     }
 
     /// The checks of each longhand's written value.
-    pub(in crate::css::style) fn checks(&self) -> &[WrittenValueChecks] {
+    pub(crate) fn checks(&self) -> &[WrittenValueChecks] {
         // SAFETY: The allocation holds `length` checks after the header.
         unsafe {
             ak::slice_from_raw_parts(
@@ -466,9 +495,17 @@ impl RuleStore {
                 if !sizer.first_sight(std::ptr::from_ref(data)) {
                     return 0;
                 }
-                data.heap_bytes()
-                    + RetainedStyleValueData::slice_from_shared(block.properties().values()).heap_size(sizer)
-                    + RetainedStyleValueData::slice_from_shared(block.custom_properties().values()).heap_size(sizer)
+                let properties = RetainedStyleValueData::slice_from_shared(block.properties().values());
+                let custom_properties = RetainedStyleValueData::slice_from_shared(block.custom_properties().values());
+                if block.is_static() {
+                    // NB: A static block's cascade data and values are static data, not heap. Seeing the values
+                    //     keeps the other owners that hold them from counting them.
+                    for value in properties.iter().chain(custom_properties) {
+                        sizer.first_sight(value.pointer());
+                    }
+                    return 0;
+                }
+                data.heap_bytes() + properties.heap_size(sizer) + custom_properties.heap_size(sizer)
             })
             .sum::<usize>();
         blocks
@@ -1312,12 +1349,12 @@ impl RuleStore {
             .is_some_and(|data| data.may_affect_layout_geometry)
     }
 
-    /// The checks of the values the rule's declarations were written with, parallel to them.
-    pub(in crate::css::style) fn written_value_checks_of(
-        &self,
-        rule: RuleID,
-    ) -> &[super::pipeline::compute::WrittenValueChecks] {
-        self.cascade_data_of(rule).map_or(&[], |data| data.checks())
+    /// The declarations, written values and prepared checks of a rule that supplied a winner.
+    pub(in crate::css::style) fn declarations_of(&self, rule: RuleID) -> ElementDeclarations<'_> {
+        let block = self
+            .block_of(rule)
+            .expect("a rule declaring a property holds its block");
+        ElementDeclarations::of_block(block)
     }
 
     pub(in crate::css::style) fn written_value_checks(

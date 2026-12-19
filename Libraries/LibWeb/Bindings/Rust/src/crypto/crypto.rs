@@ -6,8 +6,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::ffi::c_void;
-
 use ak::Utf16String;
 use libjs_rust::api::{
     ArrayBufferOrder, ErrorType, Throw, Trace, TypedArrayKind, Value, Vm, is_typed_array_out_of_bounds,
@@ -15,11 +13,11 @@ use libjs_rust::api::{
 };
 
 use crate::bindings::conversions::{ArrayBufferView, BufferSource};
-use crate::bindings::interface::{Ref, Wrappable, allocate, cell_into_abi};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
 use crate::crypto::subtle_crypto::SubtleCrypto;
-use crate::webidl::dom_exception::DOMExceptionFields;
-use crate::webidl::quota_exceeded_error::{self, QuotaExceededErrorFields};
+use crate::webidl::quota_exceeded_error;
 
 #[derive(Trace)]
 pub(crate) struct Crypto {
@@ -33,14 +31,20 @@ impl Wrappable for Crypto {}
     reason = "the generated bindings can propagate exceptions from every getter"
 )]
 impl Crypto {
-    pub(crate) fn subtle(&self, _: &mut CallContext) -> WebIdlResult<Ref<SubtleCrypto>> {
+    pub(crate) fn create(vm: &Vm) -> Ref<Self> {
+        allocate(vm, |_| Crypto {
+            subtle: allocate(vm, |_| SubtleCrypto),
+        })
+    }
+
+    pub(crate) fn subtle(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<SubtleCrypto>> {
         Ok(self.subtle)
     }
 
     // https://w3c.github.io/webcrypto/#dfn-Crypto-method-getRandomValues
     pub(crate) fn get_random_values(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         array: ArrayBufferView,
     ) -> WebIdlResult<ArrayBufferView> {
         let array_view = BufferSource::from(array);
@@ -85,15 +89,8 @@ impl Crypto {
         // 2. Let byteLength be the byte length of array.
         // 3. If byteLength is greater than 65536, throw a QuotaExceededError and terminate the algorithm.
         if typed_array_byte_length(&typed_array_record) > 65536 {
-            let fields = QuotaExceededErrorFields {
-                dom_exception: DOMExceptionFields {
-                    name: Utf16String::from_ascii(b"QuotaExceededError"),
-                    message: Utf16String::from_ascii(b"array's byteLength may not be greater than 65536"),
-                },
-                quota: None,
-                requested: None,
-            };
-            return Err(Throw::new(Value::from_object(quota_exceeded_error::create(cx.realm(), &fields))).into());
+            let message = Utf16String::from_ascii(b"array's byteLength may not be greater than 65536");
+            return Err(Throw::new(Value::from_object(quota_exceeded_error::create(cx.realm(), message))).into());
         }
 
         // 4. Let bytes be a byte sequence of length byteLength.
@@ -109,7 +106,7 @@ impl Crypto {
     }
 
     // https://w3c.github.io/webcrypto/#dfn-Crypto-method-randomUUID
-    pub(crate) fn random_uuid(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn random_uuid(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(generate_random_uuid())
     }
 }
@@ -152,12 +149,4 @@ pub(crate) fn generate_random_uuid() -> Utf16String {
         uuid.push(HEX_DIGITS[usize::from(byte & 0x0f)]);
     }
     Utf16String::from_ascii(&uuid)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_crypto_create() -> *mut c_void {
-    let vm = Vm::of_this_thread();
-    cell_into_abi(allocate(vm, |_| Crypto {
-        subtle: allocate(vm, |_| SubtleCrypto),
-    }))
 }

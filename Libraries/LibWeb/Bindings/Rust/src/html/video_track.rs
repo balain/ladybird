@@ -10,16 +10,16 @@
 
 use core::cell::Cell;
 use core::ffi::c_void;
-use core::ptr::NonNull;
 
 use ak::Utf16String;
 use libjs_rust::api::{GcRefCell, Trace, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::lent_string::LentUtf16String;
-use crate::bindings::{CallContext, WebIdlResult};
-use crate::html::media_track::MediaTrackBase;
+use crate::bindings::world::BrandedCallContext;
+use crate::html::media_track::{MediaTrackBase, TrackInPlaybackManager};
 use crate::html::video_track_list::VideoTrackList;
 
 unsafe extern "C" {
@@ -175,43 +175,43 @@ impl VideoTrack {
     }
 
     // https://html.spec.whatwg.org/multipage/media.html#dom-videotrack-id
-    pub(crate) fn id(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn id(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.base.id())
     }
 
     // https://html.spec.whatwg.org/multipage/media.html#dom-videotrack-kind
-    pub(crate) fn kind(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn kind(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.base.kind())
     }
 
     // https://html.spec.whatwg.org/multipage/media.html#dom-videotrack-label
-    pub(crate) fn label(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn label(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.base.label())
     }
 
     // https://html.spec.whatwg.org/multipage/media.html#dom-videotrack-language
-    pub(crate) fn language(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn language(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.base.language())
     }
 
     // https://html.spec.whatwg.org/multipage/media.html#dom-videotrack-selected
-    pub(crate) fn selected(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn selected(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.selected.get())
     }
 
     // https://html.spec.whatwg.org/multipage/media.html#dom-videotrack-selected
-    pub(crate) fn set_selected(&self, cx: &mut CallContext, value: bool) -> WebIdlResult<()> {
+    pub(crate) fn set_selected(&self, cx: &BrandedCallContext<'_>, value: bool) -> WebIdlResult<()> {
         self.set_selected_value(cx.vm(), value);
         Ok(())
     }
 }
 
-/// A new VideoTrack of the media element, which owns the Media::Track, with the id, the Media::Track::Kind, the label
-/// and the language.
+/// A new VideoTrack of the media element, which stands for the track of the playback manager, with the id, the
+/// Media::Track::Kind, the label and the language.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_video_track_create(
     media_element: &LentCppCell<cpp_class::Cell>,
-    track_in_playback_manager: NonNull<c_void>,
+    track_in_playback_manager: TrackInPlaybackManager,
     id: LentUtf16String<'_>,
     kind: u8,
     label: LentUtf16String<'_>,

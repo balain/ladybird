@@ -16,7 +16,6 @@
 #include <LibURL/Origin.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
-#include <LibWeb/HTML/CrossOrigin/CrossOriginPropertyDescriptorMap.h>
 #include <LibWeb/HTML/Window.h>
 
 namespace Web::HTML {
@@ -43,7 +42,7 @@ public:
     GC::Ref<WindowProxy> frames() const;
     u32 length();
     GC::Ptr<WindowProxy const> top() const;
-    JS::Value opener() const;
+    GC::Ptr<WindowProxy> opener() const;
     GC::Ptr<WindowProxy const> parent() const;
     void close();
     void focus();
@@ -51,8 +50,6 @@ public:
 
     Vector<GC::Root<Navigable>> document_tree_child_navigables();
     GC::OrderedRootHashMap<Utf16FlyString, GC::Ref<Navigable>> document_tree_child_navigable_target_name_property_set();
-
-    CrossOriginPropertyDescriptorMap& cross_origin_property_descriptor_map();
 
 private:
     explicit RemoteWindow(RemoteNavigable&);
@@ -63,8 +60,6 @@ private:
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location
     GC::Ptr<Location> m_location;
-
-    GC::Ptr<CrossOriginPropertyDescriptorMap> m_cross_origin_property_descriptor_map;
 };
 
 }

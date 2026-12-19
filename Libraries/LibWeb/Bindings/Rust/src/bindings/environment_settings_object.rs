@@ -8,8 +8,6 @@
 
 use core::ffi::c_void;
 
-use core::ptr::NonNull;
-
 use ak::Utf16String;
 use libjs_rust::api::{Gc, Object, Realm, Trace, Vm};
 use liburl_rust::origin::Origin;
@@ -17,14 +15,17 @@ use liburl_rust::{FfiOrigin, RustUrl, Url};
 
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::realm_data::realm_data;
+use crate::html::environments::realm_execution_context;
 
 unsafe extern "C" {
-    fn web_bindings_relevant_settings_object(global_object: *mut c_void) -> *mut c_void;
-    fn web_bindings_principal_realm_settings_object(realm: *mut c_void) -> *mut c_void;
-    fn web_bindings_environment_settings_object_global_object(settings_object: *mut c_void) -> *mut c_void;
-    fn web_bindings_environment_settings_object_realm(settings_object: *mut c_void) -> *mut c_void;
+    fn web_bindings_principal_realm_settings_object(host_defined: *mut c_void) -> *mut c_void;
     fn web_bindings_environment_settings_object_time_origin(settings_object: *mut c_void) -> f64;
     fn web_bindings_environment_settings_object_is_secure_context(settings_object: *mut c_void) -> bool;
+    fn web_bindings_environment_settings_object_cross_origin_isolated_capability(settings_object: *mut c_void) -> bool;
+    fn web_bindings_environment_settings_object_agent_cluster(
+        settings_object: *mut c_void,
+        agent_cluster: *mut u64,
+    ) -> bool;
     fn web_bindings_environment_settings_object_top_level_origin(
         settings_object: *mut c_void,
         origin: *mut c_void,
@@ -65,7 +66,7 @@ unsafe extern "C" {
     );
 }
 
-unsafe extern "C" fn on_url(parsed_url: *mut c_void, url: *const RustUrl) {
+pub(crate) unsafe extern "C" fn on_url(parsed_url: *mut c_void, url: *const RustUrl) {
     // SAFETY: parsed_url is the URL of the caller, and LibWeb lends the URL for the call.
     unsafe { *parsed_url.cast::<Option<Url>>() = Some((*url).to_url()) };
 }
@@ -86,10 +87,11 @@ pub(crate) struct CppEnvironmentSettingsObject(CppCell);
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#relevant-settings-object
 pub(crate) fn relevant_settings_object(global_object: Gc<Object>) -> CppEnvironmentSettingsObject {
-    // SAFETY: The global object is live, and LibWeb returns its live environment settings object.
-    CppEnvironmentSettingsObject(unsafe {
-        CppCell::from_raw(web_bindings_relevant_settings_object(global_object.as_ptr().cast()))
-    })
+    // The relevant settings object for a platform object o is the environment settings object of the relevant realm
+    // for o.
+    // NB: The relevant realm of an object is its [[Realm]], and the environment settings object of a realm is the one
+    //     of its principal realm.
+    settings_object_of_realm(Vm::of_this_thread(), global_object.shape().realm())
 }
 
 /// The settings object of the realm, https://html.spec.whatwg.org/multipage/webappapis.html#concept-realm-settings-object,
@@ -99,12 +101,24 @@ pub(crate) fn settings_object_of_realm(vm: &Vm, realm: Gc<Realm>) -> CppEnvironm
     if let Some(settings_object) = data.settings_object() {
         return settings_object;
     }
-    // SAFETY: The realm is live, and LibWeb returns its live settings object.
+    let host_defined = realm.host_defined().expect("a realm of LibWeb has host defined data");
+    // SAFETY: The host defined data of a realm of LibWeb is a live Web::Bindings::HostDefined, and LibWeb returns the
+    //         live settings object of the realm.
     let settings_object = CppEnvironmentSettingsObject(unsafe {
-        CppCell::from_raw(web_bindings_principal_realm_settings_object(realm.as_ptr().cast()))
+        CppCell::from_raw(web_bindings_principal_realm_settings_object(host_defined.as_ptr()))
     });
     data.set_settings_object(&settings_object);
     settings_object
+}
+
+/// The VM and the realm of a settings object that LibWeb's C++ passes an entry point.
+pub(crate) fn settings_object_argument(
+    settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
+) -> (&Vm, Gc<Realm>) {
+    (
+        settings_object.vm(),
+        CppEnvironmentSettingsObject::from_lent(settings_object).realm(),
+    )
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#current-settings-object
@@ -141,24 +155,39 @@ impl CppEnvironmentSettingsObject {
 
     /// https://html.spec.whatwg.org/multipage/webappapis.html#concept-settings-object-global
     pub(crate) fn global_object(&self) -> Gc<Object> {
-        // SAFETY: The settings object is live, and LibWeb returns its live global object.
-        let global_object = unsafe { web_bindings_environment_settings_object_global_object(self.as_ptr()) };
-        // SAFETY: The global object is live.
-        unsafe { Gc::from_non_null(NonNull::new(global_object.cast()).expect("a settings object has a global object")) }
+        // An environment settings object's Realm then has a [[GlobalObject]] field, which contains the environment
+        // settings object's global object.
+        self.realm().global_object()
     }
 
     /// https://html.spec.whatwg.org/multipage/webappapis.html#environment-settings-object's-realm
     pub(crate) fn realm(&self) -> Gc<Realm> {
-        // SAFETY: The settings object is live, and LibWeb returns its live realm.
-        let realm = unsafe { web_bindings_environment_settings_object_realm(self.as_ptr()) };
-        // SAFETY: The realm is live.
-        unsafe { Gc::from_non_null(NonNull::new(realm.cast()).expect("a settings object has a realm")) }
+        // An environment settings object's realm execution context's Realm component is the environment settings
+        // object's Realm.
+        // SAFETY: The settings object owns its realm execution context, which lives as long as it does.
+        unsafe { realm_execution_context(self).as_ref() }
+            .realm()
+            .expect("a settings object has a realm")
     }
 
     /// https://html.spec.whatwg.org/multipage/webappapis.html#secure-context
     pub(crate) fn is_secure_context(&self) -> bool {
         // SAFETY: The settings object is live.
         unsafe { web_bindings_environment_settings_object_is_secure_context(self.as_ptr()) }
+    }
+
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#concept-settings-object-cross-origin-isolated-capability
+    pub(crate) fn cross_origin_isolated_capability(&self) -> bool {
+        // SAFETY: The settings object is live.
+        unsafe { web_bindings_environment_settings_object_cross_origin_isolated_capability(self.as_ptr()) }
+    }
+
+    /// The ID of the agent cluster of the settings object's agent, if it has one.
+    pub(crate) fn agent_cluster(&self) -> Option<u64> {
+        let mut agent_cluster = 0;
+        // SAFETY: The settings object is live, and the agent cluster is written if there is one.
+        unsafe { web_bindings_environment_settings_object_agent_cluster(self.as_ptr(), &raw mut agent_cluster) }
+            .then_some(agent_cluster)
     }
 
     /// https://html.spec.whatwg.org/multipage/webappapis.html#concept-settings-object-time-origin

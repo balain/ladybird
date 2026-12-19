@@ -7,11 +7,13 @@
 
 #pragma once
 
-#include <AK/Utf16FlyString.h>
+#include <AK/Utf16StaticFlyString.h>
 
 namespace Web::SVG::AttributeNames {
 
 #define ENUMERATE_SVG_ATTRIBUTES                                                        \
+    __ENUMERATE_SVG_ATTRIBUTE(accumulate, "accumulate")                                 \
+    __ENUMERATE_SVG_ATTRIBUTE(additive, "additive")                                     \
     __ENUMERATE_SVG_ATTRIBUTE(amplitude, "amplitude")                                   \
     __ENUMERATE_SVG_ATTRIBUTE(attributeName, "attributeName")                           \
     __ENUMERATE_SVG_ATTRIBUTE(attributeType, "attributeType")                           \
@@ -139,7 +141,7 @@ namespace Web::SVG::AttributeNames {
     __ENUMERATE_SVG_ATTRIBUTE(z, "z")                                                   \
     __ENUMERATE_SVG_ATTRIBUTE(zoomAndPan, "zoomAndPan")
 
-#define __ENUMERATE_SVG_ATTRIBUTE(name, attribute) extern Utf16FlyString const& name;
+#define __ENUMERATE_SVG_ATTRIBUTE(name, attribute) inline constexpr Utf16FlyString name = attribute##_static_utf16_fly_string;
 ENUMERATE_SVG_ATTRIBUTES
 #undef __ENUMERATE_SVG_ATTRIBUTE
 

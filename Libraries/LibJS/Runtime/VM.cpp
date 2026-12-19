@@ -6,39 +6,22 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibJS/CyclicModule.h>
 #include <LibJS/EmbeddingABIConversions.h>
-#include <LibJS/Runtime/ArrayBufferABIConversions.h>
 #include <LibJS/Runtime/Environment.h>
 #include <LibJS/Runtime/ExecutionContext.h>
 #include <LibJS/Runtime/JobCallback.h>
-#include <LibJS/Runtime/PrimitiveString.h>
-#include <LibJS/Runtime/PromiseCapability.h>
 #include <LibJS/Runtime/VM.h>
 #include <LibJS/Script.h>
 #include <LibJS/ScriptAndModuleABIConversions.h>
-#include <LibJS/SourceTextModule.h>
 
 namespace JS {
 
 using namespace EmbeddingABI;
 
-static_assert(to_underlying(EngineErrorKind::Error) == JS_ERROR_KIND_ERROR);
-static_assert(to_underlying(EngineErrorKind::EvalError) == JS_ERROR_KIND_EVAL_ERROR);
-static_assert(to_underlying(EngineErrorKind::InternalError) == JS_ERROR_KIND_INTERNAL_ERROR);
-static_assert(to_underlying(EngineErrorKind::RangeError) == JS_ERROR_KIND_RANGE_ERROR);
-static_assert(to_underlying(EngineErrorKind::ReferenceError) == JS_ERROR_KIND_REFERENCE_ERROR);
-static_assert(to_underlying(EngineErrorKind::SyntaxError) == JS_ERROR_KIND_SYNTAX_ERROR);
-static_assert(to_underlying(EngineErrorKind::TypeError) == JS_ERROR_KIND_TYPE_ERROR);
-static_assert(to_underlying(EngineErrorKind::URIError) == JS_ERROR_KIND_URI_ERROR);
-static_assert(to_underlying(EngineErrorKind::AggregateError) == JS_ERROR_KIND_AGGREGATE_ERROR);
-static_assert(to_underlying(EngineErrorKind::SuppressedError) == JS_ERROR_KIND_SUPPRESSED_ERROR);
-
 static_assert(to_underlying(Promise::RejectionOperation::Reject) == JS_PROMISE_REJECTION_OPERATION_REJECT);
 static_assert(to_underlying(Promise::RejectionOperation::Handle) == JS_PROMISE_REJECTION_OPERATION_HANDLE);
 
 static_assert(sizeof(Value) == sizeof(JSValue));
-static_assert(sizeof(JSScriptOrModule) == sizeof(ScriptOrModule));
 
 #if defined(AK_OS_WINDOWS)
 static thread_local VM* s_the = nullptr;
@@ -66,11 +49,6 @@ static JSExecutionContext* execution_context_to_abi(ExecutionContext& execution_
     return reinterpret_cast<JSExecutionContext*>(&execution_context);
 }
 
-static ExecutionContext* execution_context_from_abi(JSExecutionContext* execution_context)
-{
-    return reinterpret_cast<ExecutionContext*>(execution_context);
-}
-
 static Realm* realm_from_abi(JSRealm* realm)
 {
     return cell_from_abi<Realm>(realm);
@@ -83,33 +61,7 @@ static ReadonlySpan<Value> values_from_abi(JSValue const* values, size_t count)
     return { reinterpret_cast<Value const*>(values), count };
 }
 
-// The runtime lends the source code of a frame for the call, and the SourceRange takes its own reference to it.
-static Optional<SourceRange> source_range_from_abi(JSDebuggerSourceRange const& source_range)
-{
-    if (!source_range.source_code)
-        return {};
-    auto const& source_code = *reinterpret_cast<SourceCode const*>(source_range.source_code);
-    return SourceRange { source_code, Position { source_range.line, source_range.column } };
-}
-
-static StackTraceElement stack_trace_element_from_abi(JSDebuggerStackFrame const& stack_frame)
-{
-    return { execution_context_from_abi(stack_frame.execution_context), source_range_from_abi(stack_frame.source_range) };
-}
-
-// The goal of a spin of the event loop, which the runtime keeps on its own stack, and which holds no cell edges.
-struct SpinGoalCondition {
-    JSGoalCondition condition;
-    void* context;
-};
-
-}
-
-GC_UNTRACED_CAPTURE(JS::SpinGoalCondition);
-
-namespace JS {
-
-// The runtime calls the VM's host hooks and its agent through these, each with the facade's VM or agent as its data.
+// The runtime calls the VM's host hooks through these, each with the facade's VM as its data.
 struct HostHookThunks {
     static VM& vm_of(void* data)
     {
@@ -141,26 +93,6 @@ struct HostHookThunks {
     {
         return cell_to_abi<JSJobCallback>(*vm_of(data).host_make_job_callback(cell_ref_from_abi<FunctionObject>(callable)));
     }
-
-    static void unrecognized_date_string(void* data, JSVM*, JSUtf16View date_string)
-    {
-        vm_of(data).host_unrecognized_date_string(utf16_view_from_abi(date_string));
-    }
-
-    static void on_unimplemented_property_access(void* data, JSVM*, JSObject* object, JSPropertyKey key)
-    {
-        auto& vm = vm_of(data);
-        if (vm.on_unimplemented_property_access)
-            vm.on_unimplemented_property_access(object_from_abi(object), lent_property_key_from_abi(key));
-    }
-
-    static void spin_event_loop_until(void* data, JSVM*, JSGoalCondition goal_condition, void* goal_context)
-    {
-        auto& agent = *static_cast<Agent*>(data);
-        agent.spin_event_loop_until(GC::create_function(VM::the().heap(), GC::captures(SpinGoalCondition { goal_condition, goal_context }), [](SpinGoalCondition& goal) {
-            return goal.condition(goal.context);
-        }));
-    }
 };
 
 // The hooks that VM has no member for keep the runtime's own behavior.
@@ -178,11 +110,11 @@ static constexpr JSVmHostHooks s_host_hook_thunks {
     .finalize_import_meta = nullptr,
     .get_supported_import_attributes = nullptr,
     .load_imported_module = nullptr,
-    .unrecognized_date_string = HostHookThunks::unrecognized_date_string,
+    .unrecognized_date_string = nullptr,
     .resize_array_buffer = nullptr,
     .grow_shared_array_buffer = nullptr,
     .system_utc_epoch_nanoseconds = nullptr,
-    .on_unimplemented_property_access = HostHookThunks::on_unimplemented_property_access,
+    .on_unimplemented_property_access = nullptr,
 };
 
 NonnullRefPtr<VM> VM::create()
@@ -192,14 +124,10 @@ NonnullRefPtr<VM> VM::create()
     //       so we allow recreating the VM as long as the previous one was destroyed.
     VERIFY(!s_the);
 
-    ErrorMessages error_messages {};
-    error_messages[to_underlying(ErrorMessage::OutOfMemory)] = Utf16String::from_utf16(ErrorType::OutOfMemory.message());
-
-    return adopt_ref(*new VM(move(error_messages)));
+    return adopt_ref(*new VM);
 }
 
-VM::VM(ErrorMessages error_messages)
-    : m_error_messages(move(error_messages))
+VM::VM()
 {
     VERIFY(static_cast<void*>(m_engine_storage) == static_cast<void*>(this));
 
@@ -220,12 +148,9 @@ VM::~VM()
 {
     VERIFY(s_the == this);
 
-    // The hooks and the agent may hold roots, which have to go before the heap does.
-    js_vm_set_agent(vm_abi(*this), nullptr);
+    // The hooks may hold roots, which have to go before the heap does.
     js_vm_set_embedder(vm_abi(*this), nullptr, nullptr);
-    m_agent = nullptr;
     clear_host_hooks();
-    on_unimplemented_property_access = nullptr;
 
     js_vm_destroy_at(vm_abi(*this));
 
@@ -237,6 +162,24 @@ void VM::unref() const
     VERIFY(m_reference_count > 0);
     if (--m_reference_count == 0)
         delete const_cast<VM*>(this);
+}
+
+// NB: An embedder whose Rust code owns the VM of its thread creates it with js_embedder_create_vm(), which hands out a
+//     reference to it, and gives that reference up with js_embedder_release_vm() on the same thread.
+extern "C" {
+JS_API void js_embedder_create_vm();
+JS_API void js_embedder_release_vm();
+}
+
+void js_embedder_create_vm()
+{
+    auto vm = VM::create();
+    vm->ref();
+}
+
+void js_embedder_release_vm()
+{
+    VM::the().unref();
 }
 
 void VM::install_default_host_hooks()
@@ -260,9 +203,6 @@ void VM::install_default_host_hooks()
     host_make_job_callback = [this](FunctionObject& function_object) {
         return JobCallback::create(*this, function_object, nullptr);
     };
-
-    host_unrecognized_date_string = [](Utf16View) {
-    };
 }
 
 void VM::clear_host_hooks()
@@ -271,7 +211,6 @@ void VM::clear_host_hooks()
     host_call_job_callback = nullptr;
     host_enqueue_promise_job = nullptr;
     host_make_job_callback = nullptr;
-    host_unrecognized_date_string = nullptr;
     host_promise_job_queue_is_empty = nullptr;
 }
 
@@ -279,21 +218,6 @@ ThrowCompletionOr<Value> VM::run(Script& script, GC::Ptr<Environment> lexical_en
 {
     auto* abi_lexical_environment_override = lexical_environment_override ? cell_to_abi<JSEnvironment>(*lexical_environment_override) : nullptr;
     return completion_from_abi<Value>(js_script_run(vm_abi(*this), cell_to_abi<JSScript>(script), abi_lexical_environment_override));
-}
-
-void VM::enable_debugging()
-{
-    js_debugger_enable(vm_abi(*this));
-}
-
-void VM::disable_debugging()
-{
-    js_debugger_disable(vm_abi(*this));
-}
-
-bool VM::debugging_enabled() const
-{
-    return js_debugger_is_enabled(vm_abi(*this));
 }
 
 void VM::request_interrupt()
@@ -311,212 +235,9 @@ bool VM::is_waiting_on_shared_memory() const
     return js_vm_is_waiting_on_shared_memory(vm_abi(*this));
 }
 
-Debugger* VM::debugger()
-{
-    if (!debugging_enabled())
-        return nullptr;
-    return reinterpret_cast<Debugger*>(this);
-}
-
-Debugger const* VM::debugger() const
-{
-    if (!debugging_enabled())
-        return nullptr;
-    return reinterpret_cast<Debugger const*>(this);
-}
-
-GC::Ref<Symbol> VM::well_known_symbol(WellKnownSymbol symbol) const
-{
-    static_assert(to_underlying(WellKnownSymbol::async_dispose) == JS_WELL_KNOWN_SYMBOL_ASYNC_DISPOSE);
-    static_assert(to_underlying(WellKnownSymbol::iterator) == JS_WELL_KNOWN_SYMBOL_ITERATOR);
-    static_assert(to_underlying(WellKnownSymbol::to_string_tag) == JS_WELL_KNOWN_SYMBOL_TO_STRING_TAG);
-    static_assert(to_underlying(WellKnownSymbol::unscopables) == JS_WELL_KNOWN_SYMBOL_UNSCOPABLES);
-    auto* well_known_symbol = js_symbol_well_known(vm_abi(*this), to_underlying(symbol));
-    VERIFY(well_known_symbol);
-    return cell_ref_from_abi<Symbol>(well_known_symbol);
-}
-
-PrimitiveString& VM::empty_string()
-{
-    // The runtime hands out the one empty string it keeps.
-    return cell_ref_from_abi<PrimitiveString>(js_string_create_from_utf16_view(vm_abi(*this), utf16_view_to_abi(Utf16View {})));
-}
-
-Realm& VM::empty_realm()
-{
-    return cell_ref_from_abi<Realm>(js_vm_empty_realm(vm_abi(*this)));
-}
-
-Utf16String const& VM::error_message(ErrorMessage type) const
-{
-    VERIFY(type < ErrorMessage::__Count);
-
-    auto const& message = m_error_messages[to_underlying(type)];
-    VERIFY(!message.is_empty());
-
-    return message;
-}
-
 void VM::push_execution_context_growing_the_stack(ExecutionContext& execution_context)
 {
     js_execution_context_push(vm_abi(*this), execution_context_to_abi(execution_context));
-}
-
-Vector<StackTraceElement> VM::stack_trace() const
-{
-    Vector<StackTraceElement> stack_trace;
-    JSStackTraceSink stack_trace_sink {
-        .context = &stack_trace,
-        .append = [](void* context, JSDebuggerStackFrame const* stack_frame) {
-            static_cast<Vector<StackTraceElement>*>(context)->append(stack_trace_element_from_abi(*stack_frame));
-        },
-    };
-    js_vm_stack_trace(vm_abi(*this), &stack_trace_sink);
-    return stack_trace;
-}
-
-void VM::set_keeps_long_stack_traces(bool keeps_long_stack_traces)
-{
-    js_vm_set_keeps_long_stack_traces(vm_abi(*this), keeps_long_stack_traces);
-}
-
-Optional<SourceRange> VM::innermost_source_range() const
-{
-    return source_range_from_abi(js_vm_innermost_source_range(vm_abi(*this)));
-}
-
-ThrowCompletionOr<GC::Ptr<Environment>> VM::resolve_binding(Utf16FlyString const& name, Strict strict, GC::Ptr<Environment> environment)
-{
-    // 1. If env is not present or if env is undefined, then
-    //    a. Set env to the running execution context's LexicalEnvironment.
-    if (!environment)
-        environment = running_execution_context().lexical_environment;
-
-    // 2. Assert: env is an Environment Record.
-    VERIFY(environment);
-
-    // 4. Return ? GetIdentifierReference(env, name, strict).
-    return completion_from_abi<GC::Ptr<Environment>>(js_environment_resolve_binding(vm_abi(*this), utf16_view_to_abi(name.view()), strict == Strict::Yes, cell_to_abi<JSEnvironment>(*environment)));
-}
-
-Completion VM::throw_engine_error(EngineErrorKind kind, Utf16View message)
-{
-    return throw_completion_from_abi(js_error_throw(vm_abi(*this), to_underlying(kind), utf16_view_to_abi(message)));
-}
-
-Completion VM::throw_engine_error(EngineErrorKind kind, Utf16String message)
-{
-    return throw_completion_from_abi(js_error_throw_with_owned_message(vm_abi(*this), to_underlying(kind), owned_utf16_string_to_abi(move(message))));
-}
-
-void VM::set_source_text_syntaxes(StackFrameSyntax stack_frames, NativeFunctionSourceSyntax native_functions)
-{
-    js_vm_set_source_text_syntaxes(to_underlying(stack_frames), to_underlying(native_functions));
-}
-
-void VM::set_async_wait_hooks(AsyncWaitHooks hooks)
-{
-    JSAsyncWaitHooks abi_hooks {};
-    abi_hooks.data = new AsyncWaitHooks(hooks);
-    abi_hooks.wake = [](void* data, JSAsyncWaitQueue const* queue) {
-        auto& hooks = *static_cast<AsyncWaitHooks*>(data);
-        hooks.wake(hooks.data, reinterpret_cast<AsyncWaitQueue const*>(queue));
-    };
-    abi_hooks.destroy = [](void* data) {
-        auto* hooks = static_cast<AsyncWaitHooks*>(data);
-        hooks->destroy(hooks->data);
-        delete hooks;
-    };
-    abi_hooks.enqueue_resolution = [](void* data, JSVM*, u64 id, JSRealm* realm) {
-        auto& hooks = *static_cast<AsyncWaitHooks*>(data);
-        hooks.enqueue_resolution(hooks.data, id, *reinterpret_cast<Realm*>(realm));
-    };
-    abi_hooks.schedule_timeout = [](void* data, JSVM*, u64 id, JSRealm* realm, double milliseconds) {
-        auto& hooks = *static_cast<AsyncWaitHooks*>(data);
-        return hooks.schedule_timeout(hooks.data, id, *reinterpret_cast<Realm*>(realm), milliseconds);
-    };
-    abi_hooks.cancel_timeout = [](void* data, JSVM*, JSRealm* realm, i32 timer) {
-        auto& hooks = *static_cast<AsyncWaitHooks*>(data);
-        hooks.cancel_timeout(hooks.data, *reinterpret_cast<Realm*>(realm), timer);
-    };
-    js_vm_set_async_wait_hooks(vm_abi(*this), &abi_hooks);
-}
-
-void VM::dispatch_async_wait_queue(AsyncWaitQueue const* queue)
-{
-    js_async_wait_queue_dispatch(reinterpret_cast<JSAsyncWaitQueue const*>(queue));
-}
-
-void VM::release_async_wait_queue(AsyncWaitQueue const* queue)
-{
-    js_async_wait_queue_release(reinterpret_cast<JSAsyncWaitQueue const*>(queue));
-}
-
-void VM::resolve_async_wait(u64 id)
-{
-    js_vm_resolve_async_wait(vm_abi(*this), id);
-}
-
-void VM::timeout_async_wait(u64 id)
-{
-    js_vm_timeout_async_wait(vm_abi(*this), id);
-}
-
-void VM::async_wait_timer_fired(u64 id)
-{
-    js_vm_async_wait_timer_fired(vm_abi(*this), id);
-}
-
-void VM::set_agent(OwnPtr<Agent> agent)
-{
-    m_agent = move(agent);
-    if (!m_agent) {
-        js_vm_set_agent(vm_abi(*this), nullptr);
-        return;
-    }
-
-    JSAgent abi_agent {
-        .can_block = m_agent->can_block() == Agent::CanBlock::Yes,
-        .spin_event_loop_until = HostHookThunks::spin_event_loop_until,
-        .data = m_agent.ptr(),
-    };
-    js_vm_set_agent(vm_abi(*this), &abi_agent);
-}
-
-void VM::save_execution_context_stack()
-{
-    js_execution_context_save_stack(vm_abi(*this));
-}
-
-void VM::clear_execution_context_stack()
-{
-    js_execution_context_clear_stack(vm_abi(*this));
-}
-
-void VM::restore_execution_context_stack()
-{
-    js_execution_context_restore_stack(vm_abi(*this));
-}
-
-// 9.4.1 GetActiveScriptOrModule ( ), https://tc39.es/ecma262/#sec-getactivescriptormodule
-ScriptOrModule VM::get_active_script_or_module() const
-{
-    // 1. If the execution context stack is empty, return null.
-    if (!running_execution_context_or_null())
-        return Empty {};
-
-    // 2. Let ec be the topmost execution context on the execution context stack whose ScriptOrModule component is not null.
-    ScriptOrModule script_or_module = Empty {};
-    for_each_execution_context_top_to_bottom([&](ExecutionContext const& execution_context) {
-        auto execution_context_script_or_module = execution_context.script_or_module();
-        if (execution_context_script_or_module.has<Empty>())
-            return true;
-        script_or_module = execution_context_script_or_module;
-        return false;
-    });
-
-    // 3. If no such execution context exists, return null. Otherwise, return ec's ScriptOrModule.
-    return script_or_module;
 }
 
 }

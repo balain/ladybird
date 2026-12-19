@@ -4,21 +4,20 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::cell::{Cell, OnceCell};
+use core::cell::{Cell, OnceCell, Ref};
 use core::ops::{ControlFlow, Deref};
 use core::ptr::NonNull;
-use std::rc::Rc;
 
 use ak::{Utf16FlyString, Utf16String};
 use libgc_api::Trace;
 
+use crate::bytecode::dump_options::should_dump_bytecode;
 use crate::bytecode::executable::Executable;
 use crate::gc::class::{Extends, GcCell, cast_ref, define_cell};
 use crate::gc::defer_gc::{DeferGc, Deferred};
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::root::MarkedVec;
 use crate::gc::visitor::Visitor;
-use crate::interpreter::run::should_dump_bytecode;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::environment::{Environment, PrivateEnvironment};
@@ -29,16 +28,14 @@ use crate::layout::member::NullableMember;
 use crate::layout::object::{IndexedStorageKind, Object};
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{create_unmapped_arguments_object, new_call_environment};
-use crate::runtime::async_function_driver_wrapper::AsyncFunctionDriverWrapper;
-use crate::runtime::async_generator::AsyncGenerator;
 use crate::runtime::class_field_definition::{ClassElementName, ClassFieldDefinition};
-use crate::runtime::completion::{Must, Throw, ThrowCompletionOr};
+use crate::runtime::common_property_names::NAMES;
+use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_environment::FunctionEnvironment;
 use crate::runtime::function_object::{FUNCTION_OBJECT_METHODS, FunctionObject};
 use crate::runtime::function_prototype::FunctionPrototype;
-use crate::runtime::generator_object::{GeneratingFunction, GeneratorObject};
 use crate::runtime::object::{
     MayInterfereWithIndexedPropertyAccess, ObjectMethods, PrivateElement, StackFrameInfo, allocate_object,
 };
@@ -52,7 +49,6 @@ use crate::runtime::shape::Shape;
 use crate::runtime::shared_function_instance_data::{
     ClassFieldInitializerName, ClosureCount, ConstructorKind, FunctionKind, SharedFunctionInstanceData, ThisMode,
 };
-use crate::source_code::SourceCode;
 use crate::utf16::to_utf16_fly_string;
 
 #[derive(Default, Trace)]
@@ -61,10 +57,6 @@ struct ClassData {
     private_methods: Vec<PrivateElement>, // [[PrivateMethods]]
     /// The [[ClassFieldInitializerName]] of an initializer of a field whose key is computed.
     class_field_initializer_name: ClassFieldInitializerName,
-    /// The shape of the objects InitializeInstanceElements initialized for this derived constructor, while it was
-    /// always the same one (see record_instance_elements_shape()).
-    instance_elements_shape: Option<Gc<Shape>>,
-    instance_elements_shape_varies: bool,
 }
 
 /// The parts of a class constructor, or of a field initializer, that the interpreter does not read.
@@ -91,16 +83,16 @@ pub static ECMASCRIPT_FUNCTION_OBJECT_METHODS: ObjectMethods = ObjectMethods {
     internal_get_own_property: EcmascriptFunctionObject::internal_get_own_property,
     // NB: Functions answer for "length", "name" and "prototype" before creating them lazily, whatever their shape
     //     holds. They answer for other names like ordinary objects.
-    is_cacheable_for_absence_of: |_, vm, property_key| {
-        *property_key != vm.names.prototype && *property_key != vm.names.length && *property_key != vm.names.name
+    is_cacheable_for_absence_of: |_, _, property_key| {
+        *property_key != NAMES.prototype && *property_key != NAMES.length && *property_key != NAMES.name
     },
     // NB: The non-enumerable lazy properties shadow enumerable ones of the prototype chain.
-    eligible_for_own_property_enumeration_fast_path: |object| {
+    eligible_for_own_property_enumeration_fast_path: Some(|object| {
         !as_ecmascript_function(object).has_flag(
             ecmascript_function_flags::HAS_LAZY_LENGTH_AND_NAME
                 | ecmascript_function_flags::MAY_NEED_LAZY_PROTOTYPE_INSTANTIATION,
         )
-    },
+    }),
     internal_own_property_keys: EcmascriptFunctionObject::internal_own_property_keys,
     internal_call: Some(EcmascriptFunctionObject::internal_call),
     internal_construct: Some(EcmascriptFunctionObject::internal_construct),
@@ -449,7 +441,7 @@ impl EcmascriptFunctionObject {
         self.insert_properties(
             vm,
             0,
-            &[(&vm.names.length, attributes), (&vm.names.name, attributes)],
+            &[(&NAMES.length, attributes), (&NAMES.name, attributes)],
             &[Value::from_i32(self.function_length()), Value::from_string(name_string)],
         );
     }
@@ -477,46 +469,42 @@ impl EcmascriptFunctionObject {
         } else {
             let shape = self.shape();
             debug_assert!(
-                shape
-                    .lookup(&vm.names.length)
-                    .is_some_and(|metadata| metadata.offset == 0)
-                    && shape
-                        .lookup(&vm.names.name)
-                        .is_some_and(|metadata| metadata.offset == 1),
+                shape.lookup(&NAMES.length).is_some_and(|metadata| metadata.offset == 0)
+                    && shape.lookup(&NAMES.name).is_some_and(|metadata| metadata.offset == 1),
                 "a function with a lazy prototype has its length and name first"
             );
             2
         };
         if self.shape().property_count() == index {
-            self.define_direct_property(vm, &vm.names.prototype, Value::from_object(prototype), attributes);
+            self.define_direct_property(vm, &NAMES.prototype, Value::from_object(prototype), attributes);
             return;
         }
         self.insert_properties(
             vm,
             index,
-            &[(&vm.names.prototype, attributes)],
+            &[(&NAMES.prototype, attributes)],
             &[Value::from_object(prototype)],
         );
     }
 
     /// Whether the function has the property `property_key` without having made it yet, which looking it up makes.
     #[cfg(feature = "jit")]
-    pub(crate) fn has_lazy_property(&self, vm: &Vm, property_key: &PropertyKey) -> bool {
+    pub(crate) fn has_lazy_property(&self, property_key: &PropertyKey) -> bool {
         (self.has_flag(ecmascript_function_flags::HAS_LAZY_LENGTH_AND_NAME)
-            && (*property_key == vm.names.length || *property_key == vm.names.name))
+            && (*property_key == NAMES.length || *property_key == NAMES.name))
             || (self.has_flag(ecmascript_function_flags::MAY_NEED_LAZY_PROTOTYPE_INSTANTIATION)
-                && *property_key == vm.names.prototype)
+                && *property_key == NAMES.prototype)
     }
 
     pub(crate) fn reify_lazy_property(&self, vm: &Vm, property_key: &PropertyKey) {
         if self.has_flag(ecmascript_function_flags::HAS_LAZY_LENGTH_AND_NAME)
-            && (*property_key == vm.names.length || *property_key == vm.names.name)
+            && (*property_key == NAMES.length || *property_key == NAMES.name)
         {
             self.reify_lazy_length_and_name(vm);
         }
 
         if self.has_flag(ecmascript_function_flags::MAY_NEED_LAZY_PROTOTYPE_INSTANTIATION)
-            && *property_key == vm.names.prototype
+            && *property_key == NAMES.prototype
         {
             self.instantiate_lazy_prototype(vm);
         }
@@ -538,9 +526,9 @@ impl EcmascriptFunctionObject {
                 vm,
                 0,
                 &[
-                    (&vm.names.length, length_and_name_attributes),
-                    (&vm.names.name, length_and_name_attributes),
-                    (&vm.names.prototype, PropertyAttributes::new(Attribute::WRITABLE)),
+                    (&NAMES.length, length_and_name_attributes),
+                    (&NAMES.name, length_and_name_attributes),
+                    (&NAMES.prototype, PropertyAttributes::new(Attribute::WRITABLE)),
                 ],
                 &[
                     Value::from_i32(self.function_length()),
@@ -557,7 +545,7 @@ impl EcmascriptFunctionObject {
     /// The object a lazy "prototype" property holds, made as MakeConstructor would make it.
     fn create_prototype_object(&self, vm: &Vm) -> Gc<Object> {
         debug_assert!(
-            self.shape().lookup(&vm.names.prototype).is_none(),
+            self.shape().lookup(&NAMES.prototype).is_none(),
             "a function with a lazy prototype does not have one yet"
         );
         let realm = self.realm().expect("an ECMAScript function has a realm");
@@ -635,10 +623,12 @@ impl EcmascriptFunctionObject {
             return Ok(executable);
         }
         let rust_executable = SharedFunctionInstanceData::compile_function(vm, shared_data, false)?;
+        #[cfg(feature = "jit")]
+        crate::jit::hints::attach(vm, &rust_executable, &shared_data);
         shared_data.set_executable(Some(rust_executable));
         rust_executable.set_name(self.name());
         if should_dump_bytecode() {
-            rust_executable.dump();
+            rust_executable.dump(Some(&shared_data));
         }
         Ok(rust_executable)
     }
@@ -646,11 +636,19 @@ impl EcmascriptFunctionObject {
     fn get_stack_frame_info(object: &Object, vm: &Vm, stack_frame_info: &mut StackFrameInfo) -> ThrowCompletionOr<()> {
         let function = as_ecmascript_function(object);
         let executable = function.compiled_executable(vm)?;
-        stack_frame_info.registers_and_locals_count = executable.registers_and_locals_count();
-        stack_frame_info.constant_count =
-            u32::try_from(executable.constants().len()).expect("the constant count fits in u32");
-        stack_frame_info.argument_count = stack_frame_info.argument_count.max(function.formal_parameter_count());
+        *stack_frame_info = function.frame_info_for_executable(&executable, stack_frame_info.argument_count as usize);
         Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn frame_info_for_executable(&self, executable: &Executable, argument_count: usize) -> StackFrameInfo {
+        StackFrameInfo {
+            registers_and_locals_count: executable.registers_and_locals_count(),
+            constant_count: u32::try_from(executable.constants().len()).expect("the constant count fits in u32"),
+            argument_count: u32::try_from(argument_count)
+                .expect("the argument count fits in u32")
+                .max(self.formal_parameter_count()),
+        }
     }
 
     // 10.2.1 [[Call]] ( thisArgument, argumentsList ), https://tc39.es/ecma262/#sec-ecmascript-function-objects-call-thisargument-argumentslist
@@ -694,7 +692,7 @@ impl EcmascriptFunctionObject {
         }
 
         // 6. Let result be Completion(OrdinaryCallEvaluateBody(F, argumentsList)).
-        let result = function.ordinary_call_evaluate_body(vm, callee_context);
+        let result = function.ordinary_call_evaluate_body(vm);
 
         // 7. Remove calleeContext from the execution context stack and restore callerContext as the running execution context.
         vm.pop_execution_context();
@@ -749,24 +747,17 @@ impl EcmascriptFunctionObject {
             }
 
             // b. Let initializeResult be Completion(InitializeInstanceElements(thisArgument, F)).
-            let initialize_result =
-                this_argument.initialize_instance_elements(vm, function.as_ecmascript_function_gc());
-
             // c. If initializeResult is an abrupt completion, then
-            if let Err(throw) = initialize_result {
-                // i. Remove calleeContext from the execution context stack and restore callerContext as the running execution context.
-                vm.pop_execution_context();
-
-                // ii. Return ? initializeResult.
-                return Err(throw);
-            }
+            //    i. Remove calleeContext from the execution context stack and restore callerContext as the running execution context.
+            //    ii. Return ? initializeResult.
+            // NB: The bytecode of the constructor does this before anything else.
         }
 
         // 7. Let constructorEnv be the LexicalEnvironment of calleeContext.
         let constructor_env = callee_context.lexical_environment.get();
 
         // 8. Let result be Completion(OrdinaryCallEvaluateBody(F, argumentsList)).
-        let result = function.ordinary_call_evaluate_body(vm, callee_context);
+        let result = function.ordinary_call_evaluate_body(vm);
 
         // 9. Remove calleeContext from the execution context stack and restore callerContext as the running execution context.
         vm.pop_execution_context();
@@ -858,13 +849,6 @@ impl EcmascriptFunctionObject {
             // 7. Let localEnv be NewFunctionEnvironment(F, newTarget).
             // NB: Or what the function's code needs of one.
             let local_environment = new_call_environment(vm, self.as_ecmascript_function_gc(), new_target);
-            let shared_data = self.shared_data();
-            let function_environment_bindings_count = shared_data.function_environment_bindings_count();
-            local_environment.set_environment_shape_cache(
-                shared_data.function_environment_shape_cache(),
-                function_environment_bindings_count,
-            );
-            local_environment.ensure_capacity(function_environment_bindings_count);
 
             // 8. Set the LexicalEnvironment of calleeContext to localEnv.
             callee_context.lexical_environment.set(Some(local_environment.upcast()));
@@ -971,13 +955,6 @@ impl EcmascriptFunctionObject {
             return self.environment();
         }
         let local_environment = new_call_environment(vm, self.as_ecmascript_function_gc(), new_target);
-        let shared_data = self.shared_data();
-        let function_environment_bindings_count = shared_data.function_environment_bindings_count();
-        local_environment.set_environment_shape_cache(
-            shared_data.function_environment_shape_cache(),
-            function_environment_bindings_count,
-        );
-        local_environment.ensure_capacity(function_environment_bindings_count);
         Some(local_environment.upcast())
     }
 
@@ -993,47 +970,11 @@ impl EcmascriptFunctionObject {
 
     // 10.2.1.4 OrdinaryCallEvaluateBody ( F, argumentsList ), https://tc39.es/ecma262/#sec-ordinarycallevaluatebody
     // 15.8.4 Runtime Semantics: EvaluateAsyncFunctionBody, https://tc39.es/ecma262/#sec-runtime-semantics-evaluatefunctionbody
-    fn ordinary_call_evaluate_body(&self, vm: &Vm, context: &ExecutionContext) -> ThrowCompletionOr<Value> {
+    fn ordinary_call_evaluate_body(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
         // NB: The function was compiled before the call, but its code may have been flushed since (see
         //     `bytecode::flushing`), as nothing held it while the call allocated.
         let executable = self.compiled_executable(vm)?;
-        let result = vm.run_executable(NonNull::from(context), executable, 0);
-
-        // NOTE: Running the bytecode should eventually return a completion.
-        // Until it does, we assume "return" and include the undefined fallback from the call site.
-        if self.kind() == FunctionKind::Normal {
-            return result.map_err(Throw::new);
-        }
-
-        // NB: The context is the running one, so its realm is the current realm.
-        let realm = vm.current_realm().expect("a function runs in a realm");
-        if self.kind() == FunctionKind::Async {
-            return Ok(Value::from_object(AsyncFunctionDriverWrapper::start(
-                vm,
-                realm,
-                GeneratingFunction::Ecmascript(self.as_ecmascript_function_gc()),
-                context,
-                result,
-            )));
-        }
-        result.map_err(Throw::new)?;
-
-        if self.kind() == FunctionKind::AsyncGenerator {
-            return Ok(Value::from_object(AsyncGenerator::create(
-                vm,
-                realm,
-                GeneratingFunction::Ecmascript(self.as_ecmascript_function_gc()),
-                context.copy(),
-            )));
-        }
-
-        debug_assert!(self.kind() == FunctionKind::Generator);
-        Ok(Value::from_object(GeneratorObject::create(
-            vm,
-            realm,
-            GeneratingFunction::Ecmascript(self.as_ecmascript_function_gc()),
-            context.copy(),
-        )))
+        vm.run_function_body(executable, self.kind())
     }
 
     pub fn set_name(&self, vm: &Vm, name: &Utf16FlyString) {
@@ -1050,8 +991,7 @@ impl EcmascriptFunctionObject {
             configurable: Some(true),
             ..Default::default()
         };
-        self.define_property_or_throw(vm, &vm.names.name, &mut descriptor)
-            .must();
+        self.define_property_or_throw(vm, &NAMES.name, &mut descriptor).must();
     }
 
     pub fn set_inferred_name(&self, vm: &Vm, name: &ClassElementName, prefix: Option<&str>) {
@@ -1075,7 +1015,7 @@ impl EcmascriptFunctionObject {
 
     pub fn name(&self) -> Utf16FlyString {
         if self.has_flag(ecmascript_function_flags::HAS_CUSTOM_NAME)
-            && let Some(metadata) = self.shape().lookup(&Vm::of_cell(self).names.name)
+            && let Some(metadata) = self.shape().lookup(&NAMES.name)
         {
             let name = self.get_direct(metadata.offset);
             if name.is_string() {
@@ -1106,48 +1046,15 @@ impl EcmascriptFunctionObject {
             .get_or_init(Box::default)
     }
 
-    /// Remembers that InitializeInstanceElements for this derived constructor initializes an object of `shape`, which
-    /// JIT code can rely on while it is always the same one (see instance_elements_shape()).
-    pub fn record_instance_elements_shape(&self, vm: &Vm, shape: Gc<Shape>) {
-        let Some(class_data) = self.class_data() else {
-            return;
-        };
-        {
-            let class_data = class_data.borrow();
-            if class_data.instance_elements_shape_varies || class_data.instance_elements_shape == Some(shape) {
-                return;
-            }
-        }
-        let mut class_data = class_data.borrow_mut(vm);
-        if class_data.instance_elements_shape.is_some() {
-            class_data.instance_elements_shape = None;
-            class_data.instance_elements_shape_varies = true;
-        } else {
-            class_data.instance_elements_shape = Some(shape);
-        }
-    }
-
-    /// The shape of every object InitializeInstanceElements initialized for this derived constructor so far, if there
-    /// was one and it was always the same.
-    pub fn instance_elements_shape(&self) -> Option<Gc<Shape>> {
-        self.class_data()?.borrow().instance_elements_shape
-    }
-
-    pub fn has_class_data(&self) -> bool {
-        self.class_data().is_some_and(|class_data| {
-            let class_data = class_data.borrow();
-            !class_data.fields.is_empty() || !class_data.private_methods.is_empty()
-        })
-    }
-
     pub fn fields_count(&self) -> usize {
         self.class_data()
             .map_or(0, |class_data| class_data.borrow().fields.len())
     }
 
-    /// A copy of the field record at `index` of [[Fields]].
-    pub fn field(&self, index: usize) -> ClassFieldDefinition {
-        self.class_data().expect("the function has class data").borrow().fields[index].clone()
+    /// The field record at `index` of [[Fields]], to which nothing adds once the class is defined.
+    pub fn field(&self, index: usize) -> Ref<'_, ClassFieldDefinition> {
+        let class_data = self.class_data().expect("the function has class data").borrow();
+        Ref::map(class_data, |class_data| &class_data.fields[index])
     }
 
     pub fn add_field(&self, vm: &Vm, field: ClassFieldDefinition) {
@@ -1159,13 +1066,10 @@ impl EcmascriptFunctionObject {
             .map_or(0, |class_data| class_data.borrow().private_methods.len())
     }
 
-    /// A copy of the element at `index` of [[PrivateMethods]].
-    pub fn private_method(&self, index: usize) -> PrivateElement {
-        self.class_data()
-            .expect("the function has class data")
-            .borrow()
-            .private_methods[index]
-            .clone()
+    /// The element at `index` of [[PrivateMethods]], to which nothing adds once the class is defined.
+    pub fn private_method(&self, index: usize) -> Ref<'_, PrivateElement> {
+        let class_data = self.class_data().expect("the function has class data").borrow();
+        Ref::map(class_data, |class_data| &class_data.private_methods[index])
     }
 
     pub fn add_private_method(&self, vm: &Vm, method: PrivateElement) {
@@ -1188,10 +1092,6 @@ impl EcmascriptFunctionObject {
 
     pub fn formal_parameter_count(&self) -> u32 {
         self.shared_data().formal_parameter_count()
-    }
-
-    pub fn parameter_binding_names(&self) -> Rc<[Utf16FlyString]> {
-        self.shared_data().parameter_binding_names()
     }
 
     pub fn bytecode_executable(&self) -> Option<Gc<Executable>> {
@@ -1224,10 +1124,6 @@ impl EcmascriptFunctionObject {
 
     pub fn constructor_kind(&self) -> ConstructorKind {
         self.shared_data().constructor_kind()
-    }
-
-    pub fn set_constructor_kind(&self, constructor_kind: ConstructorKind) {
-        self.shared_data().set_constructor_kind(constructor_kind);
     }
 
     pub fn this_mode(&self) -> ThisMode {
@@ -1272,16 +1168,6 @@ impl EcmascriptFunctionObject {
 
     pub fn set_source_text(&self, source_text: Utf16String) {
         self.shared_data().set_source_text(source_text);
-    }
-
-    pub fn set_source_text_range(
-        &self,
-        source_code: &Rc<SourceCode>,
-        source_text_offset: usize,
-        source_text_length: usize,
-    ) {
-        self.shared_data()
-            .set_source_text_range(source_code, source_text_offset, source_text_length);
     }
 
     // This is for IsSimpleParameterList (static semantics)
@@ -1366,7 +1252,10 @@ impl EcmascriptFunctionObject {
                 return ControlFlow::Continue(());
             }
 
-            caller = as_ecmascript_function_object(function);
+            // NB: Script never sees a caller of a realm whose frames it may not see.
+            if vm.realm_may_see_frame(vm.current_realm(), &frame) {
+                caller = as_ecmascript_function_object(function);
+            }
             ControlFlow::Break(())
         });
 
@@ -1431,7 +1320,7 @@ impl EcmascriptFunctionObject {
         if self.has_simple_parameter_list() {
             arguments_object.define_direct_property(
                 vm,
-                &vm.names.callee,
+                &NAMES.callee,
                 Value::from_object(self.as_function_object_gc()),
                 PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE),
             );

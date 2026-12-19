@@ -14,6 +14,7 @@
 
 use super::bridge::ElementBoxKind;
 use super::bridge::FfiElementArrival;
+use super::element_host_facts::HostFactSet;
 use super::index::AttributeFact;
 use super::index::FeatureValue;
 use super::index::LocalFeatureKey;
@@ -66,11 +67,7 @@ impl ProjectionWrites<'_> {
 
     /// Make the element identities of `nodes`, which the host minted, live, with no links yet.
     pub(in crate::css::style) fn mint(&mut self, nodes: impl IntoIterator<Item = StyleNodeID>) {
-        for node in nodes {
-            if node.element_index().is_some() {
-                self.projection.mint(node);
-            }
-        }
+        self.projection.mint_elements(nodes);
     }
 
     // -- Tree ----------------------------------------------------------------------------------
@@ -97,30 +94,22 @@ impl ProjectionWrites<'_> {
     fn stage_tree_neighbors(&mut self, node: StyleNodeID, old: Option<TreeRelations>, new: Option<TreeRelations>) {
         if let Some(old) = old {
             if let Some(previous) = old.previous_element_sibling {
-                self.stage_connected_tree_row(previous, |relations| {
-                    relations.next_element_sibling = old.next_element_sibling;
-                });
+                self.stage_next_sibling(previous, old.next_element_sibling);
             } else if let Some(parent) = old.parent {
                 self.stage_first_child(parent, old.next_element_sibling);
             }
             if let Some(next) = old.next_element_sibling {
-                self.stage_connected_tree_row(next, |relations| {
-                    relations.previous_element_sibling = old.previous_element_sibling;
-                });
+                self.stage_previous_sibling(next, old.previous_element_sibling);
             }
         }
         if let Some(new) = new {
             if let Some(previous) = new.previous_element_sibling {
-                self.stage_connected_tree_row(previous, |relations| {
-                    relations.next_element_sibling = Some(node);
-                });
+                self.stage_next_sibling(previous, Some(node));
             } else if let Some(parent) = new.parent {
                 self.stage_first_child(parent, Some(node));
             }
             if let Some(next) = new.next_element_sibling {
-                self.stage_connected_tree_row(next, |relations| {
-                    relations.previous_element_sibling = Some(node);
-                });
+                self.stage_previous_sibling(next, Some(node));
             }
         }
     }
@@ -146,23 +135,39 @@ impl ProjectionWrites<'_> {
         self.projection.write_relations(node, new);
     }
 
-    fn stage_connected_tree_row(&mut self, node: StyleNodeID, update: impl FnOnce(&mut TreeRelations)) {
+    // A neighbor stays connected. Only its link to the element on one side can change.
+    #[inline]
+    fn connected_neighbor(&self, node: StyleNodeID) -> Option<TreeRelations> {
         let Some(old) = self.projection.written_relations(node) else {
             debug_assert!(
                 !self.projection.relations_were_written(node),
                 "a pending neighbor must remain connected"
             );
-            return;
+            return None;
         };
         // A subtree can preallocate sibling identities before publishing their insertions. Such
         // a neighbor has no parent yet; its own insertion will supply its links. Synthesizing a
         // connected before-row here would hide that arrival from transaction normalization.
-        if old.parent.is_none() {
-            return;
+        old.parent?;
+        Some(old)
+    }
+
+    fn stage_previous_sibling(&mut self, node: StyleNodeID, sibling: Option<StyleNodeID>) {
+        if let Some(old) = self.connected_neighbor(node)
+            && old.previous_element_sibling != sibling
+        {
+            self.count(InputKey::TreeRelations(node));
+            self.projection.set_previous_element_sibling(node, sibling);
         }
-        let mut new = old;
-        update(&mut new);
-        self.stage_tree_row(node, Some(old), Some(new));
+    }
+
+    fn stage_next_sibling(&mut self, node: StyleNodeID, sibling: Option<StyleNodeID>) {
+        if let Some(old) = self.connected_neighbor(node)
+            && old.next_element_sibling != sibling
+        {
+            self.count(InputKey::TreeRelations(node));
+            self.projection.set_next_element_sibling(node, sibling);
+        }
     }
 
     pub(in crate::css::style) fn stage_first_child(&mut self, parent: StyleNodeID, child: Option<StyleNodeID>) {
@@ -172,6 +177,11 @@ impl ProjectionWrites<'_> {
     /// Record that `host` hosts `shadow_root`, answering whether the host takes a root it did not have.
     pub(in crate::css::style) fn set_shadow_root(&mut self, host: StyleNodeID, shadow_root: StyleNodeID) -> bool {
         let attached = self.projection.shadow_root_of(host) != Some(shadow_root);
+        // Each child of the shadow root can report the same pairing on arrival.
+        // Leave both rows shared when neither end of the link needs updating.
+        if !attached && self.projection.host_of(shadow_root) == Some(host) {
+            return false;
+        }
         self.projection.set_shadow_root(host, shadow_root);
         attached
     }
@@ -205,6 +215,12 @@ impl ProjectionWrites<'_> {
             self.count(InputKey::TreeRelations(node));
         }
         let facts = ArrivalFacts {
+            host_facts: HostFactSet {
+                adjustment_facts: arrival.adjustment_facts,
+                construction_facts: arrival.construction_facts,
+                box_kind: arrival.box_kind,
+                associated_pseudo_kind_plus_one: arrival.associated_pseudo_kind_plus_one,
+            },
             relations,
             tag: element.tag,
             folded_tag: element.folded_tag,
@@ -233,12 +249,6 @@ impl ProjectionWrites<'_> {
         self.projection.counters.add(Counter::RawMutationRecords, folded);
         self.projection.counters.add(Counter::LocalFeatureDeltas, folded);
         self.projection.write_arrival_facts(node, &facts);
-        self.projection.edit_host_facts(node, |set| {
-            set.adjustment_facts = arrival.adjustment_facts;
-            set.construction_facts = arrival.construction_facts;
-            set.box_kind = arrival.box_kind;
-            set.associated_pseudo_kind_plus_one = arrival.associated_pseudo_kind_plus_one;
-        });
     }
 
     /// Replace the element facts the style computation's adjustments read, answering the bits that moved.

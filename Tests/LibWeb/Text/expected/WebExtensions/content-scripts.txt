@@ -1,0 +1,27 @@
+window:
+    start (loading, root: html, doctype: html)
+    page (contentScriptValue: undefined)
+    end (interactive, rgb(0, 128, 0), style sheets: 0, pageValue: undefined, contentScriptValue: number)
+    idle (complete)
+frame:
+    start (loading, root: html, doctype: html)
+    page (contentScriptValue: undefined)
+    end (interactive, rgb(0, 128, 0), style sheets: 0, pageValue: undefined, contentScriptValue: number)
+excluded frame:
+    page (contentScriptValue: undefined)
+    end (interactive, rgb(0, 128, 0), style sheets: 0, pageValue: undefined, contentScriptValue: undefined)
+frame of another host:
+    page (contentScriptValue: undefined)
+frame that makes documents:
+    start (loading, root: html, doctype: html)
+    page (contentScriptValue: undefined)
+    end (interactive, rgb(0, 128, 0), style sheets: 0, pageValue: undefined, contentScriptValue: number)
+SVG frame:
+    start (loading, root: svg, doctype: undefined)
+    page (contentScriptValue: undefined)
+frame with an about:srcdoc frame, which has one too:
+    end (interactive, rgb(0, 128, 0), style sheets: 0, pageValue: undefined, contentScriptValue: number)
+    page (contentScriptValue: undefined)
+    start (loading, root: html, doctype: html)
+    start in about:srcdoc (loading, root: html, doctype: undefined)
+    start in about:srcdoc at depth 2 (loading, root: html, doctype: undefined)

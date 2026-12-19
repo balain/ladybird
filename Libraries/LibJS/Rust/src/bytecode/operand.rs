@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::layout::executable::WIDE_NAME_INDEX_MARK;
+
 /// Why the length of the encoded instruction at some offset cannot be told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstructionLengthError {
@@ -12,24 +14,41 @@ pub enum InstructionLengthError {
 }
 
 /// The last slot of a cache table, which all the sites past it share. It never remembers anything.
-pub const UNCACHED_SITE: u32 = u16::MAX as u32;
+pub const UNCACHED_SITE: u16 = u16::MAX - 1;
+
+/// What an optional cache index field holds if it holds none.
+pub const NO_CACHE_INDEX: u16 = u16::MAX;
 
 /// Every operand of a list can need a low temporary when spilling wide slots. Leave room for those and the other
 /// operands of the instruction.
 pub(crate) const MAX_OPERAND_LIST_LENGTH: usize = 200;
 
-/// A cache index as an instruction holds it. `u32::MAX` means none, which stays all bits set.
+/// The completion saved on entry to a finalizer, which is `finally_exit_kind()` for a break, continue or return.
+pub(crate) const FINALLY_NORMAL: i32 = 0;
+pub(crate) const FINALLY_THROW: i32 = 1;
+const FINALLY_FIRST_EXIT: i32 = 2;
+
+/// The completion of the exit whose dispatch arm is at `position`.
+pub(crate) fn finally_exit_kind(position: usize) -> i32 {
+    FINALLY_FIRST_EXIT + i32::try_from(position).expect("a function has few exits")
+}
+
+/// The kind of a disposable resource, as the hint operand of AddDisposableResource encodes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum DisposableResourceKind {
+    SyncDispose = 0,
+    AsyncDispose = 1,
+}
+
+/// A cache index as an instruction holds it. `u32::MAX` means none.
 #[inline]
 pub fn narrow_index(index: u32) -> u16 {
     if index == u32::MAX {
-        return u16::MAX;
+        return NO_CACHE_INDEX;
     }
     u16::try_from(index).expect("cache indices fit in 16 bits")
 }
-
-/// The first value of a name table index field that is not an index itself. From there up to `NO_NAME_INDEX`, the field
-/// holds how many bytes back from it the index is, in the WideNameIndices right before the instruction.
-pub const WIDE_NAME_INDEX_MARK: u16 = 0xff00;
 
 /// What an optional name table index field holds if it holds none.
 pub const NO_NAME_INDEX: u16 = u16::MAX;
@@ -125,7 +144,7 @@ impl Operand {
     const INDEX_MASK: u32 = 0x1FFF_FFFF;
     pub const INVALID: u32 = 0xFFFF_FFFF;
 
-    pub fn register(reg: Register) -> Self {
+    pub const fn register(reg: Register) -> Self {
         Self((0 << Self::TYPE_SHIFT) | reg.0)
     }
 
@@ -201,15 +220,9 @@ pub enum OperandType {
     Argument,
 }
 
-/// A bytecode label.
-///
-/// During compilation, holds a basic block index. After linking,
-/// holds the final byte offset in the flat bytecode stream.
-/// Stored as a single `u32`.
+/// The number of a label during compilation, and the byte offset that it is bound to after linking.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Label(pub u32);
-
-impl Label {}
 
 /// Index into the string table.
 #[derive(Debug, Clone, Copy)]
@@ -247,17 +260,8 @@ pub struct EnvironmentCoordinate {
 }
 
 impl EnvironmentCoordinate {
-    pub const INVALID: u32 = 0xFFFF_FFFE;
-
     /// Whether an instruction can hold the coordinate. Bindings past it are looked up by name.
     pub fn fits_in_instruction(&self) -> bool {
         self.hops <= u32::from(u8::MAX) && self.index <= u32::from(u16::MAX)
-    }
-
-    pub fn empty() -> Self {
-        Self {
-            hops: Self::INVALID,
-            index: Self::INVALID,
-        }
     }
 }

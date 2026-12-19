@@ -33,6 +33,7 @@ mod elements;
 mod environments;
 mod globals;
 mod handling;
+mod imports;
 mod inlining;
 mod intrinsics;
 mod keyed;
@@ -44,14 +45,12 @@ mod property_iterator;
 mod slow_paths;
 mod speculation;
 
+use environments::BindingRead;
+use environments::InitializationCheck;
 pub use handling::GenericInfo;
 pub use handling::Handling;
 pub use handling::handling;
 pub use speculation::OperationInput;
-// NB: Only tests outside the builder need it.
-#[cfg(test)]
-#[cfg(all(test, target_arch = "x86_64"))]
-pub(crate) use osr::is_loop_back_edge;
 
 use crate::CompileFailure;
 use crate::bytecode::DecodedInstruction;
@@ -62,6 +61,7 @@ use crate::bytecode::OpCode;
 use crate::bytecode::Operand;
 use crate::bytecode::PUT_KIND_NORMAL;
 use crate::bytecode::RESERVED_REGISTER_COUNT;
+use crate::bytecode::SlotKind;
 use crate::bytecode::THIS_VALUE_REGISTER;
 use crate::bytecode::cfg::BlockIndex;
 use crate::bytecode::cfg::Cfg;
@@ -99,23 +99,14 @@ pub(crate) use slow_paths::js_call_operands;
 /// Builds the IR for `snapshot.executables[0]`, with the graph and the work data of the build both in `zone`.
 #[cfg(test)]
 pub fn build_graph<'z>(snapshot: &Snapshot, zone: &'z Zone) -> Result<Graph<'z>, CompileFailure> {
-    build_graph_with_feedback(
-        snapshot,
-        &|pc| {
-            snapshot
-                .executables
-                .first()
-                .is_none_or(|executable| has_run(snapshot, executable, pc))
-        },
-        zone,
-    )
+    build_graph_with_feedback(snapshot, None, zone)
 }
 
-/// Like `build_graph()`, with the "did this instruction ever run" oracle given by the caller.
+/// Like `build_graph()`, with an optional override for which instructions of the compiled function ran.
 #[cfg(test)]
 pub fn build_graph_with_feedback<'z>(
     snapshot: &Snapshot,
-    has_run: &dyn Fn(u32) -> bool,
+    has_run: Option<&dyn Fn(u32) -> bool>,
     zone: &'z Zone,
 ) -> Result<Graph<'z>, CompileFailure> {
     let mut attempts = Attempts::new(snapshot, has_run, zone);
@@ -126,14 +117,12 @@ pub fn build_graph_with_feedback<'z>(
     }
 }
 
-/// Whether the instruction at `pc` ever ran in the interpreter, as far as the
+/// Whether the instruction ever ran in the interpreter, as far as the
 /// feedback it records tells: an instruction that records feedback ran if any
 /// of its slots recorded something. Instructions without feedback count as
 /// having run. Instructions that never ran are compiled as unconditional exits.
-pub fn has_run(snapshot: &Snapshot, executable: &ExecutableSnapshot, pc: u32) -> bool {
-    let Some(slots) = crate::bytecode::feedback_slots_at(&snapshot[executable.bytecode], pc) else {
-        return true;
-    };
+fn has_run(snapshot: &Snapshot, executable: &ExecutableSnapshot, decoded: &DecodedInstruction) -> bool {
+    let slots = decoded.instruction.feedback_slots();
     let feedback = &executable.feedback;
     let slot = |slot: Option<u16>| slot.map(usize::from);
     let recorded = [
@@ -164,8 +153,9 @@ pub fn has_run(snapshot: &Snapshot, executable: &ExecutableSnapshot, pc: u32) ->
 /// object.
 pub struct Attempts<'a> {
     snapshot: &'a Snapshot,
-    /// Whether the instruction at a pc ever ran. The instructions that never ran become unconditional exits.
-    has_run: &'a dyn Fn(u32) -> bool,
+    /// An override for the compiled function. By default, and for inlined callees, take the feedback slots
+    /// from the instructions we already decoded.
+    has_run: Option<&'a dyn Fn(u32) -> bool>,
     /// Where the builds keep their own data. It holds the data of all the builds until its owner resets it.
     work: &'a Zone,
     decoded: &'a [OnceCell<Result<DecodedFunction<'a>, CompileFailure>>],
@@ -183,7 +173,7 @@ enum Attempt {
 }
 
 impl<'a> Attempts<'a> {
-    pub fn new(snapshot: &'a Snapshot, has_run: &'a dyn Fn(u32) -> bool, work: &'a Zone) -> Self {
+    pub fn new(snapshot: &'a Snapshot, has_run: Option<&'a dyn Fn(u32) -> bool>, work: &'a Zone) -> Self {
         Self {
             snapshot,
             has_run,
@@ -327,6 +317,15 @@ impl<'a> AbstractFrame<'a> {
         }
     }
 
+    /// Hand off the frame at the end of a block. Starting the next block supplies a new one.
+    fn take(&mut self) -> Self {
+        Self {
+            slots: self.slots.take(),
+            fields: core::mem::take(&mut self.fields),
+            fresh_shapes: self.fresh_shapes.take(),
+        }
+    }
+
     fn field(&self, field: FrameField) -> Option<NodeId> {
         self.fields[field as usize]
     }
@@ -401,19 +400,6 @@ enum Flow {
     Continue,
     /// The instruction ended the block.
     Ended,
-}
-
-fn written_constants<'w>(instructions: &[DecodedInstruction], layout: &FrameLayout, work: &'w Zone) -> ZoneBitSet<'w> {
-    let mut written = ZoneBitSet::new_in(layout.number_of_constants as usize, work);
-    let constants = layout.constants_base()..layout.arguments_base();
-    for instruction in instructions {
-        instruction.instruction.for_each_operand(|operand, role| {
-            if role.is_written() && constants.contains(&operand.raw()) {
-                written.insert((operand.raw() - layout.constants_base()) as usize);
-            }
-        });
-    }
-    written
 }
 
 /// The slots that need phis at each loop's header: those the loop assigns,
@@ -563,14 +549,20 @@ impl<'a> Function<'a> {
                     })?;
                 let loop_phi_slots = loop_phi_slots(&cfg, work);
                 let loops_replacing_environments = loops_replacing_environments(&cfg, instructions, work);
-                let written_constants = written_constants(instructions, &layout, work);
-                let may_write_parameter_bindings = instructions
-                    .iter()
-                    .any(|decoded| arguments::may_write_parameter_bindings(decoded.instruction.opcode()));
+                let mut may_write_parameter_bindings = false;
+                let mut written_constants = ZoneBitSet::new_in(layout.number_of_constants as usize, work);
                 let mut writes_arguments = false;
                 for decoded in instructions {
+                    may_write_parameter_bindings = may_write_parameter_bindings
+                        || arguments::may_write_parameter_bindings(decoded.instruction.opcode());
                     decoded.instruction.for_each_operand(|operand, role| {
-                        writes_arguments |= role.is_written() && operand.raw() >= layout.arguments_base();
+                        if role.is_written() {
+                            match layout.slot_kind(operand) {
+                                SlotKind::Constant(index) => written_constants.insert(index as usize),
+                                SlotKind::Argument(_) => writes_arguments = true,
+                                SlotKind::Register(_) | SlotKind::Local(_) => {}
+                            }
+                        }
                     });
                 }
                 Ok(FunctionAnalysis {
@@ -640,7 +632,7 @@ impl<'a> Function<'a> {
 struct GraphBuilder<'a, 'z> {
     snapshot: &'a Snapshot,
     runtime: &'a RuntimeInfo,
-    has_run: &'a dyn Fn(u32) -> bool,
+    has_run: Option<&'a dyn Fn(u32) -> bool>,
 
     decoded: &'a [OnceCell<Result<DecodedFunction<'a>, CompileFailure>>],
     graph: Graph<'z>,
@@ -648,8 +640,6 @@ struct GraphBuilder<'a, 'z> {
     work: &'a Zone,
     /// The blocks in linear order, as they are started.
     order: ZoneVec<'a, BlockId>,
-    /// The constant node of each value and representation.
-    constants: ZoneMap<'a, (u64, Repr), NodeId>,
 
     block: BlockId,
     frame: AbstractFrame<'a>,
@@ -686,7 +676,7 @@ struct GraphBuilder<'a, 'z> {
 impl<'a, 'z> GraphBuilder<'a, 'z> {
     fn new(
         snapshot: &'a Snapshot,
-        has_run: &'a dyn Fn(u32) -> bool,
+        has_run: Option<&'a dyn Fn(u32) -> bool>,
         decoded: &'a [OnceCell<Result<DecodedFunction<'a>, CompileFailure>>],
         virtualize_arguments: ArgumentsVirtualization<'a>,
         build_osr_entries: bool,
@@ -724,7 +714,6 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             },
             work,
             order: ZoneVec::new_in(work),
-            constants: ZoneMap::new_in(work),
             block: BlockId(0),
             // NB: Replaced by the frame of the first block built.
             frame: AbstractFrame::filled(0, NodeId(0), work),
@@ -774,7 +763,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         let mut graph = self.graph;
         let snapshot = self.snapshot;
         for (index, executable) in (0..).zip(snapshot.executables.iter()) {
-            if executable.builtin {
+            if executable.is_inlined_builtin() {
                 let sites = &snapshot[snapshot.executables[0].builtin_exit_sites];
                 graph.exit_sites.extend(
                     sites
@@ -910,7 +899,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     /// function being walked, with the current abstract frame.
     fn enter_function(&mut self, from: BlockId) {
         let first_block = self.ir_block(0);
-        self.function.incoming[0].push((from, self.frame.clone()));
+        self.function.incoming[0].push((from, self.frame.take()));
         self.block = from;
         self.set_control(Op::Jump { target: first_block }, &[]);
     }
@@ -1035,12 +1024,21 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         let mut inputs = ZoneVec::with_capacity_in(incoming.len(), self.work);
         for slot in live.iter() {
             let assigned = assigned_in_loop.is_some_and(|assigned| assigned.contains(slot));
+            let needs_phi = is_loop_header && (assigned || osr_loop_header);
+            // If all paths agree on both the value and whether frame memory holds it, take the
+            // slot as it is. Only a loop header that needs a phi can change it.
+            if !needs_phi && let Some(((_, first), rest)) = incoming.split_first() {
+                let value = first.slots[slot];
+                if rest.iter().all(|(_, frame)| frame.slots[slot] == value) {
+                    merged.slots[slot] = value;
+                    continue;
+                }
+            }
             values.clear();
             values.extend(incoming.iter().map(|(_, frame)| frame.slots[slot]));
             // NB: Back edges keep frame memory in sync with the values of the slots the loop does not assign, and
             //     the phis of the others get values memory need not hold.
             let in_sync = values.iter().all(|value| value.in_sync) && !(is_loop_header && assigned);
-            let needs_phi = is_loop_header && (assigned || osr_loop_header);
             let shared = values
                 .iter()
                 .map(|value| value.node)
@@ -1080,8 +1078,15 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         merged
     }
 
+    /// The inputs of a phi in this block, if they are complete. Loop headers get
+    /// the inputs of their back edges later.
+    fn current_phi_inputs(&self, node: NodeId) -> Option<&[NodeId]> {
+        let block = self.graph.block(self.block);
+        (!block.is_loop_header && block.phis.contains(&node)).then(|| self.graph.node(node).inputs.as_slice())
+    }
+
     fn add_phi(&mut self, inputs: &[NodeId]) -> NodeId {
-        let phi = self.graph.add(Op::Phi, inputs, Some(Repr::Tagged), self.function.pc);
+        let phi = self.graph.add(Op::Phi, inputs, Some(Repr::Tagged));
         self.graph.blocks[self.block.index()].phis.push(phi);
         phi
     }
@@ -1094,8 +1099,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         inputs: &[NodeId],
         repr: Option<Repr>,
     ) -> NodeId {
-        let pc = self.graph.control(block).pc;
-        let node = self.graph.add(op, inputs, repr, pc);
+        let node = self.graph.add(op, inputs, repr);
         self.graph.blocks[block.index()].body.push(node);
         node
     }
@@ -1104,9 +1108,11 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         let instructions = self.function.cfg.blocks[block_index].instructions.clone();
         let block = &self.graph.blocks[self.block.index()];
         let is_merge = block.predecessors.len() > 1 || block.is_loop_header;
+        let mut compile_without_feedback = false;
         for instruction_index in instructions.clone() {
+            let decoded = &self.function.instructions[instruction_index];
             self.function.instruction_index = instruction_index;
-            self.function.pc = self.function.instructions[instruction_index].pc;
+            self.function.pc = decoded.pc;
             self.function.eager_frame_state = None;
             if instruction_index == instructions.start && is_merge {
                 let frame_state = self.eager_frame_state();
@@ -1115,6 +1121,26 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             if self.function.skipped_instructions > 0 {
                 self.function.skipped_instructions -= 1;
                 continue;
+            }
+            // NB: Once an exit told us that this path does run, build the rest of the block too. Otherwise
+            //     the next instruction without feedback would just exit again one instruction later. Start
+            //     checking again at each successor, which the same execution need not have reached.
+            if !compile_without_feedback
+                && !self.instruction_has_run(decoded)
+                && !self.is_builtin_counter_update(&decoded.instruction)
+            {
+                if self.may_speculate(ExitKind::NoFeedback) {
+                    let frame_state = self.eager_frame_state();
+                    let exit = self.set_control(
+                        Op::Exit {
+                            kind: ExitKind::NoFeedback,
+                        },
+                        &[],
+                    );
+                    self.graph.nodes[exit.index()].frame_state = Some(frame_state);
+                    return Ok(());
+                }
+                compile_without_feedback = true;
             }
             let first_node = self.graph.nodes.len();
             if let Flow::Ended = self.build_instruction()? {
@@ -1154,14 +1180,17 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             self.reconcile_back_edge(target)?;
             self.graph.blocks[target_block.index()].predecessors.push(self.block);
         } else {
-            self.function.incoming[target].push((self.block, self.frame.clone()));
+            let frame = self.frame.take();
+            self.function.incoming[target].push((self.block, frame));
         }
         self.set_control(Op::Jump { target: target_block }, &[]);
         Ok(())
     }
 
-    /// Ends the current block with a branch to two bytecode blocks, through
-    /// a fresh block for each successor.
+    /// Split edges into potential merges so phi inputs can be moved on the edge.
+    /// A single bytecode predecessor can still emit several edges, as in a truthiness
+    /// test. Only branch directly from the bytecode block itself (OSR entries are
+    /// built before it starts) and where no earlier edge reached the target.
     fn end_with_branch(
         &mut self,
         make_op: impl FnOnce(BlockId, BlockId) -> Op<'z>,
@@ -1170,22 +1199,38 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         if_false: BlockIndex,
     ) -> Result<(), CompileFailure> {
         let source = self.block;
-        let frame = self.frame.clone();
-        let true_edge = self.graph.add_block(Block {
-            predecessors: self.graph.list(&[source]),
-            ..self.graph.new_block()
+        let [true_edge, false_edge] = [if_true, if_false].map(|target| {
+            let block = &self.function.cfg.blocks[target];
+            if if_true != if_false
+                && let [predecessor] = block.predecessors.as_slice()
+                && self.function.started[*predecessor]
+                && !block.is_loop_header()
+                && !self.function.started[target]
+                && self.function.incoming[target].is_empty()
+            {
+                return (self.ir_block(target), false);
+            }
+            let edge = self.graph.add_block(Block {
+                predecessors: self.graph.list(&[source]),
+                ..self.graph.new_block()
+            });
+            self.order.push(edge);
+            (edge, true)
         });
-        let false_edge = self.graph.add_block(Block {
-            predecessors: self.graph.list(&[source]),
-            ..self.graph.new_block()
-        });
-        self.order.push(true_edge);
-        self.order.push(false_edge);
-        self.set_control(make_op(true_edge, false_edge), inputs);
-        for (edge, target) in [(true_edge, if_true), (false_edge, if_false)] {
-            self.block = edge;
-            self.frame.clone_from(&frame);
-            self.end_with_jump(target)?;
+        self.set_control(make_op(true_edge.0, false_edge.0), inputs);
+        // Each successor owns its incoming frame. Give one the current
+        // frame and copy it only for the other.
+        for ((edge, split), target, frame) in [
+            (true_edge, if_true, self.frame.clone()),
+            (false_edge, if_false, self.frame.take()),
+        ] {
+            if split {
+                self.block = edge;
+                self.frame = frame;
+                self.end_with_jump(target)?;
+            } else {
+                self.function.incoming[target].push((source, frame));
+            }
         }
         Ok(())
     }
@@ -1261,7 +1306,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
 
     fn emit(&mut self, op: Op<'z>, inputs: &[NodeId], repr: Option<Repr>) -> NodeId {
         debug_assert!(!op.is_control());
-        let node = self.graph.add(op, inputs, repr, self.function.pc);
+        let node = self.graph.add(op, inputs, repr);
         self.graph.blocks[self.block.index()].body.push(node);
         self.note_shape_changes(node);
         node
@@ -1307,7 +1352,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
 
     fn set_control(&mut self, op: Op<'z>, inputs: &[NodeId]) -> NodeId {
         debug_assert!(op.is_control());
-        let node = self.graph.add(op, inputs, None, self.function.pc);
+        let node = self.graph.add(op, inputs, None);
         let block = &mut self.graph.blocks[self.block.index()];
         assert!(block.control.is_none(), "a block has one control node");
         block.control = Some(node);
@@ -1319,12 +1364,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     }
 
     fn typed_constant(&mut self, bits: u64, repr: Repr) -> NodeId {
-        if let Some(node) = self.constants.get(&(bits, repr)) {
-            return *node;
-        }
-        let node = self.graph.add(Op::Constant(bits), &[], Some(repr), 0);
-        self.constants.insert((bits, repr), node);
-        node
+        self.graph.typed_constant(bits, repr)
     }
 
     /// The `CellAddress` of the cell `value`, a constant for constants.
@@ -1396,13 +1436,14 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             .copied()
     }
 
-    /// Whether the instruction at `pc` of the function being walked ever ran.
-    fn instruction_has_run(&self, pc: u32) -> bool {
-        if self.function.index == 0 {
-            (self.has_run)(pc)
-        } else {
-            has_run(self.snapshot, self.function.executable, pc)
+    /// Whether this instruction of the function being walked ever ran.
+    fn instruction_has_run(&self, instruction: &DecodedInstruction) -> bool {
+        if self.function.index == 0
+            && let Some(has_run) = self.has_run
+        {
+            return has_run(instruction.pc);
         }
+        has_run(self.snapshot, self.function.executable, instruction)
     }
 
     /// The tagged value of an operand.
@@ -1505,23 +1546,9 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     // Instructions.
 
     fn build_instruction(&mut self) -> Result<Flow, CompileFailure> {
-        // NB: An instruction that never ran exits, unless that already happened here.
-        let has_run = self.instruction_has_run(self.function.pc);
-        if !has_run && self.may_speculate(ExitKind::NoFeedback) {
-            let frame_state = self.eager_frame_state();
-            let exit = self.set_control(
-                Op::Exit {
-                    kind: ExitKind::NoFeedback,
-                },
-                &[],
-            );
-            self.graph.nodes[exit.index()].frame_state = Some(frame_state);
-            return Ok(Flow::Ended);
-        }
-
         let instructions = self.function.instructions;
         let instruction = &instructions[self.function.instruction_index].instruction;
-        if osr::is_loop_back_edge(instruction.opcode()) {
+        if instruction.opcode().is_loop_back_edge() {
             self.emit_checked(Op::CheckInterrupt, &[], None);
         }
         if replaces_environments(instruction.opcode()) {
@@ -1563,28 +1590,9 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             }
             // NB: Only what decodes the next instruction reads its operands.
             Instruction::WideNameIndices { .. } => {}
-            Instruction::MovSrcUndefined { dst } => {
-                let undefined = self.constant(value::UNDEFINED);
-                self.write(dst, undefined)?;
-            }
             Instruction::Jump { target } | Instruction::JumpLoop { target } => {
                 let target = self.block_for_label(target)?;
                 self.end_with_jump(target)?;
-                return Ok(Some(Flow::Ended));
-            }
-            Instruction::JumpIf {
-                condition,
-                true_target,
-                false_target,
-            }
-            | Instruction::JumpIfLoop {
-                condition,
-                true_target,
-                false_target,
-            } => {
-                let if_true = self.block_for_label(true_target)?;
-                let if_false = self.block_for_label(false_target)?;
-                self.build_truthiness_branch(condition, if_true, if_false)?;
                 return Ok(Some(Flow::Ended));
             }
             Instruction::JumpTrue { condition, target } | Instruction::JumpTrueLoop { condition, target } => {
@@ -1617,6 +1625,16 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             }
             Instruction::Not { dst, src } => self.build_truthiness_value(dst, src, true)?,
             Instruction::ToBoolean { dst, value } => self.build_truthiness_value(dst, value, false)?,
+            Instruction::StrictlyEquals { .. }
+            | Instruction::StrictlyInequals { .. }
+            | Instruction::StrictlyEqualsRhsInt32 { .. }
+            | Instruction::StrictlyInequalsRhsInt32 { .. }
+            | Instruction::JumpStrictlyEquals { .. }
+            | Instruction::JumpStrictlyEqualsRhsInt32 { .. }
+            | Instruction::JumpStrictlyEqualsLoop { .. }
+            | Instruction::JumpStrictlyEqualsLoopRhsInt32 { .. } => {
+                return self.build_strict_equality(instruction).map(Some);
+            }
             Instruction::Return { value } => {
                 let value = self.read(value)?;
                 self.check_not_returning_virtual_arguments(value)?;
@@ -1646,28 +1664,21 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 self.set_control(Op::Return, &[value]);
                 return Ok(Some(Flow::Ended));
             }
-            Instruction::Yield {
-                continuation_label,
-                value,
-            } => {
-                return self
-                    .build_suspend(continuation_label, value, SuspendKind::Yield)
-                    .map(Some);
+            Instruction::Yield { value } => return self.build_suspend(value, SuspendKind::Yield).map(Some),
+            Instruction::YieldIteratorResult { value } => {
+                return self.build_suspend(value, SuspendKind::YieldIteratorResult).map(Some);
             }
-            Instruction::YieldIteratorResult {
-                continuation_label,
-                value,
-            } => {
-                return self
-                    .build_suspend(Some(continuation_label), value, SuspendKind::YieldIteratorResult)
-                    .map(Some);
+            Instruction::Await { argument } => return self.build_suspend(argument, SuspendKind::Await).map(Some),
+            Instruction::GetInitializedBinding { dst, cache, .. } => {
+                return self.build_get_binding(dst, cache, BindingRead::Initialized).map(Some);
             }
-            Instruction::Await {
-                continuation_label,
-                argument,
-            } => {
+            Instruction::GetImmutableBinding { dst, cache, .. } => {
+                return self.build_get_binding(dst, cache, BindingRead::Immutable).map(Some);
+            }
+            Instruction::InitializeLexicalBinding { src, cache }
+            | Instruction::SetInitializedBinding { src, cache } => {
                 return self
-                    .build_suspend(Some(continuation_label), argument, SuspendKind::Await)
+                    .build_store_binding(src, cache, InitializationCheck::Elided)
                     .map(Some);
             }
             Instruction::GetLexicalEnvironment { dst } => {
@@ -1692,7 +1703,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 // NB: An inlined callee was passed as many arguments as its call passed.
                 let count = match &self.function.inline {
                     Some(call) => self.constant(value::int32(call.passed_argument_count.cast_signed())),
-                    None => self.emit(Op::ArgumentCount, &[], Some(Repr::Tagged)),
+                    None => self.emit(Op::ArgumentCount, &[], Some(Repr::Int32)),
                 };
                 self.write(dst, count)?;
             }
@@ -1730,14 +1741,13 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                     return Ok(None);
                 }
             }
-            Instruction::CreateLexicalEnvironment {
-                dst,
-                parent,
-                capacity,
-                shape_cache,
-                is_catch_environment: false,
-            } => {
-                if !self.try_build_create_lexical_environment(dst, parent, capacity, shape_cache)? {
+            Instruction::CreateLexicalEnvironment { dst, parent, layout } => {
+                if !self.try_build_create_environment(dst, Some(parent), layout)? {
+                    return Ok(None);
+                }
+            }
+            Instruction::CreateVariableEnvironment { dst, layout } => {
+                if !self.try_build_create_environment(dst, None, layout)? {
                     return Ok(None);
                 }
             }
@@ -1759,10 +1769,10 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 object,
                 src,
                 shape_cache_index,
-                property_slot,
+                property_offset,
                 ..
             } => {
-                if !self.try_build_init_object_literal_property(object, src, shape_cache_index, property_slot.into())? {
+                if !self.try_build_init_object_literal_property(object, src, shape_cache_index, property_offset)? {
                     return Ok(None);
                 }
             }
@@ -1781,23 +1791,13 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                     return Ok(None);
                 }
             }
-            Instruction::BindThisFromSuperCall { result } => {
-                if !self.try_build_bind_this_defining_fields(result)? {
-                    if let Some(flow) = self.try_build_bind_this_initializing_instance_elements(instruction, result)? {
-                        return Ok(Some(flow));
-                    }
-                    if !self.try_build_bind_this_from_super_call(result)? {
-                        return Ok(None);
-                    }
+            Instruction::BindThisFromSuperCall { result, .. } => {
+                if !self.try_build_bind_this_from_super_call(result)? {
+                    return Ok(None);
                 }
             }
             Instruction::SuperCall { .. } | Instruction::SuperCallWithForwardedArguments { .. } => {
                 return self.try_inline_super_call(instruction);
-            }
-            Instruction::CacheObjectShape { object, cache } => {
-                if !self.try_build_cache_object_shape(object, cache)? {
-                    return Ok(None);
-                }
             }
             Instruction::GetLength { dst, base, cache, .. } => {
                 // NB: Lengths of arrays never reach the cache, so where the site saw arrays, its cache does not show
@@ -1835,6 +1835,12 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 if let Some(flow) = self.try_build_math_imul(instruction)? {
                     return Ok(Some(flow));
                 }
+                if let Some(flow) = self.try_build_is_nan(instruction)? {
+                    return Ok(Some(flow));
+                }
+                if let Some(flow) = self.try_build_array_is_array(instruction)? {
+                    return Ok(Some(flow));
+                }
                 if let Some(flow) = self.try_build_has_own_property(instruction)? {
                     return Ok(Some(flow));
                 }
@@ -1864,6 +1870,18 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 value,
             } => return self.build_create_data_property(object, property, value),
             Instruction::In { dst, lhs, rhs } => return self.try_build_in(dst, lhs, rhs),
+            // NB: The code makes no array then, and the slot of the parameter keeps the argument it holds in frame
+            //     memory (see `ExecutableSnapshot::rest_parameter_is_only_forwarded`). The destination is that slot,
+            //     or a temporary that is copied back to it when the slot is out of reach of the operand.
+            Instruction::CreateRestParams { dst, rest_index }
+                if self.function.executable.rest_parameter_is_only_forwarded =>
+            {
+                let slot = self.function.layout.arguments_base() + rest_index;
+                if dst.raw() != slot {
+                    let argument = self.emit(Op::LoadSlot { slot }, &[], Some(Repr::Tagged));
+                    self.write(dst, argument)?;
+                }
+            }
             Instruction::Typeof { dst, src } if self.runtime.layout.typeof_strings.number != 0 => {
                 let value = self.read(src)?;
                 self.assume_no_htmldda_objects();
@@ -1899,7 +1917,20 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                     return Ok(None);
                 }
             }
-            Instruction::GetById { dst, base, cache, .. } => {
+            Instruction::GetImport { dst, import_index } => {
+                if !self.try_build_get_import(dst, import_index)? {
+                    return Ok(None);
+                }
+            }
+            Instruction::GetById {
+                dst,
+                base,
+                property,
+                cache,
+            } => {
+                if self.try_build_get_namespace_export(dst, base, property)? {
+                    return Ok(Some(Flow::Continue));
+                }
                 if self.try_build_primitive_method(dst, base, cache)? {
                     return Ok(Some(Flow::Continue));
                 }
@@ -1934,6 +1965,35 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                     return Ok(Some(Flow::Continue));
                 }
                 if !self.try_build_put_by_id(base, src, cache)? && !self.try_build_add_named(base, src, cache)? {
+                    return Ok(None);
+                }
+            }
+            Instruction::AddPrivateMethods { object } => {
+                if !self.try_build_add_private_methods(object)? {
+                    return Ok(None);
+                }
+            }
+            Instruction::CallFieldInitializer { dst, object, index } => {
+                return self.try_inline_field_initializer(dst, object, index);
+            }
+            Instruction::DefineField {
+                object,
+                index,
+                value,
+                cache,
+                ..
+            } => {
+                if !self.try_build_define_field(object, index, value, cache)? {
+                    return Ok(None);
+                }
+            }
+            Instruction::GetPrivateById { dst, base, cache, .. } => {
+                if !self.try_build_get_private_by_id(dst, base, cache)? {
+                    return Ok(None);
+                }
+            }
+            Instruction::PutPrivateById { base, src, cache, .. } => {
+                if !self.try_build_put_private_by_id(base, src, cache)? {
                     return Ok(None);
                 }
             }
@@ -1978,12 +2038,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     /// continuation in frame memory, where the resume entry of the
     /// continuation (see `osr`) finds them, and records the continuation in
     /// the frame like the interpreter's instruction.
-    fn build_suspend(
-        &mut self,
-        continuation: Option<Label>,
-        value: Operand,
-        kind: SuspendKind,
-    ) -> Result<Flow, CompileFailure> {
+    fn build_suspend(&mut self, value: Operand, kind: SuspendKind) -> Result<Flow, CompileFailure> {
         if self.function.is_virtual() {
             return Err(CompileFailure::InvalidBytecode {
                 pc: self.function.pc,
@@ -1992,15 +2047,12 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         }
         let value = self.read(value)?;
         self.check_not_returning_virtual_arguments(value)?;
-        if let Some(continuation) = continuation {
-            let block = self.block_for_label(continuation)?;
-            let start = self.function.cfg.blocks[block].instructions.start;
-            let live = self.live_in(start);
-            for slot in live.iter() {
-                self.sync_slot(slot);
-            }
-            self.release_slot_set(live);
+        let continuation = self.function.instructions[self.function.instruction_index].next_pc();
+        let live = self.live_in(self.function.instruction_index + 1);
+        for slot in live.iter() {
+            self.sync_slot(slot);
         }
+        self.release_slot_set(live);
         // NB: Like the interpreter's Yield and Await, an empty value yields
         //     `undefined`.
         let layout = self.function.layout;
@@ -2010,41 +2062,9 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         } else {
             self.emit(Op::EmptyToUndefined, &[value], Some(Repr::Tagged))
         };
-        self.emit(
-            Op::Suspend {
-                continuation: continuation.map(|label| label.0),
-                kind,
-            },
-            &[],
-            None,
-        );
+        self.emit(Op::Suspend { continuation, kind }, &[], None);
         self.set_control(Op::Return, &[value]);
         Ok(Flow::Ended)
-    }
-
-    /// Builds `GetCompletionFields` (`Handling::Expanded`), which a
-    /// resumed generator or async function starts with: the type and the
-    /// value of the completion it resumed with, which the generator object
-    /// it finds in its accumulator holds, and the slow path for other
-    /// completion sources (async generators).
-    pub(super) fn build_get_completion_fields(
-        &mut self,
-        type_dst: Operand,
-        value_dst: Operand,
-        completion: Operand,
-    ) -> Result<Flow, CompileFailure> {
-        let source = self.read(completion)?;
-        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
-        let object = self.branch_to_slow_path(&mut slow_paths, BranchCondition::Object, &[source], true);
-        let object = self.cell_address(object);
-        let generator = self.branch_to_slow_path(&mut slow_paths, BranchCondition::GeneratorObject, &[object], true);
-        let completion_type = self.emit(Op::LoadGeneratorCompletionType, &[generator], Some(Repr::Int32));
-        let completion_type = self.emit(Op::BoxInt32, &[completion_type], Some(Repr::Tagged));
-        let value = self.emit(Op::LoadGeneratorCompletionValue, &[generator], Some(Repr::Tagged));
-        let outputs = self.join_paths(slow_paths, &[completion_type, value], |_, _| {});
-        self.write(type_dst, outputs[0])?;
-        self.write(value_dst, outputs[1])?;
-        Ok(Flow::Continue)
     }
 
     /// Builds an instruction as its handling table entry says.

@@ -1,0 +1,47 @@
+# Copyright (c) 2026-present, the Ladybird developers.
+#
+# SPDX-License-Identifier: BSD-2-Clause
+
+[package]
+name = "libmediadecoders_rust"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+ak = { path = "../../../AK/Rust" }
+libaudio_rust = { path = "../../LibAudio/Rust" }
+libc = "0.2"
+libcore_rust = { path = "../../LibCore/Rust" }
+libipc_rust = { path = "../../LibIPC/Rust" }
+libmedia_rust = { path = "../../LibMedia/Rust" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Media_MediaFoundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+libmedia_rust = { path = "../../LibMedia/Rust", features = ["test-support"] }
+
+[features]
+default = ["platform-decoders"]
+# The decoders of the platform's media frameworks, and the registrations that offer them beside FFmpeg's.
+platform-decoders = []
+# The helpers that the unit tests of the crates that depend on this one share with its own.
+test-support = ["libmedia_rust/test-support"]
+
+[build-dependencies]
+ladybird_build_support = { path = "../../../Meta/RustBuildSupport" }
+
+[lints]
+workspace = true

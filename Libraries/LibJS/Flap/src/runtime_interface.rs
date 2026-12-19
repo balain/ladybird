@@ -30,20 +30,21 @@ pub(crate) const STACK_OVERFLOW_SLOW_PATH: &str = "asm_slow_path_stack_overflow"
 pub struct RuntimeFunction {
     pub symbol: String,
     pub kind: RuntimeFunctionKind,
+    pub handlers: Vec<String>,
 }
 
 /// How the generated assembly calls a runtime function.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeFunctionKind {
     /// A `call_slow_path` target of the handler for `op`, with the signature
-    /// `abi` documents. `layout` describes `Op::{op}::Values`.
+    /// `abi` documents. `layout` describes `op::{op}Values`.
     SlowPath {
         op: String,
         abi: SlowPathAbi,
         layout: SlowPathLayout,
     },
     /// A `call_interp` target of the handler for `op`:
-    /// `i64 f(VM*, u32 pc, Op::{op} const*, Op::{op}::Values& values)`.
+    /// `i64 f(VM*, u32 pc, op::{op} const*, op::{op}Values& values)`.
     /// It returns zero after handling the instruction and storing its outputs
     /// in `values`, and nonzero to leave the instruction to the handler.
     Try { op: String, layout: SlowPathLayout },
@@ -66,8 +67,7 @@ pub enum RuntimeFunctionKind {
     /// each instruction while a debugger is attached.
     BreakpointCheck,
     /// `i64 asm_slow_path_stack_overflow(VM*, u32 pc)`, which throws when the
-    /// `Op::Values` record of a variable-length operation does not fit on the
-    /// stack.
+    /// record of a variable-length operation does not fit on the stack.
     StackOverflowSlowPath,
 }
 
@@ -112,23 +112,29 @@ pub(crate) fn runtime_functions(
     target: Target,
 ) -> Result<Vec<RuntimeFunction>, CompileError> {
     let record_form_only = target.object_format == ObjectFormat::Coff;
-    let mut functions = BTreeMap::<String, RuntimeFunctionKind>::new();
+    let mut functions = BTreeMap::<String, RuntimeFunction>::new();
     let mut add = |symbol: &str, kind: RuntimeFunctionKind, handler: Option<&str>| {
-        if let Some(previous) = functions.get(symbol) {
-            if *previous == kind {
-                return Ok(());
-            }
+        let function = functions.entry(symbol.to_string()).or_insert_with(|| RuntimeFunction {
+            symbol: symbol.to_string(),
+            kind: kind.clone(),
+            handlers: Vec::new(),
+        });
+        if function.kind != kind {
             return Err(CompileError::new(
                 CompileStage::Semantic,
                 handler,
                 format!(
                     "runtime function '{symbol}' is called as both {} and {}",
-                    previous.description(),
+                    function.kind.description(),
                     kind.description()
                 ),
             ));
         }
-        functions.insert(symbol.to_string(), kind);
+        if let Some(handler) = handler
+            && function.handlers.last().is_none_or(|last| last != handler)
+        {
+            function.handlers.push(handler.to_string());
+        }
         Ok(())
     };
 
@@ -193,8 +199,5 @@ pub(crate) fn runtime_functions(
         }
     }
 
-    Ok(functions
-        .into_iter()
-        .map(|(symbol, kind)| RuntimeFunction { symbol, kind })
-        .collect())
+    Ok(functions.into_values().collect())
 }

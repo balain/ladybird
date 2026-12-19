@@ -17,7 +17,9 @@ use crate::css::css_pixels::CssPixelRect;
 use crate::css::style::tree::StyleNodeID;
 use crate::layout::LayoutNodeArena;
 use crate::layout::fragment_tree::FragmentLink;
-use crate::layout::node_data::{CompositorAnimationFrameKind, DomPaintFact, NodeFlag, NodeKind, NodeSlotId, PaintNode};
+use crate::layout::node_data::{
+    CompositorAnimationFrameKind, DomPaintFact, NodeData, NodeFlag, NodeKind, NodeSlotId, PaintNode,
+};
 use crate::layout::node_facts::{self, NodeShape};
 use crate::layout::text_chunker::GraphemeSegmenter;
 use crate::layout::{RenderedText, RenderedTextBoundary, TextFragments};
@@ -41,6 +43,7 @@ use std::sync::Arc;
 /// What a reader knows of a node of the layout tree that is live. Holding the row says so, so none
 /// of its reads checks again.
 pub(crate) trait PaintRow<'a>: NodeShape + Copy {
+    fn is_rendered_legend(self) -> bool;
     fn generated_for(self) -> u8;
     fn dom_paint_facts(self) -> u8;
     fn compositor_animation_frame_kinds(self) -> u8;
@@ -48,8 +51,19 @@ pub(crate) trait PaintRow<'a>: NodeShape + Copy {
     fn first_child(self) -> NodeSlotId;
     fn next_sibling(self) -> NodeSlotId;
     fn style(self) -> Option<ComputedValuesView<'a>>;
-    /// The node whose style the row carries.
-    fn style_node(self) -> Option<StyleNodeID>;
+
+    fn is_anonymous_scroll_box(self) -> bool {
+        node_facts::has_flag(&self, NodeFlag::Anonymous)
+            && self.generated_for() == 0
+            && self.style().is_some_and(node_facts::style_makes_scroll_container)
+    }
+
+    fn scroll_owner(self, id: NodeSlotId, kind: impl FnOnce(NodeSlotId) -> Option<NodeKind>) -> NodeSlotId {
+        if self.is_anonymous_scroll_box() && kind(self.parent()) == Some(NodeKind::FieldSetBox) {
+            return self.parent();
+        }
+        id
+    }
 
     fn is_out_of_flow(self) -> bool {
         node_facts::node_is_out_of_flow(&self, self.style())
@@ -67,6 +81,10 @@ pub(crate) trait PaintRow<'a>: NodeShape + Copy {
         node_facts::node_is_floating(&self, self.style())
     }
 
+    fn is_flex_or_grid_item(self) -> bool {
+        self.flags() & (NodeFlag::IsFlexItem as u32 | NodeFlag::IsGridItem as u32) != 0
+    }
+
     fn is_fragmented_inline(self) -> bool {
         node_facts::node_is_fragmented_inline(&self, self.style())
     }
@@ -81,6 +99,10 @@ pub(crate) trait PaintRow<'a>: NodeShape + Copy {
 }
 
 impl<'a> PaintRow<'a> for &'a PaintNode {
+    fn is_rendered_legend(self) -> bool {
+        self.is_rendered_legend
+    }
+
     fn generated_for(self) -> u8 {
         self.generated_for
     }
@@ -107,10 +129,6 @@ impl<'a> PaintRow<'a> for &'a PaintNode {
 
     fn style(self) -> Option<ComputedValuesView<'a>> {
         PaintNode::style(self)
-    }
-
-    fn style_node(self) -> Option<StyleNodeID> {
-        self.style_node
     }
 }
 
@@ -175,6 +193,9 @@ pub(crate) trait GeometryRead: Sized {
 /// The reads the display list recording makes of a document beyond a box's geometry: the shape of
 /// the layout tree and the style of its nodes.
 pub(crate) trait PaintRead: GeometryRead {
+    /// The node whose style the row carries, if the row is still live.
+    fn node_style_node(&self, id: NodeSlotId) -> Option<StyleNodeID>;
+
     fn slot_is_live(&self, id: NodeSlotId) -> bool {
         self.node(id).is_some()
     }
@@ -196,6 +217,19 @@ pub(crate) trait PaintRead: GeometryRead {
         std::iter::successors(self.node_first_child_if_live(id), |&child| {
             self.node_next_sibling_if_live(child)
         })
+    }
+
+    fn fieldset_scroll_box(&self, id: NodeSlotId) -> Option<NodeSlotId> {
+        if self.node_kind_if_live(id) != Some(NodeKind::FieldSetBox) {
+            return None;
+        }
+        self.children(id)
+            .find(|&child| self.node(child).is_some_and(|row| row.is_anonymous_scroll_box()))
+    }
+
+    fn scroll_owner(&self, id: NodeSlotId) -> NodeSlotId {
+        self.node(id)
+            .map_or(id, |row| row.scroll_owner(id, |parent| self.node_kind_if_live(parent)))
     }
 
     fn node_generated_for(&self, id: NodeSlotId) -> u8 {
@@ -428,7 +462,7 @@ impl<Reader: LiveAbsoluteRects + ?Sized> LiveAbsoluteRects for &mut Reader {
 // the same name.
 impl<Live: AsRef<LayoutNodeArena> + LiveAbsoluteRects> GeometryRead for Live {
     type Row<'a>
-        = crate::layout::LiveRow<'a>
+        = &'a NodeData
     where
         Self: 'a;
 
@@ -450,7 +484,7 @@ impl<Live: AsRef<LayoutNodeArena> + LiveAbsoluteRects> GeometryRead for Live {
     }
 
     fn node(&self, id: NodeSlotId) -> Option<Self::Row<'_>> {
-        self.as_ref().live_row(id)
+        self.as_ref().node_data_if_live(id)
     }
 
     fn paintable_data(&self, id: NodeSlotId) -> &PaintableData {
@@ -479,6 +513,10 @@ impl<Live: AsRef<LayoutNodeArena> + LiveAbsoluteRects> GeometryRead for Live {
 }
 
 impl<Live: AsRef<LayoutNodeArena> + LiveAbsoluteRects> PaintRead for Live {
+    fn node_style_node(&self, id: NodeSlotId) -> Option<StyleNodeID> {
+        self.as_ref().node_style_node(id)
+    }
+
     fn rendered_text(&self, id: NodeSlotId) -> Option<&RenderedText> {
         self.as_ref().text_content(id).map(|content| &**content)
     }
@@ -652,6 +690,10 @@ impl GeometryRead for PaintSource<'_> {
 }
 
 impl PaintRead for PaintSource<'_> {
+    fn node_style_node(&self, id: NodeSlotId) -> Option<StyleNodeID> {
+        self.rows().node(id)?.style_node
+    }
+
     fn with_paintable_visual_context_node_handles<R>(
         &self,
         id: NodeSlotId,

@@ -8,14 +8,14 @@
 //! and HTML/Parser/HTMLParser.cpp parse them.
 //! https://html.spec.whatwg.org/multipage/common-microsyntaxes.html
 
-use core::ffi::c_void;
-
 use ak::Utf16StringUnits;
 use smallvec::SmallVec;
 
 use crate::css::css_tokenizer::TokenizerInput;
 use crate::css::named_colors::named_color_from_name;
 use crate::dom::character_data::units_of_view;
+use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
+use libwebcommon_rust::infra::strings::strip_leading_and_trailing_ascii_whitespace;
 
 /// The code units of an attribute value, which the parsers here read one at a time.
 pub(crate) type CodeUnits = SmallVec<[u16; 32]>;
@@ -28,11 +28,6 @@ pub(crate) fn code_units(string: Utf16StringUnits<'_>) -> CodeUnits {
         }
         Utf16StringUnits::Utf16(units) => units.into(),
     }
-}
-
-/// https://infra.spec.whatwg.org/#ascii-whitespace
-pub(crate) fn is_ascii_whitespace(unit: u16) -> bool {
-    matches!(unit, 0x09 | 0x0A | 0x0C | 0x0D | 0x20)
 }
 
 /// https://infra.spec.whatwg.org/#ascii-digit
@@ -297,15 +292,7 @@ pub(crate) fn parse_legacy_color_value(input: &[u16]) -> Option<[u8; 4]> {
     }
 
     // 2. Strip leading and trailing ASCII whitespace from input.
-    let start = input
-        .iter()
-        .position(|&unit| !is_ascii_whitespace(unit))
-        .unwrap_or(input.len());
-    let end = input
-        .iter()
-        .rposition(|&unit| !is_ascii_whitespace(unit))
-        .map_or(start, |end| end + 1);
-    let input = &input[start..end];
+    let input = strip_leading_and_trailing_ascii_whitespace(input);
 
     // 3. If input is an ASCII case-insensitive match for "transparent", then return failure.
     let is_ascii_case_insensitive_match = |string: &str| {
@@ -863,41 +850,6 @@ fn integer_digits_range<T: Copy + Into<u16>>(input: &[T], non_negative: bool) ->
     Some((start, digits.len()))
 }
 
-/// The start and the length of the digits in the view C++ passes, see with_view(), that the rules for parsing integers,
-/// or with `non_negative`, the rules for parsing non-negative integers, interpret as the integer, with the sign before
-/// them if there is one. Answers false where the rules return an error before they interpret the digits.
-/// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-integers
-///
-/// # Safety
-///
-/// The code units must be live for the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_integer_digits(
-    latin1: *const u8,
-    utf16: *const u16,
-    length: usize,
-    non_negative: bool,
-    start: &mut usize,
-    digits_length: &mut usize,
-) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let result = unsafe {
-        with_view(
-            latin1,
-            utf16,
-            length,
-            |units| integer_digits_range(units, non_negative),
-            |units| integer_digits_range(units, non_negative),
-        )
-    };
-    let Some((digits_start, length)) = result else {
-        return false;
-    };
-    *start = digits_start;
-    *digits_length = length;
-    true
-}
-
 /// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-floating-point-number-values
 /// Parses the view C++ passes, see with_view(), into `value`, and answers false where it is an error.
 ///
@@ -948,42 +900,46 @@ pub unsafe extern "C" fn rust_html_is_valid_floating_point_number(
     }
 }
 
-/// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-a-list-of-floating-point-numbers
-/// Parses the view C++ passes, see with_view(), and runs `append` with `list` and each of the numbers, in order.
-///
-/// # Safety
-///
-/// The code units must be live for the call, and `append` must be safe to call with `list`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_parse_list_of_floating_point_numbers(
-    latin1: *const u8,
-    utf16: *const u16,
-    length: usize,
-    list: *mut c_void,
-    append: unsafe extern "C" fn(list: *mut c_void, number: f64),
-) {
-    // SAFETY: Guaranteed by the caller.
-    let numbers = unsafe {
-        with_view(
-            latin1,
-            utf16,
-            length,
-            parse_list_of_floating_point_numbers,
-            parse_list_of_floating_point_numbers,
-        )
-    };
-    for number in numbers {
-        // SAFETY: Guaranteed by the caller.
-        unsafe { append(list, number) };
-    }
-}
-
 /// The value of the digits that the rules for parsing non-negative integers interpret in `input`, as AK's
 /// to_number<i64>() converts them, or an error where the rules return one. The inner none is a value that does not fit
 /// into an i64.
 fn non_negative_integer_digits_value<T: Copy + Into<u16>>(input: &[T]) -> Option<Option<i64>> {
     let (start, length) = integer_digits_range(input, true)?;
     Some(integer_digits_value(&input[start..start + length]))
+}
+
+/// See non_negative_integer_digits_value().
+fn non_negative_integer_digits_value_of_units(input: Utf16StringUnits<'_>) -> Option<Option<i64>> {
+    match input {
+        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => non_negative_integer_digits_value(units),
+        Utf16StringUnits::Utf16(units) => non_negative_integer_digits_value(units),
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/tables.html#dom-colgroup-span
+/// NB: The span of a column or column group element, which the table forming algorithm reads, is the value its span IDL
+///     attribute reflects, for its span attribute's value `value`.
+pub(crate) fn table_column_span(value: Option<Utf16StringUnits<'_>>) -> u32 {
+    // The span IDL attribute must reflect the content attribute of the same name. It is clamped to the range [1, 1000],
+    // and its default value is 1.
+    fn span<T: Copy + Into<u16>>(input: &[T]) -> u32 {
+        let Some((start, length)) = integer_digits_range(input, true) else {
+            return 1;
+        };
+        let digits = &input[start..start + length];
+        match integer_digits_value(digits) {
+            Some(span) => span.clamp(1, 1000) as u32,
+            // NB: If there is no value at this point, its magnitude is larger than i64::MAX. The digits can have a
+            //     minus sign in front of leading zeros, and a negative value is clamped to 1 like any other.
+            None if digits.first().is_some_and(|&unit| unit.into() == u16::from(b'-')) => 1,
+            None => 1000,
+        }
+    }
+    match value {
+        None => 1,
+        Some(Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units)) => span(units),
+        Some(Utf16StringUnits::Utf16(units)) => span(units),
+    }
 }
 
 /// Step 8 of the algorithm for processing rows: the colspan of a cell whose colspan attribute has the value C++ passes
@@ -1000,22 +956,20 @@ pub unsafe extern "C" fn rust_html_table_cell_column_span(
     utf16: *const u16,
     length: usize,
 ) -> u32 {
+    // SAFETY: Guaranteed by the caller.
+    let value = present.then(|| unsafe { units_of_view(latin1, utf16, length) });
+    table_cell_column_span(value)
+}
+
+/// Step 8 of the algorithm for processing rows: the colspan of a cell whose colspan attribute has the value `value`.
+/// https://html.spec.whatwg.org/multipage/tables.html#algorithm-for-processing-rows
+pub(crate) fn table_cell_column_span(value: Option<Utf16StringUnits<'_>>) -> u32 {
     // If the current cell has a colspan attribute, then parse that attribute's value, and let colspan be the result.
     // If parsing that value failed, or returned zero, or if the attribute is absent, then let colspan be 1, instead.
-    if !present {
+    let Some(value) = value else {
         return 1;
-    }
-    // SAFETY: Guaranteed by the caller.
-    let value = unsafe {
-        with_view(
-            latin1,
-            utf16,
-            length,
-            non_negative_integer_digits_value,
-            non_negative_integer_digits_value,
-        )
     };
-    match value {
+    match non_negative_integer_digits_value_of_units(value) {
         None | Some(Some(0)) => 1,
         // NB: If there is no value at this point the value must be larger than i64::MAX, so return the maximum value of
         //     1000.
@@ -1039,22 +993,20 @@ pub unsafe extern "C" fn rust_html_table_cell_row_span(
     utf16: *const u16,
     length: usize,
 ) -> u32 {
+    // SAFETY: Guaranteed by the caller.
+    let value = present.then(|| unsafe { units_of_view(latin1, utf16, length) });
+    table_cell_row_span(value)
+}
+
+/// Step 9 of the algorithm for processing rows: the rowspan of a cell whose rowspan attribute has the value `value`.
+/// https://html.spec.whatwg.org/multipage/tables.html#algorithm-for-processing-rows
+pub(crate) fn table_cell_row_span(value: Option<Utf16StringUnits<'_>>) -> u32 {
     // If the current cell has a rowspan attribute, then parse that attribute's value, and let rowspan be the result.
     // If parsing that value failed or if the attribute is absent, then let rowspan be 1, instead.
-    if !present {
+    let Some(value) = value else {
         return 1;
-    }
-    // SAFETY: Guaranteed by the caller.
-    let value = unsafe {
-        with_view(
-            latin1,
-            utf16,
-            length,
-            non_negative_integer_digits_value,
-            non_negative_integer_digits_value,
-        )
     };
-    match value {
+    match non_negative_integer_digits_value_of_units(value) {
         None => 1,
         // If rowspan is greater than 65534, let it be 65534 instead.
         // NB: If there is no value at this point the value must be larger than i64::MAX, so return the maximum value of

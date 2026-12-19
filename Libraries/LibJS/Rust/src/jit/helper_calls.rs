@@ -14,9 +14,10 @@ use libjs_runtime_macros::{jit_abi, jit_function_address};
 
 use crate::interpreter::vm::Vm;
 use crate::layout::value::Value;
+use crate::runtime::completion::Must;
 use crate::runtime::keyed_collections::canonicalize_keyed_collection_key;
 use crate::runtime::map::Map;
-use crate::runtime::regexp_prototype::regexp_builtin_exec_running_no_code;
+use crate::runtime::regexp_prototype::{RegExpPrototype, regexp_builtin_exec_running_no_code};
 use crate::runtime::string_prototype::{StringPrototype, trim_primitive_string};
 use crate::utf16::TrimMode;
 
@@ -36,11 +37,18 @@ pub fn address(intrinsic: Intrinsic) -> u64 {
         Intrinsic::StringPrototypeTrim => jit_function_address!(string_trim),
         Intrinsic::StringPrototypeTrimStart => jit_function_address!(string_trim_start),
         Intrinsic::StringPrototypeTrimEnd => jit_function_address!(string_trim_end),
+        Intrinsic::RegExpPrototypeTest => jit_function_address!(regexp_test),
         Intrinsic::RegExpPrototypeExec => jit_function_address!(regexp_exec),
+        Intrinsic::ArrayPrototypeShift => jit_function_address!(array_shift),
         Intrinsic::MapPrototypeGet => jit_function_address!(map_get),
+        Intrinsic::NumberConstructor => jit_function_address!(number_constructor),
+        Intrinsic::ObjectIs => jit_function_address!(object_is),
+        Intrinsic::ObjectKeys => jit_function_address!(object_keys),
+        Intrinsic::ObjectKeysLength => jit_function_address!(object_keys_length),
         Intrinsic::MapPrototypeHas => jit_function_address!(map_has),
         Intrinsic::FunctionPrototypeApply
         | Intrinsic::FunctionPrototypeCall
+        | Intrinsic::ArrayIsArray
         | Intrinsic::ArrayPrototypePush
         | Intrinsic::ArrayPrototypeSlice
         | Intrinsic::ArrayPrototypeSplice
@@ -53,8 +61,63 @@ pub fn address(intrinsic: Intrinsic) -> u64 {
         | Intrinsic::TypedArrayPrototypeLength
         | Intrinsic::MathMax
         | Intrinsic::MathMin
+        | Intrinsic::GlobalIsNaN
+        | Intrinsic::NumberIsNaN
         | Intrinsic::MathImul => 0,
     }
+}
+
+/// Number(value) agrees with ToNumber for these primitives. Leave observable coercion,
+/// Symbol errors and the special BigInt conversion to the native call.
+#[jit_abi]
+extern "C" fn number_constructor(vm: &Vm, _receiver: u64, argument: u64) -> u64 {
+    let argument = Value::from_bits(argument);
+    if argument.is_object() || argument.is_symbol() || argument.is_bigint() {
+        return Value::EMPTY.0;
+    }
+    argument.to_number(vm).must().0
+}
+
+/// Object.keys(argument) when enumeration only needs the shape. The builder checks
+/// that the builtin belongs to the calling realm, which supplies the array prototype.
+#[jit_abi]
+extern "C" fn object_keys(vm: &Vm, _receiver: u64, argument: u64) -> u64 {
+    let argument = Value::from_bits(argument);
+    if !argument.is_object() {
+        return Value::EMPTY.0;
+    }
+    let realm = vm.current_realm().expect("JIT code runs in a realm");
+    crate::runtime::object_constructor::try_keys_from_shape(vm, realm, argument.as_object())
+        .unwrap_or(Value::EMPTY)
+        .0
+}
+
+/// Object.keys(argument).length, or -1 to resume at the call without running any user code.
+#[jit_abi]
+extern "C" fn object_keys_length(_vm: &Vm, _receiver: u64, argument: u64) -> u64 {
+    let argument = Value::from_bits(argument);
+    if argument.is_object() {
+        let object = argument.as_object();
+        if object.own_property_keys_are_those_of_its_shape()
+            && let Some(count) = object.shape().cached_enumerable_string_key_count()
+        {
+            return count as u64;
+        }
+    }
+    u64::from(u32::MAX)
+}
+
+/// Object.is compares even NaN to itself. Identical bits always suffice, including for signed zero.
+#[jit_abi]
+extern "C" fn object_is(_vm: &Vm, _receiver: u64, lhs: u64, rhs: u64) -> u64 {
+    if lhs == rhs {
+        return 1;
+    }
+    let (lhs, rhs) = (Value::from_bits(lhs), Value::from_bits(rhs));
+    if lhs.is_string() && rhs.is_string() {
+        return u64::from(*lhs.as_string() == *rhs.as_string());
+    }
+    u64::from(crate::runtime::value::same_value(lhs, rhs))
 }
 
 /// The string of a value JIT code checked to be a string.
@@ -77,7 +140,7 @@ extern "C" fn string_index_of(_vm: &Vm, string_value: u64, search_string: u64, p
     int32(StringPrototype::index_of_string(
         string_value.as_string(),
         search_string.as_string(),
-        f64::from(position),
+        position,
     ))
 }
 
@@ -100,7 +163,7 @@ extern "C" fn string_last_index_of(_vm: &Vm, string_value: u64, search_string: u
     int32(StringPrototype::last_index_of_string(
         string_value.as_string(),
         search_string.as_string(),
-        f64::from(position),
+        position,
     ))
 }
 
@@ -111,7 +174,7 @@ extern "C" fn string_includes(_vm: &Vm, string_value: u64, search_string: u64, p
     u64::from(StringPrototype::includes_string(
         string_value.as_string(),
         search_string.as_string(),
-        f64::from(position),
+        position,
     ))
 }
 
@@ -122,7 +185,7 @@ extern "C" fn string_starts_with(_vm: &Vm, string_value: u64, search_string: u64
     u64::from(StringPrototype::starts_with_string(
         string_value.as_string(),
         search_string.as_string(),
-        f64::from(position),
+        position,
     ))
 }
 
@@ -133,20 +196,20 @@ extern "C" fn string_ends_with(_vm: &Vm, string_value: u64, search_string: u64, 
     u64::from(StringPrototype::ends_with_string(
         string_value.as_string(),
         search_string.as_string(),
-        f64::from(end_position),
+        end_position,
     ))
 }
 
 /// `string.slice(start, end)`.
 #[jit_abi]
 extern "C" fn string_slice(vm: &Vm, string_value: u64, start: i32, end: i32) -> u64 {
-    StringPrototype::slice_string(vm, string(string_value).as_string(), f64::from(start), f64::from(end)).0
+    StringPrototype::slice_string(vm, string(string_value).as_string(), start, end).0
 }
 
 /// `string.substring(start, end)`.
 #[jit_abi]
 extern "C" fn string_substring(vm: &Vm, string_value: u64, start: i32, end: i32) -> u64 {
-    StringPrototype::substring_string(vm, string(string_value).as_string(), f64::from(start), f64::from(end)).0
+    StringPrototype::substring_string(vm, string(string_value).as_string(), start, end).0
 }
 
 /// `string.trim()`.
@@ -167,12 +230,38 @@ extern "C" fn string_trim_end(vm: &Vm, string_value: u64) -> u64 {
     trim_primitive_string(vm, string(string_value).as_string(), TrimMode::Right).0
 }
 
+/// `regexp.test(string)`, or the empty value when the call needs the ordinary path.
+#[jit_abi]
+extern "C" fn regexp_test(vm: &Vm, regexp: u64, string_value: u64) -> u64 {
+    let receiver = Value::from_bits(regexp);
+    if !receiver.is_object() {
+        return Value::EMPTY.0;
+    }
+    RegExpPrototype::test_running_no_code(vm, receiver.as_object(), string(string_value).as_string())
+        .ok()
+        .flatten()
+        .unwrap_or(Value::EMPTY)
+        .0
+}
+
 /// `regexp.exec(string)`, for a RegExp object `regexp` whose exec runs no code (see
 /// `regexp_builtin_exec_running_no_code()`).
 #[jit_abi]
 extern "C" fn regexp_exec(vm: &Vm, regexp: u64, string_value: u64) -> u64 {
     regexp_builtin_exec_running_no_code(vm, Value::from_bits(regexp), string(string_value).as_string())
         .map_or(Value::EMPTY.0, |result| result.0)
+}
+
+/// `array.shift()`, or the empty value where the call needs the ordinary path.
+#[jit_abi]
+extern "C" fn array_shift(_vm: &Vm, receiver: u64) -> u64 {
+    let receiver = Value::from_bits(receiver);
+    if !receiver.is_object() {
+        return Value::EMPTY.0;
+    }
+    crate::runtime::array_prototype::try_shift_array(receiver.as_object())
+        .unwrap_or(Value::EMPTY)
+        .0
 }
 
 /// The Map a `this` value is, if it is one.

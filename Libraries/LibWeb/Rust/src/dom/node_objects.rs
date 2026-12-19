@@ -47,6 +47,7 @@ use super::node_core::NODE_IS_CONNECTED;
 use super::node_core::NodePointer;
 use super::node_core::NodeType;
 use super::node_core::ProcessingInstructionCore;
+use super::node_core::TreeVersions;
 use super::node_ref::NodeRef;
 use super::prefix::AttrPrefix;
 use super::prefix::CharacterDataPrefix;
@@ -57,6 +58,7 @@ use super::prefix::NodePrefix;
 use super::prefix::ParentNodePrefix;
 use super::prefix::ShadowRootPrefix;
 use super::prefix::TextPrefix;
+use super::prefix::prefix_of;
 use super::qualified_name::QualifiedNameImpl;
 use super::slots::ShadowRootCore;
 use crate::stage::MainThread;
@@ -69,10 +71,7 @@ crate::stage::main_thread_ffi_entries!(without_host);
 #[repr(C)]
 pub struct NodeObjectHooks {
     pub text_vtable: *const c_void,
-    /// The vtable pointer of the SlottableMixin base of DOM::Text, which TextPrefix keeps in an opaque slot.
-    pub text_slottable_mixin_vtable: *const c_void,
     pub cdata_section_vtable: *const c_void,
-    pub cdata_section_slottable_mixin_vtable: *const c_void,
     pub comment_vtable: *const c_void,
     pub processing_instruction_vtable: *const c_void,
     pub document_type_vtable: *const c_void,
@@ -384,7 +383,25 @@ unsafe trait NodeObject: RustCell {
 const fn type_info_of<T: NodeObject>() -> CellTypeInfo {
     CellTypeInfo {
         external_memory_size: Some(external_memory_size),
-        ..cell::type_info_of::<T>(Some(finalize))
+        ..cell::type_info_of::<T>(Some(finalize_node_object))
+    }
+}
+
+/// Finalizes a node of a class whose objects Rust defines whole, which runs DOM::Node::finalize() where it has anything
+/// to do.
+///
+/// # Safety
+///
+/// Only LibGC calls it, with a dead node of a class whose objects Rust defines whole.
+unsafe extern "C" fn finalize_node_object(cell: *mut c_void) {
+    // OPTIMIZATION: DOM::Node::finalize() only frees the node's node directory slot, and none of these classes, nor
+    //               the classes DOM::Node derives from, override finalize() with anything else, which NodeObjects.cpp
+    //               asserts. A node without a slot needs no call.
+    // SAFETY: Guaranteed by the caller. Every such node starts with a NodePrefix.
+    unsafe {
+        if prefix_of::<NodePrefix, _>(cell.cast_const()).node_directory_slot.get() != 0 {
+            (node_objects().hooks.finalize)(&*cell.cast::<NodeCell>());
+        }
     }
 }
 
@@ -421,23 +438,39 @@ unsafe extern "C" fn external_memory_size(cell: *const c_void) -> usize {
 /// LibGC must be destroying the object, which nothing reads after this but its Drop.
 #[inline(always)]
 unsafe fn destroy_slots<T: NodeObject>(object: &T) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { (node_objects().hooks.destroy_slots)(object.node()) }
+    let objects = node_objects();
+    // SAFETY: Guaranteed by the caller. The object starts with its NodePrefix.
+    unsafe {
+        let node = prefix_of::<NodePrefix, _>(core::ptr::from_ref(object));
+        // OPTIMIZATION: Releasing the reference to the GC::WeakImpl of the node's wrapper here, as the destructor of
+        //               the GC::Weak would, leaves the member holding the null impl, whose destructor does nothing. The
+        //               C++ destructor runs only where another member in the slots holds something to release, see
+        //               NodePrefix::needs_cxx_destroy(). The class of the node is a shell with no members of its own,
+        //               and destroy_slots runs DOM::Node::~Node(), not the destructor of the class.
+        node.event_target
+            .wrappable
+            .release_main_world_wrapper(objects.null_weak_impl);
+        if node.needs_cxx_destroy() {
+            (objects.hooks.destroy_slots)(object.node());
+        }
+    }
 }
 
-/// Allocates a node of `T` in the heap of `document`, whose value `make` makes from its node pointer, with `allocator`,
+/// Allocates a node of `T` in the heap of `context`, whose value `make` makes from its node pointer, with `allocator`,
 /// which must be one of objects of `T`. Can collect garbage, which `make` cannot.
 #[inline(always)]
 pub(super) fn allocate<T: RustCell>(
     _main_thread: &mut MainThread<'_>,
-    document: NodeRef,
+    context: NodeRef,
     allocator: &Allocator,
     make: impl FnOnce(NodePointer) -> T,
 ) -> NodeRef {
-    // SAFETY: The document is live, and its heap is that of the main thread, whose token the caller holds.
-    let heap = unsafe { cell::heap_of(NonNull::from(document.cell())) };
-    // SAFETY: The allocator is one of objects of T. The document, which the caller holds on the stack, outlives a
-    //         collection the allocation runs, and `make` neither allocates nor reads the cell.
+    // OPTIMIZATION: The document keeps the address of its heap, so that making a node asks LibGC for it no more.
+    // NB: The heap of the document is that of the main thread, whose token the caller holds.
+    let heap = context.document_core().heap();
+    // SAFETY: The allocator is one of objects of T. The caller holds the context node on the stack, keeping
+    //         its document alive across any collection the allocation runs. `make` neither allocates nor reads
+    //         the cell.
     let object = unsafe {
         cell::allocate_with(heap, allocator, |cell: NonNull<T>| {
             // SAFETY: A NodeCell has no size, so the uninitialized storage is one.
@@ -720,35 +753,31 @@ pub(super) fn clone_single_node(main_thread: &mut MainThread<'_>, document: Node
     Some(copy)
 }
 
-/// The prefix of a new Text node of the class `class_id`, whose C++ class has the vtable pointer of `words` and the
-/// SlottableMixin vtable pointer `slottable_mixin_vtable`.
+/// The prefix of a new Text node of the class `class_id`, whose C++ class has the vtable pointer of `words`.
 #[inline(always)]
 fn text_prefix(
     words: CxxWords,
-    slottable_mixin_vtable: *const c_void,
     class_id: NodeClassId,
     node_type: NodeType,
     node: NodePointer,
     document: NodePointer,
     data: ak::Utf16String,
 ) -> TextPrefix {
-    TextPrefix::new(
-        CharacterDataPrefix {
-            node: NodePrefix::new(words, class_id, node_type, node, document),
-            core: CharacterDataCore::new(data),
-        },
-        slottable_mixin_vtable.addr() as u64,
-    )
+    TextPrefix::new(CharacterDataPrefix {
+        node: NodePrefix::new(words, class_id, node_type, node, document),
+        core: CharacterDataCore::new(data),
+    })
 }
 
-/// A new Text node with the node document `document` and the data `data`.
-pub(crate) fn create_text(main_thread: &mut MainThread<'_>, document: NodeRef, data: ak::Utf16String) -> NodeRef {
+/// A new Text node with the data `data` in the node document of `context`.
+pub(crate) fn create_text(main_thread: &mut MainThread<'_>, context: NodeRef, data: ak::Utf16String) -> NodeRef {
     let objects = node_objects();
-    let document_pointer = document.pointer();
-    allocate(main_thread, document, &objects.text, |node| TextObject {
+    // OPTIMIZATION: The node document is already a compressed pointer, even for
+    //               the document itself. Use it as is when initializing a new node.
+    let document_pointer = context.core().document();
+    allocate(main_thread, context, &objects.text, |node| TextObject {
         text: text_prefix(
             objects.words(objects.hooks.text_vtable),
-            objects.hooks.text_slottable_mixin_vtable,
             NodeClassId::Text,
             NodeType::TEXT_NODE,
             node,
@@ -759,18 +788,17 @@ pub(crate) fn create_text(main_thread: &mut MainThread<'_>, document: NodeRef, d
 }
 
 /// A new CDATASection node with the node document `document` and the data `data`.
-pub(super) fn create_cdata_section(
+pub(crate) fn create_cdata_section(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
     data: ak::Utf16String,
 ) -> NodeRef {
     let objects = node_objects();
-    let document_pointer = document.pointer();
+    let document_pointer = document.core().document();
     allocate(main_thread, document, &objects.cdata_section, |node| {
         CDATASectionObject {
             text: text_prefix(
                 objects.words(objects.hooks.cdata_section_vtable),
-                objects.hooks.cdata_section_slottable_mixin_vtable,
                 NodeClassId::CDATASection,
                 NodeType::CDATA_SECTION_NODE,
                 node,
@@ -782,10 +810,10 @@ pub(super) fn create_cdata_section(
 }
 
 /// A new Comment node with the node document `document` and the data `data`.
-pub(super) fn create_comment(main_thread: &mut MainThread<'_>, document: NodeRef, data: ak::Utf16String) -> NodeRef {
+pub(crate) fn create_comment(main_thread: &mut MainThread<'_>, document: NodeRef, data: ak::Utf16String) -> NodeRef {
     let objects = node_objects();
     let words = objects.words(objects.hooks.comment_vtable);
-    let document_pointer = document.pointer();
+    let document_pointer = document.core().document();
     allocate(main_thread, document, &objects.comment, |node| CommentObject {
         character_data: CharacterDataPrefix {
             node: NodePrefix::new(
@@ -801,7 +829,7 @@ pub(super) fn create_comment(main_thread: &mut MainThread<'_>, document: NodeRef
 }
 
 /// A new ProcessingInstruction node with the node document `document`, the data `data` and the target `target`.
-pub(super) fn create_processing_instruction(
+pub(crate) fn create_processing_instruction(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
     data: ak::Utf16String,
@@ -809,7 +837,7 @@ pub(super) fn create_processing_instruction(
 ) -> NodeRef {
     let objects = node_objects();
     let words = objects.words(objects.hooks.processing_instruction_vtable);
-    let document_pointer = document.pointer();
+    let document_pointer = document.core().document();
     allocate(main_thread, document, &objects.processing_instruction, |node| {
         ProcessingInstructionObject {
             character_data: CharacterDataPrefix {
@@ -827,12 +855,8 @@ pub(super) fn create_processing_instruction(
     })
 }
 
-/// Where a DOM::DOMImplementation keeps the pointer to its associated document, in bytes from the start of its cell,
-/// which DOMImplementation.cpp asserts.
-pub const DOM_IMPLEMENTATION_DOCUMENT_OFFSET: usize = 24;
-
 /// A new DocumentType node with the node document `document`, and the name, public ID and system ID given.
-pub(super) fn create_document_type(
+pub(crate) fn create_document_type(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
     name: ak::Utf16FlyString,
@@ -841,7 +865,7 @@ pub(super) fn create_document_type(
 ) -> NodeRef {
     let objects = node_objects();
     let words = objects.words(objects.hooks.document_type_vtable);
-    let document_pointer = document.pointer();
+    let document_pointer = document.core().document();
     allocate(main_thread, document, &objects.document_type, |node| {
         DocumentTypeObject {
             node: NodePrefix::new(
@@ -867,7 +891,7 @@ pub(super) fn create_attr(
 ) -> NodeRef {
     let objects = node_objects();
     let words = objects.words(objects.hooks.attr_vtable);
-    let document_pointer = document.pointer();
+    let document_pointer = document.core().document();
     allocate(main_thread, document, &objects.attr, |node| AttrObject {
         attr: AttrPrefix {
             node: NodePrefix::new(
@@ -886,7 +910,7 @@ pub(super) fn create_attr(
 pub(crate) fn create_document_fragment(main_thread: &mut MainThread<'_>, document: NodeRef) -> NodeRef {
     let objects = node_objects();
     let words = objects.words(objects.hooks.document_fragment_vtable);
-    let document_pointer = document.pointer();
+    let document_pointer = document.core().document();
     allocate(main_thread, document, &objects.document_fragment, |node| {
         DocumentFragmentObject {
             document_fragment: DocumentFragmentPrefix {
@@ -897,6 +921,7 @@ pub(crate) fn create_document_fragment(main_thread: &mut MainThread<'_>, documen
                     node,
                     document_pointer,
                 )),
+                tree_versions: TreeVersions::new(),
                 core: DocumentFragmentCore::new(),
             },
         }
@@ -914,7 +939,7 @@ pub(super) fn create_shadow_root(
     let objects = node_objects();
     // NB: The constructor of DOM::ShadowRoot writes the vtable pointer.
     let words = objects.words(core::ptr::null());
-    let document_pointer = document.pointer();
+    let document_pointer = document.core().document();
     let host_pointer = host.pointer();
     allocate(main_thread, document, &objects.shadow_root, |node| {
         let node_prefix = NodePrefix::new(
@@ -931,6 +956,7 @@ pub(super) fn create_shadow_root(
             shadow_root: ShadowRootPrefix {
                 document_fragment: DocumentFragmentPrefix {
                     parent_node: ParentNodePrefix::new(node_prefix),
+                    tree_versions: TreeVersions::new(),
                     core: DocumentFragmentCore::with_host(host_pointer),
                 },
                 core: ShadowRootCore::new(),
@@ -973,7 +999,7 @@ unsafe fn create_document(
             let node_prefix = NodePrefix::new(words, class_id, NodeType::DOCUMENT_NODE, node, node);
             node_prefix.core.set_initial_flags(NODE_IS_CONNECTED);
             DocumentObject {
-                document: DocumentPrefix::new(ParentNodePrefix::new(node_prefix)),
+                document: DocumentPrefix::new(ParentNodePrefix::new(node_prefix), heap),
             }
         })
     };
@@ -1081,9 +1107,7 @@ pub unsafe extern "C" fn rust_dom_create_processing_instruction(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_create_document_type(document: &NodeCell) -> NonNull<NodeCell> {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
     let node = create_document_type(
         &mut main_thread,
         document,
@@ -1132,9 +1156,7 @@ pub unsafe extern "C" fn rust_dom_create_attr(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_create_document_fragment(document: &NodeCell) -> NonNull<NodeCell> {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
     let node = create_document_fragment(&mut main_thread, document);
     NonNull::from(node.cell())
 }
@@ -1184,13 +1206,13 @@ pub unsafe extern "C" fn rust_dom_create_document(
 }
 
 // NB: The C++ classes assert that they have the sizes and alignments of these.
-const _: () = assert!(size_of::<TextObject>() == 128 && align_of::<TextObject>() == 8);
-const _: () = assert!(size_of::<CDATASectionObject>() == 128 && align_of::<CDATASectionObject>() == 8);
+const _: () = assert!(size_of::<TextObject>() == 104 && align_of::<TextObject>() == 8);
+const _: () = assert!(size_of::<CDATASectionObject>() == 104 && align_of::<CDATASectionObject>() == 8);
 const _: () = assert!(size_of::<CommentObject>() == 104 && align_of::<CommentObject>() == 8);
 const _: () =
     assert!(size_of::<ProcessingInstructionObject>() == 112 && align_of::<ProcessingInstructionObject>() == 8);
 const _: () = assert!(size_of::<DocumentTypeObject>() == 120 && align_of::<DocumentTypeObject>() == 8);
 const _: () = assert!(size_of::<AttrObject>() == 120 && align_of::<AttrObject>() == 8);
 const _: () = assert!(size_of::<DocumentFragmentObject>() == 120 && align_of::<DocumentFragmentObject>() == 8);
-const _: () = assert!(size_of::<ShadowRootObject>() == 168 && align_of::<ShadowRootObject>() == 8);
+const _: () = assert!(size_of::<ShadowRootObject>() == 176 && align_of::<ShadowRootObject>() == 8);
 const _: () = assert!(size_of::<DocumentObject>() == size_of::<DocumentPrefix>() && align_of::<DocumentObject>() == 8);

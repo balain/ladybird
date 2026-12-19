@@ -14,7 +14,9 @@ use std::rc::Rc;
 use ak::{Utf16String, Utf16StringUnits};
 use libjs_rust::api::{Gc, Must, Object, PrimitiveString, PropertyKey, Value, Vm};
 use libwasm_engine::module::{Import, ImportDescription};
-use libwasm_engine::runtime::{FunctionAddress, HostFunction, HostOutcome, Store, Trap, Value as WasmValue};
+use libwasm_engine::runtime::{
+    FunctionAddress, HostFunction, HostOutcome, MarkedValues, Store, Trap, Value as WasmValue,
+};
 use libwasm_engine::types::{GlobalType, HeapType, RefType, ValType};
 
 use crate::bindings::conversions::UsvString;
@@ -174,7 +176,7 @@ fn char_code_at(string: Gc<PrimitiveString>, index: u32) -> i32 {
     reason = "the steps of every builtin have the one type, and some can trap"
 )]
 mod js_string_builtins {
-    use libjs_rust::api::{Must, PrimitiveString, Vm};
+    use libjs_rust::api::{Must, PrimitiveString, Vm, max_js_string_length};
     use libwasm_engine::runtime::{Trap, Value as WasmValue};
 
     use super::{
@@ -393,7 +395,7 @@ mod js_string_builtins {
         // 3. Return ! Call(String.prototype.concat, first, « second »).
         // NB: String.prototype.concat makes a rope, so code that appends piece by piece does not copy the string so far
         //     on every append. It throws a RangeError if the result would be too long, which traps here instead.
-        if second.length_in_utf16_code_units() >= u32::MAX as usize - first.length_in_utf16_code_units() {
+        if first.length_in_utf16_code_units() + second.length_in_utf16_code_units() > max_js_string_length() {
             return Err(trap("Invalid string length"));
         }
         let result = PrimitiveString::create_from_concatenation(vm, first, second).must();
@@ -717,13 +719,19 @@ pub(crate) fn validate_builtins_and_imported_strings(
 /// The steps of a builtin's host function, and the index of the builtin in its set.
 struct BuiltinFunction {
     steps: BuiltinSteps,
+    results: Vec<ValType>,
     index: u32,
 }
 
 impl HostFunction for BuiltinFunction {
-    fn call(&self, _: &mut Store, arguments: &[WasmValue]) -> Result<HostOutcome, Trap> {
+    fn call(&self, store: &mut Store, arguments: &[WasmValue]) -> Result<HostOutcome, Trap> {
         let vm = Agent::current().vm();
-        (self.steps)(vm, arguments).map(|result| HostOutcome::Return(vec![result]))
+        let result = (self.steps)(vm, arguments)?;
+        Ok(HostOutcome::Return(MarkedValues::of_types(
+            store,
+            &[result],
+            &self.results,
+        )))
     }
 
     fn user_data(&self) -> *mut c_void {
@@ -738,16 +746,21 @@ fn create_a_builtin_function(
     steps: BuiltinSteps,
     index: u32,
 ) -> FunctionAddress {
+    let agent = Agent::the(vm);
+    let ty = function_type_in_store(vm, agent.builtin_types_module(), function_type as u32);
+
     // 1. Let hostfunc be a host function which executes steps when called.
-    let host_function = Rc::new(BuiltinFunction { steps, index });
+    let host_function = Rc::new(BuiltinFunction {
+        steps,
+        results: ty.results.clone(),
+        index,
+    });
 
     // 2. Let store be the surrounding agent's associated store.
     // 3. Let (store, funcaddr) be func_alloc(store, funcType, hostfunc).
     // 4. Set the surrounding agent's associated store to store.
     // 5. Return funcaddr.
     // NB: The index is the builtin's position in its set, which names the Exported Function made for it.
-    let agent = Agent::the(vm);
-    let ty = function_type_in_store(vm, agent.builtin_types_module(), function_type as u32);
     agent.store().allocate_host_function(ty, host_function)
 }
 

@@ -9,7 +9,7 @@
 
 use crate::scrolling::smooth_scroll_animation::SmoothScrollAnimation;
 use crate::scrolling::{DisplayList, FirstWheelStepRouteForTesting, ScrollAnimationKind};
-use crate::time::Duration;
+use ak::time::Duration;
 use libgfx_rust::FloatPoint;
 use std::sync::Arc;
 
@@ -31,6 +31,29 @@ pub unsafe extern "C" fn ladybird_web_force_dark_should_filter_image(
     let colors = unsafe { ak::slice_from_raw_parts(samples.cast::<libgfx_rust::Color>(), count) };
     let features = crate::force_dark::features_from_samples(colors, transparency_ratio);
     crate::force_dark::should_filter(&features)
+}
+
+/// Decide if force-dark should invert an image drawn as a fill; see ladybird_web_force_dark_should_filter_image().
+///
+/// # Safety
+/// `samples` must point to `count` packed colors, or be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ladybird_web_force_dark_should_filter_fill_image(
+    samples: *const u32,
+    count: usize,
+    transparency_ratio: f32,
+) -> bool {
+    if samples.is_null() || count == 0 {
+        return false;
+    }
+    let colors = unsafe { ak::slice_from_raw_parts(samples.cast::<libgfx_rust::Color>(), count) };
+    let features = crate::force_dark::features_from_samples(colors, transparency_ratio);
+    crate::force_dark::should_filter_fill(colors, &features)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ladybird_web_force_dark_canvas_is_already_dark(red: u8, green: u8, blue: u8) -> bool {
+    crate::force_dark::canvas_is_already_dark(libgfx_rust::Color::from_rgb(red, green, blue))
 }
 
 #[unsafe(no_mangle)]

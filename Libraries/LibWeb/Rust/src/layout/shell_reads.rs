@@ -71,12 +71,6 @@ pub extern "C" fn layout_row_link_shell(host: &DocumentHost, id: NodeSlotId, lin
     shell_of(host, node_read(), (!linked.is_invalid()).then_some(linked))
 }
 
-/// The row `id` links to, or the invalid slot. It makes no layout node.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_link(host: &DocumentHost, id: NodeSlotId, link: FfiNodeLink) -> NodeSlotId {
-    rows(host, node_read()).link(id, link)
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn layout_row_generated_for(host: &DocumentHost, id: NodeSlotId) -> u8 {
     identities(host, node_read()).generated_for(id)
@@ -186,52 +180,6 @@ pub extern "C" fn layout_row_bound_to_style_node(host: &DocumentHost, read: &Beg
         .unwrap_or(NodeSlotId::INVALID)
 }
 
-/// Whether a row of `host`'s document may make an element contentful, as paint timing defines it: by holding text that
-/// is not all white space or replaced content, or by observing an image its style holds. It errs towards yes, as the
-/// rows do not say whether an image is available, and it makes no layout node. It follows `is_contentful()` of
-/// PaintTiming.cpp.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_rows_may_be_contentful(host: &DocumentHost, read: &BegunRead) -> bool {
-    // NB: The rows come first, as bringing them up to date may give a row its image observers.
-    let rows = rows(host, read);
-    !host.host_tables().image_observer_sets.borrow().is_empty() || rows.any_row_may_be_contentful()
-}
-
-/// Whether a text row of `host`'s document may have been given new rendered text since paint timing last took the text
-/// rows, which it answers without asking the render state: it errs towards yes while a frame flies.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_text_rows_may_await_first_paint(host: &DocumentHost) -> bool {
-    host.text_rows_may_await_first_paint()
-}
-
-/// Hands `push_row` each text row of `host`'s document that was given new rendered text since the last take, once and
-/// as the layout node of its text node (see [`crate::layout::LayoutNodeArena::take_text_rows_for_first_paint`]).
-///
-/// # Safety
-///
-/// `push_row` must be safe to call with `context`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn layout_take_text_rows_for_first_paint(
-    host: &DocumentHost,
-    read: &BegunRead,
-    context: *mut c_void,
-    push_row: unsafe extern "C" fn(*mut c_void, NodeSlotId),
-) {
-    let rows = read_arena(host, read, (), |arena, ()| arena.take_text_rows_for_first_paint());
-    for row in rows {
-        // SAFETY: The caller vouches for calling push_row with context.
-        unsafe { push_row(context, row) };
-    }
-}
-
-/// Stops noting the text rows of `host`'s document for paint timing, which will never take them again.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_stop_noting_text_rows_for_first_paint(host: &DocumentHost, read: &BegunRead) {
-    read_arena(host, read, (), |arena, ()| {
-        arena.stop_noting_text_rows_for_first_paint();
-    });
-}
-
 /// The content size of the committed box of the row the element with `style_node` is bound to, or none where the
 /// element has no row or its row no committed box. It makes no layout node, so a host callback a layout round makes
 /// on the render owner may ask it.
@@ -294,8 +242,7 @@ pub extern "C" fn layout_row_containing_block_shell_if_live(host: &DocumentHost,
 }
 
 /// The row of the box whose content box the row is laid out against, or the invalid slot. It makes no layout node.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_containing_block_if_live(host: &DocumentHost, id: NodeSlotId) -> NodeSlotId {
+pub(crate) fn layout_row_containing_block_if_live(host: &DocumentHost, id: NodeSlotId) -> NodeSlotId {
     read_rows(host, |rows| rows.node_containing_block_if_live(id)).unwrap_or(NodeSlotId::INVALID)
 }
 
@@ -340,17 +287,51 @@ pub extern "C" fn layout_row_paintable_layout_node_shell(
     shell_of(host, read, populated.then_some(slot))
 }
 
+/// The z-index a box paints at, where it has one that applies; the boxes of the top layer have the highest.
 #[unsafe(no_mangle)]
-pub extern "C" fn layout_row_paintable_is_positioned(host: &DocumentHost, slot: NodeSlotId) -> bool {
+pub extern "C" fn layout_row_effective_z_index(host: &DocumentHost, id: NodeSlotId, z_index: &mut i32) -> bool {
     read_rows(host, |rows| {
-        rows.paintable_row_is_populated(slot) && crate::painting::style_queries::is_positioned(rows, slot)
+        match crate::painting::style_queries::effective_z_index(rows, id) {
+            Some(value) => {
+                *z_index = value;
+                true
+            }
+            None => false,
+        }
     })
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn layout_row_paintable_is_chrome_mirrored(host: &DocumentHost, slot: NodeSlotId) -> bool {
+pub extern "C" fn layout_row_order_for_painting(host: &DocumentHost, id: NodeSlotId) -> i32 {
+    read_rows(host, |rows| crate::painting::paint_order::order_for_painting(rows, id))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn layout_row_background_samples(
+    host: &DocumentHost,
+    id: NodeSlotId,
+    viewport: &super::FfiCssPixelRect,
+    image_samples: &mut u64,
+) -> u64 {
+    let (color, images) = read_rows(host, |rows| {
+        crate::painting::record::paint::background_resolution::background_samples(rows, id, (*viewport).into())
+    });
+    *image_samples = images;
+    color
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn layout_row_alters_what_it_paints(host: &DocumentHost, id: NodeSlotId) -> bool {
     read_rows(host, |rows| {
-        crate::painting::chrome_geometry::is_chrome_mirrored(rows, slot)
+        rows.node_style_if_live(id)
+            .is_some_and(crate::painting::style_queries::alters_what_it_paints)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn layout_row_establishes_stacking_context(host: &DocumentHost, id: NodeSlotId) -> bool {
+    read_rows(host, |rows| {
+        crate::painting::style_queries::establishes_stacking_context(rows, id)
     })
 }
 

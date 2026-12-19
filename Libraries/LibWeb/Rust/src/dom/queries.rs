@@ -9,17 +9,18 @@
 
 use super::attr::attr_value;
 use super::attr::same_namespace_and_local_name;
-use super::node::Node;
 use super::node::NodeCell;
 use super::node_class::NodeClassId;
 use super::node_core::NodeType;
 use super::node_ref::NodeRef;
+use super::qualified_name::XML_NAMESPACE;
 use super::slots::is_slot;
 use super::slots::slot_finds_slottables;
 use super::strings::BorrowedString;
 use super::strings::FlyStringField;
 use super::strings::units_equal;
 use super::strings::units_equal_ascii;
+use crate::editing::algorithms::is_text;
 use crate::stage::MainThread;
 use ak::Utf16StringUnits;
 use smallvec::SmallVec;
@@ -135,7 +136,7 @@ fn compare_tree_positions(node1: NodeRef, node2: NodeRef, attr1: bool, attr2: bo
 }
 
 /// https://dom.spec.whatwg.org/#dom-node-comparedocumentposition
-pub(super) fn compare_document_position(this: NodeRef, other: NodeRef) -> u16 {
+pub(crate) fn compare_document_position(this: NodeRef, other: NodeRef) -> u16 {
     // The compareDocumentPosition(other) method steps are:
 
     // 1. If this is other, then return zero.
@@ -245,9 +246,7 @@ pub(super) fn shadow_including_root(node: NodeRef) -> NodeRef {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_shadow_including_root(node: &NodeCell) -> &NodeCell {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (_, node) = unsafe { main_thread_and_node(node) };
     // SAFETY: The root is live as long as the node is.
     unsafe { &*core::ptr::from_ref(shadow_including_root(node).cell()) }
 }
@@ -396,21 +395,6 @@ pub unsafe extern "C" fn rust_dom_is_closed_shadow_hidden_from(a: &NodeCell, b: 
     is_closed_shadow_hidden_from(a, b)
 }
 
-/// Whether `a` is a host-including inclusive ancestor of `b`, for DOM::Node.
-/// https://dom.spec.whatwg.org/#concept-tree-host-including-inclusive-ancestor
-///
-/// # Safety
-///
-/// The nodes must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_is_host_including_inclusive_ancestor_of(a: &NodeCell, b: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The nodes are live, and nothing changes the DOM while the walk reads it.
-    let [a, b] = [a, b].map(|cell| unsafe { Node::from_cell(cell, &main_thread) });
-    a.is_host_including_inclusive_ancestor_of(b)
-}
-
 /// The shadow root whose tree holds the node, where it is no shadow root, or the one whose tree holds the host of the
 /// shadow root the node is, or none.
 fn containing_shadow_root(node: NodeRef) -> Option<NodeRef> {
@@ -429,9 +413,7 @@ fn containing_shadow_root(node: NodeRef) -> Option<NodeRef> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_containing_shadow_root(node: &NodeCell) -> Option<&NodeCell> {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (_, node) = unsafe { main_thread_and_node(node) };
     // SAFETY: The shadow root is live as long as the node is.
     containing_shadow_root(node).map(|root| unsafe { &*core::ptr::from_ref(root.cell()) })
 }
@@ -513,45 +495,10 @@ pub(super) fn concatenated_data(main_thread: &MainThread<'_>, nodes: impl Iterat
     units.into_string()
 }
 
-/// Whether the node is a Text node, which a CDATASection node is too.
-#[inline(always)]
-pub(super) fn is_text(node: NodeRef) -> bool {
-    matches!(node.node_type(), NodeType::TEXT_NODE | NodeType::CDATA_SECTION_NODE)
-}
-
 /// The Text node descendants of `node`, in tree order.
 pub(super) fn text_descendants(node: NodeRef) -> impl Iterator<Item = NodeRef> {
-    let mut current = node.first_child();
-    core::iter::from_fn(move || {
-        loop {
-            let candidate = current?;
-            let candidate_is_text = is_text(candidate);
-            // NB: The walk goes down first, then to the next sibling of the nearest inclusive ancestor that has one,
-            //     and stops back at the node. A Text node has no children.
-            let first_child = match candidate_is_text {
-                true => None,
-                false => candidate.first_child(),
-            };
-            current = first_child.or_else(|| {
-                let mut up = candidate;
-                loop {
-                    if up == node {
-                        return None;
-                    }
-                    if let Some(next) = up.next_sibling() {
-                        return Some(next);
-                    }
-                    up = up.parent()?;
-                    if up == node {
-                        return None;
-                    }
-                }
-            });
-            if candidate_is_text {
-                return Some(candidate);
-            }
-        }
-    })
+    core::iter::successors(node.next_in_subtree(node), move |current| current.next_in_subtree(node))
+        .filter(|candidate| is_text(*candidate))
 }
 
 /// https://dom.spec.whatwg.org/#concept-descendant-text-content
@@ -570,9 +517,7 @@ pub(crate) fn descendant_text_content(main_thread: &MainThread<'_>, node: NodeRe
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_descendant_text_content(node: &NodeCell) -> usize {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (main_thread, node) = unsafe { main_thread_and_node(node) };
     descendant_text_content(&main_thread, node).into_raw()
 }
 
@@ -585,9 +530,7 @@ pub unsafe extern "C" fn rust_dom_descendant_text_content(node: &NodeCell) -> us
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_child_text_content(node: &NodeCell) -> usize {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (main_thread, node) = unsafe { main_thread_and_node(node) };
     child_text_content(&main_thread, node).into_raw()
 }
 
@@ -722,10 +665,10 @@ pub(super) fn locate_a_namespace(node: NodeRef, prefix: Option<BorrowedString>) 
             }
             let matches = match (prefix, name.prefix()) {
                 (Some(prefix), Some(attribute_prefix)) => {
-                    units_equal_ascii(attribute_prefix.units(), "xmlns")
+                    attribute_prefix.raw_identity() == ak::fly_string_raw!("xmlns")
                         && units_equal(name.local_name().units(), prefix.units())
                 }
-                (None, None) => units_equal_ascii(name.local_name().units(), "xmlns"),
+                (None, None) => name.local_name().raw_identity() == ak::fly_string_raw!("xmlns"),
                 _ => false,
             };
             if matches {
@@ -766,7 +709,7 @@ fn locate_a_namespace_prefix(mut element: NodeRef, namespace: BorrowedString) ->
             let name = attribute.name().parts();
             if name
                 .prefix()
-                .is_some_and(|prefix| units_equal_ascii(prefix.units(), "xmlns"))
+                .is_some_and(|prefix| prefix.raw_identity() == ak::fly_string_raw!("xmlns"))
                 && units_equal(attribute.value().units(), namespace.units())
             {
                 return LocatedNamespace::string(name.local_name().raw_identity());
@@ -783,10 +726,9 @@ fn locate_a_namespace_prefix(mut element: NodeRef, namespace: BorrowedString) ->
     }
 }
 
-/// A namespace prefix that is in scope for a node, as get_in_scope_prefixes() hands it to C++.
-#[repr(C)]
+/// A namespace prefix that is in scope for a node.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum InScopePrefixKind {
+enum InScopePrefixKind {
     Xml,
     Xmlns,
     /// The empty string.
@@ -813,7 +755,7 @@ impl SeenPrefix {
         }
     }
 
-    fn borrowed(&self) -> BorrowedString {
+    fn borrowed(&self) -> BorrowedString<'_> {
         // SAFETY: The prefix is the raw word of a string the node keeps, which lives for as long as the walk does.
         unsafe { BorrowedString::from_raw(self.string) }
     }
@@ -879,8 +821,10 @@ fn get_in_scope_prefixes(node: NodeRef) -> SmallVec<[SeenPrefix; 8]> {
             }
 
             let (kind, string) = match name.prefix() {
-                None if units_equal_ascii(name.local_name().units(), "xmlns") => (InScopePrefixKind::Empty, 0),
-                Some(prefix) if units_equal_ascii(prefix.units(), "xmlns") => {
+                None if name.local_name().raw_identity() == ak::fly_string_raw!("xmlns") => {
+                    (InScopePrefixKind::Empty, 0)
+                }
+                Some(prefix) if prefix.raw_identity() == ak::fly_string_raw!("xmlns") => {
                     (InScopePrefixKind::String, name.local_name().raw_identity())
                 }
                 _ => continue,
@@ -896,26 +840,45 @@ fn get_in_scope_prefixes(node: NodeRef) -> SmallVec<[SeenPrefix; 8]> {
     seen_prefixes
 }
 
-/// Hands each namespace prefix in scope for `node` to `append`, in the order they are first seen.
+/// Hands `declare` the namespace prefix and the namespace of each namespace prefix in scope for `element` but the empty
+/// prefix and "xmlns", then none and the default namespace in scope for it, if it is not the empty string, as the XML
+/// fragment parsing algorithm declares them in the start tag of its context element.
 /// https://html.spec.whatwg.org/multipage/xhtml.html#parsing-xhtml-fragments
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_get_in_scope_prefixes(
-    node: &NodeCell,
-    prefixes: *mut core::ffi::c_void,
-    append: unsafe extern "C" fn(prefixes: *mut core::ffi::c_void, kind: InScopePrefixKind, string: usize),
+pub(crate) fn for_each_namespace_declaration_in_scope(
+    element: NodeRef,
+    mut declare: impl FnMut(Option<Utf16StringUnits<'_>>, Utf16StringUnits<'_>),
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
-    for prefix in get_in_scope_prefixes(node) {
-        if prefix.in_scope {
-            // SAFETY: The callback only appends the prefix to the list C++ passed.
-            unsafe { append(prefixes, prefix.kind, prefix.string) };
+    // declaring all the namespace prefixes that are in scope on that element in the DOM,
+    for prefix in get_in_scope_prefixes(element) {
+        // NB: Skipping the empty prefix because it is handled specially and the "xmlns" prefix because it is illegal to
+        //     declare.
+        match prefix.kind {
+            _ if !prefix.in_scope => {}
+            InScopePrefixKind::Xml => declare(
+                Some(Utf16StringUnits::Ascii(b"xml")),
+                Utf16StringUnits::Ascii(XML_NAMESPACE.as_bytes()),
+            ),
+            InScopePrefixKind::Xmlns | InScopePrefixKind::Empty => {}
+            InScopePrefixKind::String if prefix.borrowed().units().is_empty() => {}
+            InScopePrefixKind::String => {
+                let namespace = locate_a_namespace(element, Some(prefix.borrowed()));
+                assert!(
+                    namespace.kind == LocatedNamespaceKind::String,
+                    "a prefix in scope has a namespace"
+                );
+                // SAFETY: The node keeps the namespace.
+                let namespace = unsafe { BorrowedString::from_raw(namespace.string) };
+                declare(Some(prefix.borrowed().units()), namespace.units());
+            }
+        }
+    }
+    // as well as declaring the default namespace (if any) that is in scope on that element in the DOM.
+    let default_namespace = locate_a_namespace(element, None);
+    if default_namespace.kind == LocatedNamespaceKind::String {
+        // SAFETY: The node keeps the namespace.
+        let namespace = unsafe { BorrowedString::from_raw(default_namespace.string) };
+        if !namespace.units().is_empty() {
+            declare(None, namespace.units());
         }
     }
 }
@@ -934,9 +897,7 @@ pub unsafe extern "C" fn rust_dom_locate_a_namespace(
     prefix_is_null: bool,
 ) -> LocatedNamespace {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (_, node) = unsafe { main_thread_and_node(node) };
     // SAFETY: The prefix is live for the call.
     let prefix = (!prefix_is_null).then(|| unsafe { BorrowedString::from_raw(prefix) });
     locate_a_namespace(node, prefix)

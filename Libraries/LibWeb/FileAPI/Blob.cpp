@@ -7,17 +7,10 @@
 
 #include <LibCore/AnonymousBuffer.h>
 #include <LibGC/Heap.h>
-#include <LibJS/Runtime/ArrayBuffer.h>
-#include <LibJS/Runtime/Realm.h>
-#include <LibJS/Runtime/TypedArray.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/FileAPI/Blob.h>
-#include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/StructuredSerialize.h>
-#include <LibWeb/Streams/ReadableStream.h>
-#include <LibWeb/WebIDL/ExceptionOrUtils.h>
 
 namespace Web::FileAPI {
 
@@ -51,11 +44,25 @@ BlobBytes* web_blob_foreign_bytes_owner(void* blob);
 void web_blob_set_foreign_bytes(void* blob, BlobBytesABI bytes);
 void* web_blob_slice(void* blob, bool has_start, i64 start, bool has_end, i64 end, FlatPtr content_type);
 FlatPtr web_blob_type(void* blob);
-bool web_blob_is_file(void* blob);
 
 // Called by Bindings/Rust/src/file_api/blob.rs.
 void web_blob_bytes_destroy(BlobBytes*);
-void* web_blob_get_stream(void* realm, ReadonlyBytes);
+BlobBytes* web_blob_bytes_to_immutable(BlobBytes const*, ReadonlyBytes);
+u8 const* web_blob_bytes_contents(BlobBytes const*, size_t* out_length);
+size_t web_blob_bytes_holder_count(BlobBytes const*);
+}
+
+// The bytes that the owner holds, or the lent bytes if there is no owner, as immutable bytes. They share the owner's
+// storage unless it is a ByteBuffer.
+static ErrorOr<Core::ImmutableBytes> immutable_bytes_of(BlobBytes const* owner, ReadonlyBytes bytes)
+{
+    if (owner) {
+        if (auto const* immutable_bytes = owner->bytes.get_pointer<Core::ImmutableBytes>())
+            return *immutable_bytes;
+        if (auto const* buffer = owner->bytes.get_pointer<Core::AnonymousBuffer>())
+            return Core::ImmutableBytes::adopt_anonymous_buffer(*buffer);
+    }
+    return Core::ImmutableBytes::copy(bytes);
 }
 
 GC::Ref<Blob> Blob::create(ByteBuffer bytes, Utf16String type)
@@ -97,16 +104,24 @@ ErrorOr<Core::AnonymousBuffer> Blob::shared_bytes()
 
 ErrorOr<Core::ImmutableBytes> Blob::immutable_bytes()
 {
-    if (auto* owner = web_blob_foreign_bytes_owner(this)) {
-        if (auto const* bytes = owner->bytes.get_pointer<Core::ImmutableBytes>())
-            return *bytes;
-        if (auto const* buffer = owner->bytes.get_pointer<Core::AnonymousBuffer>())
-            return Core::ImmutableBytes::adopt_anonymous_buffer(*buffer);
-    }
-
-    auto bytes = TRY(Core::ImmutableBytes::copy(raw_bytes()));
-    web_blob_set_foreign_bytes(this, hand_over(bytes));
+    auto* owner = web_blob_foreign_bytes_owner(this);
+    auto bytes = TRY(immutable_bytes_of(owner, raw_bytes()));
+    if (!owner || owner->bytes.has<ByteBuffer>())
+        web_blob_set_foreign_bytes(this, hand_over(bytes));
     return bytes;
+}
+
+Core::ImmutableBytes take_shared_blob_bytes(void* owner)
+{
+    auto* blob_bytes = static_cast<BlobBytes*>(owner);
+    auto bytes = move(blob_bytes->bytes.get<Core::ImmutableBytes>());
+    delete blob_bytes;
+    return bytes;
+}
+
+void* hand_over_shared_blob_bytes(Core::ImmutableBytes bytes)
+{
+    return new BlobBytes { move(bytes) };
 }
 
 GC::Ref<Blob> Blob::slice_blob(Optional<i64> start, Optional<i64> end, Optional<Utf16String> content_type) const
@@ -116,74 +131,33 @@ GC::Ref<Blob> Blob::slice_blob(Optional<i64> start, Optional<i64> end, Optional<
     return GC::Ref { *static_cast<Blob*>(sliced_blob) };
 }
 
-bool Blob::is_file() const
-{
-    return web_blob_is_file(const_cast<Blob*>(this));
-}
-
-// https://w3c.github.io/FileAPI/#blob-get-stream
-static GC::Ref<Streams::ReadableStream> get_stream(JS::Realm& realm, ReadonlyBytes blob_bytes)
-{
-    // 1. Let stream be a new ReadableStream created in blob’s relevant Realm.
-    auto stream = Streams::ReadableStream::create(realm);
-
-    // 2. Set up stream with byte reading support.
-    stream->set_up_with_byte_reading_support(realm);
-
-    // FIXME: 3. Run the following steps in parallel:
-    {
-        // 1. While not all bytes of blob have been read:
-        //    NOTE: for simplicity the chunk is the entire buffer for now.
-        {
-            // 1. Let bytes be the byte sequence that results from reading a chunk from blob, or failure if a chunk cannot be read.
-            auto bytes = MUST(ByteBuffer::copy(blob_bytes));
-
-            // 2. Queue a global task on the file reading task source given blob’s relevant global object to perform the following steps:
-            HTML::queue_global_task(HTML::Task::Source::FileReading, realm.global_object(), GC::create_function(GC::Heap::the(), GC::captures(realm, stream, move(bytes)), [](auto& realm, auto& stream, auto& bytes) {
-                HTML::TemporaryExecutionContext const execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-
-                // 1. If bytes is failure, then error stream with a failure reason and abort these steps.
-                // 2. Let chunk be a new Uint8Array wrapping an ArrayBuffer containing bytes. If creating the ArrayBuffer throws an exception, then error stream with that exception and abort these steps.
-                auto array_buffer = JS::ArrayBuffer::create(realm, bytes);
-                auto chunk = JS::Uint8Array::create(realm, bytes.size(), *array_buffer);
-
-                // 3. Enqueue chunk in stream.
-                auto maybe_error = WebIDL::throw_dom_exception_if_needed(realm.vm(), realm, [&]() {
-                    return stream->enqueue(chunk);
-                });
-
-                if (maybe_error.is_error()) {
-                    stream->error(maybe_error.release_error().value());
-                    return;
-                }
-
-                // FIXME: Spec bug: https://github.com/w3c/FileAPI/issues/206
-                //
-                // We need to close the stream so that the stream will finish reading.
-                stream->close();
-            }));
-        }
-    }
-
-    // 4. Return stream.
-    return stream;
-}
-
-GC::Ref<Streams::ReadableStream> Blob::get_stream(JS::Realm& realm) const
-{
-    return FileAPI::get_stream(realm, raw_bytes());
-}
-
-// https://w3c.github.io/FileAPI/#dom-blob-stream
-void* web_blob_get_stream(void* realm, ReadonlyBytes blob_bytes)
-{
-    // The stream() method, when invoked, must return the result of calling get stream on this.
-    return get_stream(*static_cast<JS::Realm*>(realm), blob_bytes).ptr();
-}
-
 void web_blob_bytes_destroy(BlobBytes* bytes)
 {
     delete bytes;
+}
+
+// A new owner of the bytes as immutable bytes, or null if they cannot be allocated.
+BlobBytes* web_blob_bytes_to_immutable(BlobBytes const* owner, ReadonlyBytes bytes)
+{
+    auto immutable_bytes = immutable_bytes_of(owner, bytes);
+    if (immutable_bytes.is_error())
+        return nullptr;
+    return new BlobBytes { immutable_bytes.release_value() };
+}
+
+u8 const* web_blob_bytes_contents(BlobBytes const* owner, size_t* out_length)
+{
+    auto bytes = owner->bytes.visit([](auto const& bytes) { return bytes.bytes(); });
+    *out_length = bytes.size();
+    return bytes.data();
+}
+
+// Bytes other than immutable bytes count as the owner's alone.
+size_t web_blob_bytes_holder_count(BlobBytes const* owner)
+{
+    if (auto const* bytes = owner->bytes.get_pointer<Core::ImmutableBytes>())
+        return bytes->holder_count();
+    return 1;
 }
 
 }

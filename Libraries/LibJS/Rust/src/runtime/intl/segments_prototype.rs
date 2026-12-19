@@ -11,6 +11,7 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::intl::segment_iterator::SegmentIterator;
 use crate::runtime::intl::segmenter::{Direction, create_segment_data_object, find_boundary};
@@ -41,7 +42,7 @@ fn typed_this_segments(vm: &Vm) -> ThrowCompletionOr<Gc<Segments>> {
 
 impl SegmentsPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<SegmentsPrototype> {
-        realm.create_object(vm, |_| SegmentsPrototype {
+        realm.create_prototype_object(vm, |_| SegmentsPrototype {
             base: Object::new_with_prototype(
                 vm,
                 Self::CLASS,
@@ -66,7 +67,7 @@ impl SegmentsPrototype {
         object.define_native_function(
             vm,
             realm,
-            &vm.names.containing,
+            &NAMES.containing,
             raw_native!(SegmentsPrototype::containing),
             1,
             attr,

@@ -11,12 +11,11 @@
 //! state C++ keeps, mutation records, the editing history, the children changed steps of the node's parent, and the
 //! style and layout of the node's text, C++ does in one callback, which Rust skips where it has nothing to do.
 
-use core::ptr::NonNull;
-
 use super::hooks;
 use super::hooks::CHARACTER_DATA_DATA_CHANGED;
-use super::hooks::CHARACTER_DATA_NOTIFY_EDITING_HISTORY;
 use super::hooks::CHARACTER_DATA_RUN_CHILDREN_CHANGED_STEPS;
+use super::hooks::CHARACTER_DATA_SPELLING_MARKERS_CHANGED;
+use super::hooks::CHARACTER_DATA_WRITING_SUGGESTION_SELECTION_CHECK;
 use super::insert::insert;
 use super::mutation_observers::MutationRecordFacts;
 use super::mutation_observers::MutationRecordType;
@@ -28,7 +27,6 @@ use super::node_core::NodeType;
 use super::node_objects::create_text;
 use super::node_ref::NodeRef;
 use super::queries::concatenated_data;
-use super::queries::is_text;
 use super::range::adjust_live_ranges_for_normalize;
 use super::range::adjust_live_ranges_for_replaced_data;
 use super::range::adjust_live_ranges_for_split_text;
@@ -38,6 +36,8 @@ use super::strings::BorrowedString;
 use super::strings::StringField;
 use super::strings::raw_strings_equal;
 use crate::css::style::dom_inputs;
+use crate::editing::algorithms::is_text;
+use crate::editing::history;
 use crate::stage::MainThread;
 use ak::Utf16StringUnits;
 
@@ -51,10 +51,15 @@ pub(crate) fn replaced_data(
     replacement: &Utf16StringUnits<'_>,
 ) -> ak::Utf16String {
     use Utf16StringUnits::*;
-    if let (Ascii(data) | Latin1(data), Ascii(replacement) | Latin1(replacement)) = (data, replacement) {
-        let pieces = [&data[..offset], *replacement, &data[offset + count..]];
+    if let (Ascii(data_bytes) | Latin1(data_bytes), Ascii(replacement_bytes) | Latin1(replacement_bytes)) =
+        (data, replacement)
+    {
+        let pieces = [&data_bytes[..offset], *replacement_bytes, &data_bytes[offset + count..]];
         let length = pieces.iter().map(|piece| piece.len()).sum();
-        let is_ascii = pieces.iter().all(|piece| piece.is_ascii());
+        // OPTIMIZATION: Every piece of data that is known to be ASCII is ASCII, which spares a pass over a piece that
+        //               can be much longer than the replacement.
+        let data_is_ascii = matches!(data, Ascii(_)) || (pieces[0].is_ascii() && pieces[2].is_ascii());
+        let is_ascii = data_is_ascii && (matches!(replacement, Ascii(_)) || pieces[1].is_ascii());
         return ak::Utf16String::from_latin1_concatenation(length, is_ascii, pieces);
     }
     fn push(code_units: &mut Vec<u16>, units: &Utf16StringUnits<'_>, range: core::ops::Range<usize>) {
@@ -122,7 +127,7 @@ pub(crate) fn replace_data(
     let range_to_skip = match !data_changed
         && document_flags & DOCUMENT_PRESERVES_SELECTION_OFFSETS_DURING_IDENTICAL_REPLACEMENT != 0
     {
-        true => hooks::selection_range(main_thread, node.document()),
+        true => crate::selection::core::selection_range_of(node.document()),
         false => None,
     };
 
@@ -163,22 +168,31 @@ pub(crate) fn replace_data(
 
     // NB: Mutations during a recorded editing command must go through the Editing proxy functions.
     if document_flags & DOCUMENT_HAS_EDITING_HISTORY != 0 {
-        steps |= CHARACTER_DATA_NOTIFY_EDITING_HISTORY;
+        history::notify_dom_mutation(node.document());
     }
     // OPTIMIZATION: Data replaced with the same data leaves the rest as it is.
     if data_changed {
         steps |= CHARACTER_DATA_DATA_CHANGED;
+        // A spelling marker covers the text it was flagged on: Data replaced around it moves it, and data replaced
+        // inside it ends it.
+        // NB: The markers move before the children changed steps run, which C++ tells of the change after them.
+        if node.has_spelling_markers()
+            && crate::editing::spelling::did_replace_data(node.document(), node, offset, count, data_length)
+        {
+            steps |= CHARACTER_DATA_SPELLING_MARKERS_CHANGED;
+        }
+        // NB: Only a document whose writing suggestion follows the caret has one showing.
+        if node
+            .document()
+            .document_core()
+            .has_style_flag(super::node_core::DOCUMENT_STYLE_EDITING_FOLLOWS_CARET)
+            && crate::editing::writing_suggestions::did_change_text(node.document(), node)
+        {
+            steps |= CHARACTER_DATA_WRITING_SUGGESTION_SELECTION_CHECK;
+        }
     }
     if steps != 0 {
-        hooks::character_data_replaced(
-            main_thread,
-            node,
-            old_data.raw_identity(),
-            offset,
-            count,
-            data_length,
-            steps,
-        );
+        hooks::character_data_replaced(main_thread, node, old_data.raw_identity(), steps);
     }
     // NB: The style engine hears of the new data of a text node once the steps above have run, which leaves it at the
     //     point of the change it heard of it at when C++ told it, after the children changed steps.
@@ -225,9 +239,7 @@ pub unsafe extern "C" fn rust_dom_replace_data(
     data_string: usize,
 ) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (mut main_thread, node) = unsafe { main_thread_and_node(node) };
     // SAFETY: The code units and the string are live for the call.
     let (data, data_string) = unsafe {
         (
@@ -236,22 +248,6 @@ pub unsafe extern "C" fn rust_dom_replace_data(
         )
     };
     replace_data(&mut main_thread, node, offset, count, data, data_string)
-}
-
-/// "Substring data" of the CharacterData node with `offset` and `count`: the raw word of a reference to the string it
-/// answers, which passes to the caller, or 0 where it throws an "IndexSizeError" DOMException.
-/// https://dom.spec.whatwg.org/#concept-cd-substring
-///
-/// # Safety
-///
-/// The node must be a live CharacterData node, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_substring_data(node: &NodeCell, offset: usize, count: usize) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
-    substring_data(&main_thread, node, offset, count).map_or(0, ak::Utf16String::into_raw)
 }
 
 /// "Substring data" of the CharacterData node with `offset` and `count`, or none where it throws an "IndexSizeError"
@@ -279,7 +275,7 @@ pub(super) fn substring_data(
 
 /// Steps 3 and 4 of "substring data" of the data `data` with `offset`, which is at most its length, and `count`.
 /// https://dom.spec.whatwg.org/#concept-cd-substring
-pub(super) fn substring_of_data(data: &StringField, offset: usize, count: usize) -> ak::Utf16String {
+pub(crate) fn substring_of_data(data: &StringField, offset: usize, count: usize) -> ak::Utf16String {
     let units = data.units();
     let length = units.len();
     // 3. If offset + count is greater than length, return a string whose value is the code units from the offsetth
@@ -298,27 +294,10 @@ pub(super) fn substring_of_data(data: &StringField, offset: usize, count: usize)
     }
 }
 
-/// Runs steps 3 to 9 of splitting the Text node `node` at `offset`, which the caller checked against its length. Gives
-/// back the new node, or null where step 8 throws an IndexSizeError, as it does where inserting the new node ran script
-/// that shortened the node's data.
+/// Steps 3 to 9 of splitting the Text node `node` at `offset`, which the caller checked against its length. Answers
+/// none where step 8 throws an IndexSizeError.
 /// https://dom.spec.whatwg.org/#concept-text-split
-///
-/// # Safety
-///
-/// The node must be a live Text node, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_split_text(node: &NodeCell, offset: usize) -> Option<NonNull<NodeCell>> {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
-    split_text_after_checking_offset(&mut main_thread, node, offset).map(|new_node| NonNull::from(new_node.cell()))
-}
-
-/// Steps 3 to 9 of splitting the Text node `node` at `offset`, which the caller checked against its length, see
-/// rust_dom_split_text(). Answers none where step 8 throws an IndexSizeError.
-/// https://dom.spec.whatwg.org/#concept-text-split
-pub(super) fn split_text_after_checking_offset(
+pub(crate) fn split_text_after_checking_offset(
     main_thread: &mut MainThread<'_>,
     node: NodeRef,
     offset: usize,
@@ -331,7 +310,7 @@ pub(super) fn split_text_after_checking_offset(
     let new_data = substring_of_data(data, offset, count);
 
     // 5. Let new node be a new Text node, with the same node document as node. Set new node's data to new data.
-    let new_node = create_text(main_thread, node.document(), new_data);
+    let new_node = create_text(main_thread, node, new_data);
 
     // 6. Let parent be node's parent.
     // 7. If parent is not null, then:
@@ -411,18 +390,7 @@ pub(super) fn normalize(main_thread: &mut MainThread<'_>, this: NodeRef, nodes: 
         if is_exclusive_text(node) {
             nodes.push(node);
         }
-        current = node.first_child().or_else(|| {
-            let mut up = node;
-            loop {
-                if up == this {
-                    return None;
-                }
-                if let Some(next) = up.next_sibling() {
-                    return Some(next);
-                }
-                up = up.parent().expect("a descendant of this has a parent");
-            }
-        });
+        current = node.next_in_subtree(this);
     }
 
     for index in 0..nodes.len() {

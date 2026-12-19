@@ -9,14 +9,12 @@
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
 #include <LibMediaCodecs/Limits.h>
-#include <LibMediaCodecs/VideoFrame.h>
-#include <LibMediaCodecs/VideoFramePool.h>
 
 #include "VideoFrameMetadata.h"
 
 namespace Media {
 
-ErrorOr<FramePlaneLayout> frame_plane_layout(Gfx::IntSize size, u8 bit_depth, Subsampling subsampling)
+ErrorOr<FramePlaneLayout> frame_plane_layout(Gfx::IntSize size, u8 bit_depth, Subsampling subsampling, bool has_alpha)
 {
     constexpr size_t PLANE_ALIGNMENT = 64;
 
@@ -28,6 +26,14 @@ ErrorOr<FramePlaneLayout> frame_plane_layout(Gfx::IntSize size, u8 bit_depth, Su
     auto v_offset = align_up_to(u_offset + plane_sizes.u, PLANE_ALIGNMENT);
     Checked<size_t> checked_total_byte_count = v_offset;
     checked_total_byte_count += plane_sizes.v;
+    size_t alpha_offset = 0;
+    size_t alpha_size = 0;
+    if (has_alpha && !checked_total_byte_count.has_overflow()) {
+        alpha_offset = align_up_to(checked_total_byte_count.value(), PLANE_ALIGNMENT);
+        alpha_size = plane_sizes.y;
+        checked_total_byte_count = alpha_offset;
+        checked_total_byte_count += alpha_size;
+    }
     if (checked_total_byte_count.has_overflow())
         return Error::from_string_literal("Video frame plane layout overflows");
 
@@ -37,9 +43,24 @@ ErrorOr<FramePlaneLayout> frame_plane_layout(Gfx::IntSize size, u8 bit_depth, Su
         .u_size = plane_sizes.u,
         .v_offset = v_offset,
         .v_size = plane_sizes.v,
+        .alpha_offset = alpha_offset,
+        .alpha_size = alpha_size,
         .total_byte_count = checked_total_byte_count.value(),
     };
 }
+
+}
+
+bool ladybird_media_frame_plane_layout(i32 width, i32 height, u8 bit_depth, bool subsampling_x, bool subsampling_y, bool has_alpha, Media::FramePlaneLayout* layout)
+{
+    auto layout_or_error = Media::frame_plane_layout({ width, height }, bit_depth, { subsampling_x, subsampling_y }, has_alpha);
+    if (layout_or_error.is_error())
+        return false;
+    *layout = layout_or_error.release_value();
+    return true;
+}
+
+namespace Media {
 
 bool VideoFrameMetadata::is_valid() const
 {
@@ -54,19 +75,15 @@ bool VideoFrameMetadata::is_valid() const
     // No frame is made with an identity matrix on subsampled planes.
     if (color_metadata.cicp.matrix_coefficients() == MatrixCoefficients::Identity && subsampling != Subsampling::yuv444())
         return false;
-    return color_metadata.cicp.is_valid_or_unspecified();
-}
-
-VideoFrameMetadata VideoFrameMetadata::for_frame(VideoFrame const& frame)
-{
-    return VideoFrameMetadata {
-        .timestamp = frame.timestamp(),
-        .duration = frame.duration(),
-        .size = frame.size().to_type<int>(),
-        .bit_depth = frame.bit_depth(),
-        .subsampling = frame.subsampling(),
-        .color_metadata = frame.color_metadata(),
-    };
+    if (alpha_type.has_value() && alpha_type != Gfx::AlphaType::Premultiplied && alpha_type != Gfx::AlphaType::Unpremultiplied)
+        return false;
+    if (attached_alpha_bit_depth.has_value()) {
+        if (!alpha_type.has_value())
+            return false;
+        if (attached_alpha_bit_depth != 8 && attached_alpha_bit_depth != 10 && attached_alpha_bit_depth != 12)
+            return false;
+    }
+    return true;
 }
 
 }
@@ -83,6 +100,8 @@ ErrorOr<void> encode(Encoder& encoder, Media::VideoFrameMetadata const& metadata
     TRY(encoder.encode(metadata.subsampling.x()));
     TRY(encoder.encode(metadata.subsampling.y()));
     TRY(encoder.encode(metadata.color_metadata));
+    TRY(encoder.encode(metadata.alpha_type));
+    TRY(encoder.encode(metadata.attached_alpha_bit_depth));
     return {};
 }
 
@@ -99,6 +118,8 @@ ErrorOr<Media::VideoFrameMetadata> decode(Decoder& decoder)
         TRY(decoder.decode<bool>()),
     };
     metadata.color_metadata = TRY(decoder.decode<Media::ColorMetadata>());
+    metadata.alpha_type = TRY(decoder.decode<Optional<Gfx::AlphaType>>());
+    metadata.attached_alpha_bit_depth = TRY(decoder.decode<Optional<u8>>());
     if (!metadata.is_valid())
         return Error::from_string_literal("Video frame metadata describes a frame that could not have been decoded");
     return metadata;

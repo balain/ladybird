@@ -106,7 +106,7 @@ fn allocate_utf16_string(units: &[u16]) -> usize {
 
 fn fly_string_from_utf16(units: &[u16]) -> usize {
     if let Ok(string) = String::from_utf16(units)
-        && let Some(raw) = ak::utf16_short_string_raw(&string)
+        && let Some(raw) = ak::utf16_constant_fly_string_raw(&string)
     {
         return raw;
     }
@@ -118,6 +118,13 @@ fn fly_string_from_utf16(units: &[u16]) -> usize {
     // SAFETY: Interned strings are never released, so `raw` is a live allocation.
     unsafe { ak::reference_utf16_string(raw) };
     raw
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ladybird_utf16_fly_string_from_utf16_string(raw: usize) -> usize {
+    // SAFETY: The caller keeps the string alive for this call.
+    let string = unsafe { ak::Utf16String::from_raw_borrowed(raw) };
+    crate::utf16::Utf16View::of_string(&string).with_utf16_code_units(fly_string_from_utf16)
 }
 
 #[unsafe(no_mangle)]

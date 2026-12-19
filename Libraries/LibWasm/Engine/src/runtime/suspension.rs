@@ -13,13 +13,20 @@
 //! the lowest address a frame may reach, and the large call images. Whatever moves the store's code to another stack
 //! makes that state the other stack's.
 
+#[cfg(feature = "libgc")]
 use super::heap::Visitor;
-use super::{CANNOT_SUSPEND, FunctionAddress, FunctionKind, STACK_RESERVE, Store, Trap, Value, interpreter, jit};
+use super::{
+    CANNOT_SUSPEND, FunctionAddress, FunctionKind, MarkedValues, STACK_RESERVE, Store, Trap, Value, interpreter, jit,
+};
 use crate::abi::EntryRecord;
 use crate::rust_panic::abort_on_panic;
-use ak::secondary_stack::{Stack, call_closure_on_stack, stack_pointer_left_by_call_on_stack, switch_stacks};
+#[cfg(any(feature = "libgc", test))]
+use ak::secondary_stack::stack_pointer_left_by_call_on_stack;
+use ak::secondary_stack::{Stack, call_closure_on_stack, switch_stacks};
 use core::ffi::c_void;
 use core::ptr::NonNull;
+#[cfg(feature = "libgc")]
+use libgc_api::capi::GCHeap;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -46,7 +53,7 @@ pub struct NoStack;
 /// How far a suspendable call got.
 pub enum Progress {
     /// The call ended, with its results or the trap that ended it.
-    Finished(Result<Vec<Value>, Trap>),
+    Finished(Result<MarkedValues, Trap>),
     /// A host function suspended the call, which is in the slot it was started or resumed with.
     Suspended,
 }
@@ -67,6 +74,7 @@ impl SuspendedCallSlot {
     ///
     /// The LibGC heap of the call's store must be live, and this called on the thread that owns it, from the visit of
     /// a cell of that heap, with the visitor that visit was given.
+    #[cfg(feature = "libgc")]
     pub unsafe fn trace(&self, visitor: &Visitor) {
         let Some(call) = self.call() else {
             return;
@@ -76,7 +84,7 @@ impl SuspendedCallSlot {
         unsafe {
             assert!(!(*call).heap.is_null(), "only the cells of a LibGC heap are visited");
             let (words, count) = Call::words_of_suspended_stack(call);
-            visitor.visit_conservatively((*call).heap, words, count);
+            visitor.visit_conservatively(&*(*call).heap, words, count);
         }
     }
 
@@ -179,7 +187,8 @@ struct Call {
     thread_stack_pointer: usize,
     store: *mut Store,
     /// The LibGC heap of the store, or null if it has none. The cells that the call's stack refers to are in it.
-    heap: *const c_void,
+    #[cfg(feature = "libgc")]
+    heap: *const GCHeap,
     /// The next call in the store's list of running calls, while the call is in that list.
     next_running: *mut Call,
     /// Whether the call waits for what it called on the thread's stack to return.
@@ -199,9 +208,9 @@ struct Call {
     /// stack while it is.
     large_images: jit::LargeImages,
     /// What `Store::resume()` has the host function that suspended the call return.
-    resumed_with: Option<Result<Vec<Value>, Trap>>,
+    resumed_with: Option<Result<MarkedValues, Trap>>,
     /// How the call ended, once it has.
-    outcome: Option<Result<Vec<Value>, Trap>>,
+    outcome: Option<Result<MarkedValues, Trap>>,
 }
 
 /// What follows takes a call by its address. Each needs the call to be live, and says what else it needs.
@@ -273,6 +282,7 @@ impl Call {
 
     /// The words of the call's stack from `stack_pointer` up to its top: the ones in use, where the stack was left
     /// at that stack pointer.
+    #[cfg(any(feature = "libgc", test))]
     unsafe fn stack_words_from(call: *const Call, stack_pointer: usize) -> (*const usize, usize) {
         // SAFETY: The caller keeps the contract.
         let stack = unsafe { Self::stack_of(call) };
@@ -291,6 +301,7 @@ impl Call {
     /// # Safety
     ///
     /// The call must be suspended.
+    #[cfg(any(feature = "libgc", test))]
     unsafe fn words_of_suspended_stack(call: *const Call) -> (*const usize, usize) {
         // SAFETY: The switch that suspended the call stored the stack pointer it left its stack at.
         unsafe { Self::stack_words_from(call, (*call).stack_pointer) }
@@ -298,6 +309,7 @@ impl Call {
 
     /// The words in use of the stack of a running call, which waits for what it called on the thread's stack to
     /// return.
+    #[cfg(any(feature = "libgc", test))]
     unsafe fn words_of_waiting_stack(call: *const Call) -> (*const usize, usize) {
         // SAFETY: While the call waits, the stack pointer that it left its stack at is where on_thread_stack() had
         //         it kept.
@@ -321,14 +333,37 @@ impl Drop for Call {
     }
 }
 
+/// Calls waiting for the thread's stack, starting with the most recently started or resumed call.
+#[derive(Default)]
+pub(super) struct RunningCalls(*mut Call);
+
+impl RunningCalls {
+    #[cfg(feature = "libgc")]
+    pub(super) fn trace(&self, visitor: &Visitor, heap: &GCHeap) {
+        // SAFETY: Collection runs on the thread's stack, so each call is waiting and its stack is live.
+        self.for_each_stack(|words, count| unsafe { visitor.visit_conservatively(heap, words, count) });
+    }
+
+    /// Calls `visit` with the words in use of the stack of each running call. This runs on the thread's stack, as a
+    /// collection does, so each of those calls waits for what it called there to return.
+    #[cfg(any(feature = "libgc", test))]
+    fn for_each_stack(&self, mut visit: impl FnMut(*const usize, usize)) {
+        let mut call = self.0;
+        while !call.is_null() {
+            // SAFETY: A call is live while it is in the list.
+            let (words, count) = unsafe { Call::words_of_waiting_stack(call) };
+            visit(words, count);
+            // SAFETY: As above.
+            call = unsafe { (*call).next_running };
+        }
+    }
+}
+
 /// What a store knows of its suspendable calls.
 pub(super) struct State {
     pool: Rc<RefCell<StackPool>>,
     /// The call whose stack the store's code is on, or null on the thread's stack.
     current: *mut Call,
-    /// The running calls, which are those that the thread's stack waits for in run(), as a list from the one that
-    /// started or resumed last. Null where there is none.
-    running: *mut Call,
     /// Whether the host function being called may suspend the call that called it.
     caller_is_suspendable: bool,
 }
@@ -338,7 +373,6 @@ impl Default for State {
         Self {
             pool: Rc::default(),
             current: std::ptr::null_mut(),
-            running: std::ptr::null_mut(),
             caller_is_suspendable: false,
         }
     }
@@ -381,7 +415,8 @@ impl Store {
             stack_pointer: 0,
             thread_stack_pointer: 0,
             store: self,
-            heap: self.libgc_heap(),
+            #[cfg(feature = "libgc")]
+            heap: self.heap.gc().map_or(std::ptr::null(), |gc| gc.raw.as_ptr()),
             next_running: std::ptr::null_mut(),
             waits_for_thread_stack: false,
             function: address,
@@ -409,7 +444,7 @@ impl Store {
     /// in the slot. `with` is what the host function that suspended the call returns to it: its results, or what it
     /// traps with or throws. Where the thread's stack has too little room left for the call's host functions, the
     /// call is abandoned and ends with `Trap::StackExhausted`.
-    pub fn resume(&mut self, slot: &SuspendedCallSlot, with: Result<Vec<Value>, Trap>) -> Progress {
+    pub fn resume(&mut self, slot: &SuspendedCallSlot, with: Result<MarkedValues, Trap>) -> Progress {
         assert!(
             self.suspension.current.is_null(),
             "a suspended call resumes on the thread's stack"
@@ -448,38 +483,6 @@ impl Store {
         unsafe { Call::stack_limit(call) }
     }
 
-    /// The LibGC heap of the store, or null if it has none.
-    fn libgc_heap(&self) -> *const c_void {
-        let heap = self.heap.gc();
-        heap.map_or(std::ptr::null(), |heap| heap.interface.heap.cast_const())
-    }
-
-    /// Visits the cells that the stacks of the running calls may refer to, which a collection then keeps, and leaves
-    /// where they are. What holds the slot of a suspended call visits those of its stack, with
-    /// `SuspendedCallSlot::trace()`.
-    pub(super) fn trace_running_calls(&self, visitor: &Visitor) {
-        let heap = self.libgc_heap();
-        assert!(!heap.is_null(), "only the cells of a LibGC heap are visited");
-        // SAFETY: The store's root is visited on the thread that owns the heap, and the stacks live as long as their
-        //         calls, which wait.
-        self.for_each_stack_of_a_running_call(|words, count| unsafe {
-            visitor.visit_conservatively(heap, words, count);
-        });
-    }
-
-    /// Calls `visit` with the words in use of the stack of each running call. This runs on the thread's stack, as a
-    /// collection does, so each of those calls waits for what it called there to return.
-    fn for_each_stack_of_a_running_call(&self, mut visit: impl FnMut(*const usize, usize)) {
-        let mut call = self.suspension.running;
-        while !call.is_null() {
-            // SAFETY: A call is live while it is in the list.
-            let (words, count) = unsafe { Call::words_of_waiting_stack(call) };
-            visit(words, count);
-            // SAFETY: As above.
-            call = unsafe { (*call).next_running };
-        }
-    }
-
     /// Runs the call of `owner` on its stack until it ends or a host function suspends it, which leaves it in `slot`.
     fn run(&mut self, owner: CallOwner, slot: &SuspendedCallSlot) -> Progress {
         let call = owner.as_ptr();
@@ -492,15 +495,15 @@ impl Store {
             // allows for that only once the store's address, taken from the reference the closure holds, has gone
             // where it cannot follow.
             self.context.store = (self as *mut Store).cast();
-            (*call).next_running = std::mem::replace(&mut self.suspension.running, call);
+            (*call).next_running = std::mem::replace(&mut self.roots.running_calls.0, call);
             self.go_to_stack_of(call);
             switch_stacks(&raw mut (*call).thread_stack_pointer, &raw const (*call).stack_pointer);
             self.leave_stack_of(call);
             assert!(
-                std::ptr::eq(self.suspension.running, call),
+                std::ptr::eq(self.roots.running_calls.0, call),
                 "the call that stops running is the one that started running last"
             );
-            self.suspension.running = (*call).next_running;
+            self.roots.running_calls.0 = (*call).next_running;
             (*call).outcome.take()
         });
 
@@ -517,7 +520,7 @@ impl Store {
     }
 
     /// Suspends the call whose stack this runs on, and returns what `resume()` resumes it with.
-    pub(super) fn suspend(&mut self) -> Result<Vec<Value>, Trap> {
+    pub(super) fn suspend(&mut self) -> Result<MarkedValues, Trap> {
         let call = self.suspension.current;
         if call.is_null() {
             return Err(Trap::Host(CANNOT_SUSPEND.to_string()));
@@ -630,7 +633,7 @@ impl Store {
     /// # Safety
     ///
     /// The call must be live, and the one whose stack this runs on.
-    unsafe fn run_function_of(&mut self, call: *mut Call) -> Result<Vec<Value>, Trap> {
+    unsafe fn run_function_of(&mut self, call: *mut Call) -> Result<MarkedValues, Trap> {
         // SAFETY: The caller keeps the contract. The function lives in a cell of the heap, not in the store.
         let (address, function) = unsafe { ((*call).function, (*call).function.get()) };
         // SAFETY: The arguments and slots are the call's, which nothing else uses while it is in progress.
@@ -640,7 +643,8 @@ impl Store {
             return self.call_host(address, arguments);
         }
         self.invoke_slots(address, argument_slots, result_slots)?;
-        Ok(Value::from_operand_slots(&function.ty.results, result_slots))
+        let types = &function.ty.results;
+        Ok(MarkedValues::from_operand_slots(self, types, result_slots))
     }
 }
 
@@ -661,6 +665,7 @@ unsafe extern "C" fn run_function_of_call(call: *mut c_void) -> ! {
 mod tests {
     use super::*;
     use crate::abi::{FUNCTION_KIND_COMPILED, STACK_LIMIT_INTERRUPTED};
+    use crate::runtime::test_backtrace::functions_of_frames;
     use crate::runtime::{
         ExternValue, HostCallback, HostFunction, HostOutcome, InstanceAddress, MemoryAddress, TagAddress,
     };
@@ -751,7 +756,10 @@ mod tests {
                 function_type(1),
                 Rc::new(move |store: &mut Store, arguments: &[Value]| {
                     let plain = plain_in_host.borrow().clone();
-                    Ok(vec![Value::I32(plain(store, i32_of(&arguments[0])))])
+                    Ok(MarkedValues::without_references(&[Value::I32(plain(
+                        store,
+                        i32_of(&arguments[0]),
+                    ))]))
                 }),
             );
 
@@ -827,7 +835,7 @@ mod tests {
         }
 
         /// Calls the function `name` as a call that nothing can suspend.
-        fn call(&mut self, name: &str, arguments: &[i32]) -> Result<Vec<Value>, Trap> {
+        fn call(&mut self, name: &str, arguments: &[i32]) -> Result<MarkedValues, Trap> {
             let function = self.function(name);
             let arguments: Vec<Value> = arguments.iter().map(|&argument| Value::I32(argument)).collect();
             self.store.invoke(function, &arguments)
@@ -856,13 +864,13 @@ mod tests {
 
     /// What a call that returns `value` comes to.
     #[expect(clippy::unnecessary_wraps, reason = "the tests compare this with what calls came to")]
-    fn returned(value: i32) -> Result<Vec<Value>, Trap> {
-        Ok(vec![Value::I32(value)])
+    fn returned(value: i32) -> Result<MarkedValues, Trap> {
+        Ok(MarkedValues::without_references(&[Value::I32(value)]))
     }
 
     /// How far a call got, with its slot while it is suspended. Each call that a test starts has a slot of its own.
     enum ProgressInOwnSlot {
-        Finished(Result<Vec<Value>, Trap>),
+        Finished(Result<MarkedValues, Trap>),
         Suspended(SuspendedCallSlot),
     }
 
@@ -876,7 +884,11 @@ mod tests {
         Ok(with_its_slot(progress, slot))
     }
 
-    fn resume_in_slot(store: &mut Store, slot: SuspendedCallSlot, with: Result<Vec<Value>, Trap>) -> ProgressInOwnSlot {
+    fn resume_in_slot(
+        store: &mut Store,
+        slot: SuspendedCallSlot,
+        with: Result<MarkedValues, Trap>,
+    ) -> ProgressInOwnSlot {
         let progress = store.resume(&slot, with);
         with_its_slot(progress, slot)
     }
@@ -905,7 +917,7 @@ mod tests {
         }
     }
 
-    fn finished(progress: ProgressInOwnSlot) -> Result<Vec<Value>, Trap> {
+    fn finished(progress: ProgressInOwnSlot) -> Result<MarkedValues, Trap> {
         match progress {
             ProgressInOwnSlot::Finished(outcome) => outcome,
             ProgressInOwnSlot::Suspended(_) => panic!("the call was suspended"),
@@ -1052,7 +1064,11 @@ mod tests {
         let mut fixture = Fixture::new(Tier::Interpreted);
 
         let call = suspended(fixture.start("once", &[0]));
-        let outcome = resume_in_slot(&mut fixture.store, call, Ok(vec![Value::I64(1)]));
+        let outcome = resume_in_slot(
+            &mut fixture.store,
+            call,
+            Ok(MarkedValues::without_references(&[Value::I64(1)])),
+        );
 
         let mismatch = "a host function returned results that do not match its type";
         assert_eq!(finished(outcome), Err(Trap::Host(mismatch.to_string())));
@@ -1398,7 +1414,11 @@ mod tests {
         assert!(top - stack_pointer > 2 * MEMORY_OF_A_TRIMMED_STACK);
         // SAFETY: The words are memory of the stack, which the store keeps once the call is gone.
         let has_registers = || unsafe {
-            let registers = ak::slice_from_raw_parts(stack_pointer as *const usize, 8);
+            #[cfg(windows)]
+            if !is_memory(stack_pointer) {
+                return false;
+            }
+            let registers = ak::slice_from_raw_parts(stack_pointer as *const usize, 32);
             registers.iter().any(|register| *register != 0)
         };
 
@@ -1409,6 +1429,31 @@ mod tests {
         drop(other_call);
         assert_eq!(fixture.idle_stacks(), 2);
         assert!(!has_registers());
+    }
+
+    #[cfg(windows)]
+    fn is_memory(address: usize) -> bool {
+        #[repr(C)]
+        struct MemoryBasicInformation {
+            _base_address: usize,
+            _allocation_base: usize,
+            _allocation_protect: u32,
+            _partition_id: u16,
+            _region_size: usize,
+            state: u32,
+            _protect: u32,
+            _kind: u32,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn VirtualQuery(address: usize, information: *mut MemoryBasicInformation, length: usize) -> usize;
+        }
+        const MEM_COMMIT: u32 = 0x1000;
+        let mut information = core::mem::MaybeUninit::<MemoryBasicInformation>::uninit();
+        unsafe {
+            let written = VirtualQuery(address, information.as_mut_ptr(), size_of::<MemoryBasicInformation>());
+            written != 0 && information.assume_init().state == MEM_COMMIT
+        }
     }
 
     #[test]
@@ -1840,7 +1885,11 @@ mod tests {
             assert_eq!(words as usize + count * size_of::<usize>(), top, "{tier:?}");
             assert!(has_word(words, count, KEPT), "{tier:?}");
             let outcome = finished(resume_in_slot(&mut fixture.store, call, returned(0)));
-            assert_eq!(outcome, Ok(vec![Value::I64(KEPT)]), "{tier:?}");
+            assert_eq!(
+                outcome,
+                Ok(MarkedValues::without_references(&[Value::I64(KEPT)])),
+                "{tier:?}"
+            );
         }
     }
 
@@ -1852,7 +1901,7 @@ mod tests {
         // How many calls ran each time this looked, and which of the two values their stacks held.
         let look = |store: &Store| {
             let (mut calls, mut kept, mut other_kept) = (0, false, false);
-            store.for_each_stack_of_a_running_call(|words, count| {
+            store.roots.running_calls.for_each_stack(|words, count| {
                 calls += 1;
                 kept |= has_word(words, count, KEPT);
                 other_kept |= has_word(words, count, OTHER_KEPT);
@@ -1881,41 +1930,6 @@ mod tests {
         drop((outer_call, inner_call.take()));
     }
 
-    #[repr(C)]
-    struct UnwindContext {
-        _opaque: [u8; 0],
-    }
-
-    unsafe extern "C" {
-        fn _Unwind_Backtrace(
-            note_frame: unsafe extern "C" fn(*mut UnwindContext, *mut c_void) -> i32,
-            argument: *mut c_void,
-        ) -> i32;
-        fn _Unwind_GetIP(context: *mut UnwindContext) -> usize;
-        fn _Unwind_GetRegionStart(context: *mut UnwindContext) -> usize;
-    }
-
-    /// The function of every frame that the unwinder finds, from the frame of this function on, as the address the
-    /// function starts at.
-    #[inline(never)]
-    fn functions_of_frames() -> Vec<usize> {
-        unsafe extern "C" fn note_function(context: *mut UnwindContext, functions: *mut c_void) -> i32 {
-            // SAFETY: The unwinder passes its context and the vector that `functions_of_frames()` gave it.
-            unsafe {
-                // The unwinder of Linux also reports where a walk ended, which is no frame.
-                if _Unwind_GetIP(context) != 0 {
-                    (*functions.cast::<Vec<usize>>()).push(_Unwind_GetRegionStart(context));
-                }
-            }
-            0
-        }
-
-        let mut functions = Vec::new();
-        // SAFETY: The callback gets the vector, which outlives the walk.
-        unsafe { _Unwind_Backtrace(note_function, (&raw mut functions).cast()) };
-        functions
-    }
-
     #[test]
     fn a_backtrace_from_a_call_goes_on_with_the_frames_of_what_started_the_call() {
         // The call is of a host function, so that the frames on its stack are the runtime's alone: the unwinder
@@ -1930,13 +1944,13 @@ mod tests {
             },
             Rc::new(move |_: &mut Store, _: &[Value]| {
                 *from_the_host_function_in_host.borrow_mut() = functions_of_frames();
-                Ok(vec![])
+                Ok(MarkedValues::default())
             }),
         );
 
         let progress = start_in_own_slot(&mut store, host_function, &[]).unwrap();
         let from_here = functions_of_frames();
-        assert_eq!(finished(progress), Ok(vec![]));
+        assert_eq!(finished(progress), Ok(MarkedValues::default()));
 
         // A walk from here has the frame of `functions_of_frames()` and then those of this test and its callers.
         let callers = &from_here[1..];

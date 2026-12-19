@@ -6,52 +6,32 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibGC/Heap.h>
-#include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/CSS/FontComputer.h>
-#include <LibWeb/CSS/FontFace.h>
 #include <LibWeb/CSS/FontFaceSet.h>
+#include <LibWeb/CSS/FontFaceState.h>
 #include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/Page/RenderingStats.h>
-#include <LibWeb/WebIDL/Promise.h>
 
 // The FontFaceSet implementation is in Libraries/LibWeb/Bindings/Rust/src/css/font_face_set.rs. This is what C++ asks
-// of it, and what it asks of the FontFace objects and the document that LibWeb keeps in C++.
+// of it, and what it asks of the document that LibWeb keeps in C++.
 
 namespace Web::CSS {
 
 extern "C" {
 
 // Defined in Bindings/Rust/src/css/exports.rs.
-void* web_font_face_set_create(void* realm, void* environment);
+void* web_font_face_set_create(void* environment);
 size_t web_font_face_set_size(void* set);
 void* web_font_face_set_relevant_settings_object(void* set);
 void web_font_face_set_add_css_connected_font(void* set, void* font_face);
 void web_font_face_set_remove_css_connected_font(void* set, void* font_face);
 void web_font_face_set_synchronize_css_connected_font_order(void* set);
 void web_font_face_set_set_is_pending_on_the_environment(void* set, bool is_pending_on_the_environment);
-void web_font_face_set_font_started_loading(void* set, void* font_face);
-void web_font_face_set_font_finished_loading(void* set, void* font_face, bool succeeded);
 
 // Declared in Bindings/Rust/src/css/font_face_set.rs.
-void* web_css_font_face_of_wrapper(void* wrapper);
-void web_css_font_face_ref(void* font_face);
-void web_css_font_face_unref(void* font_face);
-void web_css_font_face_visit_edges(void* font_face, void* visitor);
-void* web_css_font_face_cssom_font_face(void* font_face);
-bool web_css_font_face_is_css_connected(void* font_face);
-bool web_css_font_face_css_rule_identity(void* font_face, u64* identity);
-bool web_css_font_face_is_loading(void* font_face);
-bool web_css_font_face_is_loaded(void* font_face);
-FlatPtr web_css_font_face_family_name(void* font_face);
-bool web_css_font_face_unicode_ranges_include_any_of(void* font_face, FlatPtr text);
-void* web_css_font_face_load(void* font_face);
-void web_css_font_face_did_join_set(void* font_face, void* set);
-void web_css_font_face_did_leave_set(void* font_face, void* set);
 void web_css_font_face_set_record_loading_fonts(void* set, size_t count);
 void web_css_font_face_set_update_layout(void* set, bool skip_if_running);
 bool web_css_font_face_set_for_each_font_face_rule(void* set, void* context, void (*callback)(void*, u64, size_t));
@@ -70,7 +50,7 @@ static FontFaceSet& set_from_abi(void* set)
 
 GC::Ref<FontFaceSet> FontFaceSet::create(HTML::EnvironmentSettingsObject& environment)
 {
-    return *static_cast<FontFaceSet*>(web_font_face_set_create(&environment.realm(), static_cast<GC::Cell*>(&environment)));
+    return *static_cast<FontFaceSet*>(web_font_face_set_create(static_cast<GC::Cell*>(&environment)));
 }
 
 size_t FontFaceSet::set_size()
@@ -103,120 +83,12 @@ void FontFaceSet::set_is_pending_on_the_environment(bool is_pending_on_the_envir
     web_font_face_set_set_is_pending_on_the_environment(this, is_pending_on_the_environment);
 }
 
-void FontFaceSet::font_started_loading(FontFaceState& font_face)
-{
-    web_font_face_set_font_started_loading(this, &font_face);
-}
-
-void FontFaceSet::font_finished_loading(FontFaceState& font_face, bool succeeded)
-{
-    web_font_face_set_font_finished_loading(this, &font_face, succeeded);
-}
-
-void* web_css_font_face_of_wrapper(void* wrapper)
-{
-    auto* font_face = Bindings::impl_from<FontFace>(static_cast<JS::Object*>(wrapper));
-    VERIFY(font_face);
-    return &font_face->state();
-}
-
-void web_css_font_face_ref(void* font_face)
-{
-    state_from_abi(font_face).ref();
-}
-
-void web_css_font_face_unref(void* font_face)
-{
-    state_from_abi(font_face).unref();
-}
-
-void web_css_font_face_visit_edges(void* font_face, void* visitor)
-{
-    state_from_abi(font_face).visit_edges(*static_cast<GC::Cell::Visitor*>(visitor));
-}
-
-void* web_css_font_face_cssom_font_face(void* font_face)
-{
-    return static_cast<GC::Cell*>(&state_from_abi(font_face).cssom_font_face());
-}
-
-bool web_css_font_face_is_css_connected(void* font_face)
-{
-    return state_from_abi(font_face).is_css_connected();
-}
-
-bool web_css_font_face_css_rule_identity(void* font_face, u64* identity)
-{
-    auto rule_identity = state_from_abi(font_face).css_rule_identity();
-    if (!rule_identity.has_value())
-        return false;
-    *identity = *rule_identity;
-    return true;
-}
-
-bool web_css_font_face_is_loading(void* font_face)
-{
-    return state_from_abi(font_face).status() == FontFaceLoadStatus::Loading;
-}
-
-bool web_css_font_face_is_loaded(void* font_face)
-{
-    return state_from_abi(font_face).status() == FontFaceLoadStatus::Loaded;
-}
-
-FlatPtr web_css_font_face_family_name(void* font_face)
-{
-    return state_from_abi(font_face).family_name().to_utf16_string().into_raw();
-}
-
-bool web_css_font_face_unicode_ranges_include_any_of(void* font_face, FlatPtr raw_text)
-{
-    auto text = Utf16String::adopt_raw(raw_text);
-    auto const& ranges = state_from_abi(font_face).unicode_ranges();
-    for (auto code_point : text.utf16_view()) {
-        for (auto const& range : ranges) {
-            if (range.contains(code_point))
-                return true;
-        }
-    }
-    return false;
-}
-
-void* web_css_font_face_load(void* font_face)
-{
-    auto& state = state_from_abi(font_face);
-    state.load();
-    return state.font_status_promise().ptr();
-}
-
-void web_css_font_face_did_join_set(void* font_face, void* raw_set)
-{
-    auto& state = state_from_abi(font_face);
-    auto& set = set_from_abi(raw_set);
-    state.add_to_set(set);
-    if (state.should_be_registered_with_font_computer()) {
-        if (auto font_computer = font_computer_for_font_source(set.relevant_settings_object().global_object()); font_computer.has_value())
-            font_computer->register_font_face(state);
-    }
-}
-
-void web_css_font_face_did_leave_set(void* font_face, void* raw_set)
-{
-    auto& state = state_from_abi(font_face);
-    auto& set = set_from_abi(raw_set);
-    if (state.should_be_registered_with_font_computer()) {
-        if (auto font_computer = font_computer_for_font_source(set.relevant_settings_object().global_object()); font_computer.has_value())
-            font_computer->unregister_font_face(state);
-    }
-    state.remove_from_set(set);
-}
-
 void web_css_font_face_set_record_loading_fonts(void* raw_set, size_t count)
 {
     if (!Core::StatsLog::the())
         return;
     auto& set = set_from_abi(raw_set);
-    auto* window = HTML::window_from_global_object(set.relevant_settings_object().global_object());
+    auto* window = as_if<HTML::Window>(set.relevant_settings_object().global_object_impl());
     if (!window || window->associated_document().fonts().ptr() != &set)
         return;
     set_rendering_pending(window->associated_document(), RenderingPendingReason::FontLoads, count);
@@ -224,7 +96,7 @@ void web_css_font_face_set_record_loading_fonts(void* raw_set, size_t count)
 
 void web_css_font_face_set_update_layout(void* set, bool skip_if_running)
 {
-    auto* window = HTML::window_from_global_object(set_from_abi(set).relevant_settings_object().global_object());
+    auto* window = as_if<HTML::Window>(set_from_abi(set).relevant_settings_object().global_object_impl());
     if (!window)
         return;
     auto& document = window->associated_document();
@@ -234,11 +106,11 @@ void web_css_font_face_set_update_layout(void* set, bool skip_if_running)
 
 bool web_css_font_face_set_for_each_font_face_rule(void* set, void* context, void (*callback)(void*, u64, size_t))
 {
-    auto* window = HTML::window_from_global_object(set_from_abi(set).relevant_settings_object().global_object());
+    auto* window = as_if<HTML::Window>(set_from_abi(set).relevant_settings_object().global_object_impl());
     if (!window)
         return false;
     Vector<Parser::ValueParserFFI::NativeStyleSheet const*> sheets;
-    window->associated_document().for_each_active_css_style_sheet([&](StyleSheetState& sheet) {
+    window->associated_document().style_scope().for_each_active_css_style_sheet([&](StyleSheetState& sheet) {
         sheets.append(sheet.native_sheet().handle());
     });
     Parser::ValueParserFFI::rust_style_sheets_visit_font_face_rules(sheets.data(), sheets.size(), context, callback);
@@ -247,7 +119,7 @@ bool web_css_font_face_set_for_each_font_face_rule(void* set, void* context, voi
 
 void web_css_font_face_set_synchronize_font_computer(void* set, void* const* font_faces, size_t count)
 {
-    auto* window = HTML::window_from_global_object(set_from_abi(set).relevant_settings_object().global_object());
+    auto* window = as_if<HTML::Window>(set_from_abi(set).relevant_settings_object().global_object_impl());
     if (!window)
         return;
     Vector<NonnullRefPtr<FontFaceState>> states;

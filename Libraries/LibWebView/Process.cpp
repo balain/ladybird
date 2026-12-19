@@ -6,6 +6,7 @@
 
 #include <AK/AnyOf.h>
 #include <AK/Array.h>
+#include <AK/NeverDestroyed.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/Environment.h>
 #include <LibCore/File.h>
@@ -20,6 +21,10 @@
 #include <LibWebView/ProcessManager.h>
 
 #include <fcntl.h>
+
+#if defined(AK_OS_LINUX)
+#    include <LibCore/Zygote.h>
+#endif
 
 #if defined(AK_OS_MACOS)
 #    include <LibIPC/TransportBootstrapMach.h>
@@ -314,7 +319,12 @@ ErrorOr<Process::ProcessAndTransport> Process::spawn_with_transport(ProcessType 
 // The lifetime, environment and input that every helper is spawned with, whether or not it is connected to over IPC.
 static void apply_helper_spawn_options([[maybe_unused]] ProcessType type, Core::ProcessSpawnOptions& spawn_options)
 {
+#if defined(LADYBIRD_PGO_GENERATE)
+    // Dying with its parent would keep an instrumented helper from writing its profile at exit.
+    spawn_options.die_with_parent = false;
+#else
     spawn_options.die_with_parent = true;
+#endif
     // Ctrl+C in the terminal that the Browser was started from must reach only the Browser, which ends its helpers once
     // it has quit. A helper that died of it first would look like a crash to a Browser that is still running.
     spawn_options.new_process_group = true;
@@ -357,6 +367,42 @@ ErrorOr<Core::Process> Process::spawn_without_transport(ProcessType type, Core::
 #endif
     return process;
 }
+
+#if defined(AK_OS_LINUX)
+// Makes a renderer as a copy of the zygote, which is started for the first one. Returns nothing for a process that the
+// zygote does not make, which is then spawned from its executable.
+static Optional<Core::Process> fork_from_zygote(ProcessType type, Core::ProcessSpawnOptions const& options)
+{
+    static NeverDestroyed<OwnPtr<Core::Zygote>> s_zygote_storage;
+    auto& s_zygote = *s_zygote_storage;
+    static bool s_tried_to_start_zygote = false;
+
+    if (type != ProcessType::WebContent || Application::browser_options().disable_zygote == DisableZygote::Yes)
+        return {};
+    // NB: A renderer that runs under another program, such as a profiler, is not a copy of anything.
+    if (options.search_for_executable_in_path)
+        return {};
+
+    if (!s_tried_to_start_zygote) {
+        s_tried_to_start_zygote = true;
+        auto zygote = Core::Zygote::start(options);
+        if (zygote.is_error())
+            warnln("Could not start the zygote: {}", zygote.error());
+        else
+            s_zygote = zygote.release_value();
+    }
+    if (!s_zygote || !s_zygote->makes_the_process_of(options))
+        return {};
+
+    auto process = s_zygote->fork_process(options);
+    if (process.is_error()) {
+        warnln("Could not fork a renderer from the zygote: {}", process.error());
+        s_zygote = nullptr;
+        return {};
+    }
+    return process.release_value();
+}
+#endif
 
 ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(ProcessType type, Core::ProcessSpawnOptions const& options, bool capture_output)
 {
@@ -439,7 +485,11 @@ ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(P
     // Only the helper's end reaches the helper, and only this helper.
     spawn_options.inherited_handles.append({ "ipc"sv, sockets[1] });
 
-    process = TRY(Core::Process::spawn(spawn_options));
+#    if defined(AK_OS_LINUX)
+    process = fork_from_zygote(type, spawn_options);
+    if (!process.has_value())
+#    endif
+        process = TRY(Core::Process::spawn(spawn_options));
 
     auto transport = TRY(IPC::Transport::adopt_socket(move(sockets[0])));
 #endif

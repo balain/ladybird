@@ -15,6 +15,7 @@ fn compiler(architecture: Architecture) -> Compiler {
         has_jscvt: false,
         has_lzcnt: true,
         has_bmi1: true,
+        has_lse: true,
         enable_assertions: true,
         profiling: false,
         profile: Profile::WebAssembly,
@@ -151,11 +152,20 @@ fn rejects_registers_of_other_profiles() {
 }
 
 fn compile_for(target: Target, source: &str) -> Result<String, String> {
+    compile_for_with_constants(target, source, "")
+}
+
+fn compile_for_with_constants(target: Target, source: &str, constants: &str) -> Result<String, String> {
+    compile_with_options(target, true, source, constants)
+}
+
+fn compile_with_options(target: Target, has_lse: bool, source: &str, constants: &str) -> Result<String, String> {
     Compiler::new(CompileOptions {
         target,
         has_jscvt: false,
         has_lzcnt: false,
         has_bmi1: false,
+        has_lse,
         enable_assertions: true,
         profiling: false,
         profile: Profile::WebAssembly,
@@ -165,7 +175,10 @@ fn compile_for(target: Target, source: &str) -> Result<String, String> {
             name: "wasm.flap",
             contents: source,
         },
-        constants: None,
+        constants: Some(SourceInput {
+            name: "layout.conf",
+            contents: constants,
+        }),
     })
     .map(|assembly| assembly.as_str().to_owned())
     .map_err(|error| error.to_string())
@@ -213,6 +226,208 @@ fn dispatches_on_the_byte_the_instruction_pointer_points_at_on_aarch64() {
     assert!(entry.contains("mov x27, x1"), "{entry}");
     assert!(entry.contains(":lo12:asm_dispatch_table"), "{entry}");
     assert!(assembly.contains(".Lexit:\n    mov sp, x29\n"), "{assembly}");
+}
+
+/// Where the frames of a runtime keep their caller's frame pointer and the address they return to.
+const FRAME_LINKS: &str = "const FRAME_SAVED_FP = -16\nconst FRAME_RETURN_IP = -8\n";
+
+/// The code from `label` up to the next empty line.
+fn code_at<'a>(assembly: &'a str, label: &str) -> &'a str {
+    let code = assembly.split(label).nth(1).unwrap();
+    code.split("\n\n").next().unwrap()
+}
+
+#[test]
+fn links_the_entry_frame_and_follows_the_links_to_it_on_aarch64() {
+    let target = |object_format| Target {
+        architecture: Architecture::Aarch64,
+        object_format,
+    };
+    let constants = format!("{FRAME_LINKS}const SPILL_AREA_OFFSET = 0\nconst SPILL_AREA_SLOTS = 32\n");
+    let assembly = compile_for_with_constants(target(ObjectFormat::Elf), PROGRAM, &constants).unwrap();
+    let entry = code_at(&assembly, "CSYM(wasm_interpreter):\n");
+    // The links go between the frame record and the spill area, and the frame's address comes from them once they
+    // are there.
+    let links = "    .cfi_offset d8, -16\n    sub sp, sp, #272\n    stur x29, [x29, #-16]\n    stur xzr, [x29, #-8]\n    \
+                 .cfi_escape 0x0f, 0x2a, 0x8d, 0x00, ";
+    let (_, after_links) = entry.split_once(links).unwrap_or_else(|| panic!("{entry}"));
+    assert!(after_links.starts_with("0x2f, "), "{entry}");
+    assert!(after_links.contains(", 0x23, 0x70\n"), "{entry}");
+    assert!(
+        assembly.contains(".Lexit:\n    .cfi_def_cfa x29, 112\n    mov sp, x29\n"),
+        "{assembly}"
+    );
+
+    let assembly = compile_for_with_constants(target(ObjectFormat::MachO), PROGRAM, &constants).unwrap();
+    let entry = code_at(&assembly, "CSYM(wasm_interpreter):\n");
+    assert!(entry.contains(links), "{entry}");
+
+    // A runtime whose frames have no links keeps `fp` at the entry frame, which the frame's address then comes from.
+    let assembly = compile_aarch64(PROGRAM).unwrap();
+    let entry = code_at(&assembly, "CSYM(wasm_interpreter):\n");
+    assert!(!entry.contains("    stur "), "{entry}");
+    assert!(!entry.contains(".cfi_escape"), "{entry}");
+}
+
+#[test]
+fn links_the_entry_frame_and_follows_the_links_to_it_on_x86_64() {
+    let assembly = compile_with_constants(PROGRAM, FRAME_LINKS).unwrap();
+    let entry = code_at(&assembly, "CSYM(wasm_interpreter):\n");
+    // The links go between the frame record and the saved registers, and the frame's address comes from them once
+    // they are there.
+    let links = "    .cfi_def_cfa_register rbp\n    sub rsp, 16\n    mov QWORD PTR [rbp - 16], rbp\n    \
+                 mov QWORD PTR [rbp - 8], 0\n    .cfi_escape 0x0f, 0x2a, 0x76, 0x00, ";
+    let (_, after_links) = entry.split_once(links).unwrap_or_else(|| panic!("{entry}"));
+    assert!(after_links.starts_with("0x2f, "), "{entry}");
+    assert!(
+        after_links.contains(", 0x23, 0x10\n    push rbx\n    .cfi_offset rbx, -40\n"),
+        "{entry}"
+    );
+    assert!(
+        after_links.contains("    push r15\n    .cfi_offset r15, -72\n    sub rsp, 8\n"),
+        "{entry}"
+    );
+    let exit = code_at(&assembly, ".Lexit:\n");
+    assert!(exit.starts_with("    lea rsp, [rbp - 56]\n    pop r15\n"), "{exit}");
+    // The frame's address comes from `fp` again before the stack pointer goes above the links.
+    assert!(
+        exit.contains("    .cfi_restore rbx\n    .cfi_def_cfa rbp, 16\n    mov rsp, rbp\n    pop rbp\n"),
+        "{exit}"
+    );
+
+    // A runtime whose frames have no links keeps `fp` at the entry frame, which the frame's address then comes from.
+    let assembly = compile(PROGRAM).unwrap();
+    let entry = code_at(&assembly, "CSYM(wasm_interpreter):\n");
+    assert!(
+        entry.contains("    .cfi_def_cfa_register rbp\n    push rbx\n    .cfi_offset rbx, -24\n"),
+        "{entry}"
+    );
+    let exit = code_at(&assembly, ".Lexit:\n");
+    assert!(exit.starts_with("    lea rsp, [rbp - 40]\n"), "{exit}");
+    assert!(
+        exit.contains("    pop rbx\n    .cfi_restore rbx\n    pop rbp\n"),
+        "{exit}"
+    );
+}
+
+#[test]
+fn does_not_link_the_entry_frame_on_windows() {
+    let target = Target {
+        architecture: Architecture::X86_64,
+        object_format: ObjectFormat::Coff,
+    };
+    let assembly = compile_for_with_constants(target, PROGRAM, FRAME_LINKS).unwrap();
+    let entry = code_at(&assembly, "CSYM(wasm_interpreter):\n");
+    assert!(
+        entry.contains("    .seh_setframe rbp, 0\n    push rbx\n    .seh_pushreg rbx\n"),
+        "{entry}"
+    );
+    assert!(!entry.contains(".cfi_"), "{entry}");
+    assert!(
+        code_at(&assembly, ".Lexit:\n").starts_with("    lea rsp, [rbp - 40]\n    pop r15\n"),
+        "{assembly}"
+    );
+}
+
+#[test]
+fn tells_where_the_code_that_runs_with_the_entry_frame_set_up_starts_and_ends() {
+    for (architecture, object_format, links, end_of_entry_point, start_of_body) in [
+        (
+            Architecture::Aarch64,
+            ObjectFormat::Elf,
+            "    stur xzr, [x29, #-8]\n    .cfi_escape ",
+            ", 0x23, 0x70\n",
+            "    mov x21, x0",
+        ),
+        (
+            Architecture::X86_64,
+            ObjectFormat::Elf,
+            "    mov QWORD PTR [rbp - 8], 0\n    .cfi_escape ",
+            "    .cfi_offset r15, -72\n    sub rsp, 8\n",
+            "    mov r13, rdi",
+        ),
+        (
+            Architecture::X86_64,
+            ObjectFormat::Coff,
+            "    .seh_setframe rbp, 0\n",
+            "    .seh_endprologue\n",
+            "    mov r13, rdi",
+        ),
+    ] {
+        let target = Target {
+            architecture,
+            object_format,
+        };
+        let assembly = compile_for_with_constants(target, PROGRAM, FRAME_LINKS).unwrap();
+        let code = code_at(&assembly, "CSYM(wasm_interpreter):\n");
+        let (entry_point, body) = code.split_once(".Lbody:\n").unwrap_or_else(|| panic!("{code}"));
+        assert!(entry_point.contains(links), "{entry_point}");
+        assert!(entry_point.ends_with(end_of_entry_point), "{entry_point}");
+        assert!(body.starts_with(start_of_body), "{body}");
+        // The body ends where the exit starts.
+        let table = "CSYM(wasm_interpreter_body):\n    .quad .Lbody\n    .quad .Lexit\n";
+        assert!(assembly.contains(table), "{assembly}");
+    }
+}
+
+#[test]
+fn makes_the_labels_inside_the_interpreter_alternate_entries_in_mach_o() {
+    for architecture in [Architecture::Aarch64, Architecture::X86_64] {
+        let target = |object_format| Target {
+            architecture,
+            object_format,
+        };
+        let assembly = compile_for(target(ObjectFormat::MachO), PROGRAM).unwrap();
+        let (_, procedure) = assembly.split_once(".cfi_startproc\n").unwrap();
+        let (procedure, after_procedure) = procedure.split_once(".cfi_endproc\n").unwrap();
+        let lines: Vec<&str> = procedure.lines().collect();
+        let mut labels = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            if let Some(label) = line.strip_suffix(':') {
+                assert_eq!(lines[index - 1], format!(".alt_entry {label}"), "{procedure}");
+                labels.push(label);
+            }
+        }
+        for label in [".Lbody", "asm_handler_Nop", "asm_handler_Nop_cold", ".Lexit"] {
+            assert!(labels.contains(&label), "{label} in {labels:?}");
+        }
+        // The symbol at the end of the interpreter is not part of it.
+        assert!(!after_procedure.contains(".alt_entry"), "{after_procedure}");
+        assert!(assembly.ends_with(".subsections_via_symbols\n"), "{after_procedure}");
+
+        let assembly = compile_for(target(ObjectFormat::Elf), PROGRAM).unwrap();
+        assert!(!assembly.contains(".alt_entry"), "{assembly}");
+        assert!(!assembly.contains(".subsections_via_symbols"), "{assembly}");
+    }
+}
+
+#[test]
+fn has_the_unwind_rules_for_the_exit_in_mach_o_that_it_has_in_elf() {
+    for (architecture, first_rule, last_rule) in [
+        (
+            Architecture::Aarch64,
+            "    .cfi_def_cfa x29, 112\n    mov sp, x29\n",
+            "    .cfi_def_cfa sp, 0\n    ret",
+        ),
+        (
+            Architecture::X86_64,
+            "    .cfi_def_cfa rbp, 16\n    mov rsp, rbp\n",
+            "    .cfi_def_cfa rsp, 8\n    ret",
+        ),
+    ] {
+        let exit_in = |object_format| {
+            let target = Target {
+                architecture,
+                object_format,
+            };
+            let assembly = compile_for_with_constants(target, PROGRAM, FRAME_LINKS).unwrap();
+            code_at(&assembly, ".Lexit:\n").to_owned()
+        };
+        let elf = exit_in(ObjectFormat::Elf);
+        assert!(elf.contains(first_rule), "{elf}");
+        assert!(elf.ends_with(last_rule), "{elf}");
+        assert_eq!(exit_in(ObjectFormat::MachO), elf);
+    }
 }
 
 #[test]
@@ -277,6 +492,57 @@ handler Fallback() @fallback {
     ] {
         assert!(atomics.contains(expected), "missing {expected}: {atomics}");
     }
+    assert!(assembly.contains(".arch_extension lse"), "{assembly}");
+}
+
+#[test]
+fn compiles_atomic_operations_to_exclusive_loops_on_aarch64_without_lse() {
+    let target = Target {
+        architecture: Architecture::Aarch64,
+        object_format: ObjectFormat::Elf,
+    };
+    let assembly = compile_with_options(
+        target,
+        false,
+        r#"
+handler Atomics() @opcode(0x01) {
+    let slots: Sequence<u64> = alias(vsp);
+    let address = slots[0];
+    let value = slots[1];
+    let old = atomic_cmpxchg8([address, 4], value, 7);
+    let swapped = atomic_xchg16([address, 0], old);
+    let added = atomic_add64([address, 8], swapped);
+    let loaded = atomic_load16([address, 0]);
+    atomic_fence();
+    slots[2] = added + loaded;
+    dispatch_next;
+}
+
+handler Fallback() @fallback {
+    exit();
+}
+"#,
+        "",
+    )
+    .unwrap();
+    let atomics = handler(&assembly, "Atomics");
+    for expected in [
+        "ldaxrb w10, [x9]\n    cmp w10, w",
+        ", uxtb\n    b.ne ",
+        "stlxrb w17, w",
+        "ldaxrh w10, [x",
+        "stlxrh w17, w",
+        "ldaxr x10, [x9]\n    add x16, x10, x",
+        "stlxr w17, x16, [x9]\n    cbnz w17, ",
+        "ldarh w",
+        "dmb ish",
+    ] {
+        assert!(atomics.contains(expected), "missing {expected}: {atomics}");
+    }
+    for unexpected in ["casal", "swpal", "ldaddal"] {
+        assert!(!atomics.contains(unexpected), "{unexpected} needs LSE: {atomics}");
+    }
+    assert!(!assembly.contains(".arch_extension lse"), "{assembly}");
 }
 
 #[test]

@@ -31,14 +31,16 @@ mod memories;
 mod simd;
 mod tables;
 
+use crate::CompileFailure;
 use crate::decode::{BlockType, Decoder, Instruction};
+use crate::ir::FLAG_IMMUTABLE;
 use crate::ir::{BlockId, Func, IntCondition, LoadKind, Loop, NONE, Node, Op, Type, Value};
-use crate::ir::{FLAG_IMMUTABLE, FloatCondition};
 use crate::table::Table;
 use calls::CallKind;
 use fold::Folded;
 use libwasm_module::Module;
-use libwasm_module::abi::{InstanceData, TRAP_NULL_REFERENCE};
+use libwasm_module::abi::{InstanceData, Segment, TRAP_NULL_REFERENCE};
+use libwasm_module::limits;
 use libwasm_module::opcode;
 use libwasm_module::quickening;
 use libwasm_module::types::{FuncType, ValType};
@@ -207,6 +209,8 @@ pub struct Builder {
     clauses: Vec<exceptions::Clause>,
     /// The function, among the module's defined ones.
     defined: u32,
+    /// Whether the function needs an offset that the displacement of an instruction cannot hold.
+    offset_out_of_reach: bool,
 }
 
 /// An OSR compile: the function as a continuation of an interpreter frame at a loop.
@@ -273,6 +277,33 @@ fn instance_offset(offset: usize) -> u32 {
     offset as u32
 }
 
+/// The offset of byte `offset` of element `index` of an array of elements of `size` bytes, if the displacement of an
+/// instruction can hold it.
+fn element_offset(index: u32, size: usize, offset: usize) -> Option<u32> {
+    let bytes = u64::from(index).checked_mul(size as u64)?.checked_add(offset as u64)?;
+    (bytes <= i32::MAX as u64).then_some(bytes as u32)
+}
+
+// Every array of an instance that compiled code reaches into at a constant offset, as its largest element count and
+// its element size.
+const _: () = {
+    let arrays = [
+        (limits::MAX_DATA_SEGMENTS, size_of::<Segment>()),
+        (limits::MAX_ELEMENT_SEGMENTS, size_of::<Segment>()),
+        (limits::MAX_TYPES, size_of::<u32>()),
+        (limits::MAX_IMPORTS + limits::MAX_FUNCTIONS, size_of::<u64>()),
+        (limits::MAX_IMPORTS + limits::MAX_GLOBALS, size_of::<u64>()),
+        (limits::MAX_IMPORTS + limits::MAX_TAGS, size_of::<u64>()),
+        (limits::MAX_TABLES, size_of::<u64>()),
+        (limits::MAX_MEMORIES, size_of::<u64>()),
+    ];
+    let mut index = 0;
+    while index < arrays.len() {
+        assert!(arrays[index].0 as u64 * arrays[index].1 as u64 <= i32::MAX as u64);
+        index += 1;
+    }
+};
+
 impl Builder {
     fn clear(&mut self) {
         self.local_types.clear();
@@ -301,12 +332,29 @@ impl Builder {
         self.field_offsets.clear();
         self.handler = NONE;
         self.clauses.clear();
+        self.offset_out_of_reach = false;
+    }
+
+    /// `element_offset()`, or 0 for an offset out of reach, which fails the build.
+    fn element_offset(&mut self, index: u32, size: usize, offset: usize) -> u32 {
+        element_offset(index, size, offset).unwrap_or_else(|| {
+            self.offset_out_of_reach = true;
+            0
+        })
     }
 
     /// Builds the IR of the defined function `index` (counting imports) of `module` into `func`.
-    pub fn build(&mut self, module: &Module, index: u32, func: &mut Func) {
+    pub fn build(&mut self, module: &Module, index: u32, func: &mut Func) -> Result<(), CompileFailure> {
         self.osr = None;
         self.build_function(module, index, func);
+        self.check_offsets()
+    }
+
+    fn check_offsets(&self) -> Result<(), CompileFailure> {
+        if self.offset_out_of_reach {
+            return Err(CompileFailure::OffsetOutOfReach);
+        }
+        Ok(())
     }
 
     /// The types of the operand stack at the loop at module offset `pc`, and the loops around it, if an OSR compile
@@ -331,7 +379,7 @@ impl Builder {
         pc: u32,
         (stack_types, around): OsrEntryPoint,
         func: &mut Func,
-    ) {
+    ) -> Result<(), CompileFailure> {
         self.osr = Some(Osr {
             pc,
             stack_types,
@@ -340,6 +388,7 @@ impl Builder {
         });
         self.build_function(module, index, func);
         self.osr = None;
+        self.check_offsets()
     }
 
     fn is_osr_compile(&self) -> bool {
@@ -368,6 +417,7 @@ impl Builder {
             self.local_types.extend(std::iter::repeat_n(local, count as usize));
         }
         self.current.resize(self.local_types.len(), (NONE, NONE));
+        func.imported_global_count = module.imported_global_count;
         self.global_epochs.resize(module.global_space.len(), 0);
 
         let mut entry = self.new_block(func);
@@ -1929,10 +1979,14 @@ impl Builder {
                 [self.instance, instance_offset(offset_of!(InstanceData, globals)), 0],
             ),
         );
-        self.pure(
-            func,
-            Node::new(Op::LoadPointer, Type::Pointer, 0, [globals, global * 8, 0]),
-        )
+        let offset = self.element_offset(global, size_of::<u64>(), 0);
+        self.pure(func, Node::new(Op::LoadPointer, Type::Pointer, 0, [globals, offset, 0]))
+    }
+
+    // Imports share an epoch, but their values can differ, so the key still includes the global index.
+    fn global_key(&self, func: &Func, global: u32, ty: Type) -> NumberingKey {
+        let epoch = self.global_epochs[func.global_alias_class(global) as usize];
+        numbering_key(&Node::new(Op::GlobalGet, ty, 0, [global, epoch, self.call_epoch]))
     }
 
     fn global_get(&mut self, func: &mut Func, module: &Module, global: u32) {
@@ -1940,12 +1994,7 @@ impl Builder {
         let value_type = ir_type(ty.value).expect("the JIT has a type for every value");
         let storage = self.global_storage(func, global);
         let value = if ty.mutable {
-            let key = numbering_key(&Node::new(
-                Op::GlobalGet,
-                value_type,
-                0,
-                [global, self.global_epochs[global as usize], self.call_epoch],
-            ));
+            let key = self.global_key(func, global, value_type);
             if let Some(value) = self.numbering.get(key)
                 && value != NONE
             {
@@ -1969,14 +2018,9 @@ impl Builder {
         let storage = self.global_storage(func, global);
         let ty = func.node(value).ty;
         Self::append(func, Node::new(Op::GlobalSet, Type::None, 0, [storage, value, global]));
-        self.global_epochs[global as usize] += 1;
+        self.global_epochs[func.global_alias_class(global) as usize] += 1;
         // The global holds the stored value until it changes again.
-        let key = numbering_key(&Node::new(
-            Op::GlobalGet,
-            ty,
-            0,
-            [global, self.global_epochs[global as usize], self.call_epoch],
-        ));
+        let key = self.global_key(func, global, ty);
         self.number(key, value);
     }
 }
@@ -2047,12 +2091,18 @@ fn store_size_log2(opcode: u8) -> u8 {
     }
 }
 
-#[allow(dead_code)]
-fn condition_name(flags: u8) -> &'static str {
-    IntCondition::from_flags(flags).name()
-}
+#[cfg(test)]
+mod tests {
+    use super::element_offset;
 
-#[allow(dead_code)]
-fn float_condition_name(flags: u8) -> &'static str {
-    FloatCondition::from_flags(flags).name()
+    #[test]
+    fn element_offsets_stay_in_reach_of_a_displacement() {
+        assert_eq!(element_offset(0, 16, 8), Some(8));
+        assert_eq!(element_offset((1 << 27) - 1, 16, 15), Some(i32::MAX as u32));
+        assert_eq!(element_offset((1 << 27) - 1, 16, 16), None);
+        assert_eq!(element_offset(1 << 27, 16, 0), None);
+        assert_eq!(element_offset(1 << 28, 16, 0), None);
+        assert_eq!(element_offset(1 << 29, 8, 0), None);
+        assert_eq!(element_offset(u32::MAX, 4, 0), None);
+    }
 }

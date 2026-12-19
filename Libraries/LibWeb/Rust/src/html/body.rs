@@ -13,6 +13,8 @@ use super::microsyntaxes::parse_legacy_color_value;
 use super::presentational_hints::attribute;
 use super::title::body_element;
 use crate::dom::attributes::set_an_attribute_value;
+use crate::dom::element::as_element;
+use crate::dom::event_handlers;
 use crate::dom::hooks;
 use crate::dom::hooks::LinkColor;
 use crate::dom::node_class::NodeClassId;
@@ -80,22 +82,25 @@ pub(crate) fn attribute_change_steps(
     }
     if WINDOW_EVENT_HANDLER_CONTENT_ATTRIBUTES.contains(&local_name) {
         let value = changed_attribute_value(main_thread, element, name, |value| value.raw());
-        hooks::event_handler_content_attribute_changed(main_thread, element, name, value);
+        event_handlers::element_event_handler_attribute_changed(
+            main_thread,
+            element,
+            event_handlers::EventHandlerContentAttributes::GlobalAndWindow,
+            name.local_name().raw_identity(),
+            value,
+        );
     }
 }
 
 /// What `read` reads of the value of the attribute of `element` whose namespace and local name are those of `name`,
 /// the attribute that changed, or none where the element has no such attribute any more.
-pub(super) fn changed_attribute_value<R>(
+pub(crate) fn changed_attribute_value<R>(
     main_thread: &MainThread<'_>,
     element: NodeRef,
     name: &QualifiedNameImpl,
     read: impl FnOnce(&StringField) -> R,
 ) -> Option<R> {
-    let element = element
-        .read(main_thread)
-        .as_element()
-        .expect("only an element has attributes");
+    let element = as_element(main_thread, element);
     element
         .attributes()
         .iter()
@@ -119,22 +124,14 @@ pub enum DocumentBodyColor {
 }
 
 impl DocumentBodyColor {
-    /// The name of the content attribute of the body element that the member reflects, and its raw word.
-    fn content_attribute(self) -> (&'static str, usize) {
-        const fn short_string(name: &str) -> usize {
-            ak::utf16_short_string_raw(name).expect("the names of the color attributes of a body element are short")
-        }
-        const TEXT: usize = short_string("text");
-        const LINK: usize = short_string("link");
-        const VLINK: usize = short_string("vlink");
-        const ALINK: usize = short_string("alink");
-        const BGCOLOR: usize = short_string("bgcolor");
+    /// The raw word of the interned name of the content attribute of the body element that the member reflects.
+    fn content_attribute(self) -> usize {
         match self {
-            Self::Fg => ("text", TEXT),
-            Self::Link => ("link", LINK),
-            Self::Vlink => ("vlink", VLINK),
-            Self::Alink => ("alink", ALINK),
-            Self::Bg => ("bgcolor", BGCOLOR),
+            Self::Fg => ak::fly_string_raw!("text"),
+            Self::Link => ak::fly_string_raw!("link"),
+            Self::Vlink => ak::fly_string_raw!("vlink"),
+            Self::Alink => ak::fly_string_raw!("alink"),
+            Self::Bg => ak::fly_string_raw!("bgcolor"),
         }
     }
 }
@@ -154,7 +151,7 @@ pub(crate) fn document_body_color(
 ) -> ak::Utf16String {
     body_element_that_is_no_frameset(document)
         .and_then(|body| body.read(main_thread).as_element())
-        .and_then(|body| attribute(body, color.content_attribute().0))
+        .and_then(|body| attribute(body, color.content_attribute()))
         .map_or_else(ak::Utf16String::default, StringField::to_utf16_string)
 }
 
@@ -168,6 +165,6 @@ pub(crate) fn set_document_body_color(
     value: ak::Utf16String,
 ) {
     if let Some(body) = body_element_that_is_no_frameset(document) {
-        set_an_attribute_value(main_thread, body, color.content_attribute().1, value, 0, 0);
+        set_an_attribute_value(main_thread, body, color.content_attribute(), value, 0, 0);
     }
 }

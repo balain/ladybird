@@ -22,14 +22,26 @@ pub(crate) enum RecordDemand {
 }
 
 impl RecordDemand {
+    /// Whether the demand reads a starting style, which the host makes as it installs the update's records.
+    pub(crate) fn is_starting_style(self) -> bool {
+        matches!(
+            self,
+            Self::Element(bridge::FfiRecordDemand::ElementStartingStyle)
+                | Self::PseudoElement(bridge::FfiPseudoElementRecordDemand::StartingStyle, _, _)
+        )
+    }
+
     /// Whether the demand leaves the engine as it was, its record only for the host to read.
     pub(crate) fn is_read_only(self) -> bool {
         use bridge::{FfiPseudoElementRecordDemand as Pseudo, FfiRecordDemand as Element};
         matches!(
             self,
             Self::Element(
-                Element::ElementRead | Element::ElementReadWithoutInlineStyle | Element::ElementReadAgainstParent
-            ) | Self::PseudoElement(Pseudo::ReadOnly, _, _)
+                Element::ElementRead
+                    | Element::ElementReadWithoutInlineStyle
+                    | Element::ElementReadAgainstParent
+                    | Element::ElementStartingStyle
+            ) | Self::PseudoElement(Pseudo::ReadOnly | Pseudo::StartingStyle, _, _)
         )
     }
 }
@@ -70,6 +82,20 @@ pub(crate) enum PendingDemandInput {
     },
 }
 
+impl PendingDemandInput {
+    /// Whether the input is only one an element above the node owes for its own style, which the
+    /// host records as it installs that element's record, and not a change of the element's row.
+    pub(crate) fn is_ancestor_element_input(self) -> bool {
+        matches!(
+            self,
+            Self::Ancestor {
+                owes_row_change: false,
+                ..
+            }
+        )
+    }
+}
+
 impl std::fmt::Display for PendingDemandInput {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match *self {
@@ -105,6 +131,16 @@ impl RetainedState {
         self.computed_group_sets.pin_style_record(record.raw());
         if let Some(previous) = self.demand_records.insert(target, record) {
             self.computed_group_sets.unpin_style_record(previous.raw());
+        }
+    }
+
+    /// Let go of the starting style of `node` a demand answered, which the host has read.
+    pub(in crate::css::style) fn release_starting_style(&mut self, node: StyleNodeID) {
+        if let Some(record) = self
+            .demand_records
+            .remove(&computed::ComputedStyleTarget::new(node, u8::MAX))
+        {
+            self.computed_group_sets.unpin_style_record(record.raw());
         }
     }
 

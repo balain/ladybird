@@ -12,6 +12,7 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -38,7 +39,7 @@ define_object_class!(SymbolPrototype, extends: [Object], methods: {
 
 impl SymbolPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<SymbolPrototype> {
-        realm.create_object(vm, |_| SymbolPrototype {
+        realm.create_prototype_object(vm, |_| SymbolPrototype {
             base: Object::new_with_prototype(
                 vm,
                 Self::CLASS,
@@ -50,7 +51,7 @@ impl SymbolPrototype {
     }
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
         let attributes = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
         object.define_native_function(
             vm,

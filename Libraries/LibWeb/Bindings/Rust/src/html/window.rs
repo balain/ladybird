@@ -14,8 +14,8 @@ use core::ptr::NonNull;
 
 use ak::Utf16String;
 use libjs_rust::api::{
-    EmbedderCell, EmbedderClass, EmbedderValue, Gc, JSObject, MarkedVec, Object, PropertyDescriptor, PropertyKey,
-    Realm, Trace, Value, Vm, is_host_instance_of, object_from_abi,
+    EmbedderCell, EmbedderClass, EmbedderValue, Gc, MarkedVec, PropertyDescriptor, PropertyKey, Realm, Trace, Value,
+    Vm, is_host_instance_of,
 };
 use liburl_rust::FfiOrigin;
 use liburl_rust::origin::Origin;
@@ -23,34 +23,45 @@ use libweb_rust::dom::bindings::HookException;
 
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::conversions::{CppInterface, UsvString};
-use crate::bindings::conversions::{window_proxy_from_object, window_proxy_in_realm};
+use crate::bindings::conversions::{window_proxy_in_realm, window_proxy_object};
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::dom_event_target::{DomEventTarget, WindowOrRemoteWindow};
-use crate::bindings::dom_node::{DomNode, hook_exception};
+use crate::bindings::dom_node::{DomNode, hook_exception, wrap_wrappable};
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::cell_from_abi;
 use crate::bindings::interface::{Interface, Ref, implementation_of, with_temporary_execution_context_and_callbacks};
-use crate::bindings::promise::WebIdlPromise;
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
-use crate::bindings::realm_data::realm_data;
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::realm_data::{realm_data, wrapper_world_of};
+use crate::bindings::world::with_call_context;
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue, ToWorldValue};
+use crate::bindings::{Exception, WebIdlResult};
+use crate::cookie_store::cookie_store::CookieStore;
 use crate::css::css::ScrollToOptions;
 use crate::css::css_style_properties::CSSStyleProperties;
 use crate::css::media_query_list::MediaQueryList;
+use crate::css::screen::Screen;
+use crate::html::bar_prop::BarProp;
 use crate::html::custom_element_registry::CustomElementRegistry;
+use crate::html::external::External;
 use crate::html::message_event::{MessageEvent, MessageEventInit, MessageEventSource};
 use crate::html::message_port::{MessagePort, StructuredSerializeOptions};
 use crate::html::mime_type::MimeType;
+use crate::html::navigable_scrolling::{ScrollBehavior, window_scroll};
 use crate::html::plugin::Plugin;
 use crate::html::structured_serialize::transfer_record::{TransferRecord, TransferRecordRef};
-use crate::html::structured_serialize::{structured_deserialize_with_transfer, structured_serialize_with_transfer};
-use crate::html::window_or_worker_global_scope::{
-    GlobalScopeBoolean, GlobalScopeObject, GlobalScopeString, global_scope_boolean, global_scope_object,
-    global_scope_string,
+use crate::html::structured_serialize::{
+    TransferListEntry, structured_deserialize_with_transfer, structured_serialize_with_transfer,
 };
+use crate::html::window_or_worker_global_scope::{
+    GlobalScopeObject, GlobalScopeString, global_scope_object, global_scope_string, objects_of_global_scope,
+    wrapped_global_scope_object,
+};
+use crate::request_idle_callback::idle_callbacks;
 use crate::request_idle_callback::idle_request::IdleRequestOptions;
 use crate::selection::selection::Selection;
+use crate::speech::speech_synthesis::SpeechSynthesis;
 
 type ReceiveOrigin = unsafe extern "C" fn(*mut c_void, *const FfiOrigin);
 
@@ -58,9 +69,8 @@ unsafe extern "C" {
     fn web_window_post_message_incumbent_settings() -> *mut c_void;
     fn web_window_post_message_settings_origin(settings: *mut c_void, context: *mut c_void, receive: ReceiveOrigin);
     fn web_window_post_message_source(settings: *mut c_void) -> *mut c_void;
-    fn web_window_post_message_source_object(source: *mut c_void) -> *mut c_void;
     fn web_window_post_message_parse_target_origin(target: usize, context: *mut c_void, receive: ReceiveOrigin);
-    fn web_window_post_message_realm(window: *mut c_void) -> *mut c_void;
+    fn web_window_post_message_settings_object(window: *mut c_void) -> *mut c_void;
     fn web_window_post_message_document_origin(window: *mut c_void, context: *mut c_void, receive: ReceiveOrigin);
     fn web_window_post_message_send_remote(
         target: *mut c_void,
@@ -102,22 +112,19 @@ fn origin_of(cell: &CppCell, query: unsafe extern "C" fn(*mut c_void, *mut c_voi
 }
 
 fn realm_of(window: &CppCell) -> Gc<Realm> {
-    // SAFETY: The window is live, and C++ returns its live principal realm.
-    unsafe {
-        Gc::from_non_null(
-            NonNull::new(web_window_post_message_realm(window.as_ptr()).cast()).expect("a Window has a realm"),
-        )
-    }
+    // SAFETY: The window is live, and C++ returns its live relevant settings object, whose realm is the principal realm
+    //         of the window.
+    unsafe { CppEnvironmentSettingsObject::from_raw(web_window_post_message_settings_object(window.as_ptr())) }.realm()
 }
 
 // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
 pub(crate) fn window_post_message_steps(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     target_window: CppCell,
     remote: bool,
     message: Value,
     target_origin: &Utf16String,
-    transfer: &[Gc<Object>],
+    transfer: &[impl TransferListEntry],
 ) -> WebIdlResult<()> {
     // 1. Let targetRealm be targetWindow's realm.
     // NB: Taken from targetWindow when the queued task delivers the message.
@@ -247,70 +254,69 @@ fn posted_message_task_steps(vm: &Vm, posted_message: Gc<EmbedderCell<PostedMess
     // NB: Both were snapshotted before the task was queued.
     let origin = &posted_message.origin;
     let source = posted_message.source.as_ref().map(|source| {
-        // SAFETY: The source is a live WindowProxy, and C++ returns its live object.
-        let object = unsafe { web_window_post_message_source_object(source.as_ptr()) };
-        let object = NonNull::new(object.cast()).expect("a WindowProxy has an object");
-        // SAFETY: The object is live.
-        let object = unsafe { Gc::<Object>::from_non_null(object) };
-        MessageEventSource::WindowProxy(window_proxy_from_object(object).expect("the source is a WindowProxy"))
+        // SAFETY: The source is a live WindowProxy.
+        MessageEventSource::WindowProxy(
+            unsafe { window_proxy_object(source.as_ptr()) }.expect("the source is not null"),
+        )
     });
 
     // 4. Let deserializeRecord be StructuredDeserializeWithTransfer(serializeWithTransferResult, targetRealm).
     // NB: The execution context must not stay on the stack while the event is dispatched, so that a microtask
     //     checkpoint can be performed after each listener.
-    let cx = CallContext::new(vm, target_realm);
-    let deserialize_record = with_temporary_execution_context_and_callbacks(target_realm, || {
-        structured_deserialize_with_transfer(&cx, serialize_with_transfer_result)
-    });
-    TransferRecord::discard(serialize_with_transfer_result);
+    with_call_context(vm, target_realm, |cx| {
+        let deserialize_record = with_temporary_execution_context_and_callbacks(target_realm, || {
+            structured_deserialize_with_transfer(cx, serialize_with_transfer_result)
+        });
+        TransferRecord::discard(serialize_with_transfer_result);
 
-    // SAFETY: The target is a live Window, which is an EventTarget.
-    let target_window = unsafe { CppEventTarget::from_raw(posted_message.target_window.as_ptr()) };
+        // SAFETY: The target is a live Window, which is an EventTarget.
+        let target_window = unsafe { CppEventTarget::from_raw(posted_message.target_window.as_ptr()) };
 
-    //    If this throws an exception, catch it, fire an event named messageerror at targetWindow, using MessageEvent,
-    //    with its origin initialized to origin and the source attribute initialized to source, and then return.
-    let Ok(deserialize_record) = deserialize_record else {
+        //    If this throws an exception, catch it, fire an event named messageerror at targetWindow, using MessageEvent,
+        //    with its origin initialized to origin and the source attribute initialized to source, and then return.
+        let Ok(deserialize_record) = deserialize_record else {
+            let mut event_init = MessageEventInit::new(vm);
+            event_init.source = source;
+            let event = MessageEvent::create(
+                vm,
+                target_realm,
+                &Utf16String::from_utf8("messageerror"),
+                event_init,
+                Some(origin.clone()),
+            );
+            target_window.dispatch_event(event);
+            return;
+        };
+
+        // 5. Let messageClone be deserializeRecord.[[Deserialized]].
+        let message_clone = deserialize_record.deserialized;
+
+        // 6. Let newPorts be a new frozen array consisting of all MessagePort objects in deserializeRecord.[[TransferredValues]],
+        //    if any, maintaining their relative order.
+        // FIXME: Use a FrozenArray
+        let new_ports = MarkedVec::new(vm);
+        for &value in deserialize_record.transferred_values.values().iter() {
+            if is_host_instance_of(&value, MessagePort::wrapper_class()) {
+                new_ports.push(implementation_of::<MessagePort>(value));
+            }
+        }
+
+        // 7. Fire an event named message at targetWindow, using MessageEvent, with its origin initialized to origin,
+        //    the source attribute initialized to source, the data attribute initialized to messageClone, and the ports
+        //    attribute initialized to newPorts.
         let mut event_init = MessageEventInit::new(vm);
+        event_init.data = message_clone.into();
         event_init.source = source;
+        event_init.ports = new_ports;
         let event = MessageEvent::create(
             vm,
             target_realm,
-            &Utf16String::from_utf8("messageerror"),
+            &Utf16String::from_utf8("message"),
             event_init,
             Some(origin.clone()),
         );
-        target_window.dispatch_event(event.event());
-        return;
-    };
-
-    // 5. Let messageClone be deserializeRecord.[[Deserialized]].
-    let message_clone = deserialize_record.deserialized;
-
-    // 6. Let newPorts be a new frozen array consisting of all MessagePort objects in deserializeRecord.[[TransferredValues]],
-    //    if any, maintaining their relative order.
-    // FIXME: Use a FrozenArray
-    let new_ports = MarkedVec::new(vm);
-    for &value in deserialize_record.transferred_values.values().iter() {
-        if is_host_instance_of(&value, MessagePort::wrapper_class()) {
-            new_ports.push(implementation_of::<MessagePort>(value));
-        }
-    }
-
-    // 7. Fire an event named message at targetWindow, using MessageEvent, with its origin initialized to origin,
-    //    the source attribute initialized to source, the data attribute initialized to messageClone, and the ports
-    //    attribute initialized to newPorts.
-    let mut event_init = MessageEventInit::new(vm);
-    event_init.data = message_clone;
-    event_init.source = source;
-    event_init.ports = new_ports;
-    let event = MessageEvent::create(
-        vm,
-        target_realm,
-        &Utf16String::from_utf8("message"),
-        event_init,
-        Some(origin.clone()),
-    );
-    target_window.dispatch_event(event.event());
+        target_window.dispatch_event(event);
+    });
 }
 
 /// https://html.spec.whatwg.org/multipage/system-state.html#pdf-viewer-plugin-names
@@ -401,19 +407,8 @@ enum WindowMetric {
     DevicePixelRatio = 8,
 }
 
-/// The steps of web_html_window_move_or_resize().
-#[derive(Clone, Copy)]
-#[repr(u8)]
-enum WindowMoveOrResize {
-    MoveTo = 0,
-    MoveBy = 1,
-    ResizeTo = 2,
-    ResizeBy = 3,
-}
-
 unsafe extern "C" {
     fn web_html_window_metric(window: *mut c_void, metric: WindowMetric) -> f64;
-    fn web_html_window_move_or_resize(window: *mut c_void, kind: WindowMoveOrResize, x: i32, y: i32);
 }
 
 #[inline(always)]
@@ -422,104 +417,135 @@ fn metric(this: &DomEventTarget, metric: WindowMetric) -> f64 {
     unsafe { web_html_window_metric(window_cell(this), metric) }
 }
 
+/// https://drafts.csswg.org/cssom-view/#dom-window-devicepixelratio
+pub(crate) fn device_pixel_ratio_of(window: &CppWindow) -> f64 {
+    // SAFETY: The Window is live.
+    unsafe { web_html_window_metric(window.as_ptr(), WindowMetric::DevicePixelRatio) }
+}
+
 #[inline(always)]
 fn integer_metric(this: &DomEventTarget, which: WindowMetric) -> WebIdlResult<i32> {
     // NB: LibWeb answers an integer metric as a double that holds it exactly.
     Ok(metric(this, which) as i32)
 }
 
-fn move_or_resize(this: &DomEventTarget, kind: WindowMoveOrResize, x: i32, y: i32) -> WebIdlResult<()> {
-    // SAFETY: The Window is live.
-    unsafe { web_html_window_move_or_resize(window_cell(this), kind, x, y) };
-    Ok(())
-}
-
 /// https://drafts.csswg.org/cssom-view/#dom-window-innerwidth
-pub(crate) fn inner_width(this: &DomEventTarget, _: &mut CallContext) -> WebIdlResult<i32> {
+pub(crate) fn inner_width(this: &DomEventTarget, _: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
     integer_metric(this, WindowMetric::InnerWidth)
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-window-innerheight
-pub(crate) fn inner_height(this: &DomEventTarget, _: &mut CallContext) -> WebIdlResult<i32> {
+pub(crate) fn inner_height(this: &DomEventTarget, _: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
     integer_metric(this, WindowMetric::InnerHeight)
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-window-scrollx
-pub(crate) fn scroll_x(this: &DomEventTarget, _: &mut CallContext) -> WebIdlResult<f64> {
+pub(crate) fn scroll_x(this: &DomEventTarget, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
     Ok(metric(this, WindowMetric::ScrollX))
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-window-scrolly
-pub(crate) fn scroll_y(this: &DomEventTarget, _: &mut CallContext) -> WebIdlResult<f64> {
+pub(crate) fn scroll_y(this: &DomEventTarget, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
     Ok(metric(this, WindowMetric::ScrollY))
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-window-screenx
-pub(crate) fn screen_x(this: &DomEventTarget, _: &mut CallContext) -> WebIdlResult<i32> {
+pub(crate) fn screen_x(this: &DomEventTarget, _: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
     integer_metric(this, WindowMetric::ScreenX)
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-window-screeny
-pub(crate) fn screen_y(this: &DomEventTarget, _: &mut CallContext) -> WebIdlResult<i32> {
+pub(crate) fn screen_y(this: &DomEventTarget, _: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
     integer_metric(this, WindowMetric::ScreenY)
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-window-outerwidth
-pub(crate) fn outer_width(this: &DomEventTarget, _: &mut CallContext) -> WebIdlResult<i32> {
+pub(crate) fn outer_width(this: &DomEventTarget, _: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
     integer_metric(this, WindowMetric::OuterWidth)
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-window-outerheight
-pub(crate) fn outer_height(this: &DomEventTarget, _: &mut CallContext) -> WebIdlResult<i32> {
+pub(crate) fn outer_height(this: &DomEventTarget, _: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
     integer_metric(this, WindowMetric::OuterHeight)
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-window-devicepixelratio
-pub(crate) fn device_pixel_ratio(this: &DomEventTarget, _: &mut CallContext) -> WebIdlResult<f64> {
+pub(crate) fn device_pixel_ratio(this: &DomEventTarget, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
     Ok(metric(this, WindowMetric::DevicePixelRatio))
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-window-moveto
-pub(crate) fn move_to(this: &DomEventTarget, _: &mut CallContext, x: i32, y: i32) -> WebIdlResult<()> {
-    move_or_resize(this, WindowMoveOrResize::MoveTo, x, y)
+pub(crate) fn move_to(_: &DomEventTarget, _: &BrandedCallContext<'_>, _x: i32, _y: i32) -> WebIdlResult<()> {
+    // 1. Optionally, return.
+    // NB: For now, the other steps are unimplemented because we always return in step 1.
+    // FIXME: Implement these for popup windows?
+    // 2. Let target be this's relevant global object's browsing context.
+    // 3. If target is not an auxiliary browsing context that was created by a script (as opposed to by an action of the user), then return.
+    // 4. Optionally, clamp x and y in a user-agent-defined manner so that the window does not move outside the available space.
+    // 5. Move target’s window such that the window’s top left corner is at coordinates (x, y) relative to the top left corner of the output device, measured in CSS pixels of target. The positive axes are rightward and downward.
+    Ok(())
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-window-moveby
-pub(crate) fn move_by(this: &DomEventTarget, _: &mut CallContext, x: i32, y: i32) -> WebIdlResult<()> {
-    move_or_resize(this, WindowMoveOrResize::MoveBy, x, y)
+pub(crate) fn move_by(_: &DomEventTarget, _: &BrandedCallContext<'_>, _x: i32, _y: i32) -> WebIdlResult<()> {
+    // 1. Optionally, return.
+    // NB: For now, the other steps are unimplemented because we always return in step 1.
+    // FIXME: Implement these for popup windows?
+    // 2. Let target be this's relevant global object's browsing context.
+    // 3. If target is not an auxiliary browsing context that was created by a script (as opposed to by an action of the user), then return.
+    // 4. Optionally, clamp x and y in a user-agent-defined manner so that the window does not move outside the available space.
+    // 5. Move target’s window x CSS pixels of target rightward and y CSS pixels of target downward.
+    Ok(())
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-window-resizeto
-pub(crate) fn resize_to(this: &DomEventTarget, _: &mut CallContext, width: i32, height: i32) -> WebIdlResult<()> {
-    move_or_resize(this, WindowMoveOrResize::ResizeTo, width, height)
+pub(crate) fn resize_to(_: &DomEventTarget, _: &BrandedCallContext<'_>, _width: i32, _height: i32) -> WebIdlResult<()> {
+    // 1. Optionally, return.
+    // NB: For now, the other steps are unimplemented because we always return in step 1.
+    // FIXME: Implement these for popup windows?
+    // 2. Let target be this's relevant global object's browsing context.
+    // 3. If target is not an auxiliary browsing context that was created by a script (as opposed to by an action of the user), then return.
+    // 4. Optionally, clamp width and height in a user-agent-defined manner so that the window does not get too small or bigger than the available space.
+    // 5. Resize target’s window by moving its right and bottom edges such that the distance between the left and right edges of the viewport are width CSS pixels of target and the distance between the top and bottom edges of the viewport are height CSS pixels of target.
+    // 6. Optionally, move target’s window in a user-agent-defined manner so that it does not grow outside the available space.
+    Ok(())
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-window-resizeby
-pub(crate) fn resize_by(this: &DomEventTarget, _: &mut CallContext, x: i32, y: i32) -> WebIdlResult<()> {
-    move_or_resize(this, WindowMoveOrResize::ResizeBy, x, y)
+pub(crate) fn resize_by(_: &DomEventTarget, _: &BrandedCallContext<'_>, _x: i32, _y: i32) -> WebIdlResult<()> {
+    // 1. Optionally, return.
+    // NB: For now, the other steps are unimplemented because we always return in step 1.
+    // FIXME: Implement these for popup windows?
+    // 2. Let target be this's relevant global object's browsing context.
+    // 3. If target is not an auxiliary browsing context that was created by a script (as opposed to by an action of the user), then return.
+    // 4. Optionally, clamp x and y in a user-agent-defined manner so that the window does not get too small or bigger than the available space.
+    // 5. Resize target’s window by moving its right edge x CSS pixels of target rightward and its bottom edge y CSS pixels of target downward.
+    // 6. Optionally, move target’s window in a user-agent-defined manner so that it does not grow outside the available space.
+    Ok(())
 }
 
+pub(crate) use crate::html::create_image_bitmap::{create_image_bitmap, create_image_bitmap_with_source_rectangle};
 pub(crate) use crate::html::window_or_worker_global_scope::{
     atob, btoa, caches, cancel_animation_frame, clear_interval, clear_timeout, cross_origin_isolated, crypto, fetch,
     indexed_db, is_secure_context, origin, performance, queue_microtask, report_error, request_animation_frame,
     set_interval, set_timeout, structured_clone_member as structured_clone, trusted_types_member as trusted_types,
 };
 
-/// The steps of web_html_window_scroll() and web_html_window_scroll_to_coordinates().
-#[derive(Clone, Copy)]
-#[repr(u8)]
-enum WindowScroll {
-    Scroll = 0,
-    ScrollBy = 1,
-}
-
 unsafe extern "C" {
     fn web_html_global_scope_set_string(window: *mut c_void, which: GlobalScopeString, value: usize);
     fn web_html_window_stop(window: *mut c_void);
     fn web_html_window_print(window: *mut c_void);
-    fn web_html_window_alert(window: *mut c_void, message: usize);
-    fn web_html_window_confirm(window: *mut c_void, message: usize) -> bool;
-    fn web_html_window_prompt(window: *mut c_void, message: usize, default: usize, result: *mut usize) -> bool;
+    fn web_html_window_origin_agent_cluster(window: *mut c_void) -> bool;
+    fn web_html_window_associated_document_is_sandboxed_from_modals(window: *mut c_void) -> bool;
+    fn web_html_event_loop_termination_nesting_level() -> usize;
+    fn web_html_window_page_did_request_alert(window: *mut c_void, message: usize);
+    fn web_html_window_page_did_request_confirm(window: *mut c_void, message: usize) -> bool;
+    fn web_html_window_page_did_request_prompt(
+        window: *mut c_void,
+        message: usize,
+        default: usize,
+        result: *mut usize,
+    ) -> bool;
     fn web_html_window_find(window: *mut c_void, string: usize) -> bool;
     fn web_html_window_open(
         exception: *mut HookException,
@@ -532,30 +558,6 @@ unsafe extern "C" {
     fn web_html_window_match_media(window: *mut c_void, query: usize) -> *mut c_void;
     fn web_html_window_get_selection(window: *mut c_void) -> *mut c_void;
     fn web_html_window_custom_elements(window: *mut c_void) -> *mut c_void;
-    fn web_html_window_scroll(
-        window: *mut c_void,
-        kind: WindowScroll,
-        behavior: u8,
-        has_left: bool,
-        left: f64,
-        has_top: bool,
-        top: f64,
-        promise: *mut c_void,
-    );
-    fn web_html_window_scroll_to_coordinates(
-        window: *mut c_void,
-        kind: WindowScroll,
-        x: f64,
-        y: f64,
-        promise: *mut c_void,
-    );
-    fn web_html_window_request_idle_callback(
-        window: *mut c_void,
-        callback: *mut c_void,
-        has_timeout: bool,
-        timeout: u32,
-    ) -> u32;
-    fn web_html_window_cancel_idle_callback(window: *mut c_void, handle: u32);
 }
 
 fn set_string(this: &DomEventTarget, which: GlobalScopeString, value: &Utf16String) {
@@ -567,7 +569,7 @@ macro_rules! object_attributes {
     ($($(#[$documentation:meta])* $name:ident => $object:ident,)*) => {
         $(
             $(#[$documentation])*
-            pub(crate) fn $name(this: &DomEventTarget, cx: &mut CallContext) -> WebIdlResult<Value> {
+            pub(crate) fn $name(this: &DomEventTarget, cx: &BrandedCallContext<'_>) -> WebIdlResult<Value> {
                 global_scope_object(this, cx, GlobalScopeObject::$object)
             }
         )*
@@ -579,77 +581,130 @@ object_attributes! {
     history => History,
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-navigation
     navigation => Navigation,
-    /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-locationbar
-    locationbar => Locationbar,
-    /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-menubar
-    menubar => Menubar,
-    /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-personalbar
-    personalbar => Personalbar,
-    /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-scrollbars
-    scrollbars => Scrollbars,
-    /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-statusbar
-    statusbar => Statusbar,
-    /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-toolbar
-    toolbar => Toolbar,
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-frameelement
     frame_element => FrameElement,
     /// https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator
     navigator => Navigator,
-    /// https://cookiestore.spec.whatwg.org/#dom-window-cookiestore
-    cookie_store => CookieStore,
-    /// https://drafts.csswg.org/cssom-view/#dom-window-screen
-    screen => Screen,
     /// https://drafts.csswg.org/cssom-view/#dom-window-visualviewport
     visual_viewport => VisualViewport,
     /// https://dom.spec.whatwg.org/#dom-window-event
     event => Event,
-    /// https://html.spec.whatwg.org/multipage/obsolete.html#dom-external
-    external => External,
-    /// https://wicg.github.io/speech-api/#dom-window-speechsynthesis
-    speech_synthesis => SpeechSynthesis,
     /// https://html.spec.whatwg.org/multipage/webstorage.html#dom-localstorage
     local_storage => LocalStorage,
     /// https://html.spec.whatwg.org/multipage/webstorage.html#dom-sessionstorage
     session_storage => SessionStorage,
 }
 
+/// https://cookiestore.spec.whatwg.org/#dom-window-cookiestore
+pub(crate) fn cookie_store(this: &DomEventTarget, cx: &BrandedCallContext<'_>) -> WebIdlResult<Value> {
+    // The cookieStore getter steps are to return this’s associated CookieStore.
+    wrapped_global_scope_object(this, cx, |objects| &objects.cookie_store, CookieStore::create)
+}
+
+macro_rules! bar_prop_attributes {
+    ($($(#[$documentation:meta])* $name:ident,)*) => {
+        $(
+            $(#[$documentation])*
+            pub(crate) fn $name(this: &DomEventTarget, cx: &BrandedCallContext<'_>) -> WebIdlResult<Value> {
+                // SAFETY: The Window is live.
+                let window = unsafe { CppWindow::from_raw(window_cell(this)) };
+                wrapped_global_scope_object(this, cx, |objects| &objects.$name, |vm, _| BarProp::create(vm, window))
+            }
+        )*
+    };
+}
+
+bar_prop_attributes! {
+    /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-locationbar
+    locationbar,
+    /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-menubar
+    menubar,
+    /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-personalbar
+    personalbar,
+    /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-scrollbars
+    scrollbars,
+    /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-statusbar
+    statusbar,
+    /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-toolbar
+    toolbar,
+}
+
+/// https://drafts.csswg.org/cssom-view/#dom-window-screen
+pub(crate) fn screen(this: &DomEventTarget, cx: &BrandedCallContext<'_>) -> WebIdlResult<Value> {
+    // SAFETY: The Window is live.
+    let window = unsafe { CppCell::from_raw(window_cell(this)) };
+    wrapped_global_scope_object(
+        this,
+        cx,
+        |objects| &objects.screen,
+        |vm, realm| Screen::create(vm, realm, window),
+    )
+}
+
+/// https://html.spec.whatwg.org/multipage/obsolete.html#dom-external
+pub(crate) fn external(this: &DomEventTarget, cx: &BrandedCallContext<'_>) -> WebIdlResult<Value> {
+    wrapped_global_scope_object(this, cx, |objects| &objects.external, |vm, _| External::create(vm))
+}
+
+/// https://wicg.github.io/speech-api/#dom-window-speechsynthesis
+pub(crate) fn speech_synthesis(this: &DomEventTarget, cx: &BrandedCallContext<'_>) -> WebIdlResult<Value> {
+    wrapped_global_scope_object(
+        this,
+        cx,
+        |objects| &objects.speech_synthesis,
+        |vm, _| SpeechSynthesis::create(vm),
+    )
+}
+
 /// https://html.spec.whatwg.org/multipage/custom-elements.html#dom-window-customelements
-pub(crate) fn custom_elements(this: &DomEventTarget, _: &mut CallContext) -> WebIdlResult<Ref<CustomElementRegistry>> {
+pub(crate) fn custom_elements(
+    this: &DomEventTarget,
+    cx: &BrandedCallContext<'_>,
+) -> WebIdlResult<Option<Ref<CustomElementRegistry>>> {
+    // AD-HOC: Script of a wrapper world other than the main one gets null, as at least one other browser does. Custom
+    //         elements are those of the main world, whose constructors and registry state no other world shares.
+    if !wrapper_world_of(cx.vm(), cx.realm()).is_main_world() {
+        return Ok(None);
+    }
+
     // SAFETY: The Window is live, and its associated Document keeps its custom element registry.
     let registry = unsafe { web_html_window_custom_elements(window_cell(this)) };
     // SAFETY: LibWeb returns the cell of a live CustomElementRegistry.
-    Ok(unsafe { cell_from_abi(registry) })
+    Ok(Some(unsafe { cell_from_abi(registry) }))
 }
 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-name
-pub(crate) fn name(this: &DomEventTarget, _: &mut CallContext) -> WebIdlResult<Utf16String> {
-    Ok(global_scope_string(this, GlobalScopeString::WindowName))
+pub(crate) fn name(this: &DomEventTarget, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
+    Ok(global_scope_string(this, cx, GlobalScopeString::WindowName))
 }
 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-name
-pub(crate) fn set_name(this: &DomEventTarget, _: &mut CallContext, value: Utf16String) -> WebIdlResult<()> {
+pub(crate) fn set_name(this: &DomEventTarget, _: &BrandedCallContext<'_>, value: Utf16String) -> WebIdlResult<()> {
     set_string(this, GlobalScopeString::WindowName, &value);
     Ok(())
 }
 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-status
-pub(crate) fn status(this: &DomEventTarget, _: &mut CallContext) -> WebIdlResult<Utf16String> {
-    Ok(global_scope_string(this, GlobalScopeString::WindowStatus))
+pub(crate) fn status(this: &DomEventTarget, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
+    // the status attribute on the Window object must, on getting, return the last string it was set to
+    Ok(objects_of_global_scope(this, cx.vm()).status.borrow().clone())
 }
 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-status
-pub(crate) fn set_status(this: &DomEventTarget, _: &mut CallContext, value: Utf16String) -> WebIdlResult<()> {
-    set_string(this, GlobalScopeString::WindowStatus, &value);
+pub(crate) fn set_status(this: &DomEventTarget, cx: &BrandedCallContext<'_>, value: Utf16String) -> WebIdlResult<()> {
+    // on setting, must set itself to the new value.
+    *objects_of_global_scope(this, cx.vm()).status.borrow_mut() = value;
     Ok(())
 }
 
 /// https://html.spec.whatwg.org/multipage/browsers.html#dom-originagentcluster
-pub(crate) fn origin_agent_cluster(this: &DomEventTarget, _: &mut CallContext) -> WebIdlResult<bool> {
-    Ok(global_scope_boolean(this, GlobalScopeBoolean::OriginAgentCluster))
+pub(crate) fn origin_agent_cluster(this: &DomEventTarget, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
+    // SAFETY: The Window is live.
+    Ok(unsafe { web_html_window_origin_agent_cluster(window_cell(this)) })
 }
 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-stop
-pub(crate) fn stop(this: &DomEventTarget, _: &mut CallContext) -> WebIdlResult<()> {
+pub(crate) fn stop(this: &DomEventTarget, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
     // SAFETY: The Window is live.
     unsafe { web_html_window_stop(window_cell(this)) };
     Ok(())
@@ -658,7 +713,7 @@ pub(crate) fn stop(this: &DomEventTarget, _: &mut CallContext) -> WebIdlResult<(
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-open
 pub(crate) fn open(
     this: &DomEventTarget,
-    cx: &mut CallContext,
+    cx: &BrandedCallContext<'_>,
     url: UsvString,
     target: Utf16String,
     features: Utf16String,
@@ -684,34 +739,81 @@ pub(crate) fn open(
 }
 
 /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-alert
-pub(crate) fn alert(this: &DomEventTarget, cx: &mut CallContext) -> WebIdlResult<()> {
+pub(crate) fn alert(this: &DomEventTarget, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
     alert_with_message(this, cx, Utf16String::from_ascii(b""))
 }
 
+/// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#cannot-show-simple-dialogs
+fn cannot_show_simple_dialogs(this: &DomEventTarget) -> bool {
+    // 1. If the active sandboxing flag set of window's associated Document has the sandboxed modals flag set, then
+    //    return true.
+    // SAFETY: The Window is live.
+    if unsafe { web_html_window_associated_document_is_sandboxed_from_modals(window_cell(this)) } {
+        return true;
+    }
+
+    // 2. If window's relevant agent's event loop's termination nesting level is nonzero, then optionally return true.
+    // SAFETY: A Window runs on the main thread, whose event loop is live.
+    if unsafe { web_html_event_loop_termination_nesting_level() } != 0 {
+        return true;
+    }
+
+    // 3. Optionally, return true.
+    // 4. Return false.
+    false
+}
+
 /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-alert
-pub(crate) fn alert_with_message(this: &DomEventTarget, _: &mut CallContext, message: Utf16String) -> WebIdlResult<()> {
+pub(crate) fn alert_with_message(
+    this: &DomEventTarget,
+    _: &BrandedCallContext<'_>,
+    message: Utf16String,
+) -> WebIdlResult<()> {
+    // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#simple-dialogs
+    // Note: This method is defined using two overloads, instead of using an optional argument,
+    //       for historical reasons. The practical impact of this is that alert(undefined) is
+    //       treated as alert("undefined"), but alert() is treated as alert("").
+
+    // 1. If we cannot show simple dialogs for this, then return.
+    if cannot_show_simple_dialogs(this) {
+        return Ok(());
+    }
+
+    // FIXME: Make the remaining steps fully spec compliant.
     // SAFETY: The Window is live, and the message is lent for the call.
-    unsafe { web_html_window_alert(window_cell(this), message.raw_identity()) };
+    unsafe { web_html_window_page_did_request_alert(window_cell(this), message.raw_identity()) };
     Ok(())
 }
 
 /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-confirm
-pub(crate) fn confirm(this: &DomEventTarget, _: &mut CallContext, message: Utf16String) -> WebIdlResult<bool> {
+pub(crate) fn confirm(this: &DomEventTarget, _: &BrandedCallContext<'_>, message: Utf16String) -> WebIdlResult<bool> {
+    // 1. If we cannot show simple dialogs for this, then return false.
+    if cannot_show_simple_dialogs(this) {
+        return Ok(false);
+    }
+
+    // FIXME: Make the remaining steps fully spec compliant.
     // SAFETY: The Window is live, and the message is lent for the call.
-    Ok(unsafe { web_html_window_confirm(window_cell(this), message.raw_identity()) })
+    Ok(unsafe { web_html_window_page_did_request_confirm(window_cell(this), message.raw_identity()) })
 }
 
 /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-prompt
 pub(crate) fn prompt(
     this: &DomEventTarget,
-    _: &mut CallContext,
+    _: &BrandedCallContext<'_>,
     message: Utf16String,
     default: Utf16String,
 ) -> WebIdlResult<Option<Utf16String>> {
+    // 1. If we cannot show simple dialogs for this, then return null.
+    if cannot_show_simple_dialogs(this) {
+        return Ok(None);
+    }
+
+    // FIXME: Make the remaining steps fully spec compliant.
     let mut result = 0;
     // SAFETY: The Window is live, and the strings are lent for the call.
     let answered = unsafe {
-        web_html_window_prompt(
+        web_html_window_page_did_request_prompt(
             window_cell(this),
             message.raw_identity(),
             default.raw_identity(),
@@ -723,7 +825,7 @@ pub(crate) fn prompt(
 }
 
 /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-print
-pub(crate) fn print(this: &DomEventTarget, _: &mut CallContext) -> WebIdlResult<()> {
+pub(crate) fn print(this: &DomEventTarget, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
     // SAFETY: The Window is live.
     unsafe { web_html_window_print(window_cell(this)) };
     Ok(())
@@ -732,7 +834,7 @@ pub(crate) fn print(this: &DomEventTarget, _: &mut CallContext) -> WebIdlResult<
 /// https://drafts.csswg.org/cssom-view/#dom-window-matchmedia
 pub(crate) fn match_media(
     this: &DomEventTarget,
-    _: &mut CallContext,
+    _: &BrandedCallContext<'_>,
     query: Utf16String,
 ) -> WebIdlResult<Ref<MediaQueryList>> {
     // SAFETY: The Window is live, the query is lent for the call, and LibWeb returns the cell of a live MediaQueryList.
@@ -740,119 +842,118 @@ pub(crate) fn match_media(
 }
 
 /// https://w3c.github.io/selection-api/#dom-window-getselection
-pub(crate) fn get_selection(this: &DomEventTarget, _: &mut CallContext) -> WebIdlResult<Option<Ref<Selection>>> {
+pub(crate) fn get_selection(this: &DomEventTarget, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<Selection>>> {
     // SAFETY: The Window is live.
     let selection = unsafe { web_html_window_get_selection(window_cell(this)) };
     // SAFETY: LibWeb returns null or the cell of a live Selection.
     Ok((!selection.is_null()).then(|| unsafe { cell_from_abi(selection) }))
 }
 
-fn scroll_with_options(this: &DomEventTarget, kind: WindowScroll, options: &ScrollToOptions, promise: WebIdlPromise) {
-    // SAFETY: The Window and the promise are live.
-    unsafe {
-        web_html_window_scroll(
-            window_cell(this),
-            kind,
-            options.parent.behavior as u8,
-            options.left.is_some(),
-            options.left.unwrap_or_default(),
-            options.top.is_some(),
-            options.top.unwrap_or_default(),
-            promise.as_ptr().cast(),
-        );
-    }
-}
-
-fn scroll_with_coordinates(this: &DomEventTarget, kind: WindowScroll, x: f64, y: f64, promise: WebIdlPromise) {
-    // SAFETY: The Window and the promise are live.
-    unsafe { web_html_window_scroll_to_coordinates(window_cell(this), kind, x, y, promise.as_ptr().cast()) };
-}
-
 /// https://drafts.csswg.org/cssom-view/#dom-window-scroll
 pub(crate) fn scroll(
     this: &DomEventTarget,
-    _: &mut CallContext,
-    promise: WebIdlPromise,
+    _: &BrandedCallContext<'_>,
+    promise: StoredPromise,
     options: ScrollToOptions,
 ) -> WebIdlResult<()> {
-    scroll_with_options(this, WindowScroll::Scroll, &options, promise);
+    let behavior = options.parent.behavior.into();
+    window_scroll::scroll(
+        window_cell(this),
+        options.left,
+        options.top,
+        behavior,
+        Some(promise),
+        None,
+    );
     Ok(())
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-window-scroll
 pub(crate) fn scroll_coordinates(
     this: &DomEventTarget,
-    _: &mut CallContext,
-    promise: WebIdlPromise,
+    _: &BrandedCallContext<'_>,
+    promise: StoredPromise,
     x: f64,
     y: f64,
 ) -> WebIdlResult<()> {
-    scroll_with_coordinates(this, WindowScroll::Scroll, x, y, promise);
+    window_scroll::scroll(
+        window_cell(this),
+        Some(x),
+        Some(y),
+        ScrollBehavior::Auto,
+        Some(promise),
+        None,
+    );
     Ok(())
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-window-scrollby
 pub(crate) fn scroll_by(
     this: &DomEventTarget,
-    _: &mut CallContext,
-    promise: WebIdlPromise,
+    _: &BrandedCallContext<'_>,
+    promise: StoredPromise,
     options: ScrollToOptions,
 ) -> WebIdlResult<()> {
-    scroll_with_options(this, WindowScroll::ScrollBy, &options, promise);
+    let behavior = options.parent.behavior.into();
+    window_scroll::scroll_by(window_cell(this), options.left, options.top, behavior, Some(promise));
     Ok(())
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-window-scrollby
 pub(crate) fn scroll_by_coordinates(
     this: &DomEventTarget,
-    _: &mut CallContext,
-    promise: WebIdlPromise,
+    _: &BrandedCallContext<'_>,
+    promise: StoredPromise,
     x: f64,
     y: f64,
 ) -> WebIdlResult<()> {
-    scroll_with_coordinates(this, WindowScroll::ScrollBy, x, y, promise);
+    window_scroll::scroll_by(window_cell(this), Some(x), Some(y), ScrollBehavior::Auto, Some(promise));
     Ok(())
 }
 
 /// https://w3c.github.io/requestidlecallback/#dom-window-requestidlecallback
 pub(crate) fn request_idle_callback(
     this: &DomEventTarget,
-    _: &mut CallContext,
+    cx: &BrandedCallContext<'_>,
     callback: CallbackFunction,
     options: IdleRequestOptions,
 ) -> WebIdlResult<u32> {
-    // SAFETY: The Window and the callback are live.
-    Ok(unsafe {
-        web_html_window_request_idle_callback(
-            window_cell(this),
-            callback.as_ptr(),
-            options.timeout.is_some(),
-            options.timeout.unwrap_or_default(),
-        )
-    })
+    // SAFETY: The Window is live.
+    let window = unsafe { CppWindow::from_raw(window_cell(this)) };
+    Ok(idle_callbacks::request_idle_callback(
+        cx.vm(),
+        &window,
+        callback,
+        options.timeout,
+    ))
 }
 
 /// https://w3c.github.io/requestidlecallback/#dom-window-cancelidlecallback
-pub(crate) fn cancel_idle_callback(this: &DomEventTarget, _: &mut CallContext, handle: u32) -> WebIdlResult<()> {
+pub(crate) fn cancel_idle_callback(
+    this: &DomEventTarget,
+    cx: &BrandedCallContext<'_>,
+    handle: u32,
+) -> WebIdlResult<()> {
     // SAFETY: The Window is live.
-    unsafe { web_html_window_cancel_idle_callback(window_cell(this), handle) };
+    let window = unsafe { CppWindow::from_raw(window_cell(this)) };
+    idle_callbacks::cancel_idle_callback(cx.vm(), &window, handle);
     Ok(())
 }
 
 /// AD-HOC: Window.find(), which other browsers implement.
-pub(crate) fn find(this: &DomEventTarget, _: &mut CallContext, string: Utf16String) -> WebIdlResult<bool> {
+pub(crate) fn find(this: &DomEventTarget, _: &BrandedCallContext<'_>, string: Utf16String) -> WebIdlResult<bool> {
     // SAFETY: The Window is live, and the string is lent for the call.
     Ok(unsafe { web_html_window_find(window_cell(this), string.raw_identity()) })
 }
 
 /// https://html.spec.whatwg.org/multipage/obsolete.html#dom-window-captureevents
-pub(crate) fn capture_events(_: &DomEventTarget, _: &mut CallContext) -> WebIdlResult<()> {
+pub(crate) fn capture_events(_: &DomEventTarget, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
     // Do nothing.
     Ok(())
 }
 
 /// https://html.spec.whatwg.org/multipage/obsolete.html#dom-window-releaseevents
-pub(crate) fn release_events(_: &DomEventTarget, _: &mut CallContext) -> WebIdlResult<()> {
+pub(crate) fn release_events(_: &DomEventTarget, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
     // Do nothing.
     Ok(())
 }
@@ -863,8 +964,7 @@ pub(crate) struct WindowPostMessageOptions<'vm> {
     pub(crate) target_origin: UsvString,
 }
 
-/// The values of a Window, or of the RemoteWindow that stands for one, that web_html_window_cross_origin_value()
-/// reads, which cross-origin access allows.
+/// The values of a Window, or of the RemoteWindow that stands for one, that cross-origin access allows.
 #[derive(Clone, Copy)]
 #[repr(u8)]
 enum WindowCrossOriginValue {
@@ -890,12 +990,17 @@ enum WindowCrossOriginSteps {
 }
 
 unsafe extern "C" {
-    fn web_html_window_cross_origin_value(
+    fn web_html_window_cross_origin_window_proxy(
         window: *mut c_void,
         remote_window: *mut c_void,
-        realm: *mut c_void,
         which: WindowCrossOriginValue,
-    ) -> Value;
+    ) -> *mut c_void;
+    fn web_html_window_cross_origin_location(window: *mut c_void, remote_window: *mut c_void) -> *mut c_void;
+    fn web_html_window_cross_origin_number(
+        window: *mut c_void,
+        remote_window: *mut c_void,
+        which: WindowCrossOriginValue,
+    ) -> u32;
     fn web_html_window_cross_origin_steps(
         window: *mut c_void,
         remote_window: *mut c_void,
@@ -903,7 +1008,6 @@ unsafe extern "C" {
     );
     fn web_html_remote_window_navigable(remote_window: *mut c_void) -> *mut c_void;
     fn web_html_window_set_opener_browsing_context_to_null(window: *mut c_void);
-    fn web_html_global_scope_relevant_global_object(global_scope: *mut c_void, is_window: bool) -> *mut JSObject;
     fn web_html_window_get_computed_style(
         window: *mut c_void,
         element: *mut c_void,
@@ -915,12 +1019,43 @@ unsafe extern "C" {
 /// The value of the Window or the RemoteWindow, in the realm of the call context.
 fn cross_origin_value(
     this: &WindowOrRemoteWindow,
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     which: WindowCrossOriginValue,
 ) -> WebIdlResult<Value> {
     let (window, remote_window) = this.to_abi();
-    // SAFETY: The Window or the RemoteWindow and the realm are live.
-    Ok(unsafe { web_html_window_cross_origin_value(window, remote_window, cx.realm().as_ptr().cast(), which) })
+    match which {
+        WindowCrossOriginValue::Location => {
+            // SAFETY: The Window or the RemoteWindow is live, and LibWeb returns the cell of its live Location, a
+            //         Bindings::GCAllocatedWrappable.
+            let location = unsafe { web_html_window_cross_origin_location(window, remote_window) };
+            let location = NonNull::new(location).expect("a Window has a Location");
+            // SAFETY: As above.
+            Ok(Value::from_object(unsafe { wrap_wrappable(cx, location) }))
+        }
+        WindowCrossOriginValue::Closed | WindowCrossOriginValue::Length => {
+            // SAFETY: The Window or the RemoteWindow is live.
+            let number = unsafe { web_html_window_cross_origin_number(window, remote_window, which) };
+            if matches!(which, WindowCrossOriginValue::Closed) {
+                return Ok(Value::from_bool(number != 0));
+            }
+            Ok(Value::from_f64(f64::from(number)))
+        }
+        _ => {
+            // SAFETY: The Window or the RemoteWindow is live, and LibWeb returns null or a live WindowProxy.
+            let window_proxy = unsafe { web_html_window_cross_origin_window_proxy(window, remote_window, which) };
+            // NB: Scripts see the object of the WindowProxy of its browsing context in the wrapper world of the realm
+            //     of the call, but the opener is the object of the WindowProxy itself.
+            // SAFETY: As above.
+            let window_proxy = unsafe {
+                if matches!(which, WindowCrossOriginValue::Opener) {
+                    window_proxy_object(window_proxy)
+                } else {
+                    window_proxy_in_realm(cx, window_proxy)
+                }
+            };
+            Ok(window_proxy.map_or(Value::NULL, |window_proxy| Value::from_object(window_proxy.wrapper())))
+        }
+    }
 }
 
 fn cross_origin_steps(this: &WindowOrRemoteWindow, which: WindowCrossOriginSteps) -> WebIdlResult<()> {
@@ -931,67 +1066,77 @@ fn cross_origin_steps(this: &WindowOrRemoteWindow, which: WindowCrossOriginSteps
 }
 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window
-pub(crate) fn window(this: &WindowOrRemoteWindow, cx: &mut CallContext) -> WebIdlResult<Value> {
+pub(crate) fn window(this: &WindowOrRemoteWindow, cx: &BrandedCallContext<'_>) -> WebIdlResult<Value> {
     cross_origin_value(this, cx, WindowCrossOriginValue::Window)
 }
 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-self
-pub(crate) fn self_(this: &WindowOrRemoteWindow, cx: &mut CallContext) -> WebIdlResult<Value> {
+pub(crate) fn self_(this: &WindowOrRemoteWindow, cx: &BrandedCallContext<'_>) -> WebIdlResult<Value> {
     cross_origin_value(this, cx, WindowCrossOriginValue::Self_)
 }
 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-document-2
-pub(crate) fn document(this: &DomEventTarget, cx: &mut CallContext) -> WebIdlResult<Value> {
+pub(crate) fn document(this: &DomEventTarget, cx: &BrandedCallContext<'_>) -> WebIdlResult<Value> {
     global_scope_object(this, cx, GlobalScopeObject::Document)
 }
 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location
-pub(crate) fn location(this: &WindowOrRemoteWindow, cx: &mut CallContext) -> WebIdlResult<Value> {
+pub(crate) fn location(this: &WindowOrRemoteWindow, cx: &BrandedCallContext<'_>) -> WebIdlResult<Value> {
     cross_origin_value(this, cx, WindowCrossOriginValue::Location)
 }
 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-close
-pub(crate) fn close(this: &WindowOrRemoteWindow, _: &mut CallContext) -> WebIdlResult<()> {
+pub(crate) fn close(this: &WindowOrRemoteWindow, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
     cross_origin_steps(this, WindowCrossOriginSteps::Close)
 }
 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-closed
-pub(crate) fn closed(this: &WindowOrRemoteWindow, cx: &mut CallContext) -> WebIdlResult<Value> {
+pub(crate) fn closed(this: &WindowOrRemoteWindow, cx: &BrandedCallContext<'_>) -> WebIdlResult<Value> {
     cross_origin_value(this, cx, WindowCrossOriginValue::Closed)
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#dom-window-focus
-pub(crate) fn focus(this: &WindowOrRemoteWindow, _: &mut CallContext) -> WebIdlResult<()> {
+pub(crate) fn focus(this: &WindowOrRemoteWindow, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
     cross_origin_steps(this, WindowCrossOriginSteps::Focus)
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#dom-window-blur
-pub(crate) fn blur(this: &WindowOrRemoteWindow, _: &mut CallContext) -> WebIdlResult<()> {
+pub(crate) fn blur(this: &WindowOrRemoteWindow, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
     cross_origin_steps(this, WindowCrossOriginSteps::Blur)
 }
 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-frames
-pub(crate) fn frames(this: &WindowOrRemoteWindow, cx: &mut CallContext) -> WebIdlResult<Value> {
+pub(crate) fn frames(this: &WindowOrRemoteWindow, cx: &BrandedCallContext<'_>) -> WebIdlResult<Value> {
     cross_origin_value(this, cx, WindowCrossOriginValue::Frames)
 }
 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-length
-pub(crate) fn length(this: &WindowOrRemoteWindow, cx: &mut CallContext) -> WebIdlResult<Value> {
+pub(crate) fn length(this: &WindowOrRemoteWindow, cx: &BrandedCallContext<'_>) -> WebIdlResult<Value> {
     cross_origin_value(this, cx, WindowCrossOriginValue::Length)
 }
 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-top
-pub(crate) fn top(this: &WindowOrRemoteWindow, cx: &mut CallContext) -> WebIdlResult<Value> {
+pub(crate) fn top(this: &WindowOrRemoteWindow, cx: &BrandedCallContext<'_>) -> WebIdlResult<Value> {
     cross_origin_value(this, cx, WindowCrossOriginValue::Top)
 }
 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-opener
-pub(crate) fn opener(this: &WindowOrRemoteWindow, cx: &mut CallContext) -> WebIdlResult<Value> {
-    cross_origin_value(this, cx, WindowCrossOriginValue::Opener)
+pub(crate) fn opener<'w>(
+    this: &WindowOrRemoteWindow,
+    cx: &mut BrandedCallContext<'w>,
+) -> WebIdlResult<world::Value<'w>> {
+    // NB: The opener is the object of the WindowProxy itself, which script of another world than the main one sees as
+    //     the WindowProxy of its own world for the same browsing context.
+    Ok(cross_origin_value(this, cx, WindowCrossOriginValue::Opener)?.to_world_value(cx))
 }
 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-opener
-pub(crate) fn set_opener(this: &DomEventTarget, cx: &mut CallContext, value: Value) -> WebIdlResult<()> {
+pub(crate) fn set_opener<'w>(
+    this: &DomEventTarget,
+    cx: &mut BrandedCallContext<'w>,
+    value: world::Value<'w>,
+) -> WebIdlResult<()> {
+    let value = value.raw();
     // 1. If the given value is null and this's browsing context is non-null, then set this's browsing context's opener
     //    browsing context to null.
     if value.is_null() {
@@ -1002,8 +1147,9 @@ pub(crate) fn set_opener(this: &DomEventTarget, cx: &mut CallContext, value: Val
     // 2. If the given value is non-null, then perform ? DefinePropertyOrThrow(this, "opener", { [[Value]]: the given
     //    value, [[Writable]]: true, [[Enumerable]]: true, [[Configurable]]: true }).
     if !value.is_null() {
-        // SAFETY: The Window is live, and LibWeb returns its live relevant global object.
-        let global = unsafe { object_from_abi(web_html_global_scope_relevant_global_object(window_cell(this), true)) };
+        // NB: This is the global object of the realm of the this value, which is the Window in the wrapper world of the
+        //     call.
+        let global = cx.realm().global_object();
         let mut descriptor = PropertyDescriptor {
             value: Some(value),
             writable: Some(true),
@@ -1011,13 +1157,17 @@ pub(crate) fn set_opener(this: &DomEventTarget, cx: &mut CallContext, value: Val
             configurable: Some(true),
             ..Default::default()
         };
-        global.define_property_or_throw(cx.vm(), &PropertyKey::from_utf8("opener"), &mut descriptor)?;
+        global.define_property_or_throw(
+            cx.vm(),
+            const { &PropertyKey::from_constant_string("opener") },
+            &mut descriptor,
+        )?;
     }
     Ok(())
 }
 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-parent
-pub(crate) fn parent(this: &WindowOrRemoteWindow, cx: &mut CallContext) -> WebIdlResult<Value> {
+pub(crate) fn parent(this: &WindowOrRemoteWindow, cx: &BrandedCallContext<'_>) -> WebIdlResult<Value> {
     cross_origin_value(this, cx, WindowCrossOriginValue::Parent)
 }
 
@@ -1037,12 +1187,12 @@ fn post_message_target(this: &WindowOrRemoteWindow) -> (CppCell, bool) {
 }
 
 /// https://html.spec.whatwg.org/multipage/web-messaging.html#dom-window-postmessage
-pub(crate) fn post_message(
+pub(crate) fn post_message<'w>(
     this: &WindowOrRemoteWindow,
-    cx: &mut CallContext,
-    message: Value,
+    cx: &mut BrandedCallContext<'w>,
+    message: world::Value<'w>,
     target_origin: UsvString,
-    transfer: MarkedVec<'_, Gc<Object>>,
+    transfer: MarkedVec<'_, StoredValue>,
 ) -> WebIdlResult<()> {
     // The Window interface's postMessage(message, targetOrigin, transfer) method steps are to run the window post
     // message steps given this, message, and «[ "targetOrigin" → targetOrigin, "transfer" → transfer ]».
@@ -1051,17 +1201,17 @@ pub(crate) fn post_message(
         cx,
         target,
         remote,
-        message,
+        message.raw(),
         target_origin.as_utf16_string(),
         &transfer.values(),
     )
 }
 
 /// https://html.spec.whatwg.org/multipage/web-messaging.html#dom-window-postmessage-options
-pub(crate) fn post_message_with_options(
+pub(crate) fn post_message_with_options<'w>(
     this: &WindowOrRemoteWindow,
-    cx: &mut CallContext,
-    message: Value,
+    cx: &mut BrandedCallContext<'w>,
+    message: world::Value<'w>,
     options: WindowPostMessageOptions<'_>,
 ) -> WebIdlResult<()> {
     // The Window interface's postMessage(message, options) method steps are to run the window post message steps given
@@ -1071,7 +1221,7 @@ pub(crate) fn post_message_with_options(
         cx,
         target,
         remote,
-        message,
+        message.raw(),
         options.target_origin.as_utf16_string(),
         &options.parent.transfer.values(),
     )
@@ -1080,7 +1230,7 @@ pub(crate) fn post_message_with_options(
 /// https://drafts.csswg.org/cssom/#dom-window-getcomputedstyle
 pub(crate) fn get_computed_style(
     this: &DomEventTarget,
-    _: &mut CallContext,
+    _: &BrandedCallContext<'_>,
     elt: DomNode,
     pseudo_elt: Option<Option<Utf16String>>,
 ) -> WebIdlResult<Ref<CSSStyleProperties>> {

@@ -1,0 +1,35 @@
+echo: {"message":{"b":1,"a":[2,null]},"sender":{"id":"basic@extensions.tests.ladybird.org","url":"moz-extension://c0ffee00-0000-4000-8000-000000000001/war/messaging-page.html","origin":"moz-extension://c0ffee00-0000-4000-8000-000000000001","windowId":"number","tab":"object","frameId":"number"}}
+blob: Blob text/plain blob bytes, file: File a.txt  5 file
+blob without the iterator of arrays: Blob text/plain no iterator
+promise: "answered with a promise"
+later: "answered later"
+reject: error: the listener rejected
+second listener: "answered by the second listener"
+no answer: undefined
+function answer: error: A function cannot be sent
+own ID: "answered with a promise"
+other ID: error: Could not establish connection. Receiving end does not exist.
+callback without a message: TypeError
+browser callback: answered with a promise
+no arguments: TypeError
+chrome callback: answered with a promise, lastError: undefined
+hasListeners: true
+message and empty options: "a message without an extension ID"
+message and null options: "a message without an extension ID"
+empty ID: "answered with a promise"
+boolean option: "a message without an extension ID"
+explicit ID and options: "a message without an extension ID"
+undefined option: "answered with a promise"
+explicit ID and undefined option: "answered with a promise"
+null option: "answered with a promise"
+explicit ID and null option: "answered with a promise"
+invalid ID: TypeError
+unknown option: TypeError
+invalid option without ID: TypeError
+invalid option: TypeError
+response too long: error: The response is too long
+throwing then: undefined
+throwing message: error: An unexpected error occurred
+receiver: "received without the iterator of arrays"
+after held messages: "received without the iterator of arrays"
+held messages once the receiver is gone: undefined

@@ -17,17 +17,13 @@
 #include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
-#include <LibWeb/HTML/Canvas/CanvasDrawImage.h>
+#include <LibWeb/HTML/HTMLCanvasElement.h>
+#include <LibWeb/HTML/HTMLImageElement.h>
+#include <LibWeb/HTML/HTMLVideoElement.h>
+#include <LibWeb/SVG/SVGImageElement.h>
 #include <LibWebCommon/WebIDL/Types.h>
 
 namespace Web::HTML {
-
-using ImageBitmapSource = FlattenVariant<CanvasImageSource, Variant<GC::Ref<FileAPI::Blob>, GC::Ref<ImageData>>>;
-
-using ResizeQuality = Bindings::ResizeQuality;
-
-// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#imagebitmapoptions
-using ImageBitmapOptions = Bindings::ImageBitmapOptions;
 
 // AD-HOC: The pixels of every ImageBitmap that one message transfers share one buffer of shared memory, which the
 //         message carries alongside the memory of its SharedArrayBuffers. However many bitmaps a message transfers,
@@ -49,7 +45,7 @@ struct ReceivedImageBitmapSharedPixels {
 
 // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#imagebitmap
 // The C++ side of an ImageBitmap, which is implemented in Rust (Libraries/LibWeb/Bindings/Rust/src/html): what
-// createImageBitmap(), OffscreenCanvas and WebDriver create, and createImageBitmap() and StructuredSerialize read.
+// WebDriver creates, and that drawing and StructuredSerialize read.
 // ImageBitmap.cpp encodes and decodes the bitmap data for the serialization and transfer steps of the Rust
 // implementation.
 class WEB_API ImageBitmap final : public Bindings::RustInterfaceCell {

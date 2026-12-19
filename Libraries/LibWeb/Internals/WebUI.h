@@ -6,10 +6,9 @@
 
 #pragma once
 
-#include <AK/Utf16String.h>
-#include <LibJS/Runtime/Value.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Internals/InternalsBase.h>
+#include <LibWeb/WebDriver/JSON.h>
 
 namespace Web::Internals {
 
@@ -22,10 +21,15 @@ public:
 
     virtual ~WebUI() override;
 
-    void send_message(Utf16String const& name, JS::Value data);
+    GC::Ptr<HTML::BrowsingContext> browsing_context() const;
+    void send_message(Utf16String const& name, void* context, WebDriver::JSONCloneSteps);
 
 private:
     explicit WebUI(HTML::Window&);
 };
+
+// NB: Exposes a WebUI as the ladybird property of the window of the document, in its main world, or removes it.
+WEB_API void install_web_ui(DOM::Document&);
+WEB_API void uninstall_web_ui(DOM::Document&);
 
 }

@@ -1,0 +1,11 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    promiseTest(async () => {
+        const lines = new Promise(resolve => addEventListener("message", event => resolve(event.data)));
+        const iframe = document.createElement("iframe");
+        iframe.src = "moz-extension://c0ffee00-0000-4000-8000-000000000005/native-page.html";
+        document.body.appendChild(iframe);
+        for (const line of await lines) println(line);
+    });
+</script>

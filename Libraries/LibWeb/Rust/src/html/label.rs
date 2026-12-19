@@ -16,6 +16,7 @@ use crate::dom::id_map::get_an_element_by_id;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
+use crate::html::focus::run_focusing_steps_for;
 use crate::html::form_controls::is_disabled_form_control;
 use crate::html::form_owner::form_owner;
 use crate::html::form_owner::is_form_associated_custom_element;
@@ -53,7 +54,7 @@ pub(crate) fn control(main_thread: &MainThread<'_>, label: NodeRef) -> Option<No
     // label element. If the attribute is specified and there is an element in the tree whose ID is equal to the value
     // of the for attribute, and the first such element in tree order is a labelable element, then that element is the
     // label element's labeled control.
-    if let Some(for_attribute) = attribute(element, "for") {
+    if let Some(for_attribute) = attribute(element, ak::fly_string_raw!("for")) {
         // NB: A label is an element, so its root is a parent node.
         return get_an_element_by_id(label.root(), for_attribute.units()).filter(|element| is_labelable(*element));
     }
@@ -84,7 +85,7 @@ pub(crate) fn form(main_thread: &MainThread<'_>, label: NodeRef) -> Option<NodeR
 /// Whether `element`, an element between the target of a click and a label element that contains it, is interactive
 /// content, whose descendants' clicks the label's activation behavior ignores.
 fn is_interactive_element(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
-    let has = |name: &str| {
+    let has = |name: usize| {
         element
             .read(main_thread)
             .as_element()
@@ -98,9 +99,9 @@ fn is_interactive_element(main_thread: &MainThread<'_>, element: NodeRef) -> boo
         | NodeClassId::HTMLLabelElement
         | NodeClassId::HTMLSelectElement
         | NodeClassId::HTMLTextAreaElement => true,
-        NodeClassId::HTMLAnchorElement => has("href"),
-        NodeClassId::HTMLAudioElement | NodeClassId::HTMLVideoElement => has("controls"),
-        NodeClassId::HTMLImageElement => has("usemap") || has("controls"),
+        NodeClassId::HTMLAnchorElement => has(ak::fly_string_raw!("href")),
+        NodeClassId::HTMLAudioElement | NodeClassId::HTMLVideoElement => has(ak::fly_string_raw!("controls")),
+        NodeClassId::HTMLImageElement => has(ak::fly_string_raw!("usemap")) || has(ak::fly_string_raw!("controls")),
         NodeClassId::HTMLInputElement => element
             .element_core()
             .is_some_and(|core| core.class_state() != INPUT_TYPE_STATE_HIDDEN),
@@ -169,7 +170,7 @@ pub(crate) fn activation_behavior(
         return;
     }
 
-    hooks::run_focusing_steps(main_thread, control);
+    run_focusing_steps_for(main_thread, control);
 }
 
 /// The labeled control of `label`, a label element, for C++.
@@ -181,8 +182,6 @@ pub(crate) fn activation_behavior(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_label_control(label: &NodeCell) -> *const NodeCell {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The label is live.
-    let label = unsafe { NodeRef::from_cell(label, &main_thread) };
+    let (main_thread, label) = unsafe { main_thread_and_node(label) };
     control(&main_thread, label).map_or(core::ptr::null(), |control| core::ptr::from_ref(control.cell()))
 }

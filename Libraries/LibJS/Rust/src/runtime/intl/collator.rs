@@ -10,11 +10,12 @@ use core::ops::Deref;
 use ak::Utf16String;
 use libgc_api::Trace;
 
-use crate::gc::class::{Finalize, GcCell, define_cell};
+use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::runtime::abstract_operations::OptionType;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::intl::collator_compare_function::CollatorCompareFunction;
 use crate::runtime::intl::intl_object::{IntlObject, ResolutionOptionDescriptor};
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
@@ -48,7 +49,13 @@ pub struct Collator {
     collator: RefCell<Option<unicode::Collator>>,
 }
 
-define_cell!(Collator, Object, extends: [Object], finalize: finalize);
+define_cell!(
+    Collator,
+    Object,
+    extends: [Object],
+    finalize: finalize,
+    external_memory_size: external_memory_size
+);
 
 impl Deref for Collator {
     type Target = Object;
@@ -61,6 +68,15 @@ impl Deref for Collator {
 impl Finalize for Collator {
     fn finalize(&self) {
         drop(self.collator.replace(None));
+    }
+}
+
+impl ExternalMemorySize for Collator {
+    fn external_memory_size(&self) -> usize {
+        self.collator
+            .borrow()
+            .as_ref()
+            .map_or(0, unicode::Collator::memory_size)
     }
 }
 
@@ -172,7 +188,8 @@ impl Collator {
         )
     }
 
-    pub fn set_collator(&self, collator: unicode::Collator) {
+    pub fn set_collator(&self, vm: &Vm, collator: unicode::Collator) {
+        vm.heap().did_allocate_external_memory(collator.memory_size());
         self.collator.replace(Some(collator));
     }
 }
@@ -185,19 +202,19 @@ impl IntlObject for Collator {
     }
 
     // 10.2.3 Internal slots, https://tc39.es/ecma402/#sec-intl-collator-internal-slots
-    fn resolution_option_descriptors<'vm>(&self, vm: &'vm Vm) -> Vec<ResolutionOptionDescriptor<'vm>> {
+    fn resolution_option_descriptors(&self) -> Vec<ResolutionOptionDescriptor> {
         // The value of the [[ResolutionOptionDescriptors]] internal slot is « { [[Key]]: "co", [[Property]]: "collation" }, { [[Key]]: "kn", [[Property]]: "numeric", [[Type]]: boolean }, { [[Key]]: "kf", [[Property]]: "caseFirst", [[Values]]: « "upper", "lower", "false" » } ».
         vec![
-            ResolutionOptionDescriptor::string("co", &vm.names.collation),
+            ResolutionOptionDescriptor::string("co", &NAMES.collation),
             ResolutionOptionDescriptor {
                 key: "kn",
-                property: &vm.names.numeric,
+                property: &NAMES.numeric,
                 type_: OptionType::Boolean,
                 values: &[],
             },
             ResolutionOptionDescriptor {
                 key: "kf",
-                property: &vm.names.caseFirst,
+                property: &NAMES.caseFirst,
                 type_: OptionType::String,
                 values: &["upper", "lower", "false"],
             },

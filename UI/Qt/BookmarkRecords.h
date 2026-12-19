@@ -42,6 +42,7 @@ struct Record {
 
     // Only this device knows a bookmark's favicon. Changing it isn't a change to sync.
     Optional<String> favicon_hash;
+    bool favicon_is_site_fallback { false };
     // A change that the sync server doesn't have yet.
     bool pending { false };
 

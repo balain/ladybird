@@ -6,17 +6,15 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Array.h>
 #include <AK/Assertions.h>
 #include <AK/ByteString.h>
-#include <AK/CharacterTypes.h>
 #include <AK/Math.h>
 #include <AK/Optional.h>
 #include <AK/StringConversions.h>
 #include <AK/Utf16String.h>
-#include <AK/Utf16View.h>
 #include <AK/Vector.h>
 #include <LibGfx/Color.h>
-#include <LibGfx/ColorConversion.h>
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
 #include <ctype.h>
@@ -54,24 +52,6 @@ char nth_digit(u32 value, u8 digit)
     }
 
     return '0' + value % 10;
-}
-
-static bool color_name_matches(StringView string, StringView name)
-{
-    return string.equals_ignoring_ascii_case(name);
-}
-
-static bool color_name_matches(Utf16View const& string, StringView name)
-{
-    if (string.length_in_code_units() != name.length())
-        return false;
-
-    for (size_t i = 0; i < string.length_in_code_units(); ++i) {
-        if (AK::to_ascii_lowercase(string.code_unit_at(i)) != AK::to_ascii_lowercase(name[i]))
-            return false;
-    }
-
-    return true;
 }
 
 Array<char, 4> format_to_8bit_compatible(u8 value)
@@ -160,32 +140,9 @@ String Color::serialize_a_srgb_value() const
     return builder.to_string_without_validation();
 }
 
-String Color::to_string(HTMLCompatibleSerialization html_compatible_serialization) const
+String Color::to_string() const
 {
-    // If the following conditions are all true:
-
-    // 1. The color space is sRGB
-    // NOTE: This is currently always true for Gfx::Color.
-
-    // 2. The alpha is 1
-    // NOTE: An alpha value of 1 will be stored as 255 currently.
-
-    // 3. The RGB component values are internally represented as integers between 0 and 255 inclusive (i.e. 8-bit unsigned integer)
-    // NOTE: This is currently always true for Gfx::Color.
-
-    // 4. HTML-compatible serialization is requested
-    if (alpha() == 255
-        && html_compatible_serialization == HTMLCompatibleSerialization::Yes) {
-        return MUST(String::formatted("#{:02x}{:02x}{:02x}", red(), green(), blue()));
-    }
-
-    // Otherwise, for sRGB the CSS serialization of sRGB values is used and for other color spaces, the relevant serialization of the <color> value.
     return serialize_a_srgb_value();
-}
-
-String Color::to_string_without_alpha() const
-{
-    return MUST(String::formatted("#{:02x}{:02x}{:02x}", red(), green(), blue()));
 }
 
 Utf16String Color::to_utf16_string_without_alpha() const
@@ -196,11 +153,6 @@ Utf16String Color::to_utf16_string_without_alpha() const
 ByteString Color::to_byte_string() const
 {
     return to_string().to_byte_string();
-}
-
-ByteString Color::to_byte_string_without_alpha() const
-{
-    return to_string_without_alpha().to_byte_string();
 }
 
 static Optional<Color> parse_rgb_color(StringView string)
@@ -250,8 +202,7 @@ static Optional<Color> parse_rgba_color(StringView string)
     return Color(*r, *g, *b, a);
 }
 
-template<typename StringType>
-static Optional<Color> color_from_named_css_color_string(StringType const& string)
+Optional<Color> Color::from_named_css_color_string(StringView string)
 {
     if (string.is_empty())
         return {};
@@ -417,21 +368,11 @@ static Optional<Color> color_from_named_css_color_string(StringType const& strin
     };
 
     for (auto const& web_color : web_colors) {
-        if (color_name_matches(string, web_color.name))
+        if (string.equals_ignoring_ascii_case(web_color.name))
             return Color::from_bgrx(web_color.color);
     }
 
     return {};
-}
-
-Optional<Color> Color::from_named_css_color_string(StringView string)
-{
-    return color_from_named_css_color_string(string);
-}
-
-Optional<Color> Color::from_named_css_color_string(Utf16View const& string)
-{
-    return color_from_named_css_color_string(string);
 }
 
 static Optional<Color> hex_string_to_color(StringView string)
@@ -502,67 +443,7 @@ Optional<Color> Color::from_string(StringView string)
     if (string.equals_ignoring_ascii_case("transparent"sv))
         return Color::from_bgra(0x00000000);
 
-    if (auto const color = from_named_css_color_string(string); color.has_value())
-        return color;
-
-    return {};
-}
-
-Optional<Color> Color::from_utf16_string(Utf16View const& string)
-{
-    return from_string(string.to_utf8_but_should_be_ported_to_utf16());
-}
-
-Vector<Color> Color::shades(u32 steps, float max) const
-{
-    float shade = 1.f;
-    float step = max / steps;
-    Vector<Color> shades;
-    for (u32 i = 0; i < steps; i++) {
-        shade -= step;
-        shades.append(this->darkened(shade));
-    }
-    return shades;
-}
-
-Vector<Color> Color::tints(u32 steps, float max) const
-{
-    float shade = 1.f;
-    float step = max / steps;
-    Vector<Color> tints;
-    for (u32 i = 0; i < steps; i++) {
-        shade += step;
-        tints.append(this->lightened(shade));
-    }
-    return tints;
-}
-
-static Color color_from_linear_srgb(ColorComponents const& linear)
-{
-    auto srgb = linear_srgb_to_srgb(linear);
-    return Color(
-        clamp(lroundf(srgb[0] * 255.0f), 0, 255),
-        clamp(lroundf(srgb[1] * 255.0f), 0, 255),
-        clamp(lroundf(srgb[2] * 255.0f), 0, 255),
-        clamp(lroundf(srgb.alpha() * 255.0f), 0, 255));
-}
-
-Color Color::from_xyz50(float x, float y, float z, float alpha)
-{
-    auto linear = xyz50_to_linear_srgb({ x, y, z, alpha });
-    return color_from_linear_srgb(linear);
-}
-
-Color Color::from_xyz65(float x, float y, float z, float alpha)
-{
-    auto linear = xyz65_to_linear_srgb({ x, y, z, alpha });
-    return color_from_linear_srgb(linear);
-}
-
-Color Color::from_lab(float L, float a, float b, float alpha)
-{
-    auto xyz = lab_to_xyz50({ L, a, b, alpha });
-    return from_xyz50(xyz[0], xyz[1], xyz[2], xyz.alpha());
+    return from_named_css_color_string(string);
 }
 
 }
@@ -583,9 +464,4 @@ ErrorOr<Gfx::Color> IPC::decode(Decoder& decoder)
 ErrorOr<void> AK::Formatter<Gfx::Color>::format(FormatBuilder& builder, Gfx::Color value)
 {
     return Formatter<StringView>::format(builder, value.to_byte_string());
-}
-
-ErrorOr<void> AK::Formatter<Gfx::HSV>::format(FormatBuilder& builder, Gfx::HSV value)
-{
-    return Formatter<FormatString>::format(builder, "{} {} {}"sv, value.hue, value.saturation, value.value);
 }

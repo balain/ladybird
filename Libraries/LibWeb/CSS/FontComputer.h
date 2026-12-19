@@ -14,6 +14,7 @@
 #include <AK/ByteString.h>
 #include <AK/Utf16FlyString.h>
 #include <LibGC/CellAllocator.h>
+#include <LibGfx/Font/FontPalette.h>
 #include <LibGfx/FontCascadeList.h>
 #include <LibWeb/CSS/Fetch.h>
 #include <LibWeb/CSS/Percentage.h>
@@ -28,6 +29,13 @@
 namespace Web::CSS::Parser::ValueParserFFI {
 
 enum class FontFeatureValuesRuleKind : uint8_t;
+enum class FontPaletteValuesBasePalette : uint8_t;
+
+}
+
+namespace Web::CSS::StyleEngineFFI {
+
+enum class GenericFontLanguage : uint8_t;
 
 }
 
@@ -44,6 +52,12 @@ struct FontWeightRange {
     int max { 0 };
     [[nodiscard]] u32 hash() const { return pair_int_hash(min, max); }
     [[nodiscard]] bool operator==(FontWeightRange const&) const = default;
+};
+
+struct FontWidthRange {
+    float min { 100 };
+    float max { 100 };
+    [[nodiscard]] bool operator==(FontWidthRange const&) const = default;
 };
 
 struct FontFaceKey {
@@ -86,7 +100,7 @@ using ComputedFontFamily = Variant<GenericFontFamily, ComputedFontFamilyName>;
 
 // The computed values a font resolution reads beside the family, by StyleEngineFFI::FontResolutionFeatureInput; a null
 // one has its property's initial value. They select the OpenType features and the variations of the fonts.
-static constexpr size_t font_resolution_feature_input_count = 11;
+static constexpr size_t font_resolution_feature_input_count = 12;
 using FontResolutionFeatureValues = Array<ValueComparingRefPtr<StyleValue const>, font_resolution_feature_input_count>;
 
 // A font-size-adjust that scales the size fonts are selected at: the metric it normalizes, and the proportion of the
@@ -102,6 +116,7 @@ struct FontSizeAdjust {
 struct ComputedFontCacheKey {
     Vector<ComputedFontFamily> font_families;
     FontOpticalSizing font_optical_sizing;
+    StyleEngineFFI::GenericFontLanguage generic_font_language {};
     CSSPixels font_size;
     // NB: Empty for none, and for the lookup that measures the first available font for from-font.
     Optional<FontSizeAdjust> font_size_adjust {};
@@ -138,7 +153,23 @@ struct AK::Traits<Web::CSS::FontFeatureValueKey> : public AK::DefaultTraits<Web:
 
 namespace Web::CSS {
 
-using FontFeatureValues = HashMap<FontFeatureValueKey, Vector<u32>>;
+// https://drafts.csswg.org/css-fonts-4/#font-palette-values
+struct FontPaletteValues {
+    // https://drafts.csswg.org/css-fonts-4/#descdef-font-palette-values-base-palette
+    // NB: The zero value is FontPaletteValuesBasePalette::None, as the rule has no base-palette descriptor.
+    Parser::ValueParserFFI::FontPaletteValuesBasePalette base_palette {};
+    u16 base_palette_index { 0 };
+    // https://drafts.csswg.org/css-fonts-4/#descdef-font-palette-values-override-colors
+    Vector<Gfx::FontPaletteOverride> override_colors;
+};
+
+// What the @font-feature-values and @font-palette-values rules declare for a family.
+struct FontFeatureValues {
+    HashMap<FontFeatureValueKey, Vector<u32>> features;
+    HashMap<Utf16FlyString, FontPaletteValues> palettes;
+
+    bool is_empty() const { return features.is_empty() && palettes.is_empty(); }
+};
 
 // The @font-feature-values an element of each tree scope that declares some sees, for every family named: the
 // document's, and each such shadow tree's over those of the trees its host is in. An element of a scope that declares
@@ -280,7 +311,7 @@ private:
     bool m_has_completed_initial_paint { false };
     bool m_initial_paint_had_pending_fonts { false };
     u32 m_font_face_change_batch_depth { 0 };
-    u64 m_environment_generation { 1 };
+    u64 m_environment_generation { 0 };
     mutable RefPtr<FontFaceSnapshot const> m_font_face_snapshot;
     Vector<Utf16FlyString> m_batched_font_face_change_families;
     // What font resolution answers changed beside a style update that flew, which computed styles from the old
@@ -290,6 +321,7 @@ private:
     Vector<LoadedFaceFill> m_loaded_face_fills_beside_flown_transaction;
 };
 
-WEB_API Optional<FontComputer&> font_computer_for_font_source(JS::Object& global);
+// NB: This takes the relevant settings object of the global object.
+WEB_API Optional<FontComputer&> font_computer_for_font_source(HTML::EnvironmentSettingsObject&);
 
 }

@@ -55,6 +55,9 @@ pub struct Error {
     pub detail: Option<String>,
 }
 
+/// The message of the error for a server that answered, with a response code that says it did not look the name up.
+pub const SERVER_RETURNED_AN_ERROR: &str = "DNS server returned an error";
+
 impl Error {
     const fn new(message: &'static str) -> Self {
         Self { message, detail: None }
@@ -90,6 +93,8 @@ pub enum ServerTransport {
     Udp,
     /// RFC 7858 DNS over TLS.
     Tls,
+    /// RFC 8484 DNS over HTTPS. The caller knows which path of the server takes the queries.
+    Https,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,6 +111,10 @@ pub enum ConnectKind {
     Tcp,
     /// A TCP connection that counts as connected once its TLS handshake with `server_name` is done.
     Tls,
+    /// HTTPS requests to `server_name` at the address. Every write is one message to send as a request of its own,
+    /// and what is received is the message of one response. The caller connects whenever it needs to, so this counts
+    /// as connected whenever the caller says so, and as failed once a request fails.
+    Https,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +159,10 @@ pub struct LookupOptions {
     /// Asks the system resolver for AAAA records even when no global IPv6 route exists, as a host on the local
     /// network may still be reachable over IPv6.
     pub query_aaaa_without_global_ipv6: bool,
+    /// Answers only from the cache, and fails for a name that it does not hold.
+    pub cache_only: bool,
+    /// Asks again past what the cache holds, which the answer then replaces.
+    pub bypass_cache: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,6 +181,8 @@ struct Link {
     connected: bool,
     // When the connection last received anything.
     last_received: Option<Instant>,
+    // Whether the server answered a question of ours over the connection.
+    answered: bool,
     // Set once the connection is replaced: It sends nothing more, and takes late answers until then.
     draining_until: Option<Instant>,
 }
@@ -253,6 +268,8 @@ struct PendingSystemResolution {
     id: u64,
     // Where the result goes in the cache, if it goes there at all.
     cache_key: Option<String>,
+    // Whether a caller that bypasses the cache waits for the result, which then replaces what the cache holds.
+    replaces_cached: bool,
     // The configured server whose addresses these are, if they are, and its name still names it.
     server_host: Option<String>,
     entry: CacheEntry,
@@ -285,6 +302,7 @@ pub struct Resolver {
     connection_generation: u64,
 
     loopback_domains: Vec<String>,
+    system_resolver_domains: Vec<String>,
     is_ipv6_globally_reachable: Box<dyn FnMut() -> bool>,
     ipv6_reachability_checked_at: Option<Instant>,
     ipv6_is_globally_reachable: bool,
@@ -320,6 +338,7 @@ impl Resolver {
             system_resolver_timeout: SYSTEM_RESOLVER_TIMEOUT,
             connection_generation: 0,
             loopback_domains: Vec::new(),
+            system_resolver_domains: Vec::new(),
             is_ipv6_globally_reachable,
             ipv6_reachability_checked_at: None,
             ipv6_is_globally_reachable: false,
@@ -387,6 +406,7 @@ impl Resolver {
             server.port = match server.transport {
                 ServerTransport::Tls => 853,
                 ServerTransport::Udp => 53,
+                ServerTransport::Https => 443,
             };
         }
         if self.server == server {
@@ -406,6 +426,23 @@ impl Resolver {
     /// Names within these domains resolve to loopback, as names within "localhost" do.
     pub fn set_loopback_domains(&mut self, domains: Vec<String>) {
         self.loopback_domains = domains;
+    }
+
+    /// Names within these domains go to the system resolver even with a server configured.
+    pub fn set_system_resolver_domains(&mut self, domains: Vec<String>, now: Instant) {
+        // RFC 1034, 3.1. Name space specifications and terminology.
+        // Since a complete domain name ends with the root label, this leads to a printed form which ends in a dot.
+        let domains: Vec<String> = domains
+            .into_iter()
+            .map(|domain| domain.strip_suffix('.').map(str::to_owned).unwrap_or(domain))
+            .collect();
+        if self.system_resolver_domains == domains {
+            return;
+        }
+        self.system_resolver_domains = domains;
+        // A cached answer came from whoever the name went to before, and so will the answer to a lookup that is
+        // still going.
+        self.reset_connection(now);
     }
 
     /// Drops the connection, everything in flight on it, and everything cached.
@@ -536,7 +573,13 @@ impl Resolver {
         // The system resolver looks up the configured server itself. What it finds is not an answer from that server,
         // so it stays out of the cache, which only holds those.
         let is_server_address = matches!(waiter, LookupWaiter::ServerAddress(_));
-        let uses_system_resolver = is_link_local_name || self.server.is_none() || is_server_address;
+        // The system resolver validates nothing, so neither kind of name is held to DNSSEC.
+        let is_system_resolver_name = is_link_local_name
+            || self
+                .system_resolver_domains
+                .iter()
+                .any(|domain| is_within_domain(name, domain));
+        let uses_system_resolver = is_system_resolver_name || self.server.is_none() || is_server_address;
 
         // NB: IPv6 addresses are no use to a host that cannot reach the IPv6 internet, so the system resolver skips
         //     the AAAA side there. Link-local IPv6 addresses work without that, so ".local" names keep the AAAA side.
@@ -554,15 +597,19 @@ impl Resolver {
             .collect();
 
         if !is_server_address
+            && !options.bypass_cache
             && let Some(entry) = self.cache.lookup(name, &queried_types, now)
-            && (!options.validate_dnssec_locally || Cache::was_validated(entry))
+            && (!options.validate_dnssec_locally || is_system_resolver_name || Cache::was_validated(entry))
         {
             let result = entry.snapshot_for(&queried_types);
             return self.settle_lookup_waiter(waiter, Ok(result), now);
         }
+        if options.cache_only {
+            return self.settle_lookup_waiter(waiter, Err(Error::new("The name is not in the cache")), now);
+        }
 
         if uses_system_resolver {
-            if !is_link_local_name && options.validate_dnssec_locally {
+            if !is_system_resolver_name && options.validate_dnssec_locally {
                 return self.settle_lookup_waiter(
                     waiter,
                     Err(Error::new("No connection available to validate DNSSEC")),
@@ -574,7 +621,7 @@ impl Resolver {
             } else {
                 SystemResolutionPurpose::Lookup
             };
-            return self.resolve_with_system_resolver(waiter, name, queried_types, purpose, now);
+            return self.resolve_with_system_resolver(waiter, name, queried_types, purpose, options.bypass_cache, now);
         }
 
         // Nothing to ask for is answered at once, with nothing.
@@ -799,7 +846,7 @@ impl Resolver {
             };
             let rcode = response.header.options.response_code();
             if rcode != ResponseCode::NO_ERROR && rcode != ResponseCode::NAME_ERROR {
-                return Err(Error::new("DNS server returned an error"));
+                return Err(Error::new(SERVER_RETURNED_AN_ERROR));
             }
             let answers = response.answers_to(&question);
             let ttl_limit = alias_ttl(&answers);
@@ -844,6 +891,7 @@ impl Resolver {
         name: &str,
         mut queried_types: Vec<ResourceType>,
         purpose: SystemResolutionPurpose,
+        bypass_cache: bool,
         now: Instant,
     ) {
         // The system resolver only knows addresses.
@@ -862,21 +910,23 @@ impl Resolver {
             key.push_str(&format!("|{}", rtype.0));
         }
         // A resolution that stays out of the cache never serves one that goes in it, nor the other way around. Nor does
-        // one of the server's name from before a reset, such as for another port, serve one after it.
+        // one from before a reset, such as of the server's name for another port, serve one after it.
         if purpose == SystemResolutionPurpose::ServerAddress {
-            key.push_str(&format!("|uncached|{}", self.connection_generation));
+            key.push_str("|uncached");
         }
+        key.push_str(&format!("|{}", self.connection_generation));
 
         if let Some(state) = self.system_resolutions.get_mut(&key) {
             if !state.settled {
+                state.replaces_cached |= bypass_cache;
                 state.waiters.push(waiter);
                 return;
             }
             // The grace window settled the resolution while the slower side is still going. Serve the joining
             // caller from what is there, as long as some of it is still fresh. The slower side may never answer, so
-            // once nothing is, start over.
+            // once nothing is, start over. A caller that bypasses the cache wants a new answer, so it starts over too.
             state.entry.expire(now);
-            if state.entry.has_records() {
+            if !bypass_cache && state.entry.has_records() {
                 let result = Ok(state.entry.snapshot());
                 return self.settle_lookup_waiter(waiter, result, now);
             }
@@ -893,6 +943,7 @@ impl Resolver {
             PendingSystemResolution {
                 id,
                 cache_key: (purpose == SystemResolutionPurpose::Lookup).then(|| name.to_owned()),
+                replaces_cached: bypass_cache,
                 server_host: (purpose == SystemResolutionPurpose::ServerAddress).then(|| name.to_owned()),
                 entry,
                 waiters: vec![waiter],
@@ -933,6 +984,18 @@ impl Resolver {
 
     /// The system resolver answered a `SystemResolve` action.
     pub fn on_system_resolved(&mut self, request: SystemRequestId, result: Result<Vec<IpAddr>, String>, now: Instant) {
+        self.on_system_resolved_with_canonical_name(request, result, None, now);
+    }
+
+    /// The system resolver answered a `SystemResolve` action, with the canonical name of the name, which the aliases of
+    /// the name lead to, if it told it.
+    pub fn on_system_resolved_with_canonical_name(
+        &mut self,
+        request: SystemRequestId,
+        result: Result<Vec<IpAddr>, String>,
+        canonical_name: Option<&str>,
+        now: Instant,
+    ) {
         let Some((key, id, family)) = self.system_requests.remove(&request) else {
             return;
         };
@@ -948,6 +1011,20 @@ impl Resolver {
         match family {
             AddressFamily::V4 => state.a = outcome,
             AddressFamily::V6 => state.aaaa = outcome,
+        }
+
+        // NB: The system resolver tells only where the aliases lead, which a record of an alias of the name to it keeps.
+        if result.is_ok()
+            && let Some(canonical_name) = canonical_name.map(DomainName::from_string)
+            && !canonical_name.eq_ignore_case(state.entry.name())
+        {
+            let mut record = synthetic_record(
+                ResourceType::CNAME,
+                RecordData::Cname(canonical_name),
+                SYSTEM_RESOLVER_SYNTHETIC_TTL_SECONDS,
+            );
+            record.name = state.entry.name().clone();
+            state.entry.add_record(record, now);
         }
 
         // Late-arriving records still populate the cache for later lookups.
@@ -1052,9 +1129,13 @@ impl Resolver {
         }
 
         // What the resolution found first may be older than what another one has cached since, so it only fills in
-        // what the cache does not know.
+        // what the cache does not know, unless a caller bypassed the cache for a new answer.
         if let Some(cache_key) = state.cache_key {
-            self.cache.fill_in(cache_key, state.entry, now);
+            if state.replaces_cached {
+                self.cache.replace_answered_types(cache_key, state.entry, state.id, now);
+            } else {
+                self.cache.fill_in(cache_key, state.entry, state.id, now);
+            }
         }
         if let Some(result) = result {
             self.settle_system_waiters(waiters, result, now);
@@ -1254,7 +1335,8 @@ impl Resolver {
             (LinkRole::Primary, ServerTransport::Udp) => ConnectKind::Udp,
             (LinkRole::TcpFallback, ServerTransport::Udp) => ConnectKind::Tcp,
             (LinkRole::Primary, ServerTransport::Tls) => ConnectKind::Tls,
-            (LinkRole::TcpFallback, ServerTransport::Tls) => {
+            (LinkRole::Primary, ServerTransport::Https) => ConnectKind::Https,
+            (LinkRole::TcpFallback, ServerTransport::Tls | ServerTransport::Https) => {
                 return Err(Error::new(
                     "No TCP connection to the configured DNS server is available",
                 ));
@@ -1263,7 +1345,8 @@ impl Resolver {
 
         let id = self.next_connection_id;
         self.next_connection_id += 1;
-        let transport_kind = if kind == ConnectKind::Udp {
+        // HTTPS carries one message per request, without stream length framing.
+        let transport_kind = if matches!(kind, ConnectKind::Udp | ConnectKind::Https) {
             transport::Kind::Udp
         } else {
             transport::Kind::Stream
@@ -1275,6 +1358,7 @@ impl Resolver {
             connection: Connection::new(transport_kind, now, CONNECT_TIMEOUT),
             connected: false,
             last_received: None,
+            answered: false,
             draining_until: None,
         });
 
@@ -1380,6 +1464,26 @@ impl Resolver {
         self.links[index].connection.on_received(bytes);
         self.links[index].last_received = Some(now);
         self.process_link(index, now);
+
+        // RFC 8484, 4.2.1. Handling DNS and HTTP Errors.
+        // A successful HTTP response with a 2xx status code (see Section 6.3 of [RFC7231]) is used for any valid DNS
+        // response, regardless of the DNS response code.
+        // So one that answers nothing, from an address that has answered nothing yet, did not come from a DNS server.
+        let Some(index) = self.find_link(connection) else {
+            return;
+        };
+        let link = &mut self.links[index];
+        if link.kind == ConnectKind::Https && !link.answered {
+            link.connection
+                .on_socket_error("The response answers no question".to_owned());
+            self.process_link(index, now);
+        }
+    }
+
+    /// Whether the server has answered a question over the connection.
+    pub fn has_answered(&self, connection: ConnectionId) -> bool {
+        self.find_link(connection)
+            .is_some_and(|index| self.links[index].answered)
     }
 
     pub fn on_eof(&mut self, connection: ConnectionId, now: Instant) {
@@ -1515,7 +1619,13 @@ impl Resolver {
 
         // The server may be reachable at another of its addresses, such as over IPv4 when IPv6 does not work here.
         // Once all of them have failed, look the server's name up again, as its addresses may have changed.
-        if link.role == LinkRole::Primary && !link.connected && !self.server_addresses.is_empty() {
+        // NB: An HTTPS link counts as connected before anything connects, so only an answer shows that its address works.
+        let reached_server = if link.kind == ConnectKind::Https {
+            link.answered
+        } else {
+            link.connected
+        };
+        if link.role == LinkRole::Primary && !reached_server && !self.server_addresses.is_empty() {
             self.next_server_address += 1;
             if self.next_server_address == self.server_addresses.len() {
                 self.next_server_address = 0;
@@ -1555,10 +1665,15 @@ impl Resolver {
         if message.header.options.is_question() {
             return;
         }
-        let Some(key) = self.in_flight_by_id.get(&message.header.id).cloned() else {
+        let Some(link_index) = self.find_link(connection) else {
             return;
         };
-        let Some(link_index) = self.find_link(connection) else {
+        // An HTTPS link has authenticated the server, so any DNS response shows that a DNS server is there, even one
+        // to a question that is no longer waiting.
+        if self.links[link_index].kind == ConnectKind::Https {
+            self.links[link_index].answered = true;
+        }
+        let Some(key) = self.in_flight_by_id.get(&message.header.id).cloned() else {
             return;
         };
         let (arrived_on, arrived_over_udp) = (
@@ -1589,6 +1704,7 @@ impl Resolver {
         {
             return;
         }
+        self.links[link_index].answered = true;
 
         // RFC 2181, 9. The TC (truncated) header bit.
         // When a DNS client receives a reply with TC set, it should ignore that response, and query again, using a

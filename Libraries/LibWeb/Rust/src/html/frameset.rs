@@ -23,7 +23,8 @@ use crate::css::style::boundary::StyleChange;
 use crate::css::style::bridge::FfiFrameSetBorder;
 use crate::css::style::bridge::FfiFrameSetDimension;
 use crate::css::style::bridge::FfiFrameSetDimensionUnit;
-use crate::dom::hooks;
+use crate::dom::element_steps::ChildrenChangeKind;
+use crate::dom::event_handlers;
 use crate::dom::node::Node;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
@@ -33,16 +34,12 @@ use crate::dom::strings::BorrowedString;
 use crate::layout::layout_changes::LayoutChange;
 use crate::render_state::ArenaChange;
 use crate::stage::MainThread;
+use ak::character_types::is_ascii_space;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
-/// Whether `unit` is ASCII whitespace as AK's is_ascii_space() has it, which counts U+000B LINE TABULATION as such.
-fn is_ascii_space(unit: u16) -> bool {
-    matches!(unit, 0x09..=0x0D | 0x20)
-}
-
 /// `input` without the ASCII whitespace at its start and end, as AK's trim_ascii_whitespace() has it.
-fn trim_ascii_space(input: &[u16]) -> &[u16] {
+pub(crate) fn trim_ascii_space(input: &[u16]) -> &[u16] {
     let start = input
         .iter()
         .position(|&unit| !is_ascii_space(unit))
@@ -144,7 +141,7 @@ fn parse_a_list_of_dimensions(raw_input: &[u16]) -> Vec<FfiFrameSetDimension> {
 }
 
 /// The code units of the value of the attribute of `element` whose qualified name is `name`, if it has one.
-fn attribute_code_units(element: Node<'_>, name: &str) -> Option<super::microsyntaxes::CodeUnits> {
+fn attribute_code_units(element: Node<'_>, name: usize) -> Option<super::microsyntaxes::CodeUnits> {
     let element = element.as_element().expect("only an element has attributes");
     attribute(element, name).map(|value| code_units(value.units()))
 }
@@ -164,7 +161,7 @@ fn has_a_border(element: Node<'_>) -> bool {
     //    either a U+0031 DIGIT ONE (1) character, a U+0079 LATIN SMALL LETTER Y character (y), or a U+0059 LATIN
     //    CAPITAL LETTER Y character (Y), then return true.
     // 2. Otherwise, if the element has a frameborder attribute, return false.
-    let mut frameborder = attribute_code_units(element, "frameborder");
+    let mut frameborder = attribute_code_units(element, ak::fly_string_raw!("frameborder"));
 
     // INTEROP: On a frameset element, other browsers treat every value but "yes", "1", "no" and "0" as a missing
     //          attribute.
@@ -204,8 +201,8 @@ fn has_a_border(element: Node<'_>) -> bool {
 fn frame_border_color(element: Node<'_>) -> u32 {
     // 1. If the element has a bordercolor attribute, and applying the rules for parsing a legacy color value to that
     //    attribute's value does not return failure, then return the color so obtained.
-    if let Some([red, green, blue, alpha]) =
-        attribute_code_units(element, "bordercolor").and_then(|value| parse_legacy_color_value(&value))
+    if let Some([red, green, blue, alpha]) = attribute_code_units(element, ak::fly_string_raw!("bordercolor"))
+        .and_then(|value| parse_legacy_color_value(&value))
     {
         return u32::from_be_bytes([alpha, red, green, blue]);
     }
@@ -228,7 +225,7 @@ fn frame_border_thickness(element: Node<'_>) -> u32 {
     if !has_a_border(element) {
         return 0;
     }
-    if let Some(border) = attribute_code_units(element, "border") {
+    if let Some(border) = attribute_code_units(element, ak::fly_string_raw!("border")) {
         let thickness = parse_integer(&border).unwrap_or(0);
         return u32::try_from(thickness).unwrap_or(1);
     }
@@ -241,7 +238,7 @@ fn frame_border_thickness(element: Node<'_>) -> u32 {
 /// Gives the style engine what layout and painting need from the attributes and children of `element`, a frameset
 /// element that it identified.
 /// https://html.spec.whatwg.org/multipage/rendering.html#frames-and-framesets
-fn publish_layout_data(main_thread: &MainThread<'_>, element: NodeRef) {
+pub(crate) fn publish_layout_data(main_thread: &MainThread<'_>, element: NodeRef) {
     let element = element.read(main_thread);
     let Some(node) = element.core().style_node_id() else {
         return;
@@ -258,8 +255,8 @@ fn publish_layout_data(main_thread: &MainThread<'_>, element: NodeRef) {
     //    one. Let rows be the result, or an empty list if there is no such attribute.
     let parse_attribute =
         |name| attribute_code_units(element, name).map_or_else(Vec::new, |value| parse_a_list_of_dimensions(&value));
-    let mut cols = parse_attribute("cols");
-    let mut rows = parse_attribute("rows");
+    let mut cols = parse_attribute(ak::fly_string_raw!("cols"));
+    let mut rows = parse_attribute(ak::fly_string_raw!("rows"));
 
     let finish_list = |list: &mut Vec<FfiFrameSetDimension>| {
         // 2. For any of the entries in cols or rows that have the number zero and the unit relative, change the entry's
@@ -378,7 +375,13 @@ pub(crate) fn attribute_change_steps(
     // NB: These match the local name of the attribute, whatever its namespace.
     if body::WINDOW_EVENT_HANDLER_CONTENT_ATTRIBUTES.contains(&local_name) {
         let value = body::changed_attribute_value(main_thread, element, name, |value| value.raw());
-        hooks::event_handler_content_attribute_changed(main_thread, element, name, value);
+        event_handlers::element_event_handler_attribute_changed(
+            main_thread,
+            element,
+            event_handlers::EventHandlerContentAttributes::GlobalAndWindow,
+            name.local_name().raw_identity(),
+            value,
+        );
         return;
     }
     if name.namespace().is_some() {
@@ -400,32 +403,15 @@ pub(crate) fn attribute_change_steps(
 }
 
 /// The children changed steps of a frameset element.
-pub(crate) fn children_changed_steps(main_thread: &mut MainThread<'_>, element: NodeRef, _: Option<NodeRef>) {
-    own_layout_data_changed(main_thread, element);
-
+pub(crate) fn children_changed_steps(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    _: ChildrenChangeKind,
+    _: Option<NodeRef>,
+) {
     // NB: A frameset that just arrived can have inherited something else. The steps do not say which child arrived, so
     //     this publishes the layout data of every nested frameset again, which gives the same result.
-    let mut next = element.first_child();
-    while let Some(child) = next {
-        next = child.next_sibling();
-        if child.class_id().is_a(NodeClassId::HTMLFrameSetElement) {
-            layout_data_changed(main_thread, child);
-        }
-    }
-}
-
-/// Publishes the layout data of `element`, a frameset element, as the style engine identifies it.
-///
-/// # Safety
-///
-/// The element must be a live frameset element, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_frameset_element_publish_layout_data(element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
-    publish_layout_data(&main_thread, element);
+    layout_data_changed(main_thread, element);
 }
 
 /// Publishes the layout data of `element`, a frameset element, and of the frameset elements nested in it, as the
@@ -437,8 +423,6 @@ pub unsafe extern "C" fn rust_html_frameset_element_publish_layout_data(element:
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_frameset_element_layout_data_changed(element: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (main_thread, element) = unsafe { main_thread_and_node(element) };
     layout_data_changed(&main_thread, element);
 }

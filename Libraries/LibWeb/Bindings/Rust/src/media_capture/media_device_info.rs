@@ -9,13 +9,14 @@
 use core::ffi::c_void;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Object, PropertyKey, Trace, Vm};
+use libjs_rust::api::{PropertyKey, Trace, Value, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::ToJs;
 use crate::bindings::interface::{
     InterfaceCell, Wrappable, allocate, cell_into_abi, create_dictionary_object, set_dictionary_member,
 };
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::{self, BrandedCallContext, ToWorldValue};
 
 // https://w3c.github.io/mediacapture-main/#dom-mediadevicekind
 #[repr(u8)]
@@ -54,28 +55,28 @@ impl Wrappable for MediaDeviceInfo {}
 
 impl MediaDeviceInfo {
     // https://w3c.github.io/mediacapture-main/#dom-mediadeviceinfo-deviceid
-    pub(crate) fn device_id(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn device_id(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.device_id.clone())
     }
 
     // https://w3c.github.io/mediacapture-main/#dom-mediadeviceinfo-kind
-    pub(crate) fn kind(&self, _: &mut CallContext) -> WebIdlResult<MediaDeviceKind> {
+    pub(crate) fn kind(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<MediaDeviceKind> {
         Ok(self.kind)
     }
 
     // https://w3c.github.io/mediacapture-main/#dom-mediadeviceinfo-label
-    pub(crate) fn label(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn label(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.label.clone())
     }
 
     // https://w3c.github.io/mediacapture-main/#dom-mediadeviceinfo-groupid
-    pub(crate) fn group_id(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn group_id(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.group_id.clone())
     }
 
     // https://w3c.github.io/mediacapture-main/#dom-mediadeviceinfo-tojson
-    pub(crate) fn to_json(&self, cx: &mut CallContext) -> WebIdlResult<Gc<Object>> {
-        let cx = &*cx;
+    pub(crate) fn to_json<'w>(&self, call_cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Value<'w>> {
+        let cx: &BrandedCallContext<'w> = call_cx;
         let result = create_dictionary_object(cx);
         let members = [
             ("deviceId", self.device_id.clone().to_js(cx)?),
@@ -89,7 +90,7 @@ impl MediaDeviceInfo {
         for (name, value) in members {
             set_dictionary_member(cx, result, &PropertyKey::from_utf8(name), value)?;
         }
-        Ok(result)
+        Ok(Value::from_object(result).to_world_value(call_cx))
     }
 }
 
@@ -100,12 +101,12 @@ impl MediaDeviceInfo {
 /// The strings must be raw AK::Utf16Strings that the caller hands over.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_media_device_info_create(
-    vm: &Vm,
     device_id: usize,
     kind: MediaDeviceKind,
     label: usize,
     group_id: usize,
 ) -> *mut c_void {
+    let vm = Vm::of_this_thread();
     // SAFETY: The caller hands over the strings.
     let (device_id, label, group_id) = unsafe {
         (

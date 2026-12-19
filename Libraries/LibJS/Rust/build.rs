@@ -45,6 +45,8 @@ mod layout_header;
 #[path = "generate/ops.rs"]
 mod ops;
 
+#[path = "generate/jit_slow_paths.rs"]
+mod jit_slow_paths;
 #[path = "generate/runtime_functions.rs"]
 mod runtime_functions;
 
@@ -55,7 +57,6 @@ use write_if_changed::write_if_changed;
 
 const KIB: u64 = 1024;
 const GIB: u64 = 1024 * 1024 * KIB;
-const TIB: u64 = 1024 * GIB;
 
 struct Target {
     architecture: flapc::Architecture,
@@ -116,24 +117,16 @@ fn main() {
     println!("cargo:rerun-if-changed={}", layout_fixture.display());
     println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
 
-    instructions::generate(&interpreter_source, &output_directory).expect("generate the frontend's instruction types");
-
     let target = target();
     let address_sanitizer = env::var_os("CARGO_FEATURE_ADDRESS_SANITIZER").is_some();
     let configuration = layout_table::LayoutConfiguration {
         heap_region_offset_mask: HEAP_REGION_SIZE - 1,
-        // Mirrors GC::PrimitiveStorage::default_cage_size.
-        primitive_storage_cage_offset_mask: 4 * TIB - 1,
         // Instrumented frames need more room before the stack is considered exhausted.
         vm_stack_space_limit: if address_sanitizer { 96 * KIB } else { 32 * KIB },
     };
     println!(
         "cargo:rustc-env=LIBJS_RUNTIME_HEAP_REGION_OFFSET_MASK={}",
         configuration.heap_region_offset_mask
-    );
-    println!(
-        "cargo:rustc-env=LIBJS_RUNTIME_PRIMITIVE_STORAGE_CAGE_OFFSET_MASK={}",
-        configuration.primitive_storage_cage_offset_mask
     );
     println!(
         "cargo:rustc-env=LIBJS_RUNTIME_VM_STACK_SPACE_LIMIT={}",
@@ -165,7 +158,7 @@ fn main() {
     // of them calls. Without the JIT, only the plain variant is assembled, but the runtime still defines the
     // functions of both, so that its interface with the interpreter is the same in every build.
     let jit = env::var_os("CARGO_FEATURE_JIT").is_some();
-    let source = || flapc::CompilationUnit {
+    let unit = flapc::CompilationUnit {
         source: flapc::SourceInput {
             name: &interpreter_source_name,
             contents: &interpreter_source_text,
@@ -174,13 +167,16 @@ fn main() {
             name: "layout.conf",
             contents: &layout.text,
         }),
-    };
+    }
+    .parse()
+    .unwrap_or_else(|error| panic!("parse the interpreter's bytecode definitions: {error}"));
+    instructions::generate(&unit.instructions, &output_directory).expect("generate the frontend's instruction types");
     let mut functions: Vec<flapc::runtime_interface::RuntimeFunction> = Vec::new();
     let mut assemblies = Vec::new();
     for profiling in [false, true] {
         let compiler = interpreter_compiler(&target, profiling);
         let prepared = compiler
-            .prepare(source())
+            .prepare_parsed(&unit)
             .unwrap_or_else(|error| panic!("flapc failed to compile the interpreter:\n{error}"));
         let variant_functions = compiler
             .runtime_functions(&prepared)
@@ -203,9 +199,8 @@ fn main() {
             .unwrap_or_else(|error| panic!("flapc failed to compile the interpreter:\n{error}"));
         assemblies.push((profiling, assembly));
     }
-    let instructions = flapc::metadata::parse_flap_metadata(&interpreter_source_name, &interpreter_source_text)
-        .unwrap_or_else(|error| panic!("parse the interpreter's bytecode definitions: {error}"));
-    add_jit_only_slow_paths(&target, &instructions, &mut functions);
+    let instructions = unit.instructions.base_ops();
+    add_jit_only_slow_paths(&target, instructions, &mut functions);
     functions.sort_by(|a, b| a.symbol.cmp(&b.symbol));
     let instructions_with_values = functions
         .iter()
@@ -217,11 +212,15 @@ fn main() {
         .collect();
     write_if_changed(
         &output_directory.join("bytecode_ops.rs"),
-        &ops::generate(&instructions, &instructions_with_values),
+        &ops::generate(instructions, &instructions_with_values),
     );
     write_if_changed(
         &output_directory.join("runtime_functions.rs"),
-        &runtime_functions::generate(&functions, &instructions),
+        &runtime_functions::generate(&functions, instructions),
+    );
+    write_if_changed(
+        &output_directory.join("jit_slow_paths.rs"),
+        &jit_slow_paths::generate(&functions, JIT_ONLY_SLOW_PATHS),
     );
 
     let assembly_paths = assemblies
@@ -244,9 +243,6 @@ fn main() {
 /// them with the interpreter's calling convention for that instruction's slow path, so they are generated like the
 /// interpreter's.
 const JIT_ONLY_SLOW_PATHS: &[(&str, &str)] = &[
-    ("asm_slow_path_get_initialized_binding", "GetInitializedBinding"),
-    ("asm_slow_path_initialize_lexical_binding", "InitializeLexicalBinding"),
-    ("asm_slow_path_initialize_variable_binding", "InitializeVariableBinding"),
     ("asm_slow_path_get_by_id_from_jit", "GetById"),
     ("asm_slow_path_get_by_value_from_jit", "GetByValue"),
     ("asm_slow_path_put_by_value_from_jit", "PutByValue"),
@@ -275,6 +271,7 @@ fn add_jit_only_slow_paths(
                 abi: layout.abi(record_form_only),
                 layout,
             },
+            handlers: Vec::new(),
         });
     }
 }
@@ -288,28 +285,11 @@ fn interpreter_compiler(target: &Target, profiling: bool) -> flapc::Compiler {
         has_jscvt: target.is_apple && matches!(target.architecture, flapc::Architecture::Aarch64),
         has_lzcnt: false,
         has_bmi1: false,
+        has_lse: false,
         enable_assertions: true,
         profiling,
         profile: flapc::Profile::JavaScript,
     })
-}
-
-/// The minimum macOS version rustc builds the crate's own code for, which the assembled interpreter has to match.
-fn rust_macos_deployment_target() -> Option<String> {
-    if let Ok(target) = env::var("MACOSX_DEPLOYMENT_TARGET") {
-        return Some(target);
-    }
-    let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
-    let target = env::var("TARGET").ok()?;
-    let output = std::process::Command::new(rustc)
-        .args(["--print", "deployment-target", "--target", &target])
-        .output()
-        .ok()?;
-    String::from_utf8(output.stdout)
-        .ok()?
-        .trim()
-        .strip_prefix("MACOSX_DEPLOYMENT_TARGET=")
-        .map(str::to_string)
 }
 
 fn assemble_interpreter(target: &Target, assembly_paths: &[PathBuf]) {
@@ -317,7 +297,7 @@ fn assemble_interpreter(target: &Target, assembly_paths: &[PathBuf]) {
     build.files(assembly_paths);
     if target.is_apple
         && env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos")
-        && let Some(deployment_target) = rust_macos_deployment_target()
+        && let Some(deployment_target) = ladybird_build_support::macos_deployment_target()
     {
         build.flag(format!("-mmacosx-version-min={deployment_target}"));
     }

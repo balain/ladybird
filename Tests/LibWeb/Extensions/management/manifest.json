@@ -1,0 +1,19 @@
+{
+    "manifest_version": 2,
+    "name": "Management test extension",
+    "short_name": "Management",
+    "description": "Lists the extensions",
+    "version": "1.2",
+    "icons": {
+        "48": "/large.png",
+        "16": "icons/../small.png",
+        "24": "icon#1.png",
+        "32": "icon?2.png",
+        "64": "file%23a%3Fb.png"
+    },
+    "browser_specific_settings": { "gecko": { "update_url": "https://example.com/updates" } },
+    "homepage_url": "https://example.com/management",
+    "permissions": ["management"],
+    "options_ui": { "page": "options.html" },
+    "web_accessible_resources": ["war/*"]
+}

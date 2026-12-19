@@ -548,9 +548,9 @@ void ActiveMediaSessionTracker::fetch_next_artwork()
             if (generation == tracker.m_artwork_generation)
                 tracker.fetch_next_artwork();
         };
-        (void)Platform::ImageCodecPlugin::the().decode_image(bytes.get<Core::ImmutableBytes>().bytes(), move(on_decoded), move(on_failed));
+        (void)Platform::ImageCodecPlugin::the().decode_image(bytes.get<Core::ImmutableBytes>().bytes(), {}, move(on_decoded), move(on_failed));
     });
-    m_artwork_fetch_controller = Fetch::Fetching::fetch(settings.realm(), request, Fetch::Infrastructure::FetchAlgorithms::create(move(algorithms)));
+    m_artwork_fetch_controller = Fetch::Fetching::fetch(settings, request, Fetch::Infrastructure::FetchAlgorithms::create(move(algorithms)));
 }
 
 // The document the artwork list belongs to stopped being the active one mid-fetch. Forget it, so the next update builds
@@ -715,7 +715,7 @@ void ActiveMediaSessionTracker::report_state()
         GC::RootVector<GC::Ref<WebIDL::Promise>> waiters { move(m_artwork_waiters) };
         m_artwork_waiters.clear();
         for (auto const& promise : waiters) {
-            HTML::TemporaryExecutionContext context { WebIDL::promise_realm(promise) };
+            HTML::TemporaryExecutionContext context { WebIDL::promise_relevant_settings_object(promise) };
             WebIDL::resolve_promise(promise);
         }
     }

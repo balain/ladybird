@@ -1,12 +1,13 @@
 [workspace]
 members = [
     "AK/Rust",
+    "Libraries/LibAudio/Rust",
     "Libraries/LibCompositing/Rust",
     "Libraries/LibCompress/Rust",
     "Libraries/LibCore/Rust",
     "Libraries/LibCrypto/Rust",
     "Libraries/LibDNS/Rust",
-    "Libraries/LibFetch/ContentBlocker/Rust",
+    "Libraries/LibFetch/Rust",
     "Libraries/LibGC/Rust",
     "Libraries/LibGC/RustAPI",
     "Libraries/LibGC/RustAPI/macros",
@@ -21,8 +22,13 @@ members = [
     "Libraries/LibJS/Rust",
     "Libraries/LibJS/Rust/embedding_headers",
     "Libraries/LibJS/Rust/macros",
+    "Libraries/LibMedia/Rust",
+    "Libraries/LibMedia/Rust/vocabulary_headers",
+    "Libraries/LibMediaClient/Rust",
+    "Libraries/LibMediaCodecs/Rust",
     "Libraries/LibRegex/Compiler/Rust",
     "Libraries/LibRegex/Rust",
+    "Libraries/LibTest/Rust",
     "Libraries/LibTextCodec/Rust",
     "Libraries/LibUnicode/Rust",
     "Libraries/LibURL/Rust",
@@ -33,16 +39,28 @@ members = [
     "Libraries/LibWebView/Rust",
     "Libraries/LibWeb/Bindings/Rust",
     "Libraries/LibWeb/Rust",
+    "Libraries/LibWeb/Rust/ffi_headers",
+    "Libraries/LibWeb/Rust/ua_stylesheet_compiler",
     "Libraries/LibWeb/HTML/Parser/Rust",
     "Libraries/LibWebRTC/Rust",
     "Libraries/LibWebSocket/Rust",
     "Libraries/LibXML/Rust",
     "Libraries/RustAllocator",
+    "Meta/Fuzzers/MatroskaReader",
+    "Meta/Fuzzers/WasmParser",
+    "Meta/RustBuildSupport",
     "Services/Compositor/Rust",
+    "Services/MediaServer/Rust",
     "Services/RequestServer/Rust",
+    "Services/VideoDecoderServer/Rust",
     "Services/WebRTCClient",
     "Tests/LibGC/RustAPI",
+    "Tests/LibJS/Rust",
+    "Tests/LibWasm/Callback",
+    "Tests/LibWasm/Rust",
     "Tests/LibIPC/RustEchoServer",
+    "Tests/LibMedia/RustDemuxer",
+    "Utilities/wasm",
 ]
 exclude = [
     "Libraries/LibJS/Flap",
@@ -51,12 +69,6 @@ resolver = "2"
 
 [profile.release]
 panic = "abort"
-
-[profile.distribution]
-inherits = "release"
-incremental = false
-codegen-units = 1
-lto = true
 
 # flapc only runs from build scripts, which cargo leaves unoptimized. It generates whole interpreters, so that is slow.
 [profile.release.package.flapc]
@@ -70,7 +82,7 @@ opt-level = 3
 debug = "line-tables-only"
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "deny", check-cfg = ["cfg(ladybird_gc_lints)"] }
+unexpected_cfgs = { level = "deny", check-cfg = ["cfg(ladybird_gc_lints)", "cfg(ladybird_pgo_generate)"] }
 
 [workspace.lints.clippy]
 all = "deny" # includes lintgroups: correctness, suspicious, style, complexity, perf

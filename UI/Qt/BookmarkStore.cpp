@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AnyOf.h>
 #include <AK/Base64.h>
 #include <AK/Enumerate.h>
 #include <AK/JsonArray.h>
@@ -17,6 +18,7 @@
 #include <LibURL/Parser.h>
 #include <LibWebView/FaviconStore.h>
 #include <LibWebView/SyncCrypto.h>
+#include <LibWebView/URL.h>
 #include <LibWebView/Utilities.h>
 #include <UI/Qt/BookmarkStore.h>
 
@@ -30,6 +32,7 @@ static constexpr auto URL_KEY = "url"sv;
 static constexpr auto TITLE_KEY = "title"sv;
 static constexpr auto FAVICON_KEY = "favicon"sv;
 static constexpr auto FAVICON_HASH_KEY = "faviconHash"sv;
+static constexpr auto FAVICON_IS_SITE_FALLBACK_KEY = "faviconIsSiteFallback"sv;
 static constexpr auto CHILDREN_KEY = "children"sv;
 static constexpr auto DATE_ADDED_KEY = "dateAdded"sv;
 static constexpr auto LAST_MODIFIED_KEY = "lastModified"sv;
@@ -81,6 +84,7 @@ static Vector<BookmarkItem> parse_bookmark_items(JsonArray const& array)
                     .url = url.release_value(),
                     .title = title.map([](auto title) { return title; }),
                     .favicon_hash = move(favicon_hash),
+                    .favicon_is_site_fallback = object.get_bool(FAVICON_IS_SITE_FALLBACK_KEY).value_or(false),
                 });
         } else if (type == TYPE_FOLDER) {
             Vector<BookmarkItem> children;
@@ -118,6 +122,8 @@ static JsonObject serialize_bookmark_item(BookmarkItem const& item, BookmarkStor
 
             if (bookmark.favicon_hash.has_value()) {
                 object.set(FAVICON_HASH_KEY, *bookmark.favicon_hash);
+                if (bookmark.favicon_is_site_fallback)
+                    object.set(FAVICON_IS_SITE_FALLBACK_KEY, true);
 
                 if (read_favicon) {
                     if (auto favicon_png = read_favicon(*bookmark.favicon_hash); favicon_png.has_value()) {
@@ -147,7 +153,7 @@ static JsonObject serialize_bookmark_item(BookmarkItem const& item, BookmarkStor
 
 using BookmarkRecords::Record;
 
-static constexpr u32 BOOKMARKS_SCHEMA_VERSION = 2u;
+static constexpr u32 BOOKMARKS_SCHEMA_VERSION = 3u;
 static constexpr size_t MAXIMUM_RECORDS = 1'000'000;
 static constexpr size_t MAXIMUM_TEXT_LENGTH = 64 * KiB;
 // Titles and URLs that only this device keeps may be longer than a record that syncs may hold.
@@ -204,12 +210,16 @@ static ErrorOr<Database::MigrationOutcome> migrate_schema(Database::Database& da
             )#"sv,
         },
         {
-            .version = BOOKMARKS_SCHEMA_VERSION,
+            .version = 2u,
             .sql = R"#(
                 CREATE TABLE IF NOT EXISTS BookmarkUnreadableRecords (
                     item_id TEXT PRIMARY KEY
                 );
             )#"sv,
+        },
+        {
+            .version = BOOKMARKS_SCHEMA_VERSION,
+            .sql = "ALTER TABLE BookmarkRecords ADD COLUMN favicon_is_site_fallback INTEGER NOT NULL DEFAULT 0;"sv,
         },
     });
     return database.migrate("Bookmarks"sv, migrations, mode);
@@ -223,14 +233,14 @@ static ErrorOr<BookmarkStore::Statements> prepare_statements(Database::Database&
         "INSERT OR REPLACE INTO BookmarkMeta (singleton, device, counter, migrated) VALUES (1, :device, :counter, :migrated);"sv));
     statements.select_records = TRY(database.prepare_statement(R"#(
         SELECT item_id, deleted, is_folder, title, url, date_added, last_modified, parent_id, order_key, revision_counter,
-            revision_device, favicon_hash, pending
+            revision_device, favicon_hash, favicon_is_site_fallback, pending
         FROM BookmarkRecords;
     )#"sv));
     statements.upsert_record = TRY(database.prepare_statement(R"#(
         INSERT OR REPLACE INTO BookmarkRecords (item_id, deleted, is_folder, title, url, date_added, last_modified, parent_id,
-            order_key, revision_counter, revision_device, favicon_hash, pending)
+            order_key, revision_counter, revision_device, favicon_hash, favicon_is_site_fallback, pending)
         VALUES (:item_id, :deleted, :is_folder, :title, :url, :date_added, :last_modified, :parent_id, :order_key,
-            :revision_counter, :revision_device, :favicon_hash, :pending);
+            :revision_counter, :revision_device, :favicon_hash, :favicon_is_site_fallback, :pending);
     )#"sv));
     statements.select_position = TRY(database.prepare_statement(
         "SELECT generation, version FROM BookmarkSyncPositions WHERE group_id = :group_id;"sv));
@@ -300,6 +310,7 @@ static ErrorOr<Record> read_record(Database::ResultRow& row)
         .device = TRY(row.read_text("revision_device"sv, MAXIMUM_TEXT_LENGTH)),
     };
     record.favicon_hash = TRY(row.read_optional_text("favicon_hash"sv, MAXIMUM_TEXT_LENGTH));
+    record.favicon_is_site_fallback = TRY(row.read_integer<i64>("favicon_is_site_fallback"sv)) != 0;
     record.pending = TRY(row.read_integer<i64>("pending"sv)) != 0;
     return record;
 }
@@ -454,6 +465,7 @@ static HashMap<String, Record> records_from_tree(Vector<BookmarkItem> const& tre
                 .order_key = move(keys[i]),
                 .revision = { .counter = 1, .device = device },
                 .favicon_hash = item.is_folder() ? Optional<String> {} : item.bookmark().favicon_hash,
+                .favicon_is_site_fallback = item.is_bookmark() && item.bookmark().favicon_is_site_fallback,
                 .pending = false,
             };
             records.set(id, move(record));
@@ -565,6 +577,7 @@ ErrorOr<void> BookmarkStore::write_record(Record const& record)
         TRY(bind("revision_counter"sv, record.revision.counter));
         TRY(bind("revision_device"sv, record.revision.device));
         TRY(bind("favicon_hash"sv, record.favicon_hash));
+        TRY(bind("favicon_is_site_fallback"sv, static_cast<i64>(record.favicon_is_site_fallback)));
         TRY(bind("pending"sv, static_cast<i64>(record.pending)));
         return {};
     });
@@ -766,7 +779,7 @@ size_t BookmarkStore::child_count(Optional<String> const& folder_id) const
     return children ? children->size() : 0;
 }
 
-void BookmarkStore::add_bookmark(URL::URL url, Optional<String> title, Optional<String> favicon_hash, Optional<String const&> target_folder_id)
+void BookmarkStore::add_bookmark(URL::URL url, Optional<String> title, Optional<String> favicon_hash, Optional<String const&> target_folder_id, bool favicon_is_site_fallback)
 {
     if (favicon_hash.has_value())
         cache_favicon(*favicon_hash);
@@ -775,6 +788,7 @@ void BookmarkStore::add_bookmark(URL::URL url, Optional<String> title, Optional<
     auto parent_id = live_folder_id(to_owned(target_folder_id));
     auto record = make_record(false, parent_id, move(title), move(url));
     record.favicon_hash = move(favicon_hash);
+    record.favicon_is_site_fallback = record.favicon_hash.has_value() && favicon_is_site_fallback;
     record.order_key = order_key_for(parent_id, child_count(parent_id), {}, changed);
     stamp(record);
 
@@ -806,8 +820,10 @@ void BookmarkStore::add_items(Vector<BookmarkItem> const& items, Optional<String
             item.is_folder() ? Optional<URL::URL> {} : Optional<URL::URL> { item.bookmark().url });
         if (item.date_added.milliseconds_since_epoch() != 0)
             record.date_added = item.date_added;
-        if (item.is_bookmark())
+        if (item.is_bookmark()) {
             record.favicon_hash = item.bookmark().favicon_hash;
+            record.favicon_is_site_fallback = item.bookmark().favicon_is_site_fallback;
+        }
         record.order_key = move(keys[i]);
         stamp(record);
 
@@ -838,7 +854,7 @@ void BookmarkStore::import_items(JsonArray const& items_array)
     commit(changed);
 }
 
-String BookmarkStore::edit_bookmark(StringView id, URL::URL url, Optional<String> title)
+String BookmarkStore::edit_bookmark(StringView id, URL::URL url, Optional<String> title, Optional<String> favicon_hash, bool favicon_is_site_fallback)
 {
     auto it = m_records.find(id);
     if (it == m_records.end() || !it->value.is_live() || it->value.is_folder)
@@ -847,6 +863,12 @@ String BookmarkStore::edit_bookmark(StringView id, URL::URL url, Optional<String
 
     Vector<String> changed;
     auto was_syncable = BookmarkRecords::is_syncable(record);
+    if (!record.url.has_value() || !record.url->equals(url, URL::ExcludeFragment::Yes)) {
+        if (favicon_hash.has_value())
+            cache_favicon(*favicon_hash);
+        record.favicon_hash = move(favicon_hash);
+        record.favicon_is_site_fallback = record.favicon_hash.has_value() && favicon_is_site_fallback;
+    }
     record.url = move(url);
     record.title = BookmarkRecords::clamp_title(move(title));
 
@@ -861,6 +883,7 @@ String BookmarkStore::edit_bookmark(StringView id, URL::URL url, Optional<String
         record.title = {};
         record.url = {};
         record.favicon_hash = {};
+        record.favicon_is_site_fallback = false;
         stamp(record);
         changed.append(record.id);
 
@@ -903,6 +926,7 @@ void BookmarkStore::remove_item(StringView id)
         record.title = {};
         record.url = {};
         record.favicon_hash = {};
+        record.favicon_is_site_fallback = false;
         stamp(record);
     }
     commit(ids);
@@ -956,22 +980,47 @@ void BookmarkStore::move_item(StringView id, Optional<String const&> target_fold
     commit(changed);
 }
 
-void BookmarkStore::update_favicon(URL::URL const& url, String favicon_hash)
+void BookmarkStore::update_favicon(URL::URL const& page_url, String const& favicon_hash, Optional<URL::URL const&> icon_url, ReadonlySpan<URL::URL> redirect_sources)
 {
-    auto favicon_became_available = false;
-    Vector<String> changed;
+    auto normalized_page_url = WebView::favicon_page_url(page_url);
+    Optional<String> root_site;
+    if (icon_url.has_value() && WebView::is_root_favicon(page_url, *icon_url))
+        root_site = WebView::favicon_site_key(page_url);
 
+    Vector<String> changed;
+    bool favicon_is_referenced = false;
     for (auto& [id, record] : m_records) {
-        if (!record.is_live() || record.is_folder || record.url != url || record.favicon_hash == favicon_hash)
+        if (!record.is_live() || record.is_folder || !record.url.has_value())
             continue;
-        // A favicon isn't a change to sync, so the record keeps its revision.
+
+        favicon_is_referenced |= record.favicon_hash == favicon_hash;
+        auto normalized_bookmark_url = WebView::favicon_page_url(*record.url);
+        auto matches_page = normalized_bookmark_url.equals(normalized_page_url, URL::ExcludeFragment::Yes)
+            || any_of(redirect_sources, [&](auto const& source) {
+                   return normalized_bookmark_url.equals(WebView::favicon_page_url(source), URL::ExcludeFragment::Yes);
+               });
+        auto matches_site = root_site.has_value() && root_site == WebView::favicon_site_key(*record.url);
+        if (!matches_page) {
+            if (!matches_site)
+                continue;
+            if (!record.favicon_is_site_fallback && record.favicon_hash.has_value() && m_favicons.contains(*record.favicon_hash))
+                continue;
+        }
+
+        favicon_is_referenced = true;
+        if (record.favicon_hash == favicon_hash && record.favicon_is_site_fallback == matches_site)
+            continue;
+
+        // A favicon is local to this device, so the record keeps its sync revision.
         record.favicon_hash = favicon_hash;
+        record.favicon_is_site_fallback = matches_site;
         changed.append(id);
     }
 
-    if (!changed.is_empty() || favicon_hashes().contains(favicon_hash))
-        favicon_became_available = cache_favicon(favicon_hash);
+    if (!favicon_is_referenced)
+        return;
 
+    auto favicon_became_available = cache_favicon(favicon_hash);
     if (!changed.is_empty())
         commit(changed);
     else if (favicon_became_available)
@@ -1170,8 +1219,11 @@ ErrorOr<void> BookmarkStore::apply_pull(StringView group_id, SyncPosition positi
 
         if (BookmarkRecords::wins_over(record, local)) {
             // The favicon stays with the bookmark while its page does.
-            if (!record.deleted && !record.is_folder && record.url == local.url)
+            if (!record.deleted && !record.is_folder && record.url.has_value() && local.url.has_value()
+                && record.url->equals(*local.url, URL::ExcludeFragment::Yes)) {
                 record.favicon_hash = local.favicon_hash;
+                record.favicon_is_site_fallback = local.favicon_is_site_fallback;
+            }
             record.pending = false;
             local = move(record);
         } else {

@@ -10,19 +10,20 @@
 #include <LibGC/Heap.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
+#include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventNames.h>
+#include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/MessagePort.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/ExceptionReporter.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/Worker.h>
 #include <LibWeb/HTML/WorkerAgentParent.h>
-#include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWebCommon/ContentSecurityPolicy/Directives/Names.h>
@@ -42,6 +43,20 @@ static HashMap<WorkerAgentOwnerToken, GC::Ref<WorkerAgentParent>>& worker_agent_
     static thread_local Parents map;
 #endif
     return map;
+}
+
+static Optional<CompositorContextId> display_tick_context_id_of_owner(Bindings::Wrappable& owner_global_object)
+{
+    auto* window = as_if<Window>(owner_global_object);
+    if (!window)
+        return {};
+    // Headless tests have no display clock to follow.
+    if (window->page().client().is_headless() && Window::in_test_mode())
+        return {};
+    auto navigable = window->navigable();
+    if (!navigable || !navigable->has_compositor_context())
+        return {};
+    return navigable->compositor_context().id();
 }
 
 GC::Ref<WorkerAgentParent> WorkerAgentParent::create(URL::URL url, WorkerOptions const& options, bool extended_lifetime,
@@ -69,14 +84,13 @@ WorkerAgentParent::WorkerAgentParent(URL::URL url, WorkerOptions const& options,
 
 void WorkerAgentParent::start()
 {
-    auto& realm = m_outside_settings->realm();
     m_outside_settings->add_owned_worker_agent(*this);
 
-    m_message_port = MessagePort::create(realm);
+    m_message_port = MessagePort::create(*m_outside_settings);
     m_message_port->entangle_with(*m_outside_port);
 
     // NB: A dedicated worker always runs in the process of its owner, and the browser process picks that of a shared one.
-    auto [data_holder, parked_end_token] = MUST(m_message_port->transfer_to_worker(realm,
+    auto [data_holder, parked_end_token] = MUST(m_message_port->transfer_to_worker(*m_outside_settings,
         m_agent_type == AgentType::DedicatedWorker ? MessagePort::WorkerMayBeInOtherProcess::No : MessagePort::WorkerMayBeInOtherProcess::Yes));
     m_parked_end_token = parked_end_token;
 
@@ -86,17 +100,6 @@ void WorkerAgentParent::start()
     m_outside_port->enable();
 
     auto serialized_outside_settings = m_outside_settings->serialize();
-
-    // A worker has no display connection of its own, so capture the spawning page's
-    // rendering rate to let the worker pace its rendering updates to match.
-    auto maximum_frames_per_second = [&]() -> double {
-        auto& global = m_outside_settings->global_object();
-        if (auto* window = window_from_global_object(global))
-            return window->page().client().maximum_frames_per_second();
-        if (auto* worker_global_scope = Bindings::worker_global_scope_from_global_object(global))
-            return worker_global_scope->page()->client().maximum_frames_per_second();
-        return 60.0;
-    }();
 
     // 8. Let callerIsSecureContext be true if outside settings is a secure context; otherwise, false.
     // 9. Let outsideStorageKey be the result of running obtain a storage key for non-storage purposes
@@ -112,15 +115,14 @@ void WorkerAgentParent::start()
         .outside_port = move(data_holder),
         .outside_settings = serialized_outside_settings,
         .caller_is_secure_context = is_secure_context(*m_outside_settings),
-        .maximum_frames_per_second = maximum_frames_per_second,
         .owner_token = m_owner_token,
     };
 
     worker_agent_parents().set(m_owner_token, *this);
-    auto& page_client = Bindings::principal_host_defined_page(realm).client();
+    auto& page_client = m_outside_settings->page().client();
 
     if (m_agent_type == AgentType::DedicatedWorker) {
-        m_dedicated_worker_thread_link = page_client.start_dedicated_worker(move(request));
+        m_dedicated_worker_thread_link = page_client.start_dedicated_worker(move(request), display_tick_context_id_of_owner(m_outside_settings->global_object_impl()));
         if (!m_dedicated_worker_thread_link) {
             dispatch_error_event();
             forget_agent();
@@ -205,7 +207,7 @@ void WorkerAgentParent::terminate()
 
     auto agent_id = m_agent_id;
     forget_agent();
-    Bindings::principal_host_defined_page(m_outside_settings->realm()).client().close_worker_agent(agent_id, m_owner_token);
+    m_outside_settings->page().client().close_worker_agent(agent_id, m_owner_token);
 }
 
 void WorkerAgentParent::forget_agent()
@@ -221,13 +223,13 @@ void WorkerAgentParent::dispatch_error_event()
 {
     // See: https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model, onComplete handler for fetching script.
     // 1. Queue a global task on the DOM manipulation task source given worker's relevant global object to fire an event named error at worker.
-    auto outside_global_object = GC::Ref { m_outside_settings->global_object() };
+    auto outside_settings = GC::Ref { *m_outside_settings };
     auto event_target = GC::Ref { *m_worker_event_target };
-    queue_global_task(Task::Source::DOMManipulation, *outside_global_object,
-        GC::create_function(GC::Heap::the(), GC::captures(event_target, outside_global_object), [](auto& event_target, auto& outside_global_object) {
+    queue_global_task(Task::Source::DOMManipulation, *outside_settings,
+        GC::create_function(GC::Heap::the(), GC::captures(event_target, outside_settings), [](auto& event_target, auto& outside_settings) {
             event_target->dispatch_event(DOM::Event::create(
                 EventNames::error,
-                HighResolutionTime::current_high_resolution_time(*outside_global_object)));
+                HighResolutionTime::current_high_resolution_time(*outside_settings)));
         }));
 }
 
@@ -235,7 +237,7 @@ void WorkerAgentParent::dispatch_worker_exception(Utf16String message, Utf16Stri
 {
     // https://html.spec.whatwg.org/multipage/webappapis.html#report-an-exception
     // 7.2: If global implements DedicatedWorkerGlobalScope, queue a global task on the DOM manipulation task source with the global's associated Worker's relevant global object to run these steps:
-    queue_global_task(Task::Source::DOMManipulation, m_outside_settings->global_object(), GC::create_function(GC::Heap::the(), GC::captures(*this, move(message), move(filename), lineno, colno), [](WorkerAgentParent& self, Utf16String& message, Utf16String& filename, u32 lineno, u32 colno) {
+    queue_global_task(Task::Source::DOMManipulation, *m_outside_settings, GC::create_function(GC::Heap::the(), GC::captures(*this, move(message), move(filename), lineno, colno), [](WorkerAgentParent& self, Utf16String& message, Utf16String& filename, u32 lineno, u32 colno) {
         // 2. Set notHandled to the result of firing an event named error at workerObject, using ErrorEvent, with the
         //    cancelable attribute initialized to true, and additional attributes initialized according to errorInfo.
         // 3. If notHandled is true, then report exception for workerObject's relevant global object with omitError set to true.

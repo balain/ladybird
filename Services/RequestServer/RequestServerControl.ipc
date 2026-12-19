@@ -1,8 +1,10 @@
 #include <AK/Utf16String.h>
+#include <LibHTTP/Header.h>
 #include <LibHTTP/Cache/DiskCacheSettings.h>
 #include <LibHTTP/Proxy.h>
 #include <LibIPC/TransportHandle.h>
 #include <LibRequests/CertificateError.h>
+#include <LibURL/URL.h>
 #include <RequestServer/IsPrivate.h>
 #include <RequestServer/RequestType.h>
 #include <RequestServer/SiteBinding.h>
@@ -31,7 +33,14 @@ endpoint RequestServerControl
 
     // use_tls: enable DNS over TLS
     set_dns_server(ByteString host_or_address, u16 port, bool use_tls, bool validate_dnssec_locally) =|
+    // path: where the server takes queries over HTTPS (RFC 8484), such as "/dns-query".
+    set_dns_over_https_server(ByteString host_or_address, u16 port, ByteString path, bool validate_dnssec_locally) =|
     set_use_system_dns() =|
+    // Names within these domains are looked up with the system resolver instead of the configured DNS server.
+    set_dns_exceptions(Vector<ByteString> domains) =|
+    // Finds the preferred way to ask the DNS server at the host that works from here: TLS, then HTTPS, then UDP.
+    // port: 0 for each transport's default port.
+    detect_dns_server(u64 detection_id, ByteString host, u16 port) =|
 
     set_proxy_configuration(HTTP::ProxyConfiguration proxy_configuration) =|
 
@@ -47,9 +56,35 @@ endpoint RequestServerControl
     retrieve_cache_access_profile(u64 access_profile_request_id, AK::Duration granularity) =|
     remove_cache_entries_accessed_before(UnixDateTime before) =|
 
+    // Which events of the requests that extensions may see to ask the UI process about: the start of each request, the
+    // headers that it goes out with, and the headers of its response; and whether to tell it how each finished.
+    // request_body_url_patterns: the match patterns of the URLs of the requests whose body goes along with the start of
+    // the request, as listeners read it. None if empty.
+    set_web_request_interception(bool before_request, bool before_send_headers, bool headers_received, bool finished, Vector<String> request_body_url_patterns) =|
+    // What the webRequest listeners of extensions decided for a request: to go on, to fail, or to be redirected, and
+    // whether to replace the headers of the request, before it starts, or of its response. response_body: the body, of
+    // the MIME type response_content_type, that answers a request redirected to a data: URL in place of the network.
+    // extension_request_id: what the UI process names the request with, which it gets back with the headers of the
+    // response. supplied_username and supplied_password: for a 401 response, the credentials to send the request with
+    // once more, for this request only, see Request::notify_web_request_decided().
+    decided_web_request(u64 web_request_id, bool cancel, Optional<URL::URL> redirect_url, Optional<ByteBuffer> response_body, ByteString response_content_type, bool replaces_headers, Vector<HTTP::Header> headers, u64 extension_request_id, Optional<ByteString> supplied_username, ByteString supplied_password) =|
+
+    // Has the response to the request that waits for the decision of web_request_id go through a filter in the UI
+    // process: its body goes to the UI process, and the client gets what the UI process writes in its place. Sent
+    // before decided_web_request(), at most once per request.
+    filter_response_body(u64 web_request_id, u64 filter_id) =|
+    // What the client gets in place of the body.
+    write_filtered_response_body(u64 filter_id, ByteBuffer data) =|
+    // The UI process took this many bytes of what response_body_filter_data() sent it, and may be sent more.
+    acknowledge_response_body_filter_data(u64 filter_id, u32 byte_count) =|
+    // Ends the body that the client gets, whatever is left of the response.
+    close_response_body_filter(u64 filter_id) =|
+    // Ends the filter: the rest of the body goes to the client unchanged, and all of it if the filter never wrote.
+    disconnect_response_body_filter(u64 filter_id) =|
+
     retrieved_http_cookie(int client_id, u64 request_id, ::RequestServer::RequestType request_type, u64 cookie_request_id, String cookie) =|
     looked_up_known_hsts_host(int client_id, u64 lookup_id, bool is_known) =|
     stored_response_cookies_and_hsts_policy(int client_id, u64 request_id, u64 store_request_id) =|
     // The addresses that the system resolver found for a name, or nothing if the lookup failed.
-    resolved_host_with_system_resolver(u64 resolution_id, Optional<Vector<ByteString>> addresses) =|
+    resolved_host_with_system_resolver(u64 resolution_id, Optional<Vector<ByteString>> addresses, Optional<ByteString> canonical_name) =|
 }

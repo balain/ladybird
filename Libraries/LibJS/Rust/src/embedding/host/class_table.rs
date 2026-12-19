@@ -54,8 +54,8 @@ static HOST_OBJECT_HOOKS_THAT_ARE_ALL_ORDINARY: JSHostObjectHooks = JSHostObject
     own_property_keys: None,
     is_cacheable_for_inherited_property: None,
     error_data: None,
-    finalize: None,
     get_indexed_value: None,
+    has_own_index: None,
     preserve_identity: None,
 };
 
@@ -72,10 +72,6 @@ static HOST_ARRAY_HOOKS_THAT_ARE_ALL_ORDINARY: JSHostArrayHooks = JSHostArrayHoo
 pub unsafe fn host_class_from_abi(table: *const JSHostClass) -> &'static JSHostClass {
     // SAFETY: The caller passes a table that lives as long as the process.
     unsafe { table.as_ref() }.expect("the embedder passes a host class")
-}
-
-pub fn host_class_into_abi(table: &'static JSHostClass) -> *const JSHostClass {
-    core::ptr::from_ref(table)
 }
 
 // SAFETY: A class and its hooks are constant data that lives as long as the process, which no thread writes.
@@ -190,6 +186,13 @@ impl JSHostClass {
             self.class_name(),
             self.flags
         );
+        if kind == JS_HOST_CLASS_OBJECT {
+            assert!(
+                self.host_object_hooks().preserve_identity.is_none() || self.has_flag(JS_HOST_CLASS_IS_PLATFORM_OBJECT),
+                "the host class {} has a preserve_identity hook, but is not for platform objects",
+                self.class_name()
+            );
+        }
         if kind == JS_HOST_CLASS_FUNCTION {
             let hooks = self.host_function_hooks();
             assert!(hooks.call.is_some(), "a host function class has a call hook");

@@ -40,6 +40,7 @@ pub struct CompositorScrollNodeRecord {
     pub scroll_node_index: SpatialNodeIndex,
     pub parent_scroll_node_index: SpatialNodeIndex,
     pub scrollport_rect: IntRect,
+    pub page_step: FloatPoint,
     pub min_scroll_offset: FloatPoint,
     pub max_scroll_offset: FloatPoint,
     pub scroll_node_kind: CompositorScrollNodeKind,
@@ -87,6 +88,17 @@ pub struct CompositorScrollTable {
 }
 
 impl CompositorScrollTable {
+    /// The scroll nodes besides the document's that a wheel can scroll, in the order of their indices.
+    pub fn scrollers_a_wheel_can_scroll(&self) -> Vec<SpatialNodeIndex> {
+        self.nodes
+            .iter()
+            .filter(|node| {
+                !node.is_viewport && (node.can_be_wheel_scrolled_horizontally || node.can_be_wheel_scrolled_vertically)
+            })
+            .map(|node| node.scroll_node_index)
+            .collect()
+    }
+
     pub(super) fn is_valid_for_tree(&self, tree: &VisualContextTree) -> bool {
         if !self
             .nodes
@@ -98,6 +110,8 @@ impl CompositorScrollTable {
                     .get(node.scroll_node_index.0 as usize)
                     .is_some_and(|spatial| matches!(spatial.data, SpatialData::Scroll(_)))
                     && [
+                        node.page_step.x,
+                        node.page_step.y,
                         node.min_scroll_offset.x,
                         node.min_scroll_offset.y,
                         node.max_scroll_offset.x,

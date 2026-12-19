@@ -9,8 +9,6 @@
 #include <AK/ScopeGuard.h>
 #include <LibGC/Heap.h>
 #include <LibGC/Weak.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/Realm.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Bindings/Wrappable.h>
@@ -19,8 +17,6 @@
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/WebIDL/DOMException.h>
-#include <LibWeb/WebIDL/QuotaExceededError.h>
 #include <LibWebCommon/IndexedDB/TransactionChanges.h>
 
 // What the Rust implementation of IndexedDB asks of LibWeb's C++ code, declared on the Rust side in
@@ -32,16 +28,13 @@ extern "C" {
 
 void web_rust_indexed_db_close_collected_connections();
 void web_indexed_db_enqueue_close_collected_connections();
-void* web_indexed_db_create_dom_exception(ReadonlyBytes name, FlatPtr message);
-void* web_indexed_db_dom_exception_from_value(JSValue);
-JSObject* web_indexed_db_wrap_dom_exception(void* realm, void* exception);
 void web_indexed_db_queue_a_database_task(void* cell, void (*steps)(void*));
 void* web_indexed_db_current_event_loop();
-bool web_indexed_db_devtools_client_is_active(void* realm);
-bool web_indexed_db_responsible_document_is_fully_active(void* realm);
+bool web_indexed_db_devtools_client_is_active(HTML::EnvironmentSettingsObject*);
+bool web_indexed_db_responsible_document_is_fully_active(HTML::EnvironmentSettingsObject*);
 IndexedDB::TransactionChanges* web_indexed_db_create_transaction_changes();
 void web_indexed_db_append_transaction_change(IndexedDB::TransactionChanges*, u8 kind, FlatPtr database_name, FlatPtr object_store_name, JsonValue* key);
-void web_indexed_db_notify_devtools(void* realm, IndexedDB::TransactionChanges*);
+void web_indexed_db_notify_devtools(HTML::EnvironmentSettingsObject*, IndexedDB::TransactionChanges*);
 JsonValue* web_indexed_db_json_number(double);
 JsonValue* web_indexed_db_json_string(FlatPtr);
 JsonValue* web_indexed_db_json_binary(ReadonlyBytes);
@@ -55,30 +48,6 @@ void web_indexed_db_enqueue_close_collected_connections()
     GC::Heap::the().enqueue_post_gc_task([] {
         web_rust_indexed_db_close_collected_connections();
     });
-}
-
-void* web_indexed_db_create_dom_exception(ReadonlyBytes name, FlatPtr message)
-{
-    auto message_string = Utf16String::from_raw(message);
-    // NB: QuotaExceededError is an interface of its own, rather than a name a DOMException can have.
-    if (name == "QuotaExceededError"sv.bytes())
-        return WebIDL::QuotaExceededError::create(message_string).ptr();
-    return WebIDL::DOMException::create(Utf16FlyString::from_utf8_without_validation(name), message_string).ptr();
-}
-
-void* web_indexed_db_dom_exception_from_value(JSValue raw_value)
-{
-    auto value = JS::HostABI::value_from_abi(raw_value);
-    if (!value.is_object())
-        return nullptr;
-    return Bindings::impl_from<WebIDL::DOMException>(&value.as_object());
-}
-
-JSObject* web_indexed_db_wrap_dom_exception(void* realm, void* exception)
-{
-    auto& js_realm = *static_cast<JS::Realm*>(realm);
-    auto& dom_exception = *static_cast<WebIDL::DOMException*>(exception);
-    return JS::HostABI::object_to_abi(Bindings::wrap(Bindings::host_defined_wrapper_world(js_realm), js_realm, GC::Ref { dom_exception }).ptr());
 }
 
 // https://w3c.github.io/IndexedDB/#queue-a-database-task
@@ -96,21 +65,15 @@ void* web_indexed_db_current_event_loop()
     return &HTML::current_event_loop();
 }
 
-static GC::Ptr<DOM::Document> responsible_document(void* realm)
+bool web_indexed_db_responsible_document_is_fully_active(HTML::EnvironmentSettingsObject* settings_object)
 {
-    auto& js_realm = *static_cast<JS::Realm*>(realm);
-    return HTML::relevant_settings_object(js_realm.global_object()).responsible_document();
-}
-
-bool web_indexed_db_responsible_document_is_fully_active(void* realm)
-{
-    auto document = responsible_document(realm);
+    auto document = settings_object->responsible_document();
     return !document || document->is_fully_active();
 }
 
-bool web_indexed_db_devtools_client_is_active(void* realm)
+bool web_indexed_db_devtools_client_is_active(HTML::EnvironmentSettingsObject* settings_object)
 {
-    auto document = responsible_document(realm);
+    auto document = settings_object->responsible_document();
     return document && document->page().client().has_active_devtools_client();
 }
 
@@ -141,10 +104,10 @@ void web_indexed_db_append_transaction_change(IndexedDB::TransactionChanges* cha
     }
 }
 
-void web_indexed_db_notify_devtools(void* realm, IndexedDB::TransactionChanges* changes)
+void web_indexed_db_notify_devtools(HTML::EnvironmentSettingsObject* settings_object, IndexedDB::TransactionChanges* changes)
 {
     ScopeGuard delete_changes = [&] { delete changes; };
-    auto document = responsible_document(realm);
+    auto document = settings_object->responsible_document();
     if (!document)
         return;
     document->page().client().page_did_update_indexed_database(document->url().serialize(), *changes);

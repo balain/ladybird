@@ -17,71 +17,14 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 THIS_SCRIPT = pathlib.Path(__file__).resolve().relative_to(REPO_ROOT)
 
 ALLOWED_HEADERS = {
-    "LibJS/Console.h",
-    "LibJS/ConsoleLogLevel.h",
-    "LibJS/Debugger.h",
     "LibJS/Forward.h",
     "LibJS/Heap/Cell.h",
     "LibJS/HostClassBuilder.h",
-    "LibJS/HostObjectABI.h",
-    "LibJS/Module.h",
-    "LibJS/ParserError.h",
-    "LibJS/Position.h",
-    "LibJS/Print.h",
-    "LibJS/Runtime/AbstractOperations.h",
-    "LibJS/Runtime/Agent.h",
-    "LibJS/Runtime/Array.h",
-    "LibJS/Runtime/ArrayBuffer.h",
-    "LibJS/Runtime/BigInt.h",
-    "LibJS/Runtime/BigIntObject.h",
-    "LibJS/Runtime/BooleanObject.h",
-    "LibJS/Runtime/Completion.h",
-    "LibJS/Runtime/ConsoleObject.h",
-    "LibJS/Runtime/DataView.h",
-    "LibJS/Runtime/Date.h",
-    "LibJS/Runtime/DeclarativeEnvironment.h",
-    "LibJS/Runtime/Environment.h",
-    "LibJS/Runtime/Error.h",
-    "LibJS/Runtime/ErrorData.h",
     "LibJS/Runtime/ExternalMemory.h",
-    "LibJS/Runtime/FunctionEnvironment.h",
-    "LibJS/Runtime/FunctionObject.h",
-    "LibJS/Runtime/GlobalEnvironment.h",
     "LibJS/Runtime/GlobalObject.h",
-    "LibJS/Runtime/HostFunction.h",
-    "LibJS/Runtime/HostModule.h",
-    "LibJS/Runtime/HostObject.h",
-    "LibJS/Runtime/Intrinsics.h",
-    "LibJS/Runtime/Iterator.h",
-    "LibJS/Runtime/JSONObject.h",
-    "LibJS/Runtime/Map.h",
-    "LibJS/Runtime/ModuleRequest.h",
-    "LibJS/Runtime/NativeFunction.h",
-    "LibJS/Runtime/NumberObject.h",
     "LibJS/Runtime/Object.h",
-    "LibJS/Runtime/ObjectEnvironment.h",
-    "LibJS/Runtime/PrimitiveString.h",
-    "LibJS/Runtime/Promise.h",
-    "LibJS/Runtime/PromiseCapability.h",
-    "LibJS/Runtime/PromiseConstructor.h",
-    "LibJS/Runtime/PropertyDescriptor.h",
-    "LibJS/Runtime/PropertyKey.h",
-    "LibJS/Runtime/Realm.h",
-    "LibJS/Runtime/RegExpObject.h",
-    "LibJS/Runtime/Set.h",
-    "LibJS/Runtime/SharedArrayBufferConstructor.h",
-    "LibJS/Runtime/StringObject.h",
-    "LibJS/Runtime/TypedArray.h",
     "LibJS/Runtime/Value.h",
-    "LibJS/Runtime/ValueInlines.h",
     "LibJS/Runtime/VM.h",
-    "LibJS/Script.h",
-    "LibJS/ScriptCompilation.h",
-    "LibJS/SourceCode.h",
-    "LibJS/SourceTextModule.h",
-    "LibJS/SyntaxHighlighter.h",
-    "LibJS/SyntheticModule.h",
-    "LibJS/Token.h",
     "LibJS/ToolEntryPoints.h",
 }
 
@@ -106,13 +49,16 @@ PUBLIC_HEADERS_IN_ENGINE_INTERNAL_DIRECTORIES = {
     "LibJS/Heap/Cell.h",
 }
 
-# LibJS and its own tests, the clang plugin tests, which model LibJS's own classes, and the code that still embeds the
-# engine the old way and moves to the embedding API's headers when it is ported.
+# LibJS and its own tests, the clang plugin tests, which model LibJS's own classes, the crash report test that runs a
+# native function under generated code to crash in, and the code that still embeds the engine the old way and moves to
+# the embedding API's headers when it is ported.
 EXEMPT_PATHS = (
     "Libraries/LibJS/",
     "Meta/Fuzzers/FuzzJs.cpp",
+    "Meta/Fuzzers/FuzzilliJs.cpp",
     "Tests/ClangPlugins/",
     "Tests/LibJS/",
+    "Tests/LibWebView/TestCrashReportGeneratedCode.cpp",
 )
 
 CPP_SUFFIXES = {".c", ".cpp", ".h", ".ipc", ".mm"}

@@ -15,6 +15,8 @@
 #include <LibGfx/Color.h>
 #include <LibGfx/MetalContext.h>
 #include <LibGfx/VideoSurfaceImage.h>
+#include <LibMediaCodecs/RustProcessState.h>
+#include <LibMediaCodecs/VideoFramePool.h>
 #include <LibMediaCodecs/VideoSurface.h>
 #include <LibTest/TestCase.h>
 
@@ -38,6 +40,29 @@ RefPtr<Gfx::SkiaBackendContext> gpu_context()
     if (!metal_context)
         return nullptr;
     return Gfx::SkiaBackendContext::create_metal_context(metal_context.release_nonnull());
+}
+
+// The Compositor draws frames through views that borrow their pixels. These helpers view surfaces and slots that the
+// test keeps alive for as long as it uses the views.
+Compositor::VideoFramePixelsView pixels_view_of(Core::IOSurfaceHandle const& io_surface)
+{
+    Compositor::VideoFramePixelsView view;
+    view.surface_id = io_surface.id();
+    view.surface_width = static_cast<i32>(io_surface.width());
+    view.surface_height = static_cast<i32>(io_surface.height());
+    view.io_surface = static_cast<IOSurfaceRef>(io_surface.core_foundation_pointer());
+    return view;
+}
+
+Compositor::VideoFramePixelsView pixels_view_of(Media::VideoFramePool::AcquiredSlot const& slot)
+{
+    auto buffer = slot.storage->pixel_buffer();
+    Compositor::VideoFramePixelsView view;
+    view.shared_memory = buffer.fd();
+    view.shared_memory_size = buffer.size();
+    view.mapping = slot.bytes.data();
+    view.mapping_size = slot.bytes.size();
+    return view;
 }
 
 // A surface laid out the way a hardware decoder hands one back, rather than the single RGBA plane
@@ -203,7 +228,7 @@ TEST_CASE(imports_an_eight_bit_surface_as_a_gpu_image)
     auto surface = create_decoder_shaped_surface(64, 48, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
     VERIFY(surface.has_value());
 
-    auto image = Compositor::sk_image_from_video_surface(MUST(Media::VideoSurface::create(surface.release_value())), {}, *context);
+    auto image = Compositor::sk_image_from_video_surface(pixels_view_of(*surface), {}, *context);
     EXPECT(image != nullptr);
     EXPECT_EQ(image->width(), 64);
     EXPECT_EQ(image->height(), 48);
@@ -220,7 +245,7 @@ TEST_CASE(imports_a_ten_bit_surface_as_a_gpu_image)
     auto surface = create_decoder_shaped_surface(64, 48, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
     VERIFY(surface.has_value());
 
-    auto image = Compositor::sk_image_from_video_surface(MUST(Media::VideoSurface::create(surface.release_value())), {}, *context);
+    auto image = Compositor::sk_image_from_video_surface(pixels_view_of(*surface), {}, *context);
     EXPECT(image != nullptr);
     EXPECT_EQ(image->width(), 64);
     EXPECT_EQ(image->height(), 48);
@@ -234,8 +259,8 @@ TEST_CASE(refuses_a_surface_that_holds_no_video_planes)
         return;
     }
 
-    auto surface = MUST(Media::VideoSurface::create(Core::IOSurfaceHandle::create(16, 16)));
-    EXPECT(Compositor::sk_image_from_video_surface(surface, {}, *context) == nullptr);
+    auto surface = Core::IOSurfaceHandle::create(16, 16);
+    EXPECT(Compositor::sk_image_from_video_surface(pixels_view_of(surface), {}, *context) == nullptr);
 }
 
 TEST_CASE(a_surface_and_separate_planes_of_the_same_samples_render_alike)
@@ -251,7 +276,7 @@ TEST_CASE(a_surface_and_separate_planes_of_the_same_samples_render_alike)
     VERIFY(surface.has_value());
     fill_biplanar_surface(*surface, TEST_SAMPLE);
 
-    auto surface_image = Compositor::sk_image_from_video_surface(MUST(Media::VideoSurface::create(surface.release_value())), {}, *context);
+    auto surface_image = Compositor::sk_image_from_video_surface(pixels_view_of(*surface), {}, *context);
     VERIFY(surface_image != nullptr);
     auto surface_color = center_pixel_of(surface_image, gr_context);
     VERIFY(surface_color.has_value());
@@ -352,20 +377,20 @@ Optional<Core::IOSurfaceHandle> create_surface_with_chroma_height(int width, int
 
 TEST_CASE(accepts_surfaces_laid_out_like_a_decoders)
 {
-    EXPECT(!Gfx::validate_biplanar_video_surface(create_decoder_shaped_surface(63, 47, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange).release_value()).is_error());
-    EXPECT(!Gfx::validate_biplanar_video_surface(create_decoder_shaped_surface(64, 48, kCVPixelFormatType_420YpCbCr10BiPlanarFullRange).release_value()).is_error());
-    EXPECT(!Gfx::validate_biplanar_video_surface(create_surface_with_chroma_height(64, 48, 24).release_value()).is_error());
+    EXPECT(!Gfx::validate_video_surface(create_decoder_shaped_surface(63, 47, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange).release_value()).is_error());
+    EXPECT(!Gfx::validate_video_surface(create_decoder_shaped_surface(64, 48, kCVPixelFormatType_420YpCbCr10BiPlanarFullRange).release_value()).is_error());
+    EXPECT(!Gfx::validate_video_surface(create_surface_with_chroma_height(64, 48, 24).release_value()).is_error());
 }
 
 // Surfaces arrive from the decoder's process, so their planes must hold what their format says before anything reads
 // them, or the readers walk past the chroma plane.
 TEST_CASE(refuses_surfaces_whose_planes_do_not_hold_their_format)
 {
-    EXPECT(Gfx::validate_biplanar_video_surface(Core::IOSurfaceHandle::create(16, 16)).is_error());
+    EXPECT(Gfx::validate_video_surface(Core::IOSurfaceHandle::create(16, 16)).is_error());
 
     auto short_chroma = create_surface_with_chroma_height(64, 48, 1);
     VERIFY(short_chroma.has_value());
-    EXPECT(Gfx::validate_biplanar_video_surface(*short_chroma).is_error());
+    EXPECT(Gfx::validate_video_surface(*short_chroma).is_error());
 }
 
 TEST_CASE(biplanar_conversion_refuses_planes_shorter_than_the_size)
@@ -411,7 +436,7 @@ Sample pattern_sample_at(int x, int y, u8 bit_depth)
 
 void fill_biplanar_surface_with_pattern(Core::IOSurfaceHandle const& handle)
 {
-    auto format = Gfx::biplanar_pixel_format(handle.pixel_format());
+    auto format = Gfx::video_surface_pixel_format(handle.pixel_format());
     VERIFY(format.has_value());
     auto* io_surface = static_cast<IOSurfaceRef>(handle.core_foundation_pointer());
     IOSurfaceLock(io_surface, 0, nullptr);
@@ -522,7 +547,7 @@ void expect_surface_reads_back_as_its_pattern(OSType pixel_format)
     auto surface = create_decoder_shaped_surface(TEST_WIDTH, TEST_HEIGHT, pixel_format);
     VERIFY(surface.has_value());
     fill_biplanar_surface_with_pattern(*surface);
-    auto format = Gfx::biplanar_pixel_format(pixel_format).value();
+    auto format = Gfx::video_surface_pixel_format(pixel_format).value();
 
     auto surface_bitmap = MUST(Gfx::bitmap_from_video_surface(*surface, {}));
     auto planes = pattern_planes(format.bit_depth, format.subsampling);
@@ -540,9 +565,9 @@ void expect_surface_renders_as_its_pattern(OSType pixel_format, Gfx::SkiaBackend
     auto surface = create_decoder_shaped_surface(TEST_WIDTH, TEST_HEIGHT, pixel_format);
     VERIFY(surface.has_value());
     fill_biplanar_surface_with_pattern(*surface);
-    auto format = Gfx::biplanar_pixel_format(pixel_format).value();
+    auto format = Gfx::video_surface_pixel_format(pixel_format).value();
 
-    auto surface_image = Compositor::sk_image_from_video_surface(MUST(Media::VideoSurface::create(surface.release_value())), {}, context);
+    auto surface_image = Compositor::sk_image_from_video_surface(pixels_view_of(*surface), {}, context);
     VERIFY(surface_image != nullptr);
     auto surface_pixels = pixels_of(surface_image, gr_context);
     VERIFY(surface_pixels.has_value());
@@ -566,8 +591,8 @@ void expect_surface_renders_as_its_pattern(OSType pixel_format, Gfx::SkiaBackend
 
 TEST_CASE(accepts_four_four_four_surfaces_laid_out_like_a_decoders)
 {
-    EXPECT(!Gfx::validate_biplanar_video_surface(create_decoder_shaped_surface(63, 47, kCVPixelFormatType_444YpCbCr8BiPlanarFullRange).release_value()).is_error());
-    EXPECT(!Gfx::validate_biplanar_video_surface(create_decoder_shaped_surface(64, 48, kCVPixelFormatType_444YpCbCr10BiPlanarFullRange).release_value()).is_error());
+    EXPECT(!Gfx::validate_video_surface(create_decoder_shaped_surface(63, 47, kCVPixelFormatType_444YpCbCr8BiPlanarFullRange).release_value()).is_error());
+    EXPECT(!Gfx::validate_video_surface(create_decoder_shaped_surface(64, 48, kCVPixelFormatType_444YpCbCr10BiPlanarFullRange).release_value()).is_error());
 }
 
 TEST_CASE(reads_back_a_four_four_four_surface_as_the_same_pixels_its_separate_planes_convert_to)
@@ -606,7 +631,7 @@ TEST_CASE(a_four_four_four_surface_and_separate_planes_of_the_same_samples_rende
 
 TEST_CASE(a_four_two_two_surface_and_separate_planes_of_the_same_samples_render_alike)
 {
-    EXPECT(!Gfx::validate_biplanar_video_surface(create_decoder_shaped_surface(TEST_WIDTH, TEST_HEIGHT, kCVPixelFormatType_422YpCbCr8BiPlanarVideoRange).release_value()).is_error());
+    EXPECT(!Gfx::validate_video_surface(create_decoder_shaped_surface(TEST_WIDTH, TEST_HEIGHT, kCVPixelFormatType_422YpCbCr8BiPlanarVideoRange).release_value()).is_error());
     expect_surface_reads_back_as_its_pattern(kCVPixelFormatType_422YpCbCr8BiPlanarVideoRange);
     expect_surface_reads_back_as_its_pattern(kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange);
 
@@ -631,7 +656,7 @@ TEST_CASE(an_rgb_surface_renders_as_its_green_blue_and_red_planes)
     auto surface = create_decoder_shaped_surface(TEST_WIDTH, TEST_HEIGHT, kCVPixelFormatType_444YpCbCr8BiPlanarFullRange);
     VERIFY(surface.has_value());
     fill_biplanar_surface(*surface, RGB_TEST_SAMPLE);
-    auto image = Compositor::sk_image_from_video_surface(MUST(Media::VideoSurface::create(surface.release_value())), RGB_CICP, *context);
+    auto image = Compositor::sk_image_from_video_surface(pixels_view_of(*surface), RGB_CICP, *context);
     VERIFY(image != nullptr);
     auto color = center_pixel_of(image, gr_context);
     VERIFY(color.has_value());
@@ -651,7 +676,7 @@ TEST_CASE(a_ten_bit_rgb_surface_renders_as_its_green_blue_and_red_planes)
     auto surface = create_decoder_shaped_surface(TEST_WIDTH, TEST_HEIGHT, kCVPixelFormatType_444YpCbCr10BiPlanarFullRange);
     VERIFY(surface.has_value());
     fill_ten_bit_biplanar_surface(*surface, TEN_BIT_RGB_TEST_SAMPLE);
-    auto image = Compositor::sk_image_from_video_surface(MUST(Media::VideoSurface::create(surface.release_value())), RGB_CICP, *context);
+    auto image = Compositor::sk_image_from_video_surface(pixels_view_of(*surface), RGB_CICP, *context);
     VERIFY(image != nullptr);
     auto color = center_pixel_of(image, gr_context);
     VERIFY(color.has_value());
@@ -750,7 +775,7 @@ TEST_CASE(studio_range_rgb_is_stretched_to_full_range)
     }
     auto* gr_context = context->sk_context();
 
-    auto surface_image = Compositor::sk_image_from_video_surface(MUST(Media::VideoSurface::create(surface.release_value())), studio_cicp, *context);
+    auto surface_image = Compositor::sk_image_from_video_surface(pixels_view_of(*surface), studio_cicp, *context);
     VERIFY(surface_image != nullptr);
     auto surface_color = center_pixel_of(surface_image, gr_context);
     VERIFY(surface_color.has_value());
@@ -761,4 +786,195 @@ TEST_CASE(studio_range_rgb_is_stretched_to_full_range)
     auto planes_color = center_pixel_of(planes_image, gr_context);
     VERIFY(planes_color.has_value());
     EXPECT(colors_are_close(*planes_color, expected_color));
+}
+
+namespace {
+
+struct PremultipliedPixel {
+    u8 red;
+    u8 green;
+    u8 blue;
+    u8 alpha;
+};
+
+bool pixels_are_close(PremultipliedPixel const& a, PremultipliedPixel const& b)
+{
+    return abs(a.red - b.red) <= 2 && abs(a.green - b.green) <= 2 && abs(a.blue - b.blue) <= 2 && abs(a.alpha - b.alpha) <= 2;
+}
+
+// Checks the frame's center pixel as the CPU converts it and as the GPU draws it, when there is one.
+void expect_frame_holds_premultiplied_pixel(Compositor::VideoFrameView const& frame, PremultipliedPixel const& expected)
+{
+    auto bitmap = MUST(Compositor::bitmap_of(frame));
+    EXPECT_EQ(bitmap->alpha_type(), Gfx::AlphaType::Premultiplied);
+    auto const* converted = bitmap->scanline_u8(TEST_HEIGHT / 2) + ((TEST_WIDTH / 2) * 4);
+    PremultipliedPixel converted_pixel { converted[0], converted[1], converted[2], converted[3] };
+    if (!pixels_are_close(converted_pixel, expected))
+        warnln("Converted to ({}, {}, {}, {})", converted_pixel.red, converted_pixel.green, converted_pixel.blue, converted_pixel.alpha);
+    EXPECT(pixels_are_close(converted_pixel, expected));
+
+    auto context = gpu_context();
+    if (!context) {
+        warnln("No GPU context available, skipping the drawn half");
+        return;
+    }
+    // A surface must be sampled where it is, which drawing the frame falls back from without saying so.
+    Compositor::allow_video_surface_import();
+    if (Compositor::pixels_are_in_surface(frame.pixels)) {
+        auto const* attached_alpha_surface = frame.has_attached_alpha && Compositor::pixels_are_in_surface(frame.attached_alpha_pixels) ? &frame.attached_alpha_pixels : nullptr;
+        EXPECT(Compositor::sk_image_from_video_surface(frame.pixels, Compositor::cicp_of(frame), *context, attached_alpha_surface) != nullptr);
+    }
+    auto image = Compositor::sk_image_from_video_frame(frame, context);
+    VERIFY(image != nullptr);
+    SkBitmap drawn;
+    VERIFY(drawn.tryAllocPixels(SkImageInfo::Make(image->width(), image->height(), kRGBA_8888_SkColorType, kPremul_SkAlphaType, image->refColorSpace())));
+    VERIFY(image->readPixels(context->sk_context(), drawn.pixmap(), 0, 0));
+    auto const* drawn_bytes = static_cast<u8 const*>(drawn.getAddr(TEST_WIDTH / 2, TEST_HEIGHT / 2));
+    PremultipliedPixel drawn_pixel { drawn_bytes[0], drawn_bytes[1], drawn_bytes[2], drawn_bytes[3] };
+    if (!pixels_are_close(drawn_pixel, expected))
+        warnln("Drew ({}, {}, {}, {})", drawn_pixel.red, drawn_pixel.green, drawn_pixel.blue, drawn_pixel.alpha);
+    EXPECT(pixels_are_close(drawn_pixel, expected));
+}
+
+constexpr Media::CodingIndependentCodePoints FULL_RANGE_RGB_CICP { Media::ColorPrimaries::BT709, Media::TransferCharacteristics::SRGB, Media::MatrixCoefficients::Identity, Media::VideoFullRangeFlag::Full };
+
+// These tests use full-range RGB in 4:4:4 slots and studio-range YUV in 4:2:0 surfaces.
+Compositor::VideoFrameView frame_with_alpha(Compositor::VideoFramePixelsView pixels, u8 bit_depth, Gfx::AlphaType alpha_type)
+{
+    Media::ColorMetadata color_metadata;
+    auto in_surface = Compositor::pixels_are_in_surface(pixels);
+    if (in_surface)
+        color_metadata.cicp = { Media::ColorPrimaries::BT709, Media::TransferCharacteristics::SRGB, Media::MatrixCoefficients::BT709, Media::VideoFullRangeFlag::Studio };
+    else
+        color_metadata.cicp = FULL_RANGE_RGB_CICP;
+    auto subsampling = in_surface ? Media::Subsampling::yuv420() : Media::Subsampling::yuv444();
+
+    Compositor::VideoFrameView view {};
+    view.id = ladybird_media_process_next_video_frame_id();
+    view.width = TEST_WIDTH;
+    view.height = TEST_HEIGHT;
+    view.color_metadata = Media::color_metadata_to_ffi(color_metadata);
+    view.bit_depth = bit_depth;
+    view.subsampling_x = subsampling.x();
+    view.subsampling_y = subsampling.y();
+    view.has_alpha_type = true;
+    view.alpha_type = alpha_type;
+    view.pixels = pixels;
+    return view;
+}
+
+// The planes hold green, blue and red, with an optional fourth plane of half opacity.
+Media::VideoFramePool::AcquiredSlot planar_picture(Media::VideoFramePool& pool, u8 bit_depth, Gfx::Color color, Optional<Gfx::AlphaType> alpha_type = {})
+{
+    Gfx::IntSize size { TEST_WIDTH, TEST_HEIGHT };
+    auto subsampling = Media::Subsampling::yuv444();
+    auto layout = MUST(Media::frame_plane_layout(size, bit_depth, subsampling, alpha_type.has_value()));
+    auto slot = pool.try_acquire(layout.total_byte_count).release_value();
+    auto yuv_data = MUST(Media::yuv_data_in_slot(slot.bytes, size, bit_depth, subsampling, FULL_RANGE_RGB_CICP, alpha_type));
+
+    auto fill = [&](Bytes plane, u8 value) {
+        if (bit_depth <= 8) {
+            plane.fill(value);
+            return;
+        }
+        auto deep_value = static_cast<u16>((value << (bit_depth - 8)) | (value >> (16 - bit_depth)));
+        for (auto& sample : plane.reinterpret<u16>())
+            sample = deep_value;
+    };
+    fill(yuv_data.y_data(), color.green());
+    fill(yuv_data.u_data(), color.blue());
+    fill(yuv_data.v_data(), color.red());
+    if (alpha_type.has_value())
+        fill(yuv_data.alpha_plane()->data, 128);
+    return slot;
+}
+
+Core::IOSurfaceHandle opaque_surface_of_luma(u8 luma)
+{
+    auto surface = create_decoder_shaped_surface(TEST_WIDTH, TEST_HEIGHT, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+    VERIFY(surface.has_value());
+    fill_biplanar_surface(*surface, { luma, 128, 128 });
+    return surface.release_value();
+}
+
+}
+
+TEST_CASE(frames_in_planes_with_alpha_are_drawn_premultiplied_once)
+{
+    auto pool = MUST(Media::VideoFramePool::create());
+    for (u8 bit_depth : { 8, 10 }) {
+        auto check_pixel = [&](Gfx::Color color, Gfx::AlphaType alpha_type) {
+            auto slot = planar_picture(*pool, bit_depth, color, alpha_type);
+            auto frame = frame_with_alpha(pixels_view_of(slot), bit_depth, alpha_type);
+            expect_frame_holds_premultiplied_pixel(frame, { 100, 50, 25, 128 });
+        };
+        check_pixel({ 200, 100, 50 }, Gfx::AlphaType::Unpremultiplied);
+        check_pixel({ 100, 50, 25 }, Gfx::AlphaType::Premultiplied);
+    }
+}
+
+TEST_CASE(frames_in_surfaces_with_alpha_are_drawn_premultiplied_once)
+{
+    auto check_pixel = [](u8 luma, Gfx::AlphaType alpha_type) {
+        auto io_surface = create_decoder_shaped_surface(TEST_WIDTH, TEST_HEIGHT, kCVPixelFormatType_420YpCbCr8VideoRange_8A_TriPlanar);
+        VERIFY(io_surface.has_value());
+        fill_biplanar_surface(*io_surface, { luma, 128, 128 });
+        auto* surface_ref = static_cast<IOSurfaceRef>(io_surface->core_foundation_pointer());
+        IOSurfaceLock(surface_ref, 0, nullptr);
+        auto* alpha_plane = static_cast<u8*>(IOSurfaceGetBaseAddressOfPlane(surface_ref, 2));
+        auto alpha_stride = IOSurfaceGetBytesPerRowOfPlane(surface_ref, 2);
+        for (size_t row = 0; row < io_surface->plane_height(2); row++)
+            memset(alpha_plane + (row * alpha_stride), 128, io_surface->plane_width(2));
+        IOSurfaceUnlock(surface_ref, 0, nullptr);
+
+        auto surface = MUST(Media::VideoSurface::create(io_surface.release_value()));
+        EXPECT(surface->has_alpha());
+        auto frame = frame_with_alpha(pixels_view_of(surface->io_surface()), 8, alpha_type);
+        expect_frame_holds_premultiplied_pixel(frame, { 128, 128, 128, 128 });
+    };
+
+    // Studio range white is 235, and the grey halfway to it from black at 16 is about 126.
+    check_pixel(235, Gfx::AlphaType::Unpremultiplied);
+    check_pixel(126, Gfx::AlphaType::Premultiplied);
+}
+
+// The alpha is the luma of a second picture, whose green plane is its luma here.
+TEST_CASE(frames_with_alpha_attached_in_a_buffer_are_drawn_premultiplied_once)
+{
+    auto pool = MUST(Media::VideoFramePool::create());
+    struct Depths {
+        u8 color;
+        u8 alpha;
+    };
+    // Alpha of another depth than the colour cannot be sampled as one of its planes, and is applied in memory instead.
+    for (auto depths : { Depths { 8, 8 }, Depths { 10, 10 }, Depths { 10, 8 }, Depths { 8, 10 } }) {
+        auto alpha = planar_picture(*pool, depths.alpha, { 0, 128, 0 });
+        auto check_pixel = [&](Gfx::Color color, Gfx::AlphaType alpha_type) {
+            auto slot = planar_picture(*pool, depths.color, color);
+            auto frame = frame_with_alpha(pixels_view_of(slot), depths.color, alpha_type);
+            frame.has_attached_alpha = true;
+            frame.attached_alpha_bit_depth = depths.alpha;
+            frame.attached_alpha_pixels = pixels_view_of(alpha);
+            EXPECT_EQ(Compositor::yuv_data_of(frame).has_value(), depths.color == depths.alpha);
+            expect_frame_holds_premultiplied_pixel(frame, { 100, 50, 25, 128 });
+        };
+        check_pixel({ 200, 100, 50 }, Gfx::AlphaType::Unpremultiplied);
+        check_pixel({ 100, 50, 25 }, Gfx::AlphaType::Premultiplied);
+    }
+}
+
+TEST_CASE(frames_with_alpha_attached_in_a_surface_are_drawn_premultiplied_once)
+{
+    // The alpha is read as it is stored, whatever range its picture would be shown in.
+    auto alpha = opaque_surface_of_luma(128);
+    auto check_pixel = [&](u8 luma, Gfx::AlphaType alpha_type) {
+        auto surface = opaque_surface_of_luma(luma);
+        auto frame = frame_with_alpha(pixels_view_of(surface), 8, alpha_type);
+        frame.has_attached_alpha = true;
+        frame.attached_alpha_bit_depth = 8;
+        frame.attached_alpha_pixels = pixels_view_of(alpha);
+        expect_frame_holds_premultiplied_pixel(frame, { 128, 128, 128, 128 });
+    };
+    check_pixel(235, Gfx::AlphaType::Unpremultiplied);
+    check_pixel(126, Gfx::AlphaType::Premultiplied);
 }

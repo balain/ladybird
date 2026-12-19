@@ -40,13 +40,18 @@ pub mod heap;
 pub mod helpers;
 pub mod interpreter;
 pub mod jit;
+pub mod marked_values;
 pub mod memory;
 pub mod ranges;
+#[cfg(wasm_interpreter)]
+mod stack_walk;
 #[cfg(wasm_suspendable_calls)]
 pub mod suspension;
 #[cfg(not(wasm_suspendable_calls))]
 #[path = "no_suspension.rs"]
 pub mod suspension;
+#[cfg(all(test, any(wasm_suspendable_calls, all(wasm_interpreter, unix))))]
+mod test_backtrace;
 
 use crate::abi::{
     EntryRecord, ExecutionContext, FRAME_HEADER_SIZE, FUNCTION_KIND_HOST, FUNCTION_KIND_WASM,
@@ -56,6 +61,7 @@ use crate::abi::{
 use crate::module::{DataMode, ElementItems, ElementMode, ExternalKind, ImportDescription, Module};
 use crate::types::{FuncType, GlobalType, HeapType, RefType, TableType, TypeCanonicalizer, ValType};
 use ak::waiter_list::AgentWaiter;
+pub use marked_values::MarkedValues;
 use memory::MemoryInstance;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -139,18 +145,6 @@ impl Value {
             value.push_slots(&mut slots);
         }
         slots
-    }
-
-    /// The values of the types `types` that `slots` hold as the operand stack does: the first one in the highest
-    /// slots.
-    pub fn from_operand_slots(types: &[ValType], slots: &[u64]) -> Vec<Value> {
-        let mut values = Vec::with_capacity(types.len());
-        let mut slot = slots.len();
-        for &ty in types {
-            slot -= ty.slot_count() as usize;
-            values.push(Self::from_slots(ty, &slots[slot..]));
-        }
-        values
     }
 }
 
@@ -243,7 +237,7 @@ pub struct TagInstance {
 /// What a call of a host function comes to.
 pub enum HostOutcome {
     /// The function's results, in the function type's order.
-    Return(Vec<Value>),
+    Return(MarkedValues),
     /// The call into WebAssembly that called the function is to be suspended. The function's results are what the call
     /// is resumed with (see `Store::resume()`). Only a function that `Store::can_suspend()` is true for may ask.
     Suspend,
@@ -254,7 +248,30 @@ pub trait HostFunction {
     /// Get the arguments, in the function type's order, and say what the call comes to.
     fn call(&self, store: &mut Store, arguments: &[Value]) -> Result<HostOutcome, Trap>;
 
+    /// Whether calls of the function go through `call_with_slots()` instead of `call()`.
+    fn takes_slots(&self) -> bool {
+        false
+    }
+
+    /// Like `call()`, for a function that takes its arguments and gives its results as the operand stack holds them:
+    /// the first value in the highest slot. Only called if `takes_slots()` is true. Such a function never suspends
+    /// the call.
+    ///
+    /// # Safety
+    ///
+    /// `arguments` must have the function's parameter slots and `results` room for its result slots. They may
+    /// overlap, so the function must read every argument before it writes a result.
+    unsafe fn call_with_slots(
+        &self,
+        _store: &mut Store,
+        _arguments: *const u64,
+        _results: *mut u64,
+    ) -> Result<(), Trap> {
+        unreachable!("only a function that takes slots is called with them")
+    }
+
     /// Visit the cells the function refers to, which its function keeps alive.
+    #[cfg(feature = "libgc")]
     fn visit_edges(&self, _visitor: &heap::Visitor) {}
 
     /// The embedder's data of a function made through the C interface.
@@ -263,7 +280,7 @@ pub trait HostFunction {
     }
 }
 
-impl<F: Fn(&mut Store, &[Value]) -> Result<Vec<Value>, Trap>> HostFunction for F {
+impl<F: Fn(&mut Store, &[Value]) -> Result<MarkedValues, Trap>> HostFunction for F {
     fn call(&self, store: &mut Store, arguments: &[Value]) -> Result<HostOutcome, Trap> {
         self(store, arguments).map(HostOutcome::Return)
     }
@@ -411,18 +428,11 @@ pub struct Store {
     context: Box<ExecutionContext>,
     /// Where entities, GC objects, exceptions, runtime types, and memories live.
     pub heap: heap::Heap,
-    /// The cell through which the heap traces the runtime types, which the store keeps for as long as it lives.
-    pub(crate) root_cell: *mut u8,
-    /// The root that keeps `root_cell` alive.
-    root: Option<*mut core::ffi::c_void>,
-    /// The runtime type of each type identity, in the cells the heap keeps them in.
-    rtt_pointers: Vec<*const crate::abi::Rtt>,
+    roots: gc::StoreRoot,
     canonicalizer: TypeCanonicalizer,
     /// The type of each store-wide type identity, with its type indices replaced by identities, so that types of
     /// different modules can be compared.
     types: Vec<crate::types::SubType>,
-    /// A trap a runtime function reported, which the interpreter only knows as TRAP_RUNTIME.
-    pending_trap: Option<Trap>,
     /// The module `module_type_identities_of()` was last asked about, and its identities. An embedder asks about
     /// one module many times in a row while it links its imports.
     last_module_identities: Option<(std::sync::Weak<Module>, Rc<[u32]>)>,
@@ -449,12 +459,6 @@ impl Default for Store {
 
 impl Drop for Store {
     fn drop(&mut self) {
-        if !self.root_cell.is_null() {
-            gc::detach_store_root(self.root_cell);
-        }
-        if let (Some(root), Some(heap)) = (self.root.take(), self.heap.gc()) {
-            heap.unroot(root);
-        }
         self.heap.drop_standalone_entities();
     }
 }
@@ -462,14 +466,25 @@ impl Drop for Store {
 impl Store {
     /// A store whose GC objects and memories are plain allocations that are never freed.
     pub fn new() -> Self {
-        Self::with_heap(None)
+        Self::create(heap::Heap::Standalone(Default::default()))
     }
 
-    /// A store whose entities and GC objects live in the heap of `interface`, and whose memories live in its
-    /// primitive storage. The store must stay where it is once `attach_to_heap()` gives it a root cell.
-    pub fn with_heap(interface: Option<heap::GcInterface>) -> Self {
+    /// Creates a store in the embedder's LibGC heap and roots the state it traces.
+    ///
+    /// # Safety
+    ///
+    /// `heap` must be a live heap of the current thread and outlive the store.
+    #[cfg(feature = "libgc")]
+    pub unsafe fn with_heap(heap: *mut libgc_api::capi::GCHeap) -> Self {
+        let heap = core::ptr::NonNull::new(heap).expect("a store requires a live heap");
+        Self::create(heap::Heap::Gc(heap::GcHeap::new(heap)))
+    }
+
+    fn create(heap: heap::Heap) -> Self {
         interpreter::check_cpu_features();
         interpreter::install_fault_handler();
+        #[cfg(wasm_interpreter)]
+        stack_walk::install();
         Self {
             context: Box::new(ExecutionContext {
                 stack_limit: AtomicU64::new(0),
@@ -483,12 +498,9 @@ impl Store {
             }),
             canonicalizer: TypeCanonicalizer::new(),
             types: Vec::new(),
-            pending_trap: None,
             last_module_identities: None,
-            heap: heap::Heap::new(interface),
-            root_cell: std::ptr::null_mut(),
-            root: None,
-            rtt_pointers: Vec::new(),
+            roots: gc::StoreRoot::new(&heap),
+            heap,
             memory_grow_callback: None,
             can_block: true,
             agent_waiter: None,
@@ -502,15 +514,6 @@ impl Store {
     /// it is for as long as the store lives.
     pub fn stack_limit_word(&self) -> *const AtomicU64 {
         &raw const self.context.stack_limit
-    }
-
-    /// Have the heap keep the runtime types for as long as the store lives. The store must not move after this.
-    pub fn attach_to_heap(&mut self) {
-        let Some(heap) = self.heap.gc() else {
-            return;
-        };
-        self.root_cell = gc::allocate_store_root(&self.heap, self);
-        self.root = Some(heap.root(self.root_cell));
     }
 
     // NB: The accessors below trust that the entity lives, which its embedder, or the instance it belongs to,
@@ -579,9 +582,9 @@ impl Store {
         // Types of a group refer to each other, so they all have to be there before their runtime types are made.
         for identity in first..self.types.len() as u32 {
             let rtt = gc::allocate_rtt(self, identity);
-            self.rtt_pointers.push(rtt);
+            self.roots.rtt_pointers.push(rtt);
         }
-        self.context.rtts = self.rtt_pointers.as_ptr();
+        self.context.rtts = self.roots.rtt_pointers.as_ptr();
     }
 
     /// Give the types of `module` store-wide identities, and return the identity of each.
@@ -714,19 +717,22 @@ impl Store {
     /// nothing counts the reservations towards a collection. So a page that makes memories in a loop runs out of address
     /// space with most of them dead. Returns whether it collected.
     fn release_reservations_of_dead_memories(&self) -> bool {
-        let Some(gc) = self.heap.gc() else {
-            return false;
-        };
-        if self.heap.is_gc_deferred() {
-            return false;
+        #[cfg(feature = "libgc")]
+        if let Some(gc) = self.heap.gc()
+            && !gc.is_gc_deferred()
+        {
+            // NB: A collection leaves the sweep of what it found dead to later. The next one finishes that sweep first,
+            //     which releases the reservations.
+            for _ in 0..2 {
+                libgc_api::capi::gc_heap_collect_garbage(
+                    gc.heap(),
+                    libgc_api::capi::GC_COLLECTION_TYPE_COLLECT_GARBAGE,
+                    false,
+                );
+            }
+            return true;
         }
-        // NB: A collection leaves the sweep of what it found dead to later. The next one finishes that sweep first,
-        //     which releases the reservations.
-        for _ in 0..2 {
-            // SAFETY: The heap is live, and allocating memory is a point where garbage may be collected.
-            unsafe { (gc.interface.gc_heap_collect_garbage)(gc.interface.heap, 0, false) };
-        }
-        true
+        false
     }
 
     /// Add a table of `ty.limits.min` elements set to `initial`. Returns None if it would be too large.
@@ -1215,9 +1221,10 @@ impl Store {
     }
 
     /// The values an exception carries, one for each parameter of its tag's type.
-    pub fn exception_values(&self, reference: u64) -> Vec<Value> {
+    pub fn exception_values(&self, reference: u64) -> MarkedValues {
         let exception = self.exception(reference);
-        Value::from_operand_slots(&self.tag(exception.tag).ty.params, exception.payload)
+        let types = &self.tag(exception.tag).ty.params;
+        MarkedValues::from_operand_slots(self, types, exception.payload)
     }
 
     /// The tag of a tag identity, which is the tag's handle.
@@ -1253,7 +1260,7 @@ impl Store {
         Some(unsafe { FunctionAddress::from_ptr(reference as *const FunctionInstance) })
     }
 
-    pub fn invoke(&mut self, address: FunctionAddress, arguments: &[Value]) -> Result<Vec<Value>, Trap> {
+    pub fn invoke(&mut self, address: FunctionAddress, arguments: &[Value]) -> Result<MarkedValues, Trap> {
         self.check_arguments(address, arguments)?;
         let function = self.function(address);
         if let FunctionKind::Host(_) = function.kind {
@@ -1262,10 +1269,8 @@ impl Store {
         let argument_slots = Value::operand_slots_of(arguments);
         let mut result_slots = vec![0u64; function.header.result_slots as usize];
         self.invoke_slots(address, &argument_slots, &mut result_slots)?;
-        Ok(Value::from_operand_slots(
-            &self.function(address).ty.results,
-            &result_slots,
-        ))
+        let types = &self.function(address).ty.results;
+        Ok(MarkedValues::from_operand_slots(self, types, &result_slots))
     }
 
     fn check_arguments(&self, address: FunctionAddress, arguments: &[Value]) -> Result<(), Trap> {
@@ -1321,12 +1326,12 @@ impl Store {
         // NB: A trap may have skipped calls into compiled code that held large images.
         jit::release_large_images(large_images);
         if record.trap != crate::abi::TRAP_NONE {
-            return Err(Trap::from_code(record.trap, self.pending_trap.take()));
+            return Err(Trap::from_code(record.trap, self.roots.pending_trap.take()));
         }
         Ok(())
     }
 
-    fn call_host(&mut self, address: FunctionAddress, arguments: &[Value]) -> Result<Vec<Value>, Trap> {
+    fn call_host(&mut self, address: FunctionAddress, arguments: &[Value]) -> Result<MarkedValues, Trap> {
         let outcome = self.call_host_function(address, arguments);
         self.finish_host_call(address, outcome)
     }
@@ -1374,7 +1379,7 @@ impl Store {
         &mut self,
         address: FunctionAddress,
         outcome: Result<HostOutcome, Trap>,
-    ) -> Result<Vec<Value>, Trap> {
+    ) -> Result<MarkedValues, Trap> {
         let values = match outcome? {
             HostOutcome::Return(values) => values,
             HostOutcome::Suspend => self.suspend()?,
@@ -1401,6 +1406,17 @@ impl Store {
         arguments: *const u64,
         results: *mut u64,
     ) -> Result<(), Trap> {
+        let FunctionKind::Host(callback) = &self.function(address).kind else {
+            unreachable!("only host functions are called as host functions")
+        };
+        // OPTIMIZATION: A function that takes the slots as they are needs no list of values for its results.
+        if callback.takes_slots() {
+            let callback = callback.clone();
+            // NB: The closure owns the reference, as the one in `call_host_function()` does.
+            return self.host_function_on_thread_stack(move |store| unsafe {
+                callback.call_with_slots(store, arguments, results)
+            });
+        }
         let parameter_slots = self.function(address).header.param_slots as usize;
         let slots = unsafe { ak::slice_from_raw_parts(arguments, parameter_slots) };
         let outcome = self.call_host_function_with_slots(address, slots);

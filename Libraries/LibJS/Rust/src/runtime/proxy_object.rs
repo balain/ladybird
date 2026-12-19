@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use ak::Utf16String;
 use libgc_api::Trace;
 
+use crate::bytecode::executable::StaticPropertyLookupCacheSite as Site;
 use crate::gc::class::{GcCell, cast_ref, define_cell};
 use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
@@ -23,14 +24,15 @@ use crate::runtime::abstract_operations::{
     call, call_function_object, create_list_from_array_like, is_compatible_property_descriptor,
 };
 use crate::runtime::array::Array;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::{FUNCTION_OBJECT_METHODS, FunctionObject};
 use crate::runtime::function_prototype::STACK_ARGUMENT_CAPACITY;
 use crate::runtime::object::{
-    CacheableGetPropertyMetadata, CacheableSetPropertyMetadata, MayInterfereWithIndexedPropertyAccess, ObjectMethods,
-    PropertyLookupPhase, StackFrameInfo,
+    CacheableGetPropertyMetadata, CacheableSetPropertyMetadata, KnownOwnProperty,
+    MayInterfereWithIndexedPropertyAccess, ObjectMethods, PropertyLookupPhase, StackFrameInfo,
 };
 use crate::runtime::property_descriptor::{PropertyDescriptor, from_property_descriptor, to_property_descriptor};
 use crate::runtime::property_key::{NonSymbolPropertyKey, PropertyKey};
@@ -76,6 +78,32 @@ fn fully_populated<T>(field: Option<T>) -> T {
     field.expect("an own property descriptor is fully populated")
 }
 
+/// GetMethod(handler, trapName), through the lookup cache the VM keeps for the trap.
+#[inline]
+fn get_trap(
+    vm: &Vm,
+    handler: Gc<Object>,
+    trap_name: &PropertyKey,
+    site: Site,
+) -> ThrowCompletionOr<Option<Gc<FunctionObject>>> {
+    let trap = handler.get_with_cache(vm, trap_name, vm.static_property_lookup_cache(site))?;
+    Value::finish_get_method(vm, trap)
+}
+
+/// Whether a trap may report that `target` has no own property `property_key`: the invariants of [[GetOwnProperty]],
+/// [[HasProperty]] and [[Delete]] allow it for an extensible target that has no such property, or a configurable one.
+#[inline]
+fn may_lack_property(target: Gc<Object>, property_key: &PropertyKey) -> bool {
+    target.is_ordinary_extensible() && target.known_own_property(property_key) == KnownOwnProperty::ConfigurableOrAbsent
+}
+
+/// Whether a trap may report any value for the own property `property_key` of `target`: the invariants of [[Get]] and
+/// [[Set]] only bind the value of a property that is not configurable, and either not writable or an accessor.
+#[inline]
+fn may_have_any_value(target: Gc<Object>, property_key: &PropertyKey) -> bool {
+    target.known_own_property(property_key) != KnownOwnProperty::Unknown
+}
+
 #[repr(C)]
 #[derive(Trace)]
 pub struct ProxyObject {
@@ -107,7 +135,7 @@ pub static PROXY_OBJECT_METHODS: ObjectMethods = ObjectMethods {
     internal_construct: Some(ProxyObject::internal_construct),
     has_constructor: |object| as_proxy_object(object).has_constructor(),
     name_for_call_stack: |_| ProxyObject::name_for_call_stack(),
-    eligible_for_own_property_enumeration_fast_path: |_| false,
+    eligible_for_own_property_enumeration_fast_path: Some(|_| false),
     get_stack_frame_info: ProxyObject::get_stack_frame_info,
     ..FUNCTION_OBJECT_METHODS
 };
@@ -189,16 +217,16 @@ impl<'list, 'vm> UncheckedResultKeys<'list, 'vm> {
 
 impl ProxyObject {
     pub fn create(vm: &Vm, realm: Gc<Realm>, target: Gc<Object>, handler: Gc<Object>) -> Gc<ProxyObject> {
-        realm.create_object(vm, |_| Self::new(vm, realm, target, handler, realm.object_prototype()))
+        realm.create_object(vm, |_| Self::new(vm, realm, target, handler))
     }
 
-    fn new(vm: &Vm, realm: Gc<Realm>, target: Gc<Object>, handler: Gc<Object>, prototype: Gc<Object>) -> ProxyObject {
+    fn new(vm: &Vm, realm: Gc<Realm>, target: Gc<Object>, handler: Gc<Object>) -> ProxyObject {
         let proxy_object = ProxyObject {
-            base: FunctionObject::new_with_prototype(
-                vm,
+            // NB: Property lookup caches trust that objects of one shape answer [[Get]] and [[Set]] alike, so a Proxy
+            //     object must not share its shape with an ordinary object.
+            base: FunctionObject::new_with_shape(
                 Self::CLASS,
-                realm,
-                Some(prototype),
+                realm.intrinsics().proxy_object_shape(vm),
                 MayInterfereWithIndexedPropertyAccess::Yes,
             ),
             target: Member::new(target),
@@ -251,7 +279,7 @@ impl ProxyObject {
         let handler = proxy.handler.get();
 
         // 5. Let trap be ? GetMethod(handler, "getPrototypeOf").
-        let trap = Value::from_object(handler).get_method(vm, &vm.names.getPrototypeOf)?;
+        let trap = get_trap(vm, handler, &NAMES.getPrototypeOf, Site::ProxyGetPrototypeOf)?;
 
         // 6. If trap is undefined, then
         let Some(trap) = trap else {
@@ -303,7 +331,7 @@ impl ProxyObject {
         let handler = proxy.handler.get();
 
         // 5. Let trap be ? GetMethod(handler, "setPrototypeOf").
-        let trap = Value::from_object(handler).get_method(vm, &vm.names.setPrototypeOf)?;
+        let trap = get_trap(vm, handler, &NAMES.setPrototypeOf, Site::ProxySetPrototypeOf)?;
 
         // 6. If trap is undefined, then
         let Some(trap) = trap else {
@@ -362,7 +390,7 @@ impl ProxyObject {
         let handler = proxy.handler.get();
 
         // 5. Let trap be ? GetMethod(handler, "isExtensible").
-        let trap = Value::from_object(handler).get_method(vm, &vm.names.isExtensible)?;
+        let trap = get_trap(vm, handler, &NAMES.isExtensible, Site::ProxyIsExtensible)?;
 
         // 6. If trap is undefined, then
         let Some(trap) = trap else {
@@ -401,7 +429,7 @@ impl ProxyObject {
         let handler = proxy.handler.get();
 
         // 5. Let trap be ? GetMethod(handler, "preventExtensions").
-        let trap = Value::from_object(handler).get_method(vm, &vm.names.preventExtensions)?;
+        let trap = get_trap(vm, handler, &NAMES.preventExtensions, Site::ProxyPreventExtensions)?;
 
         // 6. If trap is undefined, then
         let Some(trap) = trap else {
@@ -447,7 +475,12 @@ impl ProxyObject {
         let handler = proxy.handler.get();
 
         // 5. Let trap be ? GetMethod(handler, "getOwnPropertyDescriptor").
-        let trap = Value::from_object(handler).get_method(vm, &vm.names.getOwnPropertyDescriptor)?;
+        let trap = get_trap(
+            vm,
+            handler,
+            &NAMES.getOwnPropertyDescriptor,
+            Site::ProxyGetOwnPropertyDescriptor,
+        )?;
 
         // 6. If trap is undefined, then
         let Some(trap) = trap else {
@@ -466,6 +499,11 @@ impl ProxyObject {
         // 8. If Type(trapResultObj) is neither Object nor Undefined, throw a TypeError exception.
         if !trap_result.is_object() && !trap_result.is_undefined() {
             return vm.throw_completion(ErrorKind::TypeError, ErrorType::ProxyGetOwnDescriptorReturn, &[]);
+        }
+
+        // OPTIMIZATION: Steps 9 and 10 return undefined for a target that may lack the property.
+        if trap_result.is_undefined() && may_lack_property(target, property_key) {
+            return Ok(None);
         }
 
         // 9. Let targetDesc be ? target.[[GetOwnProperty]](P).
@@ -576,7 +614,7 @@ impl ProxyObject {
         let handler = proxy.handler.get();
 
         // 5. Let trap be ? GetMethod(handler, "defineProperty").
-        let trap = Value::from_object(handler).get_method(vm, &vm.names.defineProperty)?;
+        let trap = get_trap(vm, handler, &NAMES.defineProperty, Site::ProxyDefineProperty)?;
 
         // 6. If trap is undefined, then
         let Some(trap) = trap else {
@@ -699,7 +737,7 @@ impl ProxyObject {
         }
 
         // 5. Let trap be ? GetMethod(handler, "has").
-        let trap = Value::from_object(handler).get_method(vm, &vm.names.has)?;
+        let trap = get_trap(vm, handler, &NAMES.has, Site::ProxyHas)?;
 
         // 6. If trap is undefined, then
         let Some(trap) = trap else {
@@ -717,7 +755,8 @@ impl ProxyObject {
         .to_boolean();
 
         // 8. If booleanTrapResult is false, then
-        if !trap_result {
+        // OPTIMIZATION: Step 8 has no effect for a target that may lack the property.
+        if !trap_result && !may_lack_property(target, property_key) {
             // a. Let targetDesc be ? target.[[GetOwnProperty]](P).
             let target_descriptor = target.internal_get_own_property(vm, property_key)?;
 
@@ -785,7 +824,7 @@ impl ProxyObject {
         }
 
         // 5. Let trap be ? GetMethod(handler, "get").
-        let trap = Value::from_object(handler).get_method(vm, &vm.names.get)?;
+        let trap = get_trap(vm, handler, &NAMES.get, Site::ProxyGet)?;
 
         // 6. If trap is undefined, then
         let Some(trap) = trap else {
@@ -800,6 +839,11 @@ impl ProxyObject {
             Value::from_object(handler),
             &[Value::from_object(target), property_key.to_value(vm), receiver],
         )?;
+
+        // OPTIMIZATION: Steps 8 and 9 have no effect for a target whose property may have any value.
+        if may_have_any_value(target, property_key) {
+            return Ok(trap_result);
+        }
 
         // 8. Let targetDesc be ? target.[[GetOwnProperty]](P).
         let target_descriptor = target.internal_get_own_property(vm, property_key)?;
@@ -871,7 +915,7 @@ impl ProxyObject {
         }
 
         // 5. Let trap be ? GetMethod(handler, "set").
-        let trap = Value::from_object(handler).get_method(vm, &vm.names.set)?;
+        let trap = get_trap(vm, handler, &NAMES.set, Site::ProxySet)?;
 
         // 6. If trap is undefined, then
         let Some(trap) = trap else {
@@ -898,6 +942,11 @@ impl ProxyObject {
         // 8. If booleanTrapResult is false, return false.
         if !trap_result {
             return Ok(false);
+        }
+
+        // OPTIMIZATION: Steps 9 and 10 have no effect for a target whose property may have any value.
+        if may_have_any_value(target, property_key) {
+            return Ok(true);
         }
 
         // 9. Let targetDesc be ? target.[[GetOwnProperty]](P).
@@ -942,7 +991,7 @@ impl ProxyObject {
         let handler = proxy.handler.get();
 
         // 5. Let trap be ? GetMethod(handler, "deleteProperty").
-        let trap = Value::from_object(handler).get_method(vm, &vm.names.deleteProperty)?;
+        let trap = get_trap(vm, handler, &NAMES.deleteProperty, Site::ProxyDeleteProperty)?;
 
         // 6. If trap is undefined, then
         let Some(trap) = trap else {
@@ -962,6 +1011,11 @@ impl ProxyObject {
         // 8. If booleanTrapResult is false, return false.
         if !trap_result {
             return Ok(false);
+        }
+
+        // OPTIMIZATION: Steps 9 to 14 return true for a target that may lack the property.
+        if may_lack_property(target, property_key) {
+            return Ok(true);
         }
 
         // 9. Let targetDesc be ? target.[[GetOwnProperty]](P).
@@ -1004,7 +1058,7 @@ impl ProxyObject {
         let handler = proxy.handler.get();
 
         // 5. Let trap be ? GetMethod(handler, "ownKeys").
-        let trap = Value::from_object(handler).get_method(vm, &vm.names.ownKeys)?;
+        let trap = get_trap(vm, handler, &NAMES.ownKeys, Site::ProxyOwnKeys)?;
 
         // 6. If trap is undefined, then
         let Some(trap) = trap else {
@@ -1035,6 +1089,14 @@ impl ProxyObject {
         // 9. If trapResult contains any duplicate entries, throw a TypeError exception.
         if unique_keys.borrow().size() != trap_result.len() {
             return vm.throw_completion(ErrorKind::TypeError, ErrorType::ProxyOwnPropertyKeysDuplicates, &[]);
+        }
+
+        // OPTIMIZATION: The steps below return trapResult for an extensible target whose keys are all configurable.
+        if target.is_ordinary_extensible()
+            && target.own_property_keys_are_those_of_its_shape()
+            && !target.shape().has_non_configurable_properties()
+        {
+            return Ok(trap_result);
         }
 
         // 10. Let extensibleTarget be ? IsExtensible(target).
@@ -1181,7 +1243,7 @@ impl ProxyObject {
         assert!(proxy.is_function());
 
         // 5. Let trap be ? GetMethod(handler, "apply").
-        let trap = Value::from_object(handler).get_method(vm, &vm.names.apply)?;
+        let trap = get_trap(vm, handler, &NAMES.apply, Site::ProxyApply)?;
 
         // 6. If trap is undefined, then
         let Some(trap) = trap else {
@@ -1243,7 +1305,7 @@ impl ProxyObject {
         assert!(proxy.is_function());
 
         // 6. Let trap be ? GetMethod(handler, "construct").
-        let trap = Value::from_object(handler).get_method(vm, &vm.names.construct)?;
+        let trap = get_trap(vm, handler, &NAMES.construct, Site::ProxyConstruct)?;
 
         // 7. If trap is undefined, then
         let Some(trap) = trap else {

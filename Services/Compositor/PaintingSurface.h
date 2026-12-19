@@ -40,6 +40,7 @@ class D3DSharedTexture;
 #endif
 
 class SkCanvas;
+class SkPaint;
 class SkSurface;
 
 namespace Gfx {
@@ -78,9 +79,7 @@ public:
 #endif
 
 #ifdef USE_DIRECTX
-    static ErrorOr<NonnullRefPtr<PaintingSurface>> create_from_d3d_texture(NonnullRefPtr<SkiaBackendContext>, NonnullRefPtr<D3DSharedTexture>, Origin = Origin::TopLeft);
-    // Over the texture as one that is drawn from as well as into, so that a snapshot of the surface shares the texture
-    // instead of copying it.
+    // Wrap the texture so Skia can sample it directly as well as draw into it.
     static ErrorOr<NonnullRefPtr<PaintingSurface>> create_from_d3d_texture_also_drawn_from(NonnullRefPtr<SkiaBackendContext>, NonnullRefPtr<D3DSharedTexture>, Origin = Origin::TopLeft);
     // Over a buffer of a swap chain, an ID3D12Resource of the size in the state that presenting leaves it in.
     static ErrorOr<NonnullRefPtr<PaintingSurface>> create_over_swap_chain_buffer(NonnullRefPtr<SkiaBackendContext>, void* buffer, IntSize);
@@ -93,8 +92,16 @@ public:
     void read_into_bitmap(Bitmap&, IntPoint source_position = {}, ColorSpace const& = {}) const;
     void write_from_bitmap(Bitmap const&, IntPoint destination_position = {}, ColorSpace const& = {});
     void copy_from_surface(PaintingSurface&);
+    // A filtered tile draw samples the border of neighbouring pixels outside the source rect.
+    bool draw_into(SkCanvas&, IntRect const& source_rect, IntRect const& target_rect, bool filtered, SkPaint const&) const;
 
     void notify_content_will_change();
+
+    // The colors that something other than Skia draws into the surface are not multiplied by their alpha. Snapshots of
+    // the surface and bitmaps read from it then hold what the pixels show, as those of any other surface do.
+    void set_holds_unpremultiplied_pixels();
+
+    void set_is_drawn_outside_skia();
 
     IntSize size() const;
     PixelRange pixel_range() const;
@@ -114,6 +121,10 @@ public:
     // Runs after every flush.
     void set_on_flush(Function<void(PaintingSurface&)>);
     void flush();
+    // Submits what was drawn into the surface to the GPU, if the surface is on one, and flushes.
+    void flush_and_submit();
+    // The same, with a callback that runs once the GPU has finished that work, which is at once without a GPU.
+    void flush_and_submit_async(Function<void()>&& did_finish);
 
     void ref() const;
     void unref() const;

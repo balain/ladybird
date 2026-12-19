@@ -21,8 +21,9 @@ use super::node_ref::RawNullableNodeRef;
 use super::pre_insert::ChildrenToExclude;
 use super::pre_insert::PreInsertValidity;
 use super::pre_insert::ensure_pre_insert_validity_of;
+use super::remove::DescendantRemoval;
 use super::remove::remove;
-use super::remove::remove_all_children;
+use super::remove::remove_all_children_with_steps;
 use super::rooted_nodes::RootedNodeListCore;
 use super::rooted_nodes::RootedNodes;
 use crate::stage::MainThread;
@@ -117,6 +118,7 @@ pub(super) fn replace_all(
     parent: NodeRef,
     added_nodes: &[NodeRef],
     removed_nodes: &[NodeRef],
+    descendants: DescendantRemoval,
 ) {
     // To replace all with a node or null node within a node parent:
 
@@ -127,7 +129,7 @@ pub(super) fn replace_all(
     // NB: The caller collected both lists.
 
     // 5. Remove all parent’s children, in tree order, with suppressObservers set to true.
-    remove_all_children(main_thread, parent, true);
+    remove_all_children_with_steps(main_thread, parent, true, descendants);
 
     // 6. If node is non-null, then insert node into parent before null with suppressObservers set to true.
     match node {
@@ -172,8 +174,29 @@ pub(crate) fn replace_all_collecting(
         None => &[],
     };
     let removed_nodes = &list.as_slice()[start..added_start];
-    replace_all(main_thread, node, parent, added_nodes, removed_nodes);
+    replace_all(
+        main_thread,
+        node,
+        parent,
+        added_nodes,
+        removed_nodes,
+        DescendantRemoval::RunSteps,
+    );
     list.truncate(start);
+}
+
+/// Replaces all of `parent`'s children with `nodes`, which have no parent and are no DocumentFragment, as if they were
+/// the children of a DocumentFragment no one can observe, see replace_all(). Leaves the removed nodes in `nodes` too.
+pub(crate) fn replace_all_with_nodes(
+    main_thread: &mut MainThread<'_>,
+    parent: NodeRef,
+    nodes: &mut RootedNodes<'_>,
+    descendants: DescendantRemoval,
+) {
+    let added_count = nodes.len();
+    push_children(parent, nodes);
+    let (added_nodes, removed_nodes) = nodes.as_slice().split_at(added_count);
+    replace_all(main_thread, None, parent, added_nodes, removed_nodes, descendants);
 }
 
 /// Replaces `child` with `node` within `parent`, for DOM::Node, and answers which DOMException to throw if it throws
@@ -214,34 +237,8 @@ pub unsafe extern "C" fn rust_dom_replace(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_replace_all(parent: &NodeCell, node: RawNullableNodeRef, list: &RootedNodeListCore) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let parent = unsafe { NodeRef::from_cell(parent, &main_thread) };
+    let (mut main_thread, parent) = unsafe { main_thread_and_node(parent) };
     // SAFETY: The list lives for the call, and only this code uses it.
     let mut list = unsafe { RootedNodes::from_core(list) };
     replace_all_collecting(&mut main_thread, node.into(), parent, &mut list);
-}
-
-/// Replaces all of `parent`'s children with `added_nodes`, which have no parent and are no DocumentFragment, as if they
-/// were the children of a DocumentFragment no one can observe, see replace_all(), for DOM::Node. `list` holds the
-/// removed nodes.
-///
-/// # Safety
-///
-/// The nodes must be live and rooted for the call, `list` the core of an empty DOM::RootedNodeList that lives for the
-/// call, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_replace_all_with_nodes(
-    parent: &NodeCell,
-    added_nodes: ak::Span<'_, NodeRef>,
-    list: &RootedNodeListCore,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let parent = unsafe { NodeRef::from_cell(parent, &main_thread) };
-    // SAFETY: The list lives for the call, and only this code uses it.
-    let mut list = unsafe { RootedNodes::from_core(list) };
-    push_children(parent, &mut list);
-    replace_all(&mut main_thread, None, parent, added_nodes.as_slice(), list.as_slice());
 }

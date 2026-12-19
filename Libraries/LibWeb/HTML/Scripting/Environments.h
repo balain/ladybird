@@ -14,19 +14,23 @@
 #include <LibFetch/HTML/Scripting/EnvironmentSettingsObjectAddress.h>
 #include <LibGC/Cell.h>
 #include <LibGC/Weak.h>
-#include <LibJS/Forward.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Fetch/Infrastructure/FetchRecord.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
-#include <LibWeb/HTML/Scripting/ModuleMap.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
-#include <LibWeb/ServiceWorker/Registration.h>
 #include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
 #include <LibWebCommon/HTML/Scripting/SerializedEnvironment.h>
 #include <LibWebCommon/HTML/Scripting/SerializedEnvironmentSettingsObject.h>
+#include <LibWebCommon/ServiceWorker/ServiceWorkerTypes.h>
+
+namespace Web::Bindings {
+
+class PrincipalHostDefined;
+
+}
 
 namespace Web::HTML {
 
@@ -38,9 +42,6 @@ struct WEB_API Environment : public GC::Cell {
     GC_DECLARE_ALLOCATOR(Environment);
 
 public:
-    static GC::Ref<Environment> create(EnvironmentId id, URL::URL creation_url, Optional<URL::URL> top_level_creation_url,
-        Optional<URL::Origin> top_level_origin, GC::Ptr<BrowsingContext> target_browsing_context);
-
     virtual ~Environment() override;
 
     // An id https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-id
@@ -62,7 +63,8 @@ public:
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-target-browsing-context
     GC::Weak<BrowsingContext> target_browsing_context;
 
-    // FIXME: An active service worker https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-active-service-worker
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-active-service-worker
+    Optional<ServiceWorker::ServiceWorkerDescriptor> active_service_worker;
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-execution-ready-flag
     bool execution_ready { false };
@@ -90,13 +92,6 @@ public:
     virtual void finalize() override;
 
     EnvironmentSettingsObjectAddress address() const { return m_address; }
-
-    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-target-browsing-context
-    JS::ExecutionContext& realm_execution_context();
-    JS::ExecutionContext const& realm_execution_context() const;
-
-    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-settings-object-module-map
-    ModuleMap& module_map();
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#responsible-document
     virtual GC::Ptr<DOM::Document> responsible_document() = 0;
@@ -133,10 +128,12 @@ public:
     Optional<URL::URL> parse_url(Utf16View);
     Optional<URL::URL> encoding_parse_url(Utf16View);
 
-    JS::Realm& realm();
-    JS::Realm const& realm() const;
-    JS::Object& global_object();
-    JS::Object const& global_object() const { return const_cast<EnvironmentSettingsObject*>(this)->global_object(); }
+    Page& page();
+    // NB: The [[HostDefined]] field of the principal realm, which every realm of a wrapper world for the global names.
+    Bindings::PrincipalHostDefined& principal_host_defined();
+    // The object that the global object wraps, which is the same in every world.
+    Bindings::Wrappable& global_object_impl();
+    Bindings::Wrappable const& global_object_impl() const;
     EventLoop& responsible_event_loop();
 
     // https://fetch.spec.whatwg.org/#concept-fetch-group
@@ -144,15 +141,6 @@ public:
     Fetch::Infrastructure::KeepaliveQuotaAccountant& keepalive_quota_accountant() { return m_keepalive_quota_accountant; }
 
     SerializedEnvironmentSettingsObject serialize();
-
-    GC::Ref<StorageAPI::StorageManager> storage_manager();
-    GC::Ref<WebLocks::LockManager> lock_manager();
-
-    // https://w3c.github.io/ServiceWorker/#get-the-service-worker-registration-object
-    GC::Ref<ServiceWorker::ServiceWorkerRegistration> get_service_worker_registration_object(ServiceWorker::Registration const&);
-
-    // https://w3c.github.io/ServiceWorker/#get-the-service-worker-object
-    GC::Ref<ServiceWorker::ServiceWorker> get_service_worker_object(ServiceWorker::ServiceWorkerRecord*);
 
     [[nodiscard]] bool discarded() const { return m_discarded; }
     void set_discarded(bool b) { m_discarded = b; }
@@ -185,14 +173,15 @@ public:
     static size_t realm_execution_context_offset() { return offsetof(EnvironmentSettingsObject, m_realm_execution_context); }
 
 protected:
-    explicit EnvironmentSettingsObject(NonnullOwnPtr<JS::ExecutionContext>);
+    explicit EnvironmentSettingsObject(GC::Ref<GC::Cell> realm_execution_context);
 
     virtual void visit_edges(Cell::Visitor&) override;
 
 private:
-    NonnullOwnPtr<JS::ExecutionContext> m_realm_execution_context;
+    // https://html.spec.whatwg.org/multipage/webappapis.html#realm-execution-context
+    // NB: A cell from Bindings::create_a_new_javascript_realm(), which only the Rust bindings read.
+    GC::Ref<GC::Cell> m_realm_execution_context;
     EnvironmentSettingsObjectAddress m_address;
-    GC::Ptr<ModuleMap> m_module_map;
 
     GC::Ptr<EventLoop> m_responsible_event_loop;
 
@@ -201,24 +190,6 @@ private:
     Fetch::Infrastructure::FetchRecord::List m_fetch_group;
     NonnullRefPtr<Fetch::Infrastructure::KeepaliveQuotaAccountant> m_keepalive_quota_accountant;
 
-    // https://storage.spec.whatwg.org/#api
-    // Each environment settings object has an associated StorageManager object.
-    GC::Ptr<StorageAPI::StorageManager> m_storage_manager;
-
-    // https://w3c.github.io/web-locks/#navigator-mixins
-    // Each environment settings object has a LockManager object.
-    GC::Ptr<WebLocks::LockManager> m_lock_manager;
-
-    // https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-registration-object-map
-    // An environment settings object has a service worker registration object map,
-    // a map where the keys are service worker registrations and the values are ServiceWorkerRegistration objects.
-    HashMap<ServiceWorker::Registration const*, GC::Ref<ServiceWorker::ServiceWorkerRegistration>> m_service_worker_registration_object_map;
-
-    // https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-object-map
-    // An environment settings object has a service worker object map,
-    // a map where the keys are service workers and the values are ServiceWorker objects.
-    HashMap<ServiceWorker::ServiceWorkerRecord*, GC::Ref<ServiceWorker::ServiceWorker>> m_service_worker_object_map;
-
     // https://w3c.github.io/ServiceWorker/#service-worker-client-discarded-flag
     // A service worker client has an associated discarded flag. It is initially unset.
     bool m_discarded { false };
@@ -226,16 +197,18 @@ private:
     Vector<GC::Ref<WorkerAgentParent>> m_owned_worker_agents;
 };
 
-RunScriptDecision can_run_script(EnvironmentSettingsObject const&);
+// NB: Script of a wrapper world other than the main one bypasses disabled scripting, see can_run_script().
+enum class BypassDisabledScripting {
+    No,
+    Yes,
+};
+RunScriptDecision can_run_script(EnvironmentSettingsObject const&, BypassDisabledScripting = BypassDisabledScripting::No);
 bool is_scripting_enabled(EnvironmentSettingsObject const&);
 bool is_scripting_disabled(EnvironmentSettingsObject const&);
 void prepare_to_run_script(EnvironmentSettingsObject&);
 void clean_up_after_running_script(EnvironmentSettingsObject const&);
 WEB_API void prepare_to_run_callback(EnvironmentSettingsObject&);
 WEB_API void clean_up_after_running_callback(EnvironmentSettingsObject const&);
-WEB_API bool module_type_allowed(EnvironmentSettingsObject const&, Utf16View module_type);
-
-WEB_API void add_module_to_resolved_module_set(EnvironmentSettingsObject&, Utf16View serialized_base_url, Utf16View normalized_specifier, Optional<URL::URL> const& as_url);
 
 WEB_API GC::Ptr<EnvironmentSettingsObject> environment_settings_object_at(EnvironmentSettingsObjectAddress);
 WEB_API GC::Ptr<EnvironmentSettingsObject> environment_settings_object_with_id(EnvironmentId const&);
@@ -243,42 +216,22 @@ WEB_API GC::Ptr<EnvironmentSettingsObject> environment_settings_object_with_id(E
 WEB_API EnvironmentSettingsObject& incumbent_settings_object();
 WEB_API Window& incumbent_window();
 
-WEB_API EnvironmentSettingsObject& principal_realm_settings_object(JS::Realm&);
 EnvironmentSettingsObject& current_settings_object();
 
-WEB_API JS::Object& current_global_object();
-WEB_API Window& current_window();
-
-WEB_API JS::Realm& relevant_realm(JS::Object const&);
-WEB_API JS::Realm& relevant_realm(DOM::Node const&);
-WEB_API JS::Realm& relevant_realm(Window const&);
-WEB_API JS::Realm& relevant_realm(WorkerGlobalScope const&);
-WEB_API JS::Realm& relevant_realm(WindowOrWorkerGlobalScopeMixin const&);
-
-WEB_API EnvironmentSettingsObject& relevant_settings_object(JS::Object const&);
-EnvironmentSettingsObject& relevant_settings_object(DOM::Node const&);
-EnvironmentSettingsObject& relevant_settings_object(Window const&);
+WEB_API EnvironmentSettingsObject& relevant_settings_object(DOM::Node const&);
+WEB_API EnvironmentSettingsObject& relevant_settings_object(Window const&);
 WEB_API EnvironmentSettingsObject& relevant_settings_object(WorkerGlobalScope const&);
 WEB_API EnvironmentSettingsObject& relevant_settings_object(WindowOrWorkerGlobalScopeMixin const&);
 
-WEB_API JS::Object& relevant_global_object(JS::Object const&);
-WEB_API JS::Object& relevant_global_object(DOM::Node const&);
-WEB_API JS::Object& relevant_global_object(Window const&);
-WEB_API JS::Object& relevant_global_object(WorkerGlobalScope const&);
-WEB_API JS::Object& relevant_global_object(WindowOrWorkerGlobalScopeMixin const&);
-WEB_API Window* window_from_global_object(JS::Object&);
-WEB_API Window const* window_from_global_object(JS::Object const&);
-WEB_API WindowOrWorkerGlobalScopeMixin* window_or_worker_global_scope_from_global_object(JS::Object&);
-WEB_API WindowOrWorkerGlobalScopeMixin const* window_or_worker_global_scope_from_global_object(JS::Object const&);
-WEB_API Window& relevant_window(JS::Object const&);
 WEB_API Window& relevant_window(DOM::Node const&);
-WEB_API WindowOrWorkerGlobalScopeMixin& relevant_window_or_worker_global_scope(JS::Object const&);
+// NB: The global object of the settings object, which must be a Window or a WorkerGlobalScope.
+WEB_API WindowOrWorkerGlobalScopeMixin& global_window_or_worker_global_scope(EnvironmentSettingsObject&);
+// NB: The global object of the settings object, if it is a Window or a WorkerGlobalScope.
+WEB_API WindowOrWorkerGlobalScopeMixin* global_window_or_worker_global_scope_if_any(EnvironmentSettingsObject&);
 WEB_API WindowOrWorkerGlobalScopeMixin& relevant_window_or_worker_global_scope(DOM::Node const&);
 WEB_API WindowOrWorkerGlobalScopeMixin& relevant_window_or_worker_global_scope(DOM::EventTarget const&);
 
-JS::Realm& entry_realm();
 EnvironmentSettingsObject& entry_settings_object();
-JS::Object& entry_global_object();
 [[nodiscard]] WEB_API bool is_secure_context(Environment const&);
 [[nodiscard]] bool is_non_secure_context(Environment const&);
 

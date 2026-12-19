@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/HashMap.h>
 #include <AK/HashTable.h>
 #include <AK/Noncopyable.h>
 #include <AK/Optional.h>
@@ -107,6 +108,7 @@ public:
     struct SourceOfNavigation {
         NonnullRefPtr<WebContentPage> page;
         NonnullRefPtr<Web::Fetch::Infrastructure::ClientContextSnapshot const> client_context;
+        String content_script_precursor;
         bool allows_downloading;
         Web::HTML::EmbedderPolicy embedder_policy;
     };
@@ -114,6 +116,11 @@ public:
     static Optional<SourceOfNavigation> source_of_navigation(CanonicalNavigable const&, WebContentPage&, Web::HTML::SerializedEnvironmentSettingsObject const& fetch_client);
     // The source in the process whose active document's environment the fetch client is.
     static Optional<SourceOfNavigation> find_source_of_navigation(WebContentClient& process, Web::HTML::SerializedEnvironmentSettingsObject const& fetch_client);
+    // A navigation that the browser's UI may hold on to before it loads it, such as one for a link opened in a tab that
+    // waits to load in the background, keeps the source found for it now, as its source document may be gone by then.
+    static void hold_source_of_navigation(Web::HTML::PreparedNavigationDescriptor const&);
+    static Optional<SourceOfNavigation> take_held_source_of_navigation(Utf16String const& navigation_id, Web::HTML::SerializedEnvironmentSettingsObject const& fetch_client);
+    static void release_held_source_of_navigation(Utf16String const& navigation_id);
     static RefPtr<WebContentPage> page_with_id(Web::PageId);
 
     // Takes the text directive user activation of the active document of the navigable, which this page hosts. The
@@ -124,7 +131,11 @@ public:
     // Starts creating the navigation params of a navigation of the navigable, from the source document that the request's
     // fetch client names. Returns null if the request names one and the source is not given.
     NonnullRefPtr<NetworkLoader> create_network_loader(MayReadLocalFile);
-    RefPtr<NavigationParamsCreation> start_creating_navigation_params(CanonicalNavigable&, Web::HTML::NavigationPopulationRequest const&, OngoingNavigation expected_ongoing_navigation, Optional<SourceOfNavigation> const& source, AllowPOST, MayReadLocalFile, Function<void(NavigationPopulationResult)> completion_steps);
+    // The loader of the requests of a navigation of the frame.
+    NonnullRefPtr<NetworkLoader> create_network_loader(MayReadLocalFile, NavigationFrame const&);
+    // A traversal to an entry whose document state held a WebExtension's page names the extension, whose files it may
+    // load all of again.
+    RefPtr<NavigationParamsCreation> start_creating_navigation_params(CanonicalNavigable&, Web::HTML::NavigationPopulationRequest const&, OngoingNavigation expected_ongoing_navigation, Optional<SourceOfNavigation> const& source, AllowPOST, MayReadLocalFile, StartedInBrowserUI, Optional<String> const& held_extension_uuid, Function<void(NavigationPopulationResult)> completion_steps);
     Optional<CanonicalEnvironmentSettingsObject const&> hosted_environment(Web::HTML::EnvironmentId const& environment_id) const;
 
     // Whether the document of an environment the page hosts has a cross-site ancestor, or nothing if the page hosts no
@@ -132,6 +143,8 @@ public:
     Optional<bool> hosted_environment_has_cross_site_ancestor(Web::HTML::EnvironmentId const& environment_id) const;
     Optional<bool> hosted_environment_is_cross_origin_isolated(Web::HTML::EnvironmentId const& environment_id) const;
     bool hosts_an_environment_with_storage_key(Web::StorageAPI::StorageKey const&) const;
+    void for_each_hosted_environment(Function<IterationDecision(CanonicalEnvironmentSettingsObject const&, bool has_cross_site_ancestor)> const&) const;
+    Optional<CanonicalNavigable const&> navigable_of_hosted_environment(Web::HTML::EnvironmentId const&) const;
     void spoof_document_origin_for_testing(Web::HTML::EnvironmentId const& environment_id, URL::Origin);
     // Clears the bottle an environment of this page names, the way the browser's own clearing does: through the jar.
     void clear_storage_for_testing(Web::StorageAPI::StorageEndpointType, Web::HTML::EnvironmentId const&);
@@ -144,6 +157,7 @@ public:
     // False once the page can no longer host work: the page is unregistered or the process is gone. A page
     // awaiting a detached close remains open; it still coordinates its own close.
     bool is_open() const { return m_is_open; }
+    ResourceRequesterID resource_requester_id() const { return m_resource_requester_id; }
     // Whether the AudioServer has recently heard the page, muted or not.
     Audio::Audibility audibility() const { return m_audibility; }
     void set_audibility(Audio::Audibility);
@@ -163,6 +177,30 @@ public:
     // Whether a document this page hosts may use the feature. The process hosting the page can act for any of them.
     bool hosts_a_document_allowed_to_use(Web::PermissionsPolicy::PolicyControlledFeature) const;
     void for_each_navigable_with_a_hosted_active_document(Function<IterationDecision(CanonicalNavigable const&)> const&) const;
+    // Calls the callback for each active document of the extension's origin, in a process of the private-ness that
+    // hosts the extension's pages.
+    // NB: A document that its navigable commits next sends requests already, as its scripts run, so it has listeners.
+    //     It gets events, but no message or port waits for it, as it may never commit.
+    enum class IncludeDocumentsToCommit : u8 {
+        No,
+        Yes,
+    };
+    // Calls the callback for each document of the extension, which are those of private sessions too only if it runs in
+    // them, as one background serves them all.
+    static void for_each_extension_document(Extension const&, Function<void(WebContentPage&, Web::HTML::CrossProcessId)> const&, IncludeDocumentsToCommit = IncludeDocumentsToCommit::No);
+    // Fires alarms.onAlarm in the documents of the extension, with the JSON of the event's arguments.
+    static void fire_alarm(Extension const&, String const& arguments_json);
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/sendMessage
+    // Sends the message, as JSON, from the document of the extension to the content scripts of the extension in the
+    // pages of the traversable, or in its frame with the ID, and answers the request with the first answer.
+    void send_extension_message_to_content_scripts(Extension const&, Web::HTML::CrossProcessId sender_document_id, URL::URL const& sender_url, u64 request_id, CanonicalTraversable const&, Optional<u64> frame_id, String const& message_json);
+    // The extension with the UUID unloaded, so the messages of its documents and content scripts that wait for an answer
+    // fail, and the documents they went to wait for nothing.
+    static void extension_did_unload(String const& extension_uuid);
+    // Whether a page of the origin asked for a prompt to unload, which tests ask.
+    static bool has_requested_before_unload_prompt_for_testing(StringView origin);
+    static String hold_before_unload_prompts_for_testing(String origin);
+    static void answer_before_unload_prompt_for_testing(String const& origin, Optional<bool> accepted, Function<void(String)> answer);
     RefPtr<CanonicalDocument> hosted_document_with_id(Web::HTML::CrossProcessId) const;
     bool hosts_a_document_with_top_level_origin(URL::Origin const&) const;
     bool document_may_use(Web::HTML::CrossProcessId, Web::Permissions::PermissionName) const;
@@ -188,6 +226,9 @@ public:
     // The user activation the UI process gives a page when it delivers input the user produced. Unlike the activation
     // a renderer reports, a compromised renderer cannot claim it.
     void give_user_activation();
+    void note_extension_click(Web::HTML::CrossProcessId, u64 token, MonotonicTime = MonotonicTime::now());
+    void forget_extension_click(Web::HTML::CrossProcessId document_id) { m_extension_clicks.remove(document_id); }
+    bool has_extension_user_activation(Web::HTML::CrossProcessId document_id) const;
     void give_sticky_activation_to_window_of(Web::HTML::CrossProcessId document_id);
     void notify_about_user_activation(Web::HTML::CrossProcessId document_id);
     bool has_transient_user_activation() const;
@@ -196,6 +237,8 @@ public:
     bool consume_transient_user_activation();
 
     bool needs_beforeunload_check() const { return m_needs_beforeunload_check; }
+    // NB: Until the page reports, needs_beforeunload_check() assumes a handler, which the page may not have.
+    bool has_reported_beforeunload_handler() const { return m_has_reported_needs_beforeunload_check && m_needs_beforeunload_check; }
     bool had_user_edits() const { return m_had_user_edits; }
     bool detached_close_pending() const { return m_detached_close_pending; }
     void set_detached_close_pending(bool pending) { m_detached_close_pending = pending; }
@@ -234,7 +277,7 @@ public:
 private:
     void update_system_sleep_inhibitor();
 
-    void relay_finished_input_event(WebContentPage const& reporting_page, u64 event_id, Web::EventResult);
+    void relay_finished_input_event(WebContentPage const& reporting_page, u64 event_id, Web::EventResult event_result, Optional<Web::HTML::CrossProcessId> scrolling_navigable_id);
     Optional<CanonicalNavigable&> population_worker_navigable(Web::HTML::CrossProcessId navigable_id) const;
     bool holds_container_of(CanonicalNavigable const& child_frame, StringView message_name);
     Optional<ViewImplementation&> view_for_network_activity(u64 request_id) const;
@@ -253,9 +296,12 @@ private:
     virtual void did_request_navigation_of_navigable(Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId source_navigable_id, Web::HTML::CrossProcessId source_document_id, Web::HTML::PreparedNavigationDescriptor navigation) override;
     virtual void did_post_message_to_navigable(Web::HTML::CrossProcessId navigable_id, Web::HTML::PostedMessageDescriptor posted_message) override;
     virtual void did_request_focusing_steps_for_navigable(Web::HTML::CrossProcessId navigable_id, Web::HTML::FocusTrigger focus_trigger) override;
+    virtual void did_request_sequential_focus_navigation_into_navigable(Web::HTML::CrossProcessId navigable_id, bool forward) override;
+    virtual void did_request_sequential_focus_navigation_out_of_navigable(Web::HTML::CrossProcessId navigable_id, bool forward) override;
     virtual void did_request_window_focus_of_navigable(Web::HTML::CrossProcessId navigable_id) override;
     virtual void did_request_set_opener_of_navigable(Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId opener_navigable_id) override;
     virtual void did_completely_finish_loading(Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id) override;
+    virtual void did_dispatch_dom_content_loaded(Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id) override;
     virtual void did_create_child_frame(Web::HTML::CrossProcessId parent_frame_id, Web::HTML::CrossProcessId container_document_id, Web::HTML::CrossProcessId frame_id, Web::HTML::HostedNavigableState replicated_state, Web::HTML::PendingSessionHistoryEntryDescriptor initial_history_entry, URL::Origin origin, Web::HTML::EnvironmentId environment_id, Web::HTML::CrossProcessId document_id, Web::HTML::CrossProcessId operation_id) override;
     virtual void did_set_browser_zoom(double factor) override;
     virtual void did_set_device_pixel_ratio_for_testing(double device_pixel_ratio) override;
@@ -288,13 +334,11 @@ private:
     virtual void did_pause_debugger(DebuggerPause pause) override;
     virtual void did_resume_debugger() override;
     virtual void did_complete_debugger_breakpoint_operation(u64 request_id, Optional<String> error) override;
-    virtual void did_take_screenshot(Gfx::ShareableBitmap screenshot) override;
-    virtual void did_get_internal_page_info(WebView::PageInfoType type, Optional<Core::AnonymousBuffer> info) override;
+    virtual void did_cancel_screenshot(Compositing::ScreenshotRequestId) override;
+    virtual void did_get_internal_page_info(WebView::PageInfoType type, Optional<IPC::BufferCopiedOnReceipt> info) override;
     virtual void did_describe_owners_of_visual_context_nodes(u64 structural_epoch, Vector<u32> spatial_node_indices, Vector<u32> effect_node_indices, Vector<String> owners) override;
     virtual void did_get_selected_text(u64 request_id, ByteString selection) override;
-    virtual void did_get_selected_text_for_lookup(u64 request_id, Optional<DictionaryLookup> lookup) override;
-    virtual void did_select_word_for_dictionary_lookup(u64 request_id, bool selected) override;
-    virtual void did_cut_selected_text(u64 request_id, ByteString selection) override;
+    virtual void did_get_dictionary_lookup(u64 request_id, Optional<DictionaryLookup> lookup) override;
     virtual void did_execute_js_console_input(DebuggerValue result) override;
     virtual void did_output_js_console_message(ConsoleOutput console_output) override;
     virtual void did_block_resource(URL::URL url, String kind) override;
@@ -328,10 +372,22 @@ private:
     virtual void did_request_minimize_window() override;
     virtual void did_request_fullscreen_window() override;
     virtual void did_request_exit_fullscreen() override;
+    virtual void did_stop_middle_button_scroll(u64 input_event_id) override;
+    virtual void did_request_pointer_lock(Web::HTML::CrossProcessId document_id, bool has_transient_activation) override;
+    virtual void did_release_pointer_lock(bool released_by_document) override;
     virtual void did_exit_picture_in_picture() override;
     virtual void did_change_picture_in_picture_video_size(Gfx::IntSize video_size) override;
     virtual void did_change_picture_in_picture_player_controls_visibility(bool shown) override;
     virtual void did_request_file(ByteString path, i32 request_id) override;
+    virtual void did_request_extension_resource(URL::URL url, ByteString method, Optional<Web::HTML::CrossProcessId> client_document_id, bool has_origin_of_url_unlike_client, Optional<URL::URL> document_url, Optional<URL::URL> url_that_redirected, ByteString web_request_type, i32 request_id) override;
+    virtual void did_send_extension_api_request(Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 request_id, String namespace_name, String function_name, String arguments_json) override;
+    void did_send_content_script_api_request(Web::HTML::CrossProcessId document_id, String const& extension_uuid, u64 request_id, String const& namespace_name, String const& function_name, String const& arguments_json);
+    virtual void did_check_responsiveness(u64 token) override;
+    virtual void did_control_extension_response_filter(Web::HTML::CrossProcessId document_id, u64 filter_id, u8 command, u64 argument, ByteBuffer data) override;
+    virtual void did_reply_to_extension_event(Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 token, bool has_listeners, bool has_response, Optional<String> response_json, Optional<String> error) override;
+    virtual void did_inject_extension_content(Web::HTML::CrossProcessId document_id, u64 token, Web::WebExtensions::ContentInjectionOutcome outcome, Optional<String> result) override;
+    void send_extension_message(Extension const&, Web::HTML::CrossProcessId sender_document_id, Optional<String> const& sender_content_script_extension_uuid, JsonObject const& sender, u64 request_id, String const& message_json);
+    static void fire_storage_changed(Extension const&, String const& changes_json);
     virtual void did_request_file_for_webdriver(u64 command_id, ByteString path, i32 request_id) override;
     virtual void did_request_color_picker(Color current_color) override;
     virtual void did_request_date_picker(Utf16String input_type, Utf16String value, Utf16String minimum, Utf16String maximum) override;
@@ -354,8 +410,8 @@ private:
     virtual void did_cancel_web_authentication_request(u64 request_id) override;
     virtual void did_focus_web_authentication_field(Web::HTML::CrossProcessId document_id) override;
     virtual void did_request_file_picker(Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files) override;
-    virtual void did_finish_handling_input_event(u64 event_id, Web::EventResult event_result) override;
-    virtual void did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor) override;
+    virtual void did_finish_handling_input_event(u64 event_id, Web::EventResult event_result, Optional<Web::HTML::CrossProcessId> scrolling_navigable_id) override;
+    virtual void did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, bool is_sensitive, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor, Web::HTML::InputMode input_mode) override;
     virtual void did_change_theme_color(Gfx::Color color) override;
     virtual void did_change_background_color(Gfx::Color color) override;
     virtual void did_insert_clipboard_item(Web::Clipboard::SystemClipboardItem item, String, Optional<Web::HTML::CrossProcessId> writing_document_id) override;
@@ -396,6 +452,9 @@ private:
     virtual void did_update_indexed_database(String update) override;
     virtual void did_request_clipboard_entries_for_paste(u64 request_id) override;
     virtual void did_request_clipboard_entries(u64 request_id, Web::HTML::CrossProcessId reading_document_id) override;
+    virtual void did_run_clipboard_command() override;
+    virtual void did_request_copy_selection_for_testing() override;
+    virtual void did_request_cut_selection_for_testing() override;
     virtual void did_request_paste_from_clipboard_for_testing() override;
     virtual void did_set_disk_cache_enabled_for_navigations_for_testing(bool enabled) override;
     virtual void did_set_site_compatibility_data_for_testing(JsonValue data) override;
@@ -416,17 +475,20 @@ private:
     virtual void did_change_navigable_container_state(Web::HTML::CrossProcessId navigable_id, Web::HTML::ReplicatedContainerState state) override;
     virtual void did_update_child_frame_viewport(Web::HTML::CrossProcessId frame_id, Web::DevicePixelRect viewport_rect, Web::DevicePixelRect viewport_intersection, double device_pixel_ratio) override;
     virtual void did_update_frame_stats_displayed(Web::HTML::CrossProcessId, bool) override;
+    virtual void did_forward_hover_to_child_frame(Web::HTML::CrossProcessId frame_id, Optional<Web::CSSPixelPoint> position, Web::CSSPixelPoint screen_position, u32 buttons, u32 modifiers) override;
     virtual void did_forward_mouse_event_to_child_frame(Web::HTML::CrossProcessId frame_id, Web::MouseEvent) override;
     virtual void did_forward_pinch_event_to_child_frame(Web::HTML::CrossProcessId frame_id, Web::PinchEvent) override;
     virtual void did_destroy_child_frame(Web::HTML::CrossProcessId frame_id) override;
     virtual void did_request_hyperlink_download(Web::HTML::SerializedEnvironmentSettingsObject fetch_client, URL::URL url, Optional<ByteString> proposed_filename, Web::ReferrerPolicy::ReferrerPolicy referrer_policy) override;
     virtual void did_finish_loading(Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id) override;
     virtual void did_change_title(Utf16String title) override;
-    virtual void did_request_context_menu(Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint content_position, Web::ContextMenuForInputEventsTarget for_input_events_target, Optional<Utf16String> misspelled_word, Optional<u64> text_fragment_generation_id) override;
-    virtual void did_request_link_context_menu(Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, ByteString, unsigned, Optional<u64> text_fragment_generation_id) override;
+    virtual void did_change_preferred_size(Gfx::IntSize size) override;
+    virtual void did_first_paint(Web::HTML::CrossProcessId document_id, bool is_contentful) override;
+    virtual void did_request_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, Web::ContextMenuForInputEventsTarget for_input_events_target, Optional<Utf16String> misspelled_word, Optional<u64> text_fragment_generation_id) override;
+    virtual void did_request_link_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, ByteString, unsigned, Optional<u64> text_fragment_generation_id) override;
     virtual void did_generate_text_fragment_url(u64 request_id, Optional<URL::URL> url) override;
-    virtual void did_request_image_context_menu(Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, ByteString, unsigned, Optional<Gfx::ShareableBitmap> bitmap, Optional<Web::HTML::PreparedNavigationDescriptor> link_navigation, Optional<String> image_mime_type) override;
-    virtual void did_request_media_context_menu(Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint content_position, ByteString, unsigned, Web::MediaContextMenu menu, Optional<Web::HTML::PreparedNavigationDescriptor> navigation) override;
+    virtual void did_request_image_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, ByteString, unsigned, bool image_can_be_copied, Optional<Web::HTML::PreparedNavigationDescriptor> link_navigation, Optional<String> image_mime_type) override;
+    virtual void did_request_media_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, ByteString, unsigned, Web::MediaContextMenu menu, Optional<Web::HTML::PreparedNavigationDescriptor> navigation) override;
     virtual void did_get_highlighted_source(String html) override;
     virtual void did_get_debugger_environments(u64 request_id, Optional<String> error, Vector<DebuggerEnvironment> environments) override;
     virtual void did_evaluate_javascript_in_debugger_frame(u64 request_id, Optional<String> error, DebuggerEvaluationResult result) override;
@@ -436,13 +498,14 @@ private:
     virtual void did_request_before_unload(String source) override;
     virtual void did_request_confirm(Utf16String message) override;
     virtual void did_request_prompt(Utf16String message, Utf16String default_) override;
-    virtual void did_change_favicon(Gfx::ShareableBitmap favicon) override;
+    virtual void did_change_favicon(Web::HTML::CrossProcessId document_id, Optional<URL::URL> icon_url, Optional<Gfx::ShareableBitmap> favicon, Web::HTML::FaviconChangeCause cause) override;
     virtual void did_request_delete_all_cookies(u64 request_id, URL::URL url) override;
     Messages::WebContentClient::DidRequestNewWebViewResponse did_request_new_web_view(Web::HTML::ActivateTab activate_tab, Web::HTML::WebViewHints hints, Web::HTML::CrossProcessId current_navigable_id, Utf16String name, bool no_opener, Optional<URL::URL> current_document_base_url);
     void did_close_browsing_context();
     virtual void did_complete_close_preflight(u64 request_id, bool approved) override;
     virtual void did_show_validation_message(Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint position, Utf16String message) override;
-    virtual void did_request_select_dropdown(Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items) override;
+    virtual void did_close_select_dropdown() override;
+    virtual void did_request_select_dropdown(u64 request_id, Web::HTML::CrossProcessId local_root_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items) override;
     virtual void did_request_primary_paste() override;
     virtual void did_update_primary_selection(String text) override;
     virtual void did_update_session_history_entry_scroll_restoration_mode(Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity entry_identity, Web::HTML::ScrollRestorationMode scroll_restoration_mode) override;
@@ -454,6 +517,18 @@ private:
     Messages::WebContentClient::DidRequestMediaDeviceSaltResponse did_request_media_device_salt(Web::HTML::EnvironmentId environment_id);
     Messages::WebContentClient::DidRequestStorageUsageResponse did_request_storage_usage(Web::HTML::EnvironmentId environment_id);
     virtual void did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage message) override;
+    virtual void did_schedule_service_worker_job(Web::ServiceWorker::ServiceWorkerJobRequest request) override;
+    void did_request_service_worker_registration(Web::HTML::EnvironmentId environment_id, u64 request_id, URL::URL client_url);
+    void did_request_service_worker_registrations(Web::HTML::EnvironmentId environment_id, u64 request_id);
+    virtual void did_dispatch_dom_content_loaded_for_service_worker_jobs(Web::HTML::EnvironmentId environment_id) override;
+    virtual void did_set_execution_ready_flag(Web::HTML::EnvironmentId environment_id) override;
+    virtual void did_request_service_worker_ready(Web::HTML::EnvironmentId environment_id, u64 request_id, URL::URL creation_url) override;
+    virtual void did_request_service_worker_fetch_channel(u64 request_id, Web::HTML::EnvironmentId client_id, u64 service_worker_id) override;
+    virtual void did_fetch_subresource_with_service_worker(Web::HTML::EnvironmentId client_id, u64 service_worker_id) override;
+    virtual void did_post_message_to_service_worker(Web::ServiceWorker::ServiceWorkerClientSnapshot source, u64 service_worker_id, Web::HTML::SerializedTransferRecord message) override;
+    void did_request_navigation_preload(Web::HTML::EnvironmentId environment_id, u64 request_id, u64 registration_id, Web::ServiceWorker::ServiceWorkerNavigationPreloadOperation operation, ByteString header_value);
+    void did_request_cache_storage_operation(Web::HTML::EnvironmentId environment_id, u64 request_id, Web::ServiceWorker::CacheStorageRequest request);
+    virtual void did_release_cache_objects(Web::HTML::EnvironmentId environment_id, Vector<u64> cache_ids) override;
     Messages::WebContentClient::DidRequestCookieResponse did_request_cookie(Optional<Web::HTML::EnvironmentId> const&, URL::URL, HTTP::Cookie::Source);
     Messages::WebContentClient::DidRequestAllCookiesCookiestoreResponse did_request_all_cookies_cookiestore(Web::HTML::EnvironmentId const&, URL::URL);
     Messages::WebContentClient::DidRequestFileSystemOperationResponse did_request_file_system_operation(Web::HTML::EnvironmentId environment_id, Web::FileSystem::Request);
@@ -464,6 +539,8 @@ private:
     virtual void did_set_test_timeout(double milliseconds) override;
     virtual void did_receive_reference_test_metadata(JsonValue) override;
     virtual void did_simulate_worker_request_server_connection_loss() override;
+    virtual void did_request_service_worker_termination_for_testing(u64 service_worker_id, bool kill_process) override;
+    virtual void did_request_reload_of_stored_service_worker_registrations_for_testing() override;
     Messages::WebContentTestClient::DidRequestUiProcessSessionHistoryForTestingResponse did_request_ui_process_session_history_for_testing();
     Messages::WebContentTestClient::DidRequestSiteIsolationProcessTreeForTestingResponse did_request_site_isolation_process_tree_for_testing();
     Messages::WebContentTestClient::DidRequestNowPlayingStateForTestingResponse did_request_now_playing_state_for_testing();
@@ -530,11 +607,18 @@ private:
     bool m_capturing_video { false };
     Optional<PresentedBackingStores> m_presented_backing_stores;
     bool m_needs_beforeunload_check { true };
+    bool m_has_reported_needs_beforeunload_check { false };
     bool m_had_user_edits { false };
     bool m_detached_close_pending { false };
     Optional<String> m_history_recorded_url_for_current_load;
     HashTable<OwedReply> m_owed_replies;
+    ResourceRequesterID m_resource_requester_id { next_resource_requester_id() };
     Optional<MonotonicTime> m_last_user_activation;
+    struct ExtensionClick {
+        u64 token;
+        MonotonicTime expires;
+    };
+    HashMap<Web::HTML::CrossProcessId, ExtensionClick> m_extension_clicks;
 
     // The grants a file: page's documents got, which have no origin to be kept for.
     struct FilePermissionGrant {

@@ -22,6 +22,7 @@ use crate::layout::realm::Realm;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{call, length_of_array_like};
 use crate::runtime::array::Array;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Throw, ThrowCompletionOr};
 use crate::runtime::error_data::{ErrorData, ErrorDataCell};
 use crate::runtime::object::ShouldThrowExceptions;
@@ -111,6 +112,11 @@ impl Console {
 
     pub fn realm(&self) -> Gc<Realm> {
         self.realm
+    }
+
+    /// How many groups the group stack holds, which is how deep a printer indents what it prints.
+    pub fn group_stack_depth(&self) -> usize {
+        self.group_stack.borrow().len()
     }
 
     pub fn counters(&self) -> &RefCell<HashMap<Utf16FlyString, u32>> {
@@ -229,6 +235,12 @@ impl Console {
 
         if vm.argument_count() > 0 {
             let tabular_data = vm.argument(0);
+            if tabular_data.is_object() && !client.wants_table() {
+                let args = MarkedVec::new(vm);
+                args.push(tabular_data);
+                return client.printer(vm, LogLevel::Table, PrinterArguments::Values(args));
+            }
+
             let properties_arg = vm.argument(1);
 
             let properties = PropertyKeySet::new(vm);
@@ -324,7 +336,7 @@ impl Console {
                 // 5.2. Set `finalData["rows"]` to `finalRows`
                 final_data.set(
                     vm,
-                    &vm.names.rows,
+                    &NAMES.rows,
                     Value::from_object(table_rows),
                     ShouldThrowExceptions::No,
                 )?;
@@ -332,7 +344,7 @@ impl Console {
                 // 5.3. Set finalData["columns"] to finalColumns
                 final_data.set(
                     vm,
-                    &vm.names.columns,
+                    &NAMES.columns,
                     Value::from_object(table_cols),
                     ShouldThrowExceptions::No,
                 )?;
@@ -897,10 +909,10 @@ fn create_table_row(
     // 5. Otherwise,
     else {
         // 5.1. Set `row["Value"]` to `tabularDataItem`
-        row.set(vm, &vm.names.Value, tabular_data_item, ShouldThrowExceptions::No)?;
+        row.set(vm, &NAMES.Value, tabular_data_item, ShouldThrowExceptions::No)?;
 
         // 5.2. If `finalColumns` does not contain "Value", append "Value" to `finalColumns`
-        add_column(&vm.names.Value);
+        add_column(&NAMES.Value);
     }
 
     // 6. Return row
@@ -1025,6 +1037,7 @@ fn format_with_at_most_three_fraction_digits(mut value: f64) -> String {
 pub struct ConsoleClientMethods {
     // 2.3. Printer(logLevel, args[, options]), https://console.spec.whatwg.org/#printer
     pub printer: for<'vm> fn(&ConsoleClient, &'vm Vm, LogLevel, PrinterArguments<'vm>) -> ThrowCompletionOr<Value>,
+    pub wants_table: fn(&ConsoleClient) -> bool,
     pub add_css_style_to_current_message: fn(&ConsoleClient, Utf16View<'_>),
     pub report_exception: fn(&ConsoleClient, Utf16View<'_>, Utf16View<'_>, &ErrorData, bool),
     pub clear: fn(&ConsoleClient),
@@ -1056,6 +1069,13 @@ impl ConsoleClient {
         }
     }
 
+    /// Creates a client of `console` whose virtual methods are `methods` and which keeps no state of its own. Install
+    /// it with Console::set_client(), which keeps it alive.
+    pub fn create(vm: &Vm, console: Gc<Console>, methods: &'static ConsoleClientMethods) -> Gc<ConsoleClient> {
+        vm.heap()
+            .allocate(|_| ConsoleClient::new(ConsoleClient::CLASS, methods, console))
+    }
+
     pub fn console(&self) -> Gc<Console> {
         self.console
     }
@@ -1066,7 +1086,13 @@ impl ConsoleClient {
         log_level: LogLevel,
         arguments: PrinterArguments<'vm>,
     ) -> ThrowCompletionOr<Value> {
+        // NB: The host sees what every client of its consoles is about to print, whichever client that is.
+        (vm.host_console_will_print())(vm, self.console, log_level, &arguments);
         (self.methods.printer)(self, vm, log_level, arguments)
+    }
+
+    fn wants_table(&self) -> bool {
+        (self.methods.wants_table)(self)
     }
 
     pub fn add_css_style_to_current_message(&self, style: Utf16View<'_>) {

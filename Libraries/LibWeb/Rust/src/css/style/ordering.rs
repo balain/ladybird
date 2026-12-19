@@ -176,6 +176,10 @@ impl StyleEngine {
         if !self.retained.html_element_namespace.is_none() {
             atoms.insert(self.retained.html_element_namespace);
         }
+        for (&name, classes) in &self.retained.view_transition_classes {
+            atoms.insert(name);
+            atoms.extend(classes.iter().copied());
+        }
         (atoms, visited)
     }
 
@@ -235,14 +239,10 @@ impl StyleEngine {
     /// boundary keeps the row alive for exactly as long as routing needs it.
     pub(super) fn forget_departed_elements(&mut self) {
         let projection = &self.retained.projection;
-        let departed: Vec<StyleNodeID> = projection
+        for node in projection
             .relations_written()
             .filter(|&node| projection.written_relations(node).is_none())
-            .collect();
-        if departed.is_empty() {
-            return;
-        }
-        for node in departed {
+        {
             // NB: The host forgot the element's row as it published its departure.
             self.retained.element_declarations.forget(node);
             if let Some(tree_scope) = self.retained.scope_by_root.remove(node) {

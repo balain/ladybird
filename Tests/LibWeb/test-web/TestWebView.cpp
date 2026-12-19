@@ -12,9 +12,11 @@
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/ShareableBitmap.h>
 #include <LibWebView/AuthenticatorManager.h>
+#include <LibWebView/ExtensionTabs.h>
 #include <LibWebView/NotificationManager.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/RecordingNotificationBackend.h>
+#include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/WebContentPage.h>
 
 namespace TestWeb {
@@ -86,6 +88,19 @@ void TestWebView::reset_notifications()
         recording_backend->forget_page(page().id());
 }
 
+// A test that plays the UI of windows for extensions leaves its windows and its question for the next request here.
+void TestWebView::reset_extension_test_ui()
+{
+    WebView::ExtensionTabs::reset_test_ui_for_testing(*this);
+}
+
+// Tests run concurrently, each with an origin of its own, so only the registrations of this test's top-level origin are
+// cleared.
+void TestWebView::reset_service_workers()
+{
+    session().service_worker_registry->clear_registrations_for_testing(url().origin());
+}
+
 NonnullRefPtr<Core::Promise<Empty>> TestWebView::reset_state_for_next_test()
 {
     return WebView::ViewImplementation::reset_state_for_testing();
@@ -96,12 +111,13 @@ NonnullRefPtr<Core::Promise<RefPtr<Gfx::Bitmap const>>> TestWebView::take_screen
     VERIFY(!m_pending_screenshot);
 
     m_pending_screenshot = Core::Promise<RefPtr<Gfx::Bitmap const>>::construct();
-    page().async_take_document_screenshot();
+    // A scrolled test's screenshot starts at the viewport, as the screenshots its references were made from did.
+    page().async_take_document_screenshot(request_screenshot_of_page(), true);
 
     return *m_pending_screenshot;
 }
 
-void TestWebView::did_receive_screenshot(Badge<WebView::WebContentPage>, Gfx::ShareableBitmap const& screenshot)
+void TestWebView::did_receive_screenshot(Badge<WebView::ViewImplementation>, Gfx::ShareableBitmap const& screenshot)
 {
     // NOTE: The screenshot may arrive after a timeout already completed the test and cleared m_pending_screenshot.
     if (!m_pending_screenshot)

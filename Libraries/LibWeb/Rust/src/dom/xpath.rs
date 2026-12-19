@@ -47,14 +47,13 @@ use super::queries::DOCUMENT_POSITION_FOLLOWING;
 use super::queries::DOCUMENT_POSITION_PRECEDING;
 use super::queries::compare_document_position;
 use super::queries::descendant_text_content;
-use super::rooted_nodes::RootedNodeListCore;
-use super::rooted_nodes::RootedNodes;
 use super::strings::FlyStringField;
 use super::strings::equals_ignoring_ascii_case;
 use super::strings::units_equal;
 use super::strings::units_equal_ascii;
 use super::strings::units_slice;
 use super::tree_version;
+use crate::editing::algorithms::{next_in_pre_order, previous_in_pre_order};
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -233,7 +232,7 @@ impl Expression {
 
     /// Compiles the expression whose text is the WTF-8 `bytes`, resolving each namespace prefix it uses with
     /// `resolve`.
-    fn compile_wtf8<E>(
+    pub fn compile_wtf8<E>(
         bytes: &[u8],
         mut resolve: impl FnMut(ak::Utf16String) -> Result<ak::Utf16FlyString, E>,
     ) -> Result<Self, CompileError<E>> {
@@ -292,9 +291,7 @@ impl Expression {
     /// call must be made on the main thread.
     pub unsafe fn evaluate(&self, context: &NodeCell, result_type: u16) -> Result<Outcome, EvaluateError> {
         // SAFETY: Guaranteed by the caller.
-        let mut main_thread = unsafe { main_thread() };
-        // SAFETY: The node is live.
-        let context = unsafe { NodeRef::from_cell(context, &main_thread) };
+        let (mut main_thread, context) = unsafe { main_thread_and_node(context) };
         self.evaluate_with(&mut main_thread, context, result_type)
     }
 
@@ -378,67 +375,8 @@ impl Expression {
 /// The node must be live, and the call must be made on the main thread.
 pub unsafe fn version_of_tree(root: &NodeCell) -> u64 {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let root = unsafe { NodeRef::from_cell(root, &main_thread) };
+    let (_, root) = unsafe { main_thread_and_node(root) };
     tree_version::later_version(root)
-}
-
-/// The outcome of locating nodes with an XPath expression for WebDriver.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LocateNodesOutcome {
-    Located,
-    /// Evaluating the expression threw a "SyntaxError" DOMException.
-    SyntaxError,
-    /// Evaluating the expression threw another exception.
-    OtherError,
-}
-
-/// Appends the nodes the expression whose UTF-8 text is the `length` bytes at `selector` selects with `context` as the
-/// context node to `result`, in document order, as evaluating it with no resolver for ORDERED_NODE_SNAPSHOT_TYPE does,
-/// for WebDriver's locating nodes using XPath.
-/// https://w3c.github.io/webdriver-bidi/#locate-nodes-using-xpath
-///
-/// # Safety
-///
-/// The node must be live, the bytes live for the call, `result` the core of a DOM::RootedNodeList that lives for the
-/// call, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_xpath_locate_nodes(
-    context: &NodeCell,
-    selector: *const u8,
-    length: usize,
-    result: &RootedNodeListCore,
-) -> LocateNodesOutcome {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let context = unsafe { NodeRef::from_cell(context, &main_thread) };
-    // SAFETY: The bytes live for the call.
-    let selector = unsafe { ak::slice_from_raw_parts(selector, length) };
-    // SAFETY: The list lives for the call, and nothing else uses it.
-    let mut result = unsafe { RootedNodes::from_core(result) };
-
-    // A prefix has no namespace without a resolver, which throws a "NamespaceError" DOMException.
-    let expression = match Expression::compile_wtf8(selector, |_| Err(())) {
-        Ok(expression) => expression,
-        Err(CompileError::Syntax(_)) => return LocateNodesOutcome::SyntaxError,
-        Err(CompileError::Prefix(..)) => return LocateNodesOutcome::OtherError,
-    };
-    match expression.evaluate_with(&mut main_thread, context, ORDERED_NODE_SNAPSHOT_TYPE) {
-        Ok(Outcome::Nodes { nodes, .. }) => {
-            for node in nodes {
-                // SAFETY: The nodes of the outcome live in the trees of the context node and of its document, which the
-                //         caller keeps alive.
-                result.push(unsafe { NodeRef::from_cell_unchecked(node) });
-            }
-            LocateNodesOutcome::Located
-        }
-        Ok(_) => unreachable!("a node result type selects nodes"),
-        Err(EvaluateError::NotANodeSet) => LocateNodesOutcome::SyntaxError,
-        Err(_) => LocateNodesOutcome::OtherError,
-    }
 }
 
 /// A set of nodes without duplicates. If it isn't sorted, its order means nothing.
@@ -515,34 +453,6 @@ fn document_order(a: NodeRef, b: NodeRef) -> Ordering {
     } else {
         Ordering::Equal
     }
-}
-
-/// The node after this one in tree order, within the inclusive descendants of `stay_within` where one is given.
-fn next_in_pre_order(node: NodeRef, stay_within: Option<NodeRef>) -> Option<NodeRef> {
-    if let Some(first_child) = node.first_child() {
-        return Some(first_child);
-    }
-    let mut current = node;
-    loop {
-        if Some(current) == stay_within {
-            return None;
-        }
-        if let Some(next_sibling) = current.next_sibling() {
-            return Some(next_sibling);
-        }
-        current = current.parent()?;
-    }
-}
-
-/// The node before this one in tree order.
-fn previous_in_pre_order(node: NodeRef) -> Option<NodeRef> {
-    let Some(mut current) = node.previous_sibling() else {
-        return node.parent();
-    };
-    while let Some(last_child) = current.last_child() {
-        current = last_child;
-    }
-    Some(current)
 }
 
 fn namespace_matches(namespace: Option<&FlyStringField>, name: Option<&ak::Utf16FlyString>) -> bool {
@@ -1711,7 +1621,8 @@ fn function_lang(language: &ak::Utf16String, context: &Context) -> bool {
         };
         let Some(xml_lang) = element_core.attributes().iter().find(|attribute| {
             let name = attribute.name();
-            namespace_is(name.namespace(), XML_NAMESPACE) && units_equal_ascii(name.local_name().units(), "lang")
+            namespace_is(name.namespace(), XML_NAMESPACE)
+                && name.local_name().raw_identity() == ak::fly_string_raw!("lang")
         }) else {
             continue;
         };

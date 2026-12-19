@@ -4,15 +4,11 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibCore/AnonymousBuffer.h>
+#include "TestPageClient.h"
 #include <LibFetch/Loader/ContentBlocker.h>
-#include <LibGC/CellAllocator.h>
-#include <LibJS/Runtime/Realm.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/HTML/AttributeNames.h>
@@ -22,78 +18,25 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/Platform/FontPlugin.h>
 
-namespace {
-
-class TestPageClient final : public Web::PageClient {
-    GC_CELL(TestPageClient, Web::PageClient);
-    GC_DECLARE_ALLOCATOR(TestPageClient);
-
-public:
-    TestPageClient()
-        : m_palette(Gfx::PaletteImpl::create_with_anonymous_buffer(MUST(Core::AnonymousBuffer::create_with_size(sizeof(Gfx::SystemTheme)))))
-    {
-    }
-
-    virtual Web::PageId id() const override { return Web::PageId { 1 }; }
-    virtual Web::Page& page() override { return *m_page; }
-    virtual Web::Page const& page() const override { return *m_page; }
-    virtual bool is_connection_open() const override { return true; }
-    virtual Gfx::Palette palette() const override { return m_palette; }
-    virtual Web::DevicePixelRect screen_rect() const override { return {}; }
-    virtual double zoom_level() const override { return 1; }
-    virtual double device_pixel_ratio() const override { return 1; }
-    virtual double device_pixels_per_css_pixel() const override { return 1; }
-    virtual Web::CSS::PreferredColorScheme preferred_color_scheme() const override { return Web::CSS::PreferredColorScheme::Auto; }
-    virtual Web::CSS::PreferredContrast preferred_contrast() const override { return Web::CSS::PreferredContrast::Auto; }
-    virtual Web::CSS::PreferredMotion preferred_motion() const override { return Web::CSS::PreferredMotion::NoPreference; }
-    virtual size_t screen_count() const override { return 1; }
-    virtual Queue<Web::QueuedInputEvent>& input_event_queue() override { VERIFY_NOT_REACHED(); }
-    virtual void report_finished_handling_input_event(Web::PageId, u64, Web::EventResult) override { }
-    virtual Web::HTML::CrossProcessId allocate_cross_process_id() override { return { 1, m_next_cross_process_id++ }; }
-    virtual void request_frame() override { }
-    virtual void request_file(Web::FileRequest) override { }
-    virtual bool is_headless() const override { return true; }
-    virtual void visit_edges(Visitor& visitor) override
-    {
-        Base::visit_edges(visitor);
-        visitor.visit(m_page);
-    }
-
-    Gfx::Palette m_palette;
-    GC::Ptr<Web::Page> m_page;
-    u64 m_next_cross_process_id { 1 };
-};
-
-GC_DEFINE_ALLOCATOR(TestPageClient);
-
-static void install_font_plugin()
-{
-    static bool installed = [] {
-        static Web::Platform::FontPlugin font_plugin(false);
-        Web::Platform::FontPlugin::install(font_plugin);
-        return true;
-    }();
-    VERIFY(installed);
-}
-
-}
-
-TEST_CASE(replacing_custom_property_only_inline_blocks_updates_dependent_style)
+static GC::Ref<Web::DOM::Document> create_document()
 {
     install_font_plugin();
-    auto principal_realm = Web::Bindings::create_a_principal_javascript_realm();
-    VERIFY(principal_realm.ptr());
-    auto& vm = Web::Bindings::main_thread_vm();
-    auto client = vm.heap().allocate<TestPageClient>();
+    (void)Web::Bindings::create_a_window_for_testing();
+    auto client = GC::Heap::the().allocate<TestPageClient>();
     auto page = Web::Page::create(client);
     client->m_page = page.ptr();
     auto traversable = Web::HTML::LocalTraversableNavigable::create_a_new_top_level_traversable(page, nullptr, {});
     page->set_top_level_traversable(traversable);
     auto document = GC::Ref { *traversable->active_document() };
     if (!document->body())
-        MUST(document->populate_with_html_head_and_body());
+        document->populate_with_html_head_and_body();
+    return document;
+}
+
+TEST_CASE(replacing_custom_property_only_inline_blocks_updates_dependent_style)
+{
+    auto document = create_document();
     auto parent = MUST(Web::DOM::create_element(*document, "div"_utf16_fly_string, Web::Namespace::HTML));
     auto child = MUST(Web::DOM::create_element(*document, "div"_utf16_fly_string, Web::Namespace::HTML));
     MUST(document->body()->append_child(parent));
@@ -103,7 +46,7 @@ TEST_CASE(replacing_custom_property_only_inline_blocks_updates_dependent_style)
 
     auto replace_block = [&](Utf16View declarations, Utf16View expected_color) {
         auto block = Web::CSS::CSSStyleProperties::create({}, {});
-        MUST(block->set_css_text(declarations));
+        block->set_declarations_from_text(declarations);
         parent->set_inline_style(block);
         document->update_style();
         auto resolved = Web::CSS::CSSStyleProperties::create_resolved_style(Web::DOM::AbstractElement { *child });
@@ -117,18 +60,16 @@ TEST_CASE(replacing_custom_property_only_inline_blocks_updates_dependent_style)
 TEST_CASE(content_blocking_policy_isolated_between_pages)
 {
     install_font_plugin();
-    auto principal_realm = Web::Bindings::create_a_principal_javascript_realm();
-    VERIFY(principal_realm.ptr());
-    auto& vm = Web::Bindings::main_thread_vm();
+    (void)Web::Bindings::create_a_window_for_testing();
     auto make_page = [&] {
-        auto client = vm.heap().allocate<TestPageClient>();
+        auto client = GC::Heap::the().allocate<TestPageClient>();
         auto page = Web::Page::create(client);
         client->m_page = page.ptr();
         auto traversable = Web::HTML::LocalTraversableNavigable::create_a_new_top_level_traversable(page, nullptr, {});
         page->set_top_level_traversable(traversable);
         auto& document = *traversable->active_document();
         if (!document.body())
-            MUST(document.populate_with_html_head_and_body());
+            document.populate_with_html_head_and_body();
         auto element = MUST(Web::DOM::create_element(document, "div"_utf16_fly_string, Web::Namespace::HTML));
         element->set_attribute_value(Web::HTML::AttributeNames::class_, "advertisement"_utf16);
         MUST(document.body()->append_child(element));
@@ -165,3 +106,73 @@ TEST_CASE(content_blocking_policy_isolated_between_pages)
     EXPECT(!first_document.content_blocker_style_sheet().is_empty());
     MUST(blocker.set_patterns({}));
 }
+
+#ifdef AK_OS_MACOS
+TEST_CASE(generic_font_families_follow_the_content_language)
+{
+    auto document = create_document();
+    auto parent = GC::Ref { *document->body() };
+    auto child = MUST(Web::DOM::create_element(*document, "span"_utf16_fly_string, Web::Namespace::HTML));
+    auto grandchild = MUST(Web::DOM::create_element(*document, "span"_utf16_fly_string, Web::Namespace::HTML));
+    MUST(parent->append_child(child));
+    MUST(child->append_child(grandchild));
+    auto check = [&](Utf16View language, Utf16FlyString const& expected) {
+        child->set_attribute_value(Web::HTML::AttributeNames::lang, language);
+        document->update_style();
+        bool installed = false;
+        Gfx::FontDatabase::the().for_each_typeface_with_family_name(expected, [&](auto const&) { installed = true; });
+        auto const& actual = grandchild->computed_style()->font_list().first_available_font().family();
+        EXPECT_EQ(actual, installed ? expected : parent->computed_style()->font_list().first_available_font().family());
+    };
+
+    MUST(parent->style()->set_property(Web::CSS::PropertyID::FontFamily, "sans-serif, 'Songti SC'"_utf16));
+    check("zh"_utf16, "PingFang SC"_utf16_fly_string);
+    check("zh-Hant-CN"_utf16, "PingFang TC"_utf16_fly_string);
+    check("JA-jp"_utf16, "Hiragino Sans"_utf16_fly_string);
+    check("ko"_utf16, "Apple SD Gothic Neo"_utf16_fly_string);
+    MUST(parent->style()->set_property(Web::CSS::PropertyID::FontFamily, "serif, 'Heiti SC'"_utf16));
+    check("zh-Hans-TW"_utf16, "Songti SC"_utf16_fly_string);
+    check("zh-TW"_utf16, "Songti TC"_utf16_fly_string);
+    check("zh-HK"_utf16, "Songti TC"_utf16_fly_string);
+    check("ja"_utf16, "Hiragino Mincho ProN"_utf16_fly_string);
+    check("ko"_utf16, "AppleMyungjo"_utf16_fly_string);
+}
+
+TEST_CASE(generic_fonts_follow_font_feature_values_changes)
+{
+    auto document = create_document();
+    auto target = MUST(Web::DOM::create_element(*document, "span"_utf16_fly_string, Web::Namespace::HTML));
+    MUST(document->body()->append_child(target));
+    MUST(target->style()->set_property(Web::CSS::PropertyID::FontVariantAlternates, "styleset(foo)"_utf16));
+    auto has_styleset = [&] {
+        document->update_style();
+        auto const& font = target->computed_style()->font_list().first_available_font();
+        return font.features().contains_slow(Gfx::ShapeFeature { { 's', 's', '0', '1' }, 1 });
+    };
+    auto check = [&](Utf16View language, Utf16View generic, Utf16FlyString const& family) {
+        bool installed = false;
+        Gfx::FontDatabase::the().for_each_typeface_with_family_name(family, [&](auto const&) { installed = true; });
+        if (!installed)
+            return;
+        target->set_attribute_value(Web::HTML::AttributeNames::lang, language);
+        MUST(target->style()->set_property(Web::CSS::PropertyID::FontFamily, generic));
+        auto style = MUST(Web::DOM::create_element(*document, "style"_utf16_fly_string, Web::Namespace::HTML));
+        MUST(style->set_text_content(Utf16String::formatted("@font-feature-values '{}' {{ @styleset {{ foo: 1; }} }}", family)));
+        MUST(document->body()->append_child(style));
+        EXPECT(has_styleset());
+        style->remove();
+        EXPECT(!has_styleset());
+        MUST(document->body()->append_child(style));
+        EXPECT(has_styleset());
+        style->remove();
+    };
+    check("ja"_utf16, "serif"_utf16, "Hiragino Mincho ProN"_utf16_fly_string);
+    check("ja"_utf16, "sans-serif"_utf16, "Hiragino Sans"_utf16_fly_string);
+    check("zh"_utf16, "serif"_utf16, "Songti SC"_utf16_fly_string);
+    check("zh"_utf16, "sans-serif"_utf16, "PingFang SC"_utf16_fly_string);
+    check("zh-Hant"_utf16, "serif"_utf16, "Songti TC"_utf16_fly_string);
+    check("zh-Hant"_utf16, "sans-serif"_utf16, "PingFang TC"_utf16_fly_string);
+    check("ko"_utf16, "serif"_utf16, "AppleMyungjo"_utf16_fly_string);
+    check("ko"_utf16, "sans-serif"_utf16, "Apple SD Gothic Neo"_utf16_fly_string);
+}
+#endif

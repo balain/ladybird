@@ -6,6 +6,7 @@
 
 //! CSS transition decisions.
 
+use crate::css::property_metadata::property_id::DISPLAY;
 use crate::css::style_value::StyleValueData;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -178,7 +179,7 @@ fn property_values_are_transitionable(
     result.value.is_some()
 }
 
-fn values_equal(first: *const StyleValueData, second: *const StyleValueData) -> bool {
+pub(crate) fn values_equal(first: *const StyleValueData, second: *const StyleValueData) -> bool {
     assert!(!first.is_null());
     assert!(!second.is_null());
     let (first, second) = unsafe { (&*first, &*second) };
@@ -190,41 +191,22 @@ fn decide_transition(
     input: &TransitionProperty,
     values_originate_from_current_color: bool,
 ) -> FfiTransitionAction {
-    let before_change_value_differs = input.has_matching_transition
-        && !values_originate_from_current_color
-        && !values_equal(input.before_change_value, input.after_change_value);
     let existing_end_value_differs = input.has_matching_transition
         && (input.has_running_transition || input.has_completed_transition)
         && !values_equal(input.existing_end_value, input.after_change_value);
-    let current_value_equals_after = input.has_matching_transition
-        && input.has_running_transition
-        && values_equal(input.current_value, input.after_change_value);
-    let reversing_start_value_equals_after = input.has_matching_transition
-        && input.has_running_transition
-        && values_equal(input.reversing_adjusted_start_value, input.after_change_value);
-
     // https://drafts.csswg.org/css-transitions/#transition-combined-duration
     // Define the combined duration of the transition as the sum of max(matching transition duration, 0s) and the matching transition delay.
     let combined_duration = input.duration.max(0.0) + input.delay;
-    let before_after_transitionable = input.has_matching_transition
-        && before_change_value_differs
-        && property_values_are_transitionable(
+    // Checking transitionability can interpolate the two values. Wait until we know which pair the algorithm needs.
+    let can_transition_from = |value| {
+        property_values_are_transitionable(
             context,
             input.property_id,
-            input.before_change_value,
+            value,
             input.after_change_value,
             input.allow_discrete,
-        );
-    let current_after_transitionable = current_value_equals_after
-        || input.has_running_transition
-            && existing_end_value_differs
-            && property_values_are_transitionable(
-                context,
-                input.property_id,
-                input.current_value,
-                input.after_change_value,
-                input.allow_discrete,
-            );
+        )
+    };
     let mut action = FfiTransitionAction {
         property_id: input.property_id,
         custom_name: 0,
@@ -250,10 +232,11 @@ fn decide_transition(
     // - the combined duration is greater than 0s,
     if !input.has_running_transition
         && input.has_matching_transition
-        && before_change_value_differs
-        && before_after_transitionable
         && (!input.has_completed_transition || existing_end_value_differs)
         && combined_duration > 0.0
+        && !values_originate_from_current_color
+        && !values_equal(input.before_change_value, input.after_change_value)
+        && can_transition_from(input.before_change_value)
     {
         // then implementations must remove the completed transition (if present) from the set of completed transitions
         // and start a transition whose:
@@ -296,21 +279,21 @@ fn decide_transition(
     if input.has_running_transition && existing_end_value_differs {
         // 1. If the current value of the property in the running transition is equal to the value of the property in the after-change style, or if
         //    these two values are not transitionable, then implementations must cancel the running transition.
-        if current_value_equals_after || !current_after_transitionable {
+        if values_equal(input.current_value, input.after_change_value) || !can_transition_from(input.current_value) {
             action.kind = FfiTransitionActionKind::Cancel;
             return action;
         }
 
         // 2. Otherwise, if the combined duration is less than or equal to 0s, or if the current value of the property in the running transition is
         //    not transitionable with the value of the property in the after-change style, then implementations must cancel the running transition.
-        if combined_duration <= 0.0 || !current_after_transitionable {
+        if combined_duration <= 0.0 {
             action.kind = FfiTransitionActionKind::Cancel;
             return action;
         }
 
         // 3. Otherwise, if the reversing-adjusted start value of the running transition is the same as the value of the property in the after-change style
         //    (see the section on reversing of transitions for why these case exists),
-        if reversing_start_value_equals_after {
+        if values_equal(input.reversing_adjusted_start_value, input.after_change_value) {
             // implementations must cancel the running transition and start a new transition whose:
             // - reversing-adjusted start value is the end value of the running transition,
             // - reversing shortening factor is the absolute value, clamped to the range [0, 1], of the sum of:
@@ -397,13 +380,24 @@ pub(crate) fn records_compute_differently(
     }
 }
 
+// Whether the computed value of the property is the currentcolor keyword, or a list of nothing else, which a change of
+// color alone leaves the same. A value that holds currentcolor among other parts, like a shadow, can change in those.
 fn originates_from_current_color(longhands: crate::css::style::ViewLonghands<'_>, property_id: u16) -> bool {
     let value = longhands
         .inheritance_dependent_value(property_id)
         .filter(|value| crate::css::style_value::retained_value_depends_on_current_color(value))
         .or_else(|| longhands.handle(property_id))
         .expect("a transition property must have a computed value");
-    crate::css::style_value::retained_value_depends_on_current_color(value)
+    match value.data() {
+        StyleValueData::ValueList { values, .. } => {
+            !values.as_slice().is_empty()
+                && values
+                    .as_slice()
+                    .iter()
+                    .all(|value| value_is_current_color(value.data()))
+        }
+        value => value_is_current_color(value),
+    }
 }
 
 fn prepare_transition_values(
@@ -472,6 +466,88 @@ pub(crate) struct TransitionDecision {
 }
 
 impl TransitionDecision {
+    /// https://drafts.csswg.org/css-transitions-2/#starting
+    /// `actions` as the step takes them, which start nothing where it leaves its target unrendered.
+    pub(crate) fn actions_for_rendering<'a>(
+        &self,
+        actions: &'a [FfiTransitionAction],
+        existing: &[FfiExistingTransition],
+    ) -> std::borrow::Cow<'a, [FfiTransitionAction]> {
+        use FfiTransitionActionKind as Kind;
+        if self.renders_target(actions, existing) {
+            return actions.into();
+        }
+        // Implementations must also cancel any running transitions on elements that are no longer being rendered and
+        // remove transitions on them from the set of completed transitions.
+        let held = |action: &FfiTransitionAction| {
+            existing.iter().find(|transition| {
+                transition.property_id == action.property_id && transition.custom_name == action.custom_name
+            })
+        };
+        let actions = actions.iter().map(|action| {
+            let kind = match action.kind {
+                Kind::None => match held(action) {
+                    Some(transition) if transition.running => Kind::Cancel,
+                    Some(_) => Kind::Remove,
+                    None => Kind::None,
+                },
+                Kind::Start => Kind::None,
+                Kind::RemoveAndStart => Kind::Remove,
+                Kind::CancelRemoveAndStart => Kind::Cancel,
+                kind => kind,
+            };
+            FfiTransitionAction {
+                kind,
+                start_value: std::ptr::null(),
+                ..*action
+            }
+        });
+        actions.collect()
+    }
+
+    /// Whether the target's `display` is other than `none` as the step's style change event samples it. A transition of
+    /// `display` that the step starts decides this, else the composed animations and retained transitions do.
+    fn renders_target(&self, actions: &[FfiTransitionAction], existing: &[FfiExistingTransition]) -> bool {
+        let display_action = actions.iter().find(|action| action.property_id == DISPLAY);
+        if let Some(action) = display_action.filter(|action| !action.start_value.is_null()) {
+            // SAFETY: The records of a started transition hold its timing function.
+            let progress = unsafe { action.timing_function.as_ref() }
+                .and_then(crate::css::style::effect_descriptions::easing_from_computed_timing_function)
+                .map(|easing| started_transition_timing(action, easing))
+                .and_then(|timing| timing.key(&timing.easing))
+                .map(crate::animations::keyframes::offset_of_key);
+            if let Some(progress) = progress {
+                // https://drafts.csswg.org/css-display-4/#display-animation
+                // During interpolation between none and any other display value, p values between 0 and 1 map to the
+                // non-none value.
+                // NB: The step transitions `display` toward its after-change value, so only one toward `none` can leave
+                //     the target unrendered, once its eased progress reaches 1.
+                // SAFETY: The records of a started transition hold its end value.
+                let toward_none = matches!(unsafe { action.end_value.as_ref() }, Some(StyleValueData::Display { raw })
+                    if crate::css::style_compute::display_is_none(*raw));
+                return progress < 1.0 || !toward_none;
+            }
+        }
+
+        // A transition supplies the overlay's `display` after the step only where the step keeps one of `display` that
+        // has not ended.
+        // FIXME: Tell which transition supplied the overlay's `display`, and read that of the animations beneath one
+        //        the step ends instead of the target's own.
+        let keeps_display_transition = display_action
+            .is_some_and(|action| action.kind == FfiTransitionActionKind::None)
+            && existing.iter().any(|transition| {
+                transition.property_id == DISPLAY && transition.custom_name == 0 && !transition.ended
+            });
+
+        // FIXME: Where the target's own `display` becomes `none`, the host then terminates the CSS animations that may
+        //        have kept it rendered here.
+        let after = crate::css::style::StyleRecordView::of_host_record(&self.after);
+        let overlay = after.animated_overlay.filter(|overlay| {
+            keeps_display_transition || overlay.get(DISPLAY).is_some_and(|entry| !entry.result_of_transition)
+        });
+        !after.longhands().effective_display(overlay).is_none()
+    }
+
     /// Runs the CSS Transitions decision algorithm for every property the after-change style's `transition-*` values
     /// name, then for every property of an `existing` transition they do not name, and answers one action per property
     /// in that order. The transitions resolve their transforms against `reference_box`, the transform reference box of
@@ -490,19 +566,7 @@ impl TransitionDecision {
         {
             return Vec::new();
         }
-        let entries = crate::css::style_compute::transition_entries(after_longhands);
-        self.decide_entries(engine, reference_box, &entries, existing)
-    }
-
-    /// As `decide`, for the after-change style's `entries`.
-    fn decide_entries(
-        &self,
-        engine: &crate::css::style::StyleEngine,
-        reference_box: Option<crate::css::css_pixels::CssPixelRect>,
-        entries: &[TransitionEntry],
-        existing: &[FfiExistingTransition],
-    ) -> Vec<FfiTransitionAction> {
-        self.decide_over(engine, reference_box, None, entries, existing)
+        self.decide_over(engine, reference_box, None, None, existing)
     }
 
     /// What the values of the decision interpolate in, with `after_overlay` over the after-change record.
@@ -610,14 +674,14 @@ impl TransitionDecision {
         decisions
     }
 
-    /// As `decide_entries`, with `after_overlay` in place of the after-change record's overlay where it is given: the
-    /// current values of the target's running transitions, which the record holds none of.
+    /// As `decide`, using the caller's transition entries and animated values where given. A hover step has
+    /// already expanded the entries and sampled the running transitions over the after-change record.
     fn decide_over(
         &self,
         engine: &crate::css::style::StyleEngine,
         reference_box: Option<crate::css::css_pixels::CssPixelRect>,
         after_overlay: Option<&crate::css::animated_overlay::AnimatedOverlay>,
-        entries: &[TransitionEntry],
+        entries: Option<&[TransitionEntry]>,
         existing: &[FfiExistingTransition],
     ) -> Vec<FfiTransitionAction> {
         let element = self.element;
@@ -634,6 +698,28 @@ impl TransitionDecision {
         let inherits_animated_values = |element: crate::css::style::tree::StyleNodeID| {
             *ancestors_hold_animated_values.get_or_init(|| engine.ancestors_hold_animated_values(element))
         };
+        let shared_longhands = before_longhands.shared_with(after_longhands);
+        let filtered_entries;
+        let entries = if let Some(entries) = entries {
+            entries
+        } else {
+            // OPTIMIZATION: Avoid expanding `all` into hundreds of entries that the filter below would
+            //               discard. Keep shared values where an animation may change them or there's a
+            //               transition to act on.
+            filtered_entries = crate::css::style_compute::transition_entries(after_longhands, || {
+                if element.is_some_and(inherits_animated_values) {
+                    return None;
+                }
+                let animated = before_overlay
+                    .into_iter()
+                    .chain(after_overlay)
+                    .flat_map(|overlay| overlay.entries())
+                    .map(|entry| entry.property);
+                let active = animated.chain(existing.iter().map(|transition| transition.property_id));
+                Some(shared_longhands.longhands_to_compare(crate::css::computed_values::longhand_mask(active)))
+            });
+            &filtered_entries
+        };
         let matched = entries
             .iter()
             .map(|entry| (entry.property_id, Some(entry), existing_for(entry.property_id)));
@@ -644,22 +730,21 @@ impl TransitionDecision {
             })
             .map(|existing| (existing.property_id, None, Some(existing)));
         // OPTIMIZATION: A `transition: all` entry names every longhand, and a style change moves few of them. A
-        //               longhand that both records hold the very same value of, with no overlay over either, no
+        //               longhand that both records hold the very same value of, with no overlay entry for it, no
         //               animated value to inherit and no transition to act on, is one the step leaves alone.
-        let shared_longhands = (before_overlay.is_none() && after_overlay.is_none())
-            .then(|| before_longhands.shared_with(after_longhands))
-            .flatten();
         matched
             .chain(unmatched)
             .filter(|&(property_id, _, existing)| {
                 let holds_the_same_value = existing.is_none()
-                    && shared_longhands.is_some_and(|shared| shared.holds(property_id))
+                    && shared_longhands.holds(property_id)
+                    && before_overlay.is_none_or(|overlay| overlay.get(property_id).is_none())
+                    && after_overlay.is_none_or(|overlay| overlay.get(property_id).is_none())
                     && !element.is_some_and(|element| {
                         after_longhands.is_inherited(property_id) && inherits_animated_values(element)
                     });
                 !holds_the_same_value
             })
-            .map(|(property_id, entry, existing)| {
+            .filter_map(|(property_id, entry, existing)| {
                 let mut property = TransitionProperty::new(property_id, entry, existing);
                 let inherited_animation = element
                     .filter(|&element| {
@@ -677,23 +762,22 @@ impl TransitionDecision {
                     inherited_animation,
                     &mut property,
                 );
-                // OPTIMIZATION: The values originating from currentColor only matters where they differ, and finding out
-                //               reads both tables. A shared value differs from nothing; values compared equal leave the
-                //               decision alone anyway.
+                // Without a transition to update, the only possible action is to start one, which
+                // requires different before- and after-change values.
+                let same_value = std::ptr::eq(property.before_change_value, property.after_change_value);
+                if same_value && existing.is_none() {
+                    return None;
+                }
                 let values_originate_from_current_color =
                     overlay_values_originate_from_current_color.unwrap_or_else(|| {
-                        !std::ptr::eq(property.before_change_value, property.after_change_value)
+                        !same_value
                             && originates_from_current_color(before_longhands, property_id)
                             && originates_from_current_color(after_longhands, property_id)
                     });
-                decide_transition(&context, &property, values_originate_from_current_color)
-            })
-            // A property the step leaves alone that holds no transition is one every consumer of the step leaves alone
-            // where the step names no action for it.
-            .filter(|action| {
-                action.kind != FfiTransitionActionKind::None
-                    || !action.start_value.is_null()
-                    || existing_for(action.property_id).is_some()
+                let action = decide_transition(&context, &property, values_originate_from_current_color);
+                // Keep no-op actions only for existing transitions.
+                (existing.is_some() || action.kind != FfiTransitionActionKind::None || !action.start_value.is_null())
+                    .then_some(action)
             })
             .collect()
     }
@@ -868,9 +952,10 @@ fn transition_values(
 }
 
 impl RowTransitions {
-    /// Whether the before-change style of the step `row` owes is under `display: none`, from which the step starts
-    /// nothing.
-    fn moves_from_display_none(
+    /// Whether the step `row` owes has no before-change style to start transitions from: the host holds no style for
+    /// the element, as below an element it did not display, or held none before the epoch, or the style it moves from
+    /// is under `display: none`.
+    fn moves_from_no_rendered_style(
         engine: &crate::css::style::StyleEngine,
         row: &crate::css::style::bridge::FfiStyleDelta,
     ) -> bool {
@@ -880,6 +965,9 @@ impl RowTransitions {
         if !row.owes_a_transition_step || row.owes_an_animation_plan || row.pseudo_kind != u8::MAX {
             return false;
         }
+        if !engine.host_holds_style(node) || matches!(engine.transition_baseline(node, u8::MAX), Some(None)) {
+            return true;
+        }
         Self::before_change_record(engine, node, row).is_some_and(|before| {
             crate::css::style::StyleRecordView::of_host_record(before).dependency_flags
                 & crate::css::computed_longhand_table::IN_DISPLAY_NONE_SUBTREE
@@ -887,8 +975,8 @@ impl RowTransitions {
         })
     }
 
-    /// The before-change style of the step `row` owes its element `node`: the record the epoch keeps for it, or else
-    /// the record it held.
+    /// The before-change style of the step `row` owes its element `node`: the record the epoch keeps for it, none where
+    /// the element held no style before the epoch, or else the record it held.
     fn before_change_record<'a>(
         engine: &'a crate::css::style::StyleEngine,
         node: crate::css::style::tree::StyleNodeID,
@@ -896,7 +984,7 @@ impl RowTransitions {
     ) -> Option<&'a std::sync::Arc<crate::css::style::pipeline::Record>> {
         engine
             .transition_baseline(node, u8::MAX)
-            .or_else(|| engine.host_record(row.old_style_record))
+            .unwrap_or_else(|| engine.host_record(row.old_style_record))
     }
 
     /// Decides the step `row` owes, with the transform reference box of the element's box where one is known, or
@@ -947,11 +1035,19 @@ impl RowTransitions {
         let before_view = crate::css::style::StyleRecordView::of_host_record(&before);
         let after_view = crate::css::style::StyleRecordView::of_host_record(&after);
         let after_longhands = after_view.longhands();
-        if before_view.dependency_flags & crate::css::computed_longhand_table::IN_DISPLAY_NONE_SUBTREE != 0 {
+        if (before_view.dependency_flags | after_view.dependency_flags)
+            & crate::css::computed_longhand_table::IN_DISPLAY_NONE_SUBTREE
+            != 0
+        {
             return Err("a style under display: none");
         }
         if after_view.animated_overlay.is_some() {
             return Err("an animated record");
+        }
+        // The host holds the custom property values a transition runs over.
+        let custom_entries = crate::css::style_compute::custom_property_transition_entries(after_longhands);
+        if !custom_entries.is_empty() && !same_custom_properties(&before, &after) {
+            return Err("a transition of a custom property");
         }
         // A declaration whose delay and duration are each the single value 0s starts nothing, so it matters only to an
         // element running transitions it could cancel, as `TransitionDecision::decide` has it.
@@ -960,14 +1056,13 @@ impl RowTransitions {
         {
             Vec::new()
         } else {
-            crate::css::style_compute::transition_entries(after_longhands)
+            // OPTIMIZATION: `all` names transform. Without its reference box we will leave the step to
+            //               the host, so avoid expanding `all` into hundreds of longhands just to find it.
+            if reference_box.is_none() && custom_entries.names_all_properties() {
+                return Err("a transition of transform");
+            }
+            crate::css::style_compute::transition_entries(after_longhands, || None)
         };
-        // The host holds the custom property values a transition runs over.
-        if !crate::css::style_compute::custom_property_transition_entries(after_longhands).is_empty()
-            && !same_custom_properties(&before, &after)
-        {
-            return Err("a transition of a custom property");
-        }
         // A transform interpolates against the box it transforms.
         if reference_box.is_none() && entries.iter().any(|entry| entry.property_id == prop::TRANSFORM) {
             return Err("a transition of transform");
@@ -1005,6 +1100,7 @@ impl RowTransitions {
                 for transition in &running {
                     if let Some(current_key) = transition.key {
                         composed.push(crate::css::animation::SampledAnimationEffect {
+                            accumulated_iterations: 0.0,
                             description: transition.description.clone(),
                             current_key,
                         });
@@ -1031,7 +1127,13 @@ impl RowTransitions {
             after,
             element: Some(node),
         };
-        let actions = decision.decide_over(engine, reference_box, after_overlay.as_deref(), &entries, &existing);
+        let actions = decision.decide_over(
+            engine,
+            reference_box,
+            after_overlay.as_deref(),
+            Some(&entries),
+            &existing,
+        );
         let TransitionDecision { before, after, .. } = decision;
         Ok(Self {
             node,
@@ -1153,6 +1255,7 @@ impl FreshTransitionSample {
         let mut composed = crate::css::style_compute::SampledEffects::new();
         for effect in &fresh {
             composed.push(crate::css::animation::SampledAnimationEffect {
+                accumulated_iterations: 0.0,
                 description: effect.description().clone(),
                 current_key: effect.key()?,
             });
@@ -1466,9 +1569,18 @@ impl HoverTransitions {
         at: f64,
         lane: Option<LaneTransitions<'_>>,
     ) -> Result<Option<Self>, &'static str> {
-        // NB: As the host's step, a move from a style under `display: none` starts no transition, and an element there
-        //     runs none.
-        if RowTransitions::moves_from_display_none(engine, row) {
+        // NB: As the host's step, a move from no style or from one under `display: none` starts no transition, and an
+        //     element there runs none, unless the move renders it and it starts them from its starting style, which
+        //     the host computes.
+        if RowTransitions::moves_from_no_rendered_style(engine, row) {
+            let renders = engine.host_record(row.new_style_record).is_some_and(|after| {
+                crate::css::style::StyleRecordView::of_host_record(after).dependency_flags
+                    & crate::css::computed_longhand_table::IN_DISPLAY_NONE_SUBTREE
+                    == 0
+            });
+            if renders && engine.has_starting_style_rules() {
+                return Err("transitions from a starting style");
+            }
             return Ok(None);
         }
         let decision = RowTransitions::decide(engine, row, reference_box, Some(at), lane)?;
@@ -1654,6 +1766,7 @@ impl HoverTransitions {
                 continue;
             };
             composed.push(crate::css::animation::SampledAnimationEffect {
+                accumulated_iterations: 0.0,
                 description: effect.description().clone(),
                 current_key,
             });
@@ -1898,7 +2011,7 @@ mod tests {
                 timing_function_output: 0.0,
                 reversing_shortening_factor: 1.0,
             };
-            let actions = decision.decide_over(&engine, None, None, std::slice::from_ref(&entry), &[existing]);
+            let actions = decision.decide_over(&engine, None, None, Some(std::slice::from_ref(&entry)), &[existing]);
             assert_eq!(actions[0].kind, FfiTransitionActionKind::RemoveAndStart);
             actions[0].start_value
         };

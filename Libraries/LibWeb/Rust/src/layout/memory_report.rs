@@ -108,7 +108,10 @@ impl LayoutMemoryReport {
                 .map_or(0, |payload| self.sizer.arc_shallow(payload));
             self.add(
                 LayoutMemoryOwner::Fragments,
-                shallow + crate::heap_size::vec_bytes(&fragment.children) + placements + payload,
+                shallow
+                    + fragment.children.len() * size_of::<super::fragment_tree::FragmentLink>()
+                    + placements
+                    + payload,
             );
             if let Some(content) = &fragment.line_data {
                 self.add_inline_content(content);
@@ -119,22 +122,20 @@ impl LayoutMemoryReport {
 
     /// Counts `content`, if the report reaches it for the first time.
     pub(crate) fn add_inline_content(&mut self, content: &Arc<InlineContent>) {
-        use crate::heap_size::vec_bytes;
         let mut bytes = self.sizer.arc_shallow(content);
         if bytes == 0 {
             return;
         }
-        bytes += vec_bytes(&content.lines)
-            + vec_bytes(&content.fragments)
-            + vec_bytes(&content.inline_box_pieces)
-            + vec_bytes(&content.items)
-            + vec_bytes(&content.elided_content_rects)
+        bytes += size_of_val(&*content.lines)
+            + size_of_val(&*content.fragments)
+            + size_of_val(&*content.inline_box_pieces)
+            + size_of_val(&*content.items)
             + content.inline_boxes.heap_bytes()
             + content.text_fragments.heap_bytes()
             + content.glyph_ink_of_lines.heap_bytes()
-            + content.lines_after_clamp_point_rect.as_deref().map_or(0, size_of_val)
-            + content.inline_box_rects_after_clamp.as_deref().map_or(0, size_of_val);
+            + content.rare_heap_bytes();
         for fragment in &content.fragments {
+            bytes += fragment.content_baselines.as_deref().map_or(0, size_of_val);
             let Some(run) = &fragment.glyph_run else {
                 continue;
             };
@@ -152,30 +153,12 @@ impl LayoutMemoryReport {
     }
 }
 
-/// The name of the layout memory owner at `index`, with its length written out, or null past the last one.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_memory_owner_name(index: usize, out_name_length: &mut usize) -> *const u8 {
-    let Some(owner) = LayoutMemoryOwner::ALL.get(index) else {
-        return std::ptr::null();
-    };
-    let name = owner.name();
-    *out_name_length = name.len();
-    name.as_ptr()
-}
-
-/// What the document's layout holds on the heap, by owner: the bytes of each owner in the order
-/// `layout_memory_owner_name` names them, with the slots its arena holds, those of them that hold a live row, and the
-/// rows the host made a layout node for.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_memory_report(
+/// What the layout of the host's document holds on the heap, by owner.
+pub(crate) fn layout_memory_report(
     host: &crate::render_state::DocumentHost,
-    read: &crate::render_state::BegunRead,
-    out_bytes: ak::SpanMut<'_, u64>,
-    out_slots: &mut u64,
-    out_live_rows: &mut u64,
-    out_layout_nodes: &mut u64,
-) -> usize {
-    let mut report = host.ask(read, |state| {
+    wait: impl crate::render_state::RenderWait,
+) -> LayoutMemoryReport {
+    let mut report = host.ask(wait, |state| {
         let mut report = LayoutMemoryReport::default();
         let handle = state.arena_handle_mut();
         handle.arena().report_memory(&mut report);
@@ -185,11 +168,5 @@ pub extern "C" fn layout_memory_report(
     let shells = host.host_tables().shells.borrow();
     report.layout_nodes = shells.len();
     report.add(LayoutMemoryOwner::LayoutNodeTable, crate::heap_size::map_bytes(&shells));
-    for (slot, owner) in out_bytes.into_slice().iter_mut().zip(LayoutMemoryOwner::ALL) {
-        *slot = report.bytes(*owner) as u64;
-    }
-    *out_slots = report.slots as u64;
-    *out_live_rows = report.live_rows as u64;
-    *out_layout_nodes = report.layout_nodes as u64;
-    LayoutMemoryOwner::COUNT
+    report
 }

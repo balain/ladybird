@@ -32,8 +32,6 @@ struct ClassifiedUserInput {
 };
 
 WEBVIEW_API ClassifiedUserInput classify_user_input(StringView, AppendTLD = AppendTLD::No);
-// Like classify_user_input(), but without checking whether the text names a local file that exists, such as "setup.py".
-// An absolute path is still taken for a file: URL. This suits text that did not come from the user.
 WEBVIEW_API ClassifiedUserInput classify_user_input_ignoring_local_files(StringView, AppendTLD = AppendTLD::No);
 WEBVIEW_API Optional<URL::URL> sanitize_url(StringView, Optional<SearchEngine> const& search_engine = {}, AppendTLD = AppendTLD::No);
 WEBVIEW_API bool location_looks_like_url(StringView, AppendTLD = AppendTLD::No);
@@ -63,5 +61,9 @@ WEBVIEW_API ByteString image_filename_with_extension(ByteString filename, String
 
 // The URL that the browsing history records for a visit to the URL, if history records it at all.
 WEBVIEW_API Optional<String> normalize_url_for_history(URL::URL const&);
+
+WEBVIEW_API URL::URL favicon_page_url(URL::URL);
+WEBVIEW_API Optional<String> favicon_site_key(URL::URL const&);
+WEBVIEW_API bool is_root_favicon(URL::URL const& page_url, URL::URL const& icon_url);
 
 }

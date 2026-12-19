@@ -10,8 +10,13 @@
 //! (and not executable) for the duration of the copy: memory is never writable and executable at once. On Linux
 //! x86-64 with memory protection keys, the pages are writable and executable, but a protection key, allocated before
 //! the process has threads, keeps every thread from writing them except the one writing code, while it writes. On
-//! macOS, chunks are MAP_JIT mappings whose write protection is toggled per thread instead. On Windows, chunks are only
-//! reserved, and pages get committed when code is first written to them.
+//! macOS, chunks are MAP_JIT mappings whose write protection is toggled per thread instead.
+//!
+//! On Windows, chunks are only reserved, and pages get committed when code is first written to them, writable and
+//! executable. Windows has nothing that keeps all threads but one from writing a page, and changing the protection of
+//! pages around every write takes two system calls that each interrupt every processor the process runs on, which
+//! made installing code several percent of the time of a page that compiles a lot. Other engines write their code the
+//! same way where the system offers no cheaper protection.
 //!
 //! Every VM has its own chunks, which only the VM's thread writes and runs code in, so flipping the protection of
 //! pages that hold other installed code is safe.
@@ -133,6 +138,9 @@ struct Chunk {
     size: usize,
     /// Whether the protection key guards writes to the chunk.
     has_protection_key: bool,
+    /// Which pages of the chunk are committed for code, a bit for each.
+    #[cfg(windows)]
+    committed_pages: RefCell<Vec<u64>>,
 }
 
 impl Chunk {
@@ -175,6 +183,7 @@ impl Chunk {
                 start: chunk,
                 size,
                 has_protection_key: false,
+                committed_pages: RefCell::new(vec![0; size.div_ceil(page_size()).div_ceil(64)]),
             }
         }
         #[cfg(not(any(target_os = "macos", windows)))]
@@ -219,6 +228,83 @@ impl Chunk {
         let start = self.start as usize;
         (start..start + self.size).contains(&(address as usize))
     }
+
+    /// Gives the memory of the pages from `start` to `end` back to the system. They hold no code.
+    fn release_pages(&self, start: usize, end: usize) {
+        #[cfg(target_os = "macos")]
+        {
+            // NB: Unlike MADV_DONTNEED, this takes the pages out of the process's footprint right away.
+            // SAFETY: The pages lie in the chunk, and no code runs in them.
+            let result = unsafe { libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_FREE_REUSABLE) };
+            assert_eq!(result, 0, "releasing JIT code memory failed");
+        }
+        #[cfg(windows)]
+        {
+            // SAFETY: The pages lie in the chunk, and no code runs in them.
+            unsafe { windows_code_memory::decommit(start as *mut u8, end - start) };
+            let mut committed = self.committed_pages.borrow_mut();
+            for page in self.page_index(start)..self.page_index(end) {
+                committed[page / 64] &= !(1 << (page % 64));
+            }
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            // SAFETY: The pages lie in the chunk, and no code runs in them.
+            let result = unsafe { libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_DONTNEED) };
+            assert_eq!(result, 0, "releasing JIT code memory failed");
+        }
+    }
+
+    #[cfg(windows)]
+    fn page_index(&self, address: usize) -> usize {
+        (address - self.start as usize) / page_size()
+    }
+
+    /// Commits the pages from `start` to `end` that are not committed for code, writable and executable. Most writes go
+    /// to pages that are, and then this makes no system call.
+    #[cfg(windows)]
+    fn commit_pages(&self, start: usize, end: usize) {
+        let mut committed = self.committed_pages.borrow_mut();
+        let is_committed = |committed: &[u64], page: usize| committed[page / 64] & (1 << (page % 64)) != 0;
+        let (mut page, last) = (self.page_index(start), self.page_index(end));
+        while page < last {
+            if is_committed(&committed, page) {
+                page += 1;
+                continue;
+            }
+            let first = page;
+            while page < last && !is_committed(&committed, page) {
+                committed[page / 64] |= 1 << (page % 64);
+                page += 1;
+            }
+            let address = self.start.wrapping_add(first * page_size());
+            // SAFETY: The pages lie in the chunk, which was reserved.
+            let done =
+                unsafe { windows_code_memory::commit_writable_and_executable(address, (page - first) * page_size()) };
+            assert!(done, "committing JIT code memory failed");
+        }
+    }
+
+    /// Takes back the released pages among those that code from `start` for `size` bytes is about to be written to.
+    fn reuse_pages(&self, start: *mut u8, size: usize) {
+        // NB: Elsewhere, writing a released page gets it back.
+        #[cfg(target_os = "macos")]
+        {
+            let page_start = start as usize & !(page_size() - 1);
+            let page_end = align_up(start as usize + size, page_size());
+            // SAFETY: The pages lie in the chunk.
+            let result = unsafe {
+                libc::madvise(
+                    page_start as *mut libc::c_void,
+                    page_end - page_start,
+                    libc::MADV_FREE_REUSE,
+                )
+            };
+            assert_eq!(result, 0, "reusing JIT code memory failed");
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (start, size);
+    }
 }
 
 impl Drop for Chunk {
@@ -244,7 +330,7 @@ struct CodeWrite<'a> {
 }
 
 /// Copies each code to its destination, which all lie in one chunk, making the pages writable (and not executable)
-/// for the duration of the copies, once for all of them.
+/// for the duration of the copies, once for all of them, where pages are not writable and executable for good.
 fn write_codes_in_chunk(chunk: &Chunk, writes: &[CodeWrite<'_>]) {
     let copy_all = || {
         for write in writes {
@@ -275,21 +361,14 @@ fn write_codes_in_chunk(chunk: &Chunk, writes: &[CodeWrite<'_>]) {
             unsafe { sys_icache_invalidate(write.destination.cast(), write.code.len()) };
         }
     }
-    // NB: Making a page writable commits it, so pages between the writes stay as they are.
+    // NB: Only the pages that code goes to get committed, so pages between the writes stay as they are. An x86-64
+    //     processor notices writes to code by itself, and only the VM's thread runs the code.
     #[cfg(windows)]
     {
-        let runs = written_page_runs(writes);
-        for &(start, end) in &runs {
-            // SAFETY: The pages lie in a reserved chunk, and no code runs while this thread writes it.
-            let writable = unsafe { windows_code_memory::make_writable(start as *mut u8, end - start) };
-            assert!(writable, "making JIT code writable failed");
+        for (start, end) in written_page_runs(writes) {
+            chunk.commit_pages(start, end);
         }
         copy_all();
-        for &(start, end) in &runs {
-            // SAFETY: The pages were committed above.
-            let executable = unsafe { windows_code_memory::make_executable(start as *mut u8, end - start) };
-            assert!(executable, "making JIT code executable failed");
-        }
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
@@ -371,11 +450,13 @@ impl CodeAllocator {
         if let Some(index) = self.free_blocks.iter().position(|block| block.size >= size) {
             let block = &mut self.free_blocks[index];
             let address = block.start;
+            let chunk = block.chunk;
             block.start = block.start.wrapping_add(size);
             block.size -= size;
             if block.size == 0 {
                 self.free_blocks.remove(index);
             }
+            self.chunks[chunk].reuse_pages(address, size);
             return address;
         }
 
@@ -405,6 +486,14 @@ impl CodeAllocator {
             self.free_blocks[index - 1].size += self.free_blocks[index].size;
             self.free_blocks.remove(index);
             index -= 1;
+        }
+        // NB: Only the freed code's pages are released, as the free ones around it were released when they were freed.
+        let block = self.free_blocks[index];
+        let page_mask = !(page_size() - 1);
+        let release_start = (start as usize & page_mask).max(align_up(block.start as usize, page_size()));
+        let release_end = align_up(start as usize + size, page_size()).min(block.end() as usize & page_mask);
+        if release_start < release_end {
+            self.chunks[chunk].release_pages(release_start, release_end);
         }
         // Unmap completely empty chunks so flushed JIT code returns memory to the OS, but keep one empty chunk mapped
         // so code that comes and goes at the boundary between chunks does not map and unmap one each time.

@@ -14,6 +14,7 @@ use crate::url::Url;
 use crate::url::UrlComponents;
 use crate::url::UrlRef;
 use crate::url::basic_parse;
+use crate::url::is_extension_scheme;
 use crate::url::{UrlInput, parse_host_into};
 
 #[repr(C)]
@@ -343,6 +344,19 @@ pub unsafe extern "C" fn rust_url_set_opaque_path(
         modify_url(url, ctx, on_complete, |url| {
             url.set_opaque_path(path.borrow().unwrap_or(""))
         });
+    })
+}
+
+/// Whether the scheme is that of the URLs of WebExtensions, see url::is_extension_scheme().
+///
+/// # Safety
+/// `scheme` must point to `length` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_url_is_extension_scheme(scheme: *const u8, length: usize) -> bool {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes.
+        let scheme = unsafe { ak::slice_from_raw_parts(scheme, length) };
+        std::str::from_utf8(scheme).is_ok_and(is_extension_scheme)
     })
 }
 

@@ -1,0 +1,3 @@
+active read
+maxBitrate read
+codec without a MIME type: TypeError

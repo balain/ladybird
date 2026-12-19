@@ -14,28 +14,40 @@ use core::cell::Cell;
 
 use libgc_api::Trace;
 
+use crate::css::style::bridge::FfiStateFact;
+use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::dom::attributes::remove_an_attribute_by_name;
-use crate::dom::element::Element;
+use crate::dom::element::as_element;
+use crate::dom::element_factory;
+use crate::dom::element_factory::CreatedElementName;
 use crate::dom::element_objects::PayloadClass;
 use crate::dom::element_objects::RustPayload;
 use crate::dom::element_objects::payload_class;
+use crate::dom::element_steps::ChildrenChangeKind;
 use crate::dom::hooks;
 use crate::dom::hooks::DetailsStep;
+use crate::dom::hooks::ShadowHostPseudoElement;
 use crate::dom::hooks::ToggleTaskTracker;
+use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_core::NodeType;
+use crate::dom::node_objects::create_text;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::slots;
 use crate::dom::strings::BorrowedString;
 use crate::dom::strings::units_equal;
+use crate::html::html_element::set_attribute_value;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::has_attribute;
+use crate::html::select_rendering::append;
 use crate::stage::MainThread;
 
-/// The open attribute of details elements, a short string, which is its own interned string.
-const OPEN: usize = ak::utf16_short_string_raw("open").expect("open is a short string");
+crate::stage::main_thread_ffi_entries!(without_host);
+
+/// The raw word of the interned string of the open attribute of details elements.
+const OPEN: usize = ak::fly_string_raw!("open");
 
 /// The state of a details element.
 #[derive(Trace)]
@@ -84,21 +96,13 @@ fn details_core(details: &NodeRef) -> &DetailsCore {
     unsafe { details.payload::<DetailsCore>() }
 }
 
-/// `details` as an element, to read its attributes, for as long as `main_thread` is borrowed.
-fn as_element<'a>(main_thread: &'a MainThread<'_>, details: NodeRef) -> Element<'a> {
-    details
-        .read(main_thread)
-        .as_element()
-        .expect("a details element is an element")
-}
-
 fn has_open_attribute(main_thread: &MainThread<'_>, details: NodeRef) -> bool {
-    has_attribute(as_element(main_thread, details), "open")
+    has_attribute(as_element(main_thread, details), ak::fly_string_raw!("open"))
 }
 
 /// The value of the name attribute of `details`, where it has one and it is not the empty string.
 fn non_empty_name(main_thread: &MainThread<'_>, details: NodeRef) -> Option<ak::Utf16String> {
-    attribute(as_element(main_thread, details), "name")
+    attribute(as_element(main_thread, details), ak::fly_string_raw!("name"))
         .filter(|name| !name.is_empty())
         .map(|name| name.to_utf16_string())
 }
@@ -128,9 +132,9 @@ fn open_member_of_details_name_group(
         .filter(|candidate| *candidate != details && candidate.class_id() == NodeClassId::HTMLDetailsElement)
         .find(|candidate| {
             let element = as_element(main_thread, *candidate);
-            attribute(element, "name")
+            attribute(element, ak::fly_string_raw!("name"))
                 .is_some_and(|candidate_name| units_equal(candidate_name.units(), name.as_units()))
-                && has_attribute(element, "open")
+                && has_attribute(element, ak::fly_string_raw!("open"))
         })
 }
 
@@ -257,7 +261,7 @@ pub(crate) fn attribute_change_steps(
     else if local_name == b"open" {
         let has_old_value = old_value.is_some();
         let has_value = has_open_attribute(main_thread, element);
-        hooks::details_step(main_thread, element, DetailsStep::OpenStateChanged, has_value);
+        record_element_state_changed(element, FfiStateFact::Open, has_value);
 
         // 1. If one of oldValue or value is null and the other is not null, run the following steps, which are known
         //    as the details notification task steps, for this details element:
@@ -290,12 +294,33 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
 
     // https://html.spec.whatwg.org/multipage/rendering.html#the-details-and-summary-elements
     // The details element is expected to have an internal shadow tree with three child elements:
-    if inserted_node.shadow_root().is_none() {
-        let summary_slot = hooks::details_step(main_thread, inserted_node, DetailsStep::CreateShadowTree, false)
-            .expect("the internal shadow tree of a details element has a summary slot");
-        let descendants_slot = summary_slot
-            .next_sibling()
-            .expect("the summary slot of a details element is followed by its descendants slot");
+    // OPTIMIZATION: Only a connected element is rendered, so the tree is made as the element connects, which runs these
+    //               steps again. An element in the contents of a template, or in a fragment it never left, has none.
+    if inserted_node.shadow_root().is_none() && inserted_node.is_connected() {
+        let document = inserted_node.document();
+        let shadow_root = hooks::create_user_agent_shadow_root(main_thread, inserted_node, true);
+
+        // - The first child element is a slot that is expected to take the details element's first summary
+        //   element child, if any. This element has a single child summary element called the default summary
+        //   which has text content that is implementation-defined (and probably locale-specific).
+        // OPTIMIZATION: Nearly every details element has a summary element child, which takes the place of the
+        //               default summary. So the default summary and the style element that styles it are made
+        //               only for an element that has no summary element child as it is prepared for style
+        //               computation, see rust_html_details_create_default_summary_if_needed().
+        let summary_slot = element_factory::create_html_element(main_thread, document, CreatedElementName::Slot);
+        append(main_thread, shadow_root, summary_slot);
+
+        // - The second child element is a slot that is expected to take the details element's remaining
+        //   descendants, if any. This element has no contents.
+        //   This element is expected to match the '::details-content' pseudo-element.
+        let descendants_slot = element_factory::create_html_element(main_thread, document, CreatedElementName::Slot);
+        append(main_thread, shadow_root, descendants_slot);
+        hooks::set_associated_shadow_host_pseudo_element(
+            main_thread,
+            descendants_slot,
+            ShadowHostPseudoElement::DetailsContent,
+        );
+
         let core = details_core(&inserted_node);
         core.summary_slot.set(Some(summary_slot.pointer()));
         core.descendants_slot.set(Some(descendants_slot.pointer()));
@@ -304,7 +329,12 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
 }
 
 /// The children changed steps of details elements.
-pub(crate) fn children_changed_steps(main_thread: &mut MainThread<'_>, details: NodeRef, _: Option<NodeRef>) {
+pub(crate) fn children_changed_steps(
+    main_thread: &mut MainThread<'_>,
+    details: NodeRef,
+    _: ChildrenChangeKind,
+    _: Option<NodeRef>,
+) {
     update_shadow_tree_slots(main_thread, details);
 }
 
@@ -326,9 +356,16 @@ fn update_shadow_tree_slots(main_thread: &mut MainThread<'_>, details: NodeRef) 
         return;
     };
 
-    let children = || core::iter::successors(details.first_child(), |child| child.next_sibling());
+    let children = || details.children();
     let summary = children().find(|child| child.class_id() == NodeClassId::HTMLSummaryElement);
     let summary_assignment: Vec<NodeRef> = summary.into_iter().collect();
+
+    // OPTIMIZATION: The default summary only shows where the element has no summary element child, so it is made only
+    //               then, as the element is prepared for style computation. That waits for the parser, which inserts
+    //               the element before its children. Once made, the default summary is kept.
+    if summary.is_none() && summary_slot.first_child().is_none() {
+        hooks::details_step(main_thread, details, DetailsStep::DefaultSummaryMayBeNeeded);
+    }
 
     // NB: Only the details element's children can be assigned to its slots.
     let descendants_assignment: Vec<NodeRef> = children()
@@ -347,6 +384,74 @@ fn update_shadow_tree_slots(main_thread: &mut MainThread<'_>, details: NodeRef) 
     update_shadow_tree_style(main_thread, details);
 }
 
+/// Whether `details` has its internal shadow tree but no default summary in it, and no summary element child that takes
+/// the place of the default summary.
+fn needs_default_summary(details: NodeRef) -> bool {
+    // SAFETY: The element keeps its slots alive.
+    let Some(summary_slot) = (unsafe { NodeRef::from_member(&details_core(&details).summary_slot) }) else {
+        return false;
+    };
+    if summary_slot.first_child().is_some() {
+        return false;
+    }
+    !details
+        .children()
+        .any(|child| child.class_id() == NodeClassId::HTMLSummaryElement)
+}
+
+/// Gives the internal shadow tree of `details`, a details element, its default summary, where it needs one and has
+/// none yet. C++ calls this as it prepares the element for style computation.
+///
+/// # Safety
+///
+/// The element must be a live details element, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_details_create_default_summary_if_needed(details: &NodeCell) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, details) = unsafe { main_thread_and_node(details) };
+    if !needs_default_summary(details) {
+        return;
+    }
+    let main_thread = &mut main_thread;
+    let document = details.document();
+    let shadow_root = details
+        .shadow_root()
+        .expect("a details element with a summary slot has its shadow tree");
+    // SAFETY: The element keeps its slots alive.
+    let summary_slot = unsafe { NodeRef::from_member(&details_core(&details).summary_slot) }
+        .expect("a details element that needs a default summary has a summary slot");
+
+    // NB: The default summary is the child of the first child element of the internal shadow tree, the slot that takes
+    //     the summary.
+    let default_summary = element_factory::create_html_element(main_thread, document, CreatedElementName::Summary);
+    let default_summary_text = create_text(main_thread, details, ak::Utf16String::from_ascii(b"Details"));
+    append(main_thread, default_summary, default_summary_text);
+    append(main_thread, summary_slot, default_summary);
+
+    // - The third child element is either a link or style element with the following styles for the default
+    //   summary:
+    let style = element_factory::create_html_element(main_thread, document, CreatedElementName::Style);
+    let style_text = create_text(
+        main_thread,
+        details,
+        ak::Utf16String::from_ascii(DEFAULT_SUMMARY_STYLE.as_bytes()),
+    );
+    append(main_thread, style, style_text);
+    append(main_thread, shadow_root, style);
+}
+
+/// The styles of the default summary of the internal shadow tree of a details element.
+const DEFAULT_SUMMARY_STYLE: &str = r#"
+        :host summary {
+            display: list-item;
+            counter-increment: list-item 0;
+            list-style: disclosure-closed inside;
+        }
+        :host([open]) summary {
+            list-style-type: disclosure-open;
+        }
+    "#;
+
 /// Has the descendants slot of the internal shadow tree of `details` show or hide the content of the element as it is
 /// open or closed.
 /// https://html.spec.whatwg.org/multipage/rendering.html#the-details-and-summary-elements:the-details-element-6
@@ -355,7 +460,25 @@ fn update_shadow_tree_style(main_thread: &mut MainThread<'_>, details: NodeRef) 
         return;
     }
     let is_open = has_open_attribute(main_thread, details);
-    hooks::details_step(main_thread, details, DetailsStep::UpdateShadowTreeStyle, is_open);
+    // SAFETY: The element keeps its slots alive.
+    let descendants_slot = unsafe { NodeRef::from_member(&details_core(&details).descendants_slot) }
+        .expect("a details element with its shadow tree has a descendants slot");
+
+    // This element is expected to have its style attribute set to "display: block; content-visibility: hidden;"
+    // when the details element does not have an open attribute. When it does have the open attribute, the style
+    // attribute is expected to be set to "display: block;".
+    let style = if is_open {
+        "\n            display: block;\n        "
+    } else {
+        "\n            display: block;\n            content-visibility: hidden;\n        "
+    };
+    set_attribute_value(
+        main_thread,
+        descendants_slot,
+        ak::fly_string_raw!("style"),
+        ak::Utf16String::from_ascii(style.as_bytes()),
+    );
+    hooks::details_step(main_thread, details, DetailsStep::ShadowTreeStyleChanged);
 }
 
 /// The second step of the task that a details toggle event task queued, which sets the details toggle task tracker of

@@ -42,6 +42,17 @@ public:
     void cancel();
     bool is_cancelled() const { return m_cancelled.load(AK::MemoryOrder::memory_order_acquire); }
 
+    enum class WaitStart : u8 {
+        NoCancellerInstalled,
+        MayWait,
+        AlreadyCancelled,
+    };
+    // For a sync request of the current thread that waits on something other than a Transport. While the wait is
+    // registered, cancel() calls interrupt(context) on the cancelling thread. Only MayWait registers the wait, and
+    // must be followed by end_wait_on_this_thread() once the wait is over.
+    static WaitStart begin_wait_on_this_thread(void* context, void (*interrupt)(void* context));
+    static void end_wait_on_this_thread();
+
 private:
     friend class ConnectionBase;
 
@@ -52,6 +63,8 @@ private:
     Atomic<bool> m_cancelled { false };
     Mutex m_mutex;
     Transport* m_transport_waited_on { nullptr };
+    void* m_wait_interrupt_context { nullptr };
+    void (*m_interrupt_wait)(void* context) { nullptr };
 };
 
 class ConnectionBase : public Core::EventReceiver {
@@ -157,6 +170,14 @@ protected:
 
     virtual void shutdown_with_error(Error const&);
     virtual OwnPtr<Message> try_parse_message(ReceivedMessageBytes const&, Queue<Attachment>&) = 0;
+    // Called as a message that arrives raw is parsed, before the connection gets to handle it.
+    virtual void did_parse_raw_message(RawMessage&) { }
+
+    // Has the connection ask, before it handles each message, whether that message can be handled yet. When the check
+    // says no, the connection handles nothing more, that message or what arrived after it, until
+    // resume_handling_messages(). What arrives meanwhile queues behind, in order. Both run on the owner thread.
+    void set_message_readiness_check(Function<bool(Message const&)>);
+    void resume_handling_messages();
 
     ErrorOr<void> post_sync_request(Message const&);
     ErrorOr<void> post_sync_request(MessageBuffer&);
@@ -184,8 +205,11 @@ protected:
 
     Vector<OwnPtr<Message>> m_unprocessed_messages;
     Vector<Span<OwnPtr<Message>>> m_dispatching_message_batches;
+    Function<bool(Message const&)> m_is_message_ready;
 
     u32 m_local_endpoint_magic { 0 };
+    bool m_dispatch_paused { false };
+    bool m_dispatch_deferred { false };
 
     bool m_peer_owns_this_process { false };
     bool m_is_waiting_for_sync_response { false };
@@ -214,7 +238,9 @@ protected:
                 Vector<Attachment> attachments_of_message;
                 while (!attachments.is_empty())
                     attachments_of_message.append(attachments.dequeue());
-                return make<RawMessage>(*header, *message_name, received_bytes, move(attachments_of_message));
+                auto message = make<RawMessage>(*header, *message_name, received_bytes, move(attachments_of_message));
+                did_parse_raw_message(*message);
+                return message;
             }
         }
 

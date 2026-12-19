@@ -20,6 +20,7 @@ use crate::runtime::ecmascript_function_object::{EcmascriptFunctionObject, as_ec
 use crate::runtime::native_function::NativeFunction;
 use crate::runtime::realm::Realm;
 use crate::runtime::shared_function_instance_data::ThisMode;
+use libjs_abi::SuspendKind;
 use libjs_abi::register::RESERVED_REGISTER_COUNT;
 
 impl ExecutionContext {
@@ -132,8 +133,24 @@ impl ExecutionContext {
     /// The [[PrivateEnvironment]] of the context. One that does not keep its own has its function's.
     pub fn private_environment(&self) -> Option<Gc<PrivateEnvironment>> {
         if self.keeps_private_environment() {
-            return self.private_environment_in_frame.get();
+            let private_environment = self.private_environment_in_frame.get();
+            // NB: The trace of a frame with a function that was never entered does not visit the field (see the trace
+            //     below), so until then it may hold only what the function keeps alive: nothing, or the function's
+            //     [[PrivateEnvironment]], which compiled code stores there before it initializes the frame.
+            debug_assert!(
+                self.frame_initialized.get()
+                    || self.function.get().is_none()
+                    || private_environment.is_none()
+                    || private_environment == self.function_private_environment(),
+                "a frame that was never entered holds a private environment that its trace does not visit"
+            );
+            return private_environment;
         }
+        self.function_private_environment()
+    }
+
+    /// The [[PrivateEnvironment]] of the context's function, if it is an ECMAScript function.
+    fn function_private_environment(&self) -> Option<Gc<PrivateEnvironment>> {
         self.function
             .get()
             .and_then(|function| function.downcast::<EcmascriptFunctionObject>())
@@ -182,10 +199,9 @@ impl ExecutionContext {
                 frame_id: Cell::new(0),
                 program_counter: Cell::new(0),
                 yield_continuation: Cell::new(ExecutionContext::NO_YIELD_CONTINUATION),
-                yield_is_await: Cell::new(false),
-                yield_value_is_iterator_result: Cell::new(false),
                 caller_is_construct: Cell::new(false),
                 frame_initialized: Cell::new(false),
+                suspend_kind: Cell::new(SuspendKind::Yield),
                 this_value: Cell::new(Value::EMPTY),
                 executable: Cell::new(None),
                 caller_frame: Cell::new(core::ptr::null_mut()),
@@ -233,7 +249,31 @@ impl ExecutionContext {
         self.arguments().get(index).map_or(Value::UNDEFINED, Cell::get)
     }
 
-    /// ExecutionContext::copy(), for the generator that keeps the context of the call that created it.
+    /// The name of the function or script that the context runs, as call stacks show it, or the empty string for a
+    /// context that runs no executable.
+    pub fn function_name(&self) -> ak::Utf16FlyString {
+        self.executable
+            .get()
+            .map(|executable| Executable::from_head(executable).name())
+            .unwrap_or_default()
+    }
+
+    /// The source code of the executable that the context runs, if it runs one that has source code.
+    pub fn source_code(&self) -> Option<std::rc::Rc<crate::source_code::SourceCode>> {
+        let executable = Executable::from_head(self.executable.get()?);
+        executable.source_code.clone()
+    }
+
+    /// Copies the frame of a generator or async function, which outlives its call.
+    pub fn copy_for_suspension(&self) -> OwnedExecutionContext {
+        debug_assert!(self.is_suspended());
+        let copy = self.copy();
+        copy.yield_continuation.set(self.yield_continuation.get());
+        copy.suspend_kind.set(self.suspend_kind.get());
+        copy
+    }
+
+    /// Leaves out the suspension fields, which are not initialized in inline frames.
     pub fn copy(&self) -> OwnedExecutionContext {
         let slot_count = self.registers_and_constants_and_locals_and_arguments_count.get();
         let argument_count = self.argument_count.get();
@@ -250,10 +290,6 @@ impl ExecutionContext {
             .set(self.private_environment_in_frame.get());
         copy.program_counter.set(self.program_counter.get());
         copy.frame_id.set(self.frame_id.get());
-        copy.yield_continuation.set(self.yield_continuation.get());
-        copy.yield_is_await.set(self.yield_is_await.get());
-        copy.yield_value_is_iterator_result
-            .set(self.yield_value_is_iterator_result.get());
         copy.caller_is_construct.set(self.caller_is_construct.get());
         copy.caller_is_derived_construct
             .set(self.caller_is_derived_construct.get());
@@ -269,37 +305,6 @@ impl ExecutionContext {
                 continue;
             }
             copied_slot.set(slot.get());
-        }
-        copy
-    }
-
-    /// A copy of the context that runs nothing: an uninitialized frame of the same function, realm, script and
-    /// environments, whose slots hold no values. It keeps none of the values the context's frame held alive.
-    pub fn copy_without_values(&self) -> OwnedExecutionContext {
-        let slot_count = self.registers_and_constants_and_locals_and_arguments_count.get();
-        let argument_count = self.argument_count.get();
-        let copy = OwnedExecutionContext::create(slot_count - argument_count, 0, argument_count);
-        copy.function.set(self.function.get());
-        copy.realm_without_function.set(self.realm_without_function.get());
-        copy.script_or_module_without_function
-            .set(self.script_or_module_without_function.get());
-        copy.lexical_environment.set(self.lexical_environment.get());
-        copy.variable_environment_in_frame
-            .set(self.variable_environment_in_frame.get());
-        copy.private_environment_in_frame
-            .set(self.private_environment_in_frame.get());
-        copy.program_counter.set(self.program_counter.get());
-        copy.frame_id.set(self.frame_id.get());
-        copy.caller_is_construct.set(self.caller_is_construct.get());
-        copy.caller_is_derived_construct
-            .set(self.caller_is_derived_construct.get());
-        copy.this_value.set(self.this_value.get());
-        copy.new_target.set(self.new_target.get());
-        copy.executable.set(self.executable.get());
-        // NB: An uninitialized frame holds values only in its reserved registers, which the new context starts with
-        //     empty, and its arguments.
-        for argument in copy.arguments() {
-            argument.set(Value::EMPTY);
         }
         copy
     }
@@ -505,12 +510,16 @@ impl Drop for OwnedExecutionContext {
 /// Binds the this value of `frame` like OrdinaryCallBindThis(), if it runs a sloppy function that uses it and has an
 /// unbound one: callers pass the this value as it is, and the function starts with `EnterCoercingThis` (or
 /// `EnterWithOwnEnvironments`). Frames that the runtime made have a bound one already.
+#[inline]
 pub fn coerce_this(vm: &Vm, frame: &ExecutionContext) {
     let register = frame.register(libjs_abi::register::THIS_VALUE);
     let this_argument = register.get();
-    if this_argument.is_object() || this_argument.is_empty() {
-        return;
+    if !this_argument.is_object() && !this_argument.is_empty() {
+        coerce_primitive_this(vm, frame, this_argument);
     }
+}
+
+fn coerce_primitive_this(vm: &Vm, frame: &ExecutionContext, this_argument: Value) {
     let Some(function) = frame
         .function
         .get()
@@ -529,6 +538,6 @@ pub fn coerce_this(vm: &Vm, frame: &ExecutionContext) {
     } else {
         Value::from_object(this_argument.to_object(vm).must())
     };
-    register.set(this_value);
+    frame.register(libjs_abi::register::THIS_VALUE).set(this_value);
     frame.this_value.set(this_value);
 }

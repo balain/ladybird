@@ -17,10 +17,12 @@ use super::node_data::{
     CompositorAnimationFrameKind, FfiNodeLink, LayoutStyleRef, NodeFlag, NodeKind, NodeSlotId, PaintNode,
 };
 use super::node_facts;
+use crate::cow_map::CowSet;
 use crate::css::style::tree::StyleNodeID;
 use crate::painting::image_map_areas::ImageMaps;
 use crate::painting::published_frame::PublishedRows;
 use crate::painting::visual_context::VisualContextTree;
+use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -48,9 +50,8 @@ pub(crate) struct RowSnapshot {
     version: RowsVersion,
     /// How much of every row's overflow was measured when the rows were published.
     measured_overflow: MeasuredOverflow,
-    /// The text rows that waited for their text to be rendered again when the rows were published, by slot index:
-    /// every other text row carries the text it renders.
-    text_awaiting_render: Box<[NodeSlotId]>,
+    /// The text rows still waiting for their text to be rendered when the rows were published.
+    text_awaiting_render: CowSet<NodeSlotId>,
 }
 
 // The host reads a snapshot while the render state writes the arena it was published from: it holds no cell, no
@@ -87,8 +88,8 @@ impl RowSnapshot {
         self.version.has_styles_of(version)
     }
 
-    /// The text rows that do not carry the text they render, by slot index, which a read of rendered text asks for.
-    pub(crate) fn text_awaiting_render(&self) -> &[NodeSlotId] {
+    /// The text rows that do not yet carry the text they render.
+    pub(crate) fn text_awaiting_render(&self) -> &CowSet<NodeSlotId> {
         &self.text_awaiting_render
     }
 
@@ -200,22 +201,13 @@ impl RowSnapshot {
     }
 
     fn text_row_may_be_non_empty(&self, id: NodeSlotId) -> bool {
-        if self
-            .text_awaiting_render
-            .binary_search_by_key(&id.index, |row| row.index)
-            .is_ok()
-        {
+        if self.text_awaiting_render.contains(&id) {
             return true;
         }
         self.paintable
             .text(id)
             .and_then(|text| text.rendered.as_deref())
-            .is_none_or(|rendered| {
-                rendered
-                    .text
-                    .iter()
-                    .any(|unit| !matches!(unit, 0x09 | 0x0a | 0x0c | 0x0d | 0x20))
-            })
+            .is_none_or(|rendered| rendered.text.iter().any(|&unit| !is_ascii_whitespace(unit)))
     }
 
     /// What the shell factory needs to make the layout node of the row in slot `id`, or none for a row that is gone or
@@ -286,6 +278,14 @@ impl RowIdentities {
 
     pub(crate) fn bound_viewport_row(&self) -> Option<NodeSlotId> {
         self.0.bound_viewport_row()
+    }
+
+    /// Whether the row's parent is an anonymous box.
+    pub(crate) fn parent_is_anonymous(&self, id: NodeSlotId) -> bool {
+        let parent = self.0.link(id, FfiNodeLink::Parent);
+        self.0
+            .node(parent)
+            .is_some_and(|node| node.flags & NodeFlag::Anonymous as u32 != 0)
     }
 }
 

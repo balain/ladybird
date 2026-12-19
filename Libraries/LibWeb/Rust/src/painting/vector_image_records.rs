@@ -20,7 +20,7 @@ use crate::painting::display_list::commands::{
 use crate::painting::display_list::ffi_bytes::FfiBytes;
 use crate::painting::display_list::ids::allocate_display_list_id;
 use crate::painting::display_list::nested_records::for_each_nested_record_span;
-use crate::painting::display_list::recorder::DisplayListRecorder;
+use crate::painting::display_list::recorder::{DisplayListRecorder, ImageBlend};
 use crate::painting::display_list::summary::{
     records_blend_with_content_painted_before_them, vector_image_records_require_direct_replay,
 };
@@ -68,6 +68,8 @@ impl VectorImageRecords {
         if records_blend_with_content_painted_before_them(&records) {
             records = records_in_isolated_group(&records, viewport_size);
         }
+        // The records live as long as the image does, and were reserved for every image they might name.
+        records.shrink_to_fit();
         let mut drawn = DisplayListResources::default();
         drawn.include_fonts_and_image_frames(&resources.with_vector_image_resources());
         Arc::new(Self {
@@ -87,8 +89,7 @@ impl VectorImageRecords {
             None,
             ImageFrameResourceId(frame.id()),
             ScalingMode::Bilinear,
-            CompositingAndBlendingOperator::Normal,
-            None,
+            ImageBlend::NORMAL,
             ForceDarkRole::None,
         );
         let mut resources = DisplayListResources::default();
@@ -397,6 +398,8 @@ pub(crate) fn chunk_holding_vector_image_records(
             ..*run
         });
     }
+    // The chunk is kept for as long as the compositor keeps it, and its bytes grew by doubling as images were taken in.
+    bytes.shrink_to_fit();
     Chunk::named(bytes, runs)
 }
 
@@ -506,6 +509,7 @@ mod tests {
                 tile: tile_span,
                 scaling_mode: ScalingMode::Bilinear,
                 compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+                isolated_backdrop_color: None.into(),
                 repeat: Repeat { x: true, y: true },
             },
             context,

@@ -74,9 +74,9 @@ fn side_of(dominators: &Dominators, split: &Split, block: BlockId) -> Option<usi
 
 /// Whether `block` has the shape of `Split`, and its split if so.
 /// It puts the nodes that each side gets a copy of in `moved`.
-fn find_split(graph: &Graph, dominators: &Dominators, block: BlockId, moved: &mut ZoneVec<NodeId>) -> Option<Split> {
+fn find_split(graph: &Graph, block: BlockId, moved: &mut ZoneVec<NodeId>) -> Option<Split> {
     let data = graph.block(block);
-    if data.phis.is_empty() || data.is_loop_header || data.predecessors.len() != 2 || !dominators.is_reachable(block) {
+    if data.phis.is_empty() || data.is_loop_header || data.predecessors.len() != 2 {
         return None;
     }
     let movable = |body: &[NodeId]| body.iter().all(|node| is_movable(graph, *node));
@@ -168,10 +168,9 @@ fn find_split(graph: &Graph, dominators: &Dominators, block: BlockId, moved: &mu
     })
 }
 
-/// The side of each frame state that a node or block of one side uses and
-/// that holds one of the phis, or `None` if one of them cannot be renamed: a
-/// node or block of another place uses it, or the phi is in a frame of its
-/// chain other than its own, or in a virtual object. The sides go in `sides`.
+/// Record the side that uses each frame state holding one of the phis.
+/// A state shared by both sides, or a phi in a virtual object, prevents
+/// the split.
 fn frame_state_sides(
     graph: &Graph,
     dominators: &Dominators,
@@ -181,57 +180,53 @@ fn frame_state_sides(
     work: &Zone,
 ) -> Option<()> {
     sides.clear();
+    let mut clean_frame_states = ZoneBitSet::new_in(graph.frame_states.len(), work);
     for (index, block) in graph.blocks.iter().enumerate() {
         let block_id = BlockId::from_index(index);
-        if !dominators.is_reachable(block_id) || block_id == split.block || block_id == split.branch_block {
+        if !dominators.dominates(split.block, block_id) {
             continue;
         }
+        // The split removes these blocks. Each copy of a moved node gets
+        // its own renamed frame, but both copies still share its callers.
+        let copied = block_id == split.block || block_id == split.branch_block;
         // NB: Start frame states are renamed too: passes after this one still exit with them (see
         //     `edit::frame_state_entering()`).
         let frame_states = block
             .nodes()
             .filter_map(|node| graph.node(node).frame_state)
-            .chain(block.start_frame_state);
+            .chain(block.start_frame_state.filter(|_| !copied));
         for frame_state in frame_states {
-            let holds_phi = |id| {
+            if graph.virtual_objects(frame_state, work).iter().any(|object| {
                 graph
-                    .frame_state_values(id, work)
-                    .any(|(_, value)| phis.contains(value.index()))
-            };
-            if !holds_phi(frame_state) {
-                continue;
+                    .node(*object)
+                    .inputs
+                    .iter()
+                    .any(|value| phis.contains(value.index()))
+            }) {
+                return None;
             }
-            let own_holds = graph
-                .frame_state(frame_state)
-                .values
-                .iter()
-                .any(|(_, value)| phis.contains(value.index()));
-            let chain_holds = graph.frame_state_chain(frame_state).skip(1).any(|id| {
-                graph
-                    .frame_state(id)
+            // NB: An exit in an inlined callee can still need the caller's
+            //     key and cursor. Rename them in the frame that owns them,
+            //     checking every use of that frame agrees on its side.
+            for frame in graph.frame_state_chain(frame_state).skip(usize::from(copied)) {
+                if clean_frame_states.contains(frame.index()) {
+                    continue;
+                }
+                if !graph
+                    .frame_state(frame)
                     .values
                     .iter()
                     .any(|(_, value)| phis.contains(value.index()))
-            });
-            let all_count = graph.frame_state_values(frame_state, work).count();
-            let chain_count: usize = graph
-                .frame_state_chain(frame_state)
-                .map(|id| graph.frame_state(id).values.len())
-                .sum();
-            // NB: Virtual objects add values past those of the chain's frames.
-            let virtual_holds = all_count != chain_count
-                && graph
-                    .frame_state_values(frame_state, work)
-                    .skip(chain_count)
-                    .any(|(_, value)| phis.contains(value.index()));
-            if !own_holds || chain_holds || virtual_holds {
-                return None;
-            }
-            let side = side_of(dominators, split, block_id)?;
-            match sides.iter().find(|(id, _)| *id == frame_state) {
-                Some((_, existing)) if *existing != side => return None,
-                Some(_) => {}
-                None => sides.push((frame_state, side)),
+                {
+                    clean_frame_states.insert(frame.index());
+                    continue;
+                }
+                let side = side_of(dominators, split, block_id)?;
+                match sides.iter().find(|(id, _)| *id == frame) {
+                    Some((_, existing)) if *existing != side => return None,
+                    Some(_) => {}
+                    None => sides.push((frame, side)),
+                }
             }
         }
     }
@@ -250,16 +245,23 @@ fn renamed(renames: &[(NodeId, NodeId)], value: NodeId) -> NodeId {
 /// phis are on one side of its branch. Returns whether it split one. The
 /// data of the split that `lists` does not keep goes in `step`.
 fn split_one(graph: &mut Graph, dominators: &mut Dominators, lists: &mut Lists, step: &Zone) -> bool {
-    dominators.compute(graph);
-    let dominators = &*dominators;
+    let mut dominators_computed = false;
     // NB: Splits add nodes, so the set grows ahead of them.
     if lists.phis.capacity() < graph.nodes.len() {
         lists.phis = ZoneBitSet::new_in(graph.nodes.len().max(lists.phis.capacity() * 2), lists.zone);
     }
     for index in 0..graph.blocks.len() {
-        let Some(split) = find_split(graph, dominators, BlockId::from_index(index), &mut lists.moved) else {
+        let Some(split) = find_split(graph, BlockId::from_index(index), &mut lists.moved) else {
             continue;
         };
+        if !dominators_computed {
+            dominators.compute(graph);
+            dominators_computed = true;
+        }
+        let dominators = &*dominators;
+        if !dominators.is_reachable(split.block) {
+            continue;
+        }
         let phis = &mut lists.phis;
         phis.clear();
         for phi in &graph.block(split.block).phis {
@@ -284,14 +286,15 @@ fn split_one(graph: &mut Graph, dominators: &mut Dominators, lists: &mut Lists, 
                     }
                 }
             }
-            let side = side_of(dominators, &split, block_id);
+            if !dominators.dominates(split.block, block_id) || side_of(dominators, &split, block_id).is_some() {
+                continue;
+            }
             for node in block.body.iter().chain(block.control.iter()) {
                 if graph
                     .node(*node)
                     .inputs
                     .iter()
                     .any(|input| phis.contains(input.index()))
-                    && side.is_none()
                 {
                     uses_ok = false;
                     break 'blocks;

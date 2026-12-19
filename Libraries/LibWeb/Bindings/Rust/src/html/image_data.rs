@@ -6,19 +6,23 @@
 
 //! https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#imagedata
 
+use core::mem::offset_of;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
 use libjs_rust::api::{
-    ArrayBuffer, ArrayBufferOrder, ArrayBufferShared, Gc, Trace, TypedArrayBase, TypedArrayKind, Value,
+    ArrayBuffer, ArrayBufferOrder, ArrayBufferShared, Gc, Object, Trace, TypedArrayBase, TypedArrayKind, Value,
     create_typed_array_on_buffer, is_typed_array_out_of_bounds, make_typed_array_with_buffer_witness_record,
     typed_array_byte_length,
 };
+use libweb_rust::dom::direct_getters::{Field, FieldKind};
 
 use super::predefined_color_space::PredefinedColorSpace;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::StoredValue;
+use crate::bindings::{Exception, WebIdlResult};
 
 /// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#imagedatasettings
 #[derive(Clone, Copy, Debug, Default)]
@@ -33,7 +37,7 @@ const BYTES_PER_PIXEL: u32 = 4;
 pub(crate) struct ImageData {
     /// The Uint8ClampedArray of the data attribute, in whose buffer the pixels are, RGBA8888 and unpremultiplied, row
     /// by row. Script can detach the buffer, and shrink one that is resizable, at any time.
-    data: Gc<TypedArrayBase>,
+    data: StoredValue,
     #[gc(untraced)]
     width: u32,
     #[gc(untraced)]
@@ -61,9 +65,12 @@ fn can_hold_pixels(data: &TypedArrayBase, width: u32, height: u32) -> bool {
 }
 
 impl ImageData {
+    pub(crate) const WIDTH_GETTER: Field = Field::immutable(offset_of!(Self, width), FieldKind::Uint32);
+    pub(crate) const HEIGHT_GETTER: Field = Field::immutable(offset_of!(Self, height), FieldKind::Uint32);
+
     /// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#dom-imagedata
     pub(crate) fn construct_with_size(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         sw: u32,
         sh: u32,
         settings: ImageDataSettings,
@@ -82,7 +89,7 @@ impl ImageData {
 
     /// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#dom-imagedata-with-data
     pub(crate) fn construct_with_data(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         data: Gc<TypedArrayBase>,
         sw: u32,
         sh: Option<u32>,
@@ -138,7 +145,7 @@ impl ImageData {
     /// A new ImageData of the size, with transparent black pixels, as the 2D contexts create them: steps 2 to 4 of
     /// createImageData() and steps 3 to 4 of getImageData().
     pub(crate) fn create(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         width: u32,
         height: u32,
         settings: Option<&ImageDataSettings>,
@@ -150,7 +157,7 @@ impl ImageData {
 
     /// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#initialize-an-imagedata-object
     fn initialize(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         rows: u32,
         pixels_per_row: u32,
         settings: Option<&ImageDataSettings>,
@@ -208,7 +215,7 @@ impl ImageData {
             .unwrap_or(PredefinedColorSpace::Srgb);
 
         Ok(Self {
-            data,
+            data: Value::from_object(data.upcast::<Object>()).into(),
             width: pixels_per_row,
             height: rows,
             color_space,
@@ -216,22 +223,45 @@ impl ImageData {
     }
 
     /// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#dom-imagedata-width
-    pub(crate) fn width(&self, _: &mut CallContext) -> WebIdlResult<u32> {
+    pub(crate) fn width(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
         Ok(self.width)
     }
 
     /// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#dom-imagedata-height
-    pub(crate) fn height(&self, _: &mut CallContext) -> WebIdlResult<u32> {
+    pub(crate) fn height(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
         Ok(self.height)
     }
 
     /// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#dom-imagedata-data
-    pub(crate) fn data(&self, _: &mut CallContext) -> WebIdlResult<Gc<TypedArrayBase>> {
-        Ok(self.data)
+    pub(crate) fn data(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Gc<TypedArrayBase>> {
+        // NB: Script of the world that created the data gets the array itself, and script of another world a copy of
+        //     it in the realm of the call, as StoredValue::load() makes it, or an empty array if the buffer is detached,
+        //     which the realm then keeps in place of the copy. Writes to a copy do not reach the pixels.
+        let data = self.data.load(cx).raw();
+        if let Some(data) = data
+            .is_object()
+            .then(|| data.as_object().downcast::<TypedArrayBase>())
+            .flatten()
+        {
+            return Ok(data);
+        }
+        let buffer = ArrayBuffer::create(cx.vm(), cx.realm(), 0, ArrayBufferShared::No)?;
+        let empty = create_typed_array_on_buffer(cx.vm(), cx.realm(), TypedArrayKind::Uint8ClampedArray, 0, buffer);
+        self.data.keep_in_place_of_clone(cx, empty.upcast::<Object>());
+        Ok(empty)
+    }
+
+    /// The Uint8ClampedArray of the data attribute, which holds the pixels.
+    fn data_array(&self) -> Gc<TypedArrayBase> {
+        self.data
+            .raw()
+            .as_object()
+            .downcast::<TypedArrayBase>()
+            .expect("the data of an ImageData is a Uint8ClampedArray")
     }
 
     /// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#dom-imagedata-colorspace
-    pub(crate) fn color_space(&self, _: &mut CallContext) -> WebIdlResult<PredefinedColorSpace> {
+    pub(crate) fn color_space(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<PredefinedColorSpace> {
         Ok(self.color_space)
     }
 
@@ -245,7 +275,7 @@ impl ImageData {
 
     /// Whether the buffer of the data attribute is detached.
     pub(crate) fn is_detached(&self) -> bool {
-        self.data.viewed_array_buffer().is_detached()
+        self.data_array().viewed_array_buffer().is_detached()
     }
 
     /// The first byte of the pixels, which are width × height × 4 bytes, unless the buffer of the data attribute is
@@ -253,11 +283,12 @@ impl ImageData {
     /// or shrink the buffer, and write to it, so the pixels are read and written through the pointer, never as a
     /// slice.
     pub(crate) fn pixels(&self) -> Option<NonNull<u8>> {
-        if !can_hold_pixels(&self.data, self.width, self.height) {
+        let data = self.data_array();
+        if !can_hold_pixels(&data, self.width, self.height) {
             return None;
         }
-        let buffer = self.data.viewed_array_buffer();
-        let byte_offset = self.data.byte_offset();
+        let buffer = data.viewed_array_buffer();
+        let byte_offset = data.byte_offset();
         NonNull::new(buffer.with_data_block(|data_block| data_block.data_at(byte_offset)))
     }
 }
@@ -313,12 +344,12 @@ impl Serializable for ImageData {
     /// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#the-imagedata-interface:serialization-steps
     fn serialization_steps(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         serialized: &mut SerializationWriter,
         for_storage: bool,
     ) -> WebIdlResult<()> {
         // 1. Set serialized.[[Data]] to the sub-serialization of the value of value's data attribute.
-        serialized.write_value(Value::from_object(self.data))?;
+        serialized.write_value(self.data.raw())?;
 
         // 2. Set serialized.[[Width]] to the value of value's width attribute.
         serialized.write_u32(self.width);
@@ -335,7 +366,7 @@ impl Serializable for ImageData {
     }
 
     /// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#the-imagedata-interface:deserialization-steps
-    fn deserialization_steps(_: &mut CallContext, serialized: &mut SerializationReader) -> WebIdlResult<Self> {
+    fn deserialization_steps(_: &BrandedCallContext<'_>, serialized: &mut SerializationReader) -> WebIdlResult<Self> {
         // 1. Initialize value's data attribute to the sub-deserialization of serialized.[[Data]].
         let data_value = serialized.read_value()?;
         let data = data_value
@@ -369,7 +400,7 @@ impl Serializable for ImageData {
         }
 
         Ok(Self {
-            data,
+            data: Value::from_object(data.upcast::<Object>()).into(),
             width,
             height,
             color_space,

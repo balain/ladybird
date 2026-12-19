@@ -10,20 +10,24 @@ use ak::Utf16FlyString;
 use libjs_abi::PutKind;
 
 use crate::bytecode::executable::{
-    KeyedPropertyLookup, KeyedPropertyLookupCache, PropertyLookupCache, PropertyLookupCacheEntryType,
+    KeyedPropertyLookup, KeyedPropertyLookupCache, PropertyLookupCache, PropertyLookupCacheEntry,
+    PropertyLookupCacheEntryData, PropertyLookupCacheEntryType,
 };
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
+use crate::layout::function_object::FunctionObject;
 use crate::layout::value::Value;
-use crate::runtime::abstract_operations::call_function_object;
+use crate::runtime::abstract_operations::{call_function_object, call_getter};
+use crate::runtime::accessor::Accessor;
 use crate::runtime::class_field_definition::ClassElementName;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::object::{
     CacheableGetPropertyMetadata, CacheableGetPropertyMetadataType, CacheableSetPropertyMetadata,
-    CacheableSetPropertyMetadataType, Object, PropertyLookupPhase,
+    CacheableSetPropertyMetadataType, Object, PropertyLookupPhase, accessor_this_value,
 };
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
@@ -43,29 +47,42 @@ pub enum Strict {
     Yes,
 }
 
+/// Whether `value`, which a property lookup cache led to, is a shared accessor (see NativeAccessor). The entry was made
+/// by a lookup in another object of the same shape then, and this one's property has no accessor of its own yet, which
+/// the lookup without the cache gives it. So the cache misses for such a value.
+#[inline(always)]
+pub fn is_shared_accessor(value: Value) -> bool {
+    value.is_accessor() && value.as_accessor().is_shared()
+}
+
 pub fn get_cached_property_value(vm: &Vm, value: Value, this_value: Value) -> ThrowCompletionOr<Value> {
     if !value.is_accessor() {
         return Ok(value);
     }
 
+    call_cached_getter(vm, value.as_accessor().getter(vm), this_value)
+}
+
+#[inline]
+pub(crate) fn call_cached_getter(
+    vm: &Vm,
+    getter: Option<Gc<FunctionObject>>,
+    this_value: Value,
+) -> ThrowCompletionOr<Value> {
     // https://tc39.es/ecma262/#sec-ordinaryget
     // If _getter_ is *undefined*, return *undefined*.
-    let Some(getter) = value.as_accessor().getter() else {
+    let Some(getter) = getter else {
         return Ok(Value::UNDEFINED);
     };
-    call_function_object(vm, getter, this_value, &[])
+    call_getter(vm, getter, accessor_this_value(&getter, this_value))
 }
 
-pub fn object_can_cache_property_additions(object: &Object) -> bool {
-    !object.may_interfere_with_indexed_property_access() && !object.requires_slow_add_own_property()
-}
-
-pub fn property_addition_is_cacheable(vm: &Vm, object: &Object, property_key: &PropertyKey) -> bool {
-    if !property_key.is_string() {
-        return object_can_cache_property_additions(object);
-    }
-    object_can_cache_property_additions(object)
-        && !(object.has_magical_length_property() && property_key.as_string() == vm.names.length.as_string())
+/// Whether an addition to `object` can go through a cache. Objects with a magical length need to know `property_key`.
+pub fn property_addition_is_cacheable(object: &Object, property_key: Option<&PropertyKey>) -> bool {
+    !object.may_interfere_with_indexed_property_access()
+        && !object.requires_slow_add_own_property()
+        && (!object.has_magical_length_property()
+            || property_key.is_some_and(|key| !key.is_string() || key.as_string() != NAMES.length.as_string()))
 }
 
 /// Remembers a keyed lookup that the VM's keyed property lookup cache describes in the per-site cache of the
@@ -80,6 +97,10 @@ fn remember_keyed_lookup(site_cache: &PropertyLookupCache, site_cache_key: u64, 
     });
 }
 
+fn can_use_keyed_slot(value: Value) -> bool {
+    !is_shared_accessor(value) && (!value.is_accessor() || value.as_accessor().cached_value_key().is_none())
+}
+
 /// Copies the entry of the VM's keyed property lookup cache for the shape of `object` and the name whose identity is
 /// `name_identity` into `site_cache`, the megamorphic cache of a named get whose compiled code missed its tables and
 /// then found that entry. The tables then have it inline the next time, unless the get sees more shapes than they
@@ -92,7 +113,17 @@ pub fn remember_vm_cache_get(vm: &Vm, object: Gc<Object>, site_cache: &PropertyL
     else {
         return;
     };
-    if entry.shape_key() == Some(ShapeKey::of(shape)) && site_cache.take_vm_cache_lesson() {
+    if entry.shape_key() != Some(ShapeKey::of(shape)) {
+        return;
+    }
+    // The JIT found the slot, but another object of this shape may have a different accessor.
+    // Apply the same restrictions as a keyed get before teaching the site about it.
+    if entry.entry_type != PropertyLookupCacheEntryType::GetMissingProperty
+        && !can_use_keyed_slot(entry.prototype.unwrap_or(object).get_direct(entry.property_offset))
+    {
+        return;
+    }
+    if site_cache.take_vm_cache_lesson() {
         remember_keyed_lookup(site_cache, 0, &entry);
     }
 }
@@ -128,18 +159,27 @@ pub fn get_by_value_with_keyed_cache(
             .is_some_and(|validity| validity.is_valid());
         match entry.entry_type {
             PropertyLookupCacheEntryType::GetOwnProperty => {
-                remember(&entry);
-                return get_cached_property_value(vm, base_object.get_direct(entry.property_offset), this_value);
-            }
-            PropertyLookupCacheEntryType::GetPropertyInPrototypeChain => {
-                if prototype_chain_validity_is_valid {
+                let value = base_object.get_direct(entry.property_offset);
+                if can_use_keyed_slot(value) {
                     remember(&entry);
-                    let prototype = entry.prototype.expect("an inherited property has a holder");
-                    return get_cached_property_value(vm, prototype.get_direct(entry.property_offset), this_value);
+                    return get_cached_property_value(vm, value, this_value);
+                }
+            }
+            // NB: An exotic object can share a shape with an ordinary object but intercept
+            //     a name before the lookup reaches the prototype, e.g. "-1" on a typed array.
+            PropertyLookupCacheEntryType::GetPropertyInPrototypeChain
+                if prototype_chain_validity_is_valid && base_object.is_cacheable_for_absence_of(vm, property_key) =>
+            {
+                let prototype = entry.prototype.expect("an inherited property has a holder");
+                let value = prototype.get_direct(entry.property_offset);
+                if can_use_keyed_slot(value) {
+                    remember(&entry);
+                    return get_cached_property_value(vm, value, this_value);
                 }
             }
             PropertyLookupCacheEntryType::GetMissingProperty
                 if base_object.is_cacheable_for_property_absence()
+                    && base_object.is_cacheable_for_absence_of(vm, property_key)
                     && (shape.prototype().is_none() || prototype_chain_validity_is_valid) =>
             {
                 remember(&entry);
@@ -155,6 +195,9 @@ pub fn get_by_value_with_keyed_cache(
 
     let shape_key = ShapeKey::of(shape);
     let mut cacheable_metadata = CacheableGetPropertyMetadata {
+        // NB: The same keyed entry can serve different receivers. Neither the accessor's slot nor
+        //     the private slot holding its cached result captures that dependency.
+        allow_cached_accessors: false,
         // NB: Indexed properties live outside the shape, so a shape can't vouch for the absence of one.
         property_absence_is_cacheable: !property_key.is_number()
             && base_object.is_cacheable_for_absence_of(vm, property_key),
@@ -272,29 +315,6 @@ pub fn base_object_for_get_impl(vm: &Vm, base_value: Value) -> Option<Gc<Object>
     None
 }
 
-#[cold]
-fn throw_null_or_undefined_property_get<T>(
-    vm: &Vm,
-    base_value: Value,
-    get_base_identifier: impl FnOnce() -> Option<Utf16FlyString>,
-    property_name: &dyn Utf16Display,
-) -> ThrowCompletionOr<T> {
-    assert!(base_value.is_nullish());
-
-    if let Some(base_identifier) = get_base_identifier() {
-        return vm.throw_completion(
-            ErrorKind::TypeError,
-            ErrorType::ToObjectNullOrUndefinedWithPropertyAndName,
-            &[property_name, &base_value, &base_identifier],
-        );
-    }
-    vm.throw_completion(
-        ErrorKind::TypeError,
-        ErrorType::ToObjectNullOrUndefinedWithProperty,
-        &[property_name, &base_value],
-    )
-}
-
 /// The object a property get on `base_value` looks the property up in. `property_name` is the property as the error
 /// for a null or undefined base names it: a key, or the value a key has yet to be computed from.
 pub fn base_object_for_get(
@@ -308,7 +328,7 @@ pub fn base_object_for_get(
     }
 
     // NOTE: At this point this is guaranteed to throw (null or undefined).
-    throw_null_or_undefined_property_get(vm, base_value, get_base_identifier, property_name)
+    throw_null_or_undefined_property_access(vm, base_value, get_base_identifier(), property_name)
 }
 
 pub fn get_by_id(
@@ -351,13 +371,6 @@ pub fn get_by_id(
 pub fn cached_property_slot(object: Gc<Object>, cache: &PropertyLookupCache, cache_key: u64) -> Option<Value> {
     let shape = object.shape();
     for entry in cache.entry_slots_for_shape(shape, cache_key) {
-        // NB: Only the caches of keyed accesses have keys, and named accesses pass a constant 0.
-        if cache_key != 0 && entry.key.get() != cache_key {
-            continue;
-        }
-        if entry.shape_key() != Some(ShapeKey::of(shape)) {
-            continue;
-        }
         let prototype_chain_is_valid = || {
             entry
                 .prototype_chain_validity
@@ -375,13 +388,19 @@ pub fn cached_property_slot(object: Gc<Object>, cache: &PropertyLookupCache, cac
             }
             PropertyLookupCacheEntryType::GetOwnProperty
             | PropertyLookupCacheEntryType::GetPropertyInPrototypeChain => {
-                let Some(prototype) = entry.prototype.get() else {
-                    return Some(object.get_direct(entry.property_offset.get()));
+                let value = match entry.prototype.get() {
+                    None => object.get_direct(entry.property_offset.get()),
+                    Some(prototype) => {
+                        if !prototype_chain_is_valid() {
+                            continue;
+                        }
+                        prototype.get_direct(entry.property_offset.get())
+                    }
                 };
-                if !prototype_chain_is_valid() {
+                if is_shared_accessor(value) {
                     continue;
                 }
-                return Some(prototype.get_direct(entry.property_offset.get()));
+                return Some(value);
             }
             _ => continue,
         }
@@ -400,9 +419,28 @@ pub fn get_with_property_lookup_cache(
     cache: &PropertyLookupCache,
     cache_key: u64,
 ) -> ThrowCompletionOr<Value> {
+    // A proxy always runs [[Get]] and never supplies metadata for the caller's cache, even when it
+    // forwards to its target. Avoid probing that cache and collecting prototype information on each read.
+    if base_obj.is_proxy_object() {
+        return base_obj.internal_get(vm, property_name, this_value, None, PropertyLookupPhase::OwnProperty);
+    }
     if let Some(value) = cached_property_slot(base_obj, cache, cache_key) {
         return get_cached_property_value(vm, value, this_value);
     }
+    get_after_property_cache_miss(vm, base_obj, property_name, this_value, cache, cache_key)
+}
+
+/// Look up a property of a non-proxy object and fill the cache after a miss in cached_property_slot().
+#[inline(always)]
+pub(crate) fn get_after_property_cache_miss(
+    vm: &Vm,
+    base_obj: Gc<Object>,
+    property_name: &PropertyKey,
+    this_value: Value,
+    cache: &PropertyLookupCache,
+    cache_key: u64,
+) -> ThrowCompletionOr<Value> {
+    debug_assert!(!base_obj.is_proxy_object());
     if vm.is_static_property_lookup_cache(cache) && !base_obj.is_cacheable_across_realms() {
         return base_obj.internal_get(vm, property_name, this_value, None, PropertyLookupPhase::OwnProperty);
     }
@@ -519,6 +557,175 @@ pub fn throw_if_nullish_put_base(
     throw_null_or_undefined_property_access(vm, base, get_base_identifier(), property_name)
 }
 
+/// The result of attempting a cached property write.
+pub(crate) enum CachedPut {
+    Done,
+    /// The property is an accessor, whose setter is yet to be called.
+    Accessor(Gc<Accessor>),
+    Miss,
+}
+
+/// Apply the shape transition of an addition entry whose shape and generation match. The caller
+/// initializes the new slot immediately, before the object can be observed.
+#[inline(always)]
+pub(crate) fn prepare_cached_property_addition(
+    object: Gc<Object>,
+    entry: &PropertyLookupCacheEntry,
+    property_key: Option<&PropertyKey>,
+) -> bool {
+    debug_assert_eq!(entry.entry_type.get(), PropertyLookupCacheEntryType::AddOwnProperty);
+    if !property_addition_is_cacheable(&object, property_key) {
+        return false;
+    }
+    // NB: A mutation of the prototype chain could have added a setter for the property.
+    if entry
+        .prototype_chain_validity
+        .get()
+        .is_some_and(|validity| !validity.is_valid())
+    {
+        return false;
+    }
+    let Some(new_shape) = entry.new_shape.get() else {
+        return false;
+    };
+    object.unsafe_set_shape(new_shape);
+    true
+}
+
+/// Puts `value` into `object` if an entry of `cache` says how. `property_key` is as in
+/// `property_addition_is_cacheable()`.
+#[inline(always)]
+pub(crate) fn put_through_cache(
+    object: Gc<Object>,
+    value: Value,
+    cache: &PropertyLookupCache,
+    cache_key: u64,
+    property_key: Option<&PropertyKey>,
+) -> CachedPut {
+    let shape = object.shape();
+    for entry in cache.entry_slots_for_shape(shape, cache_key) {
+        let property_offset = entry.property_offset.get();
+        match entry.entry_type.get() {
+            PropertyLookupCacheEntryType::ChangeOwnProperty => {
+                let current = object.get_direct(property_offset);
+                if current.is_accessor() {
+                    if is_shared_accessor(current) {
+                        continue;
+                    }
+                    return CachedPut::Accessor(current.as_accessor());
+                }
+                if !entry.writes_data_property.get() {
+                    continue;
+                }
+                object.put_direct_from_cache(property_offset, value);
+                return CachedPut::Done;
+            }
+            PropertyLookupCacheEntryType::AddOwnProperty => {
+                if !prepare_cached_property_addition(object, entry, property_key) {
+                    continue;
+                }
+                object.initialize_direct(property_offset, value);
+                return CachedPut::Done;
+            }
+            PropertyLookupCacheEntryType::ChangePropertyInPrototypeChain => {
+                let Some(prototype) = entry.prototype.get() else {
+                    continue;
+                };
+                if !entry
+                    .prototype_chain_validity
+                    .get()
+                    .is_some_and(|validity| validity.is_valid())
+                {
+                    continue;
+                }
+                let inherited = prototype.get_direct(property_offset);
+                if !inherited.is_accessor() || is_shared_accessor(inherited) {
+                    continue;
+                }
+                return CachedPut::Accessor(inherited.as_accessor());
+            }
+            _ => continue,
+        }
+    }
+    CachedPut::Miss
+}
+
+/// Puts `value` into `object` without a cache, and returns what a cache can remember to make such a put.
+pub(crate) fn put_on_cache_miss(
+    vm: &Vm,
+    base: Value,
+    object: Gc<Object>,
+    this_value: Value,
+    value: Value,
+    name: &PropertyKey,
+    strict: Strict,
+) -> ThrowCompletionOr<Option<PropertyLookupCacheEntryData>> {
+    let shape = object.shape();
+    let from_shape = ShapeKey::of(shape);
+    let prototype_chain_validity = shape
+        .prototype()
+        .and_then(|prototype| prototype.shape().prototype_chain_validity());
+    let mut metadata = CacheableSetPropertyMetadata::default();
+    let succeeded = object.internal_set(
+        vm,
+        name,
+        value,
+        this_value,
+        (this_value.is_object() && this_value.as_object() == object).then_some(&mut metadata),
+        PropertyLookupPhase::OwnProperty,
+    )?;
+    if !succeeded {
+        if strict == Strict::No {
+            return Ok(None);
+        }
+        if base.is_object() {
+            return vm.throw_completion(
+                ErrorKind::TypeError,
+                ErrorType::ReferenceNullishSetProperty,
+                &[name, &base],
+            );
+        }
+        return vm.throw_completion(
+            ErrorKind::TypeError,
+            ErrorType::ReferencePrimitiveSetProperty,
+            &[name, &base.typeof_(vm), &base],
+        );
+    }
+
+    let mut entry = PropertyLookupCacheEntryData {
+        shape: Some(from_shape),
+        ..Default::default()
+    };
+    match metadata.r#type {
+        CacheableSetPropertyMetadataType::NotCacheable => return Ok(None),
+        CacheableSetPropertyMetadataType::AddOwnProperty => {
+            debug_assert_ne!(ShapeKey::of(object.shape()), from_shape);
+            entry.entry_type = PropertyLookupCacheEntryType::AddOwnProperty;
+            entry.new_shape = Some(object.shape());
+            entry.prototype_chain_validity = metadata
+                .prototype
+                .and_then(|prototype| prototype.shape().prototype_chain_validity());
+        }
+        // NB: A setter may have added the property to the object itself, or changed the storage of a dictionary shape.
+        _ if ShapeKey::of(object.shape()) != from_shape => return Ok(None),
+        CacheableSetPropertyMetadataType::ChangeOwnProperty => {
+            entry.entry_type = PropertyLookupCacheEntryType::ChangeOwnProperty;
+            entry.writes_data_property = metadata.writes_data_property;
+        }
+        CacheableSetPropertyMetadataType::ChangePropertyInPrototypeChain => {
+            entry.entry_type = PropertyLookupCacheEntryType::ChangePropertyInPrototypeChain;
+            entry.prototype = Some(
+                metadata
+                    .prototype
+                    .expect("a property in the prototype chain has a holder"),
+            );
+            entry.prototype_chain_validity = prototype_chain_validity;
+        }
+    }
+    entry.property_offset = metadata.property_offset.expect("cacheable metadata has an offset");
+    Ok(Some(entry))
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn put_by_property_key(
@@ -558,211 +765,35 @@ pub fn put_by_property_key(
             }
         }
         PutKind::Normal => {
-            // NB: The this value of a super property reference need not be an object, e.g. for `super.x = v` in a method
-            //     called with a null this. [[Set]] handles a non-object receiver by failing to create or change a data
-            //     property (https://tc39.es/ecma262/#sec-ordinarysetwithowndescriptor, step 2.b), but the caches below
-            //     assume an object one, so don't use them for such a receiver.
-            let (caches, from_shape) = if this_value.is_object() {
-                (caches, this_value.as_object().shape())
-            } else {
-                (None, object.shape())
-            };
-            let from_shape = ShapeKey::of(from_shape);
+            // NB: The caches below only hold puts whose receiver is the object the lookup starts from, which the this
+            //     value of a super property reference need not be.
+            let caches = caches.filter(|_| this_value.is_object() && this_value.as_object() == object);
             if let Some(caches) = caches {
-                for cache in caches.entries_for_shape(object.shape(), cache_key).as_slice() {
-                    // NB: Only the caches of keyed accesses have keys, and named accesses pass a constant 0.
-                    if cache_key != 0 && cache.key != cache_key {
-                        continue;
-                    }
-                    match cache.entry_type {
-                        PropertyLookupCacheEntryType::Empty => {}
-                        PropertyLookupCacheEntryType::ChangePropertyInPrototypeChain => {
-                            let Some(cached_prototype) = cache.prototype else {
-                                continue;
-                            };
-                            // OPTIMIZATION: If the prototype chain hasn't been mutated in a way that would invalidate the cache, we can use it.
-                            let can_use_cache = cache.shape == Some(ShapeKey::of(object.shape()))
-                                && cache
-                                    .prototype_chain_validity
-                                    .is_some_and(|validity| validity.is_valid());
-                            if can_use_cache {
-                                let value_in_prototype = cached_prototype.get_direct(cache.property_offset);
-                                if value_in_prototype.is_accessor() {
-                                    let Some(setter) = value_in_prototype.as_accessor().setter() else {
-                                        continue;
-                                    };
-                                    call_function_object(vm, setter, this_value, &[value])?;
-                                    return Ok(());
-                                }
-                            }
-                        }
-                        PropertyLookupCacheEntryType::ChangeOwnProperty => {
-                            if cache.shape != Some(ShapeKey::of(object.shape())) {
-                                continue;
-                            }
-
-                            let value_in_object = object.get_direct(cache.property_offset);
-                            if value_in_object.is_accessor() {
-                                let Some(setter) = value_in_object.as_accessor().setter() else {
-                                    continue;
-                                };
-                                call_function_object(vm, setter, this_value, &[value])?;
-                                return Ok(());
-                            }
-                            if !cache.writes_data_property {
-                                continue;
-                            }
-                            object.put_direct_from_cache(cache.property_offset, value);
+                match put_through_cache(object, value, caches, cache_key, Some(name)) {
+                    CachedPut::Done => return Ok(()),
+                    CachedPut::Accessor(accessor) => {
+                        if let Some(setter) = accessor.setter(vm) {
+                            call_function_object(vm, setter, accessor_this_value(&setter, this_value), &[value])?;
                             return Ok(());
                         }
-                        PropertyLookupCacheEntryType::AddOwnProperty => {
-                            // OPTIMIZATION: If the object's shape is the same as the one cached before adding the new property, we can
-                            //               reuse the resulting shape from the cache.
-                            if cache.shape != Some(ShapeKey::of(object.shape())) {
-                                continue;
-                            }
-                            if !property_addition_is_cacheable(vm, &object, name) {
-                                continue;
-                            }
-                            let Some(new_shape) = cache.new_shape else {
-                                continue;
-                            };
-
-                            // The cache is invalid if the prototype chain has been mutated, since such a mutation could have added a setter for the property.
-                            if cache
-                                .prototype_chain_validity
-                                .is_some_and(|validity| !validity.is_valid())
-                            {
-                                continue;
-                            }
-                            object.unsafe_set_shape(new_shape);
-                            object.initialize_direct(cache.property_offset, value);
-                            return Ok(());
-                        }
-                        PropertyLookupCacheEntryType::GetOwnProperty
-                        | PropertyLookupCacheEntryType::GetPropertyInPrototypeChain
-                        | PropertyLookupCacheEntryType::GetMissingProperty
-                        | PropertyLookupCacheEntryType::MissingOwnProperty => {}
                     }
+                    CachedPut::Miss => {}
                 }
             }
 
             let caches = caches
                 .filter(|cache| !vm.is_static_property_lookup_cache(cache) || object.is_cacheable_across_realms());
-            let prototype_chain_validity = object
-                .shape()
-                .prototype()
-                .and_then(|prototype| prototype.shape().prototype_chain_validity());
-
-            let mut cacheable_metadata = CacheableSetPropertyMetadata::default();
-            let succeeded = object.internal_set(
-                vm,
-                name,
-                value,
-                this_value,
-                Some(&mut cacheable_metadata),
-                PropertyLookupPhase::OwnProperty,
-            )?;
-
-            if let Some(caches) = caches
-                && succeeded
-                && cacheable_metadata.r#type == CacheableSetPropertyMetadataType::AddOwnProperty
-            {
-                caches.update(PropertyLookupCacheEntryType::AddOwnProperty, |cache| {
-                    cache.key = cache_key;
-                    cache.shape = Some(from_shape);
-                    cache.property_offset = cacheable_metadata
-                        .property_offset
-                        .expect("cacheable metadata has an offset");
-                    cache.new_shape = Some(object.shape());
-                    if let Some(prototype) = cacheable_metadata.prototype {
-                        cache.prototype_chain_validity = prototype.shape().prototype_chain_validity();
-                    }
-                });
-            }
-
-            // If internal_set() caused object's shape change, we can no longer be sure
-            // that collected metadata is valid, e.g. if setter in prototype chain added
-            // property with the same name into the object itself. The same applies when
-            // a setter changed the property storage of a dictionary shape.
-            if let Some(caches) = caches
-                && succeeded
-                && ShapeKey::of(object.shape()) == from_shape
-            {
-                match cacheable_metadata.r#type {
-                    CacheableSetPropertyMetadataType::AddOwnProperty => {
-                        // Something went wrong if we ended up here, because cacheable addition of a new property should've changed the shape.
-                        unreachable!("a cacheable addition of a property changes the shape");
-                    }
-                    CacheableSetPropertyMetadataType::ChangeOwnProperty => {
-                        caches.update(PropertyLookupCacheEntryType::ChangeOwnProperty, |cache| {
-                            cache.key = cache_key;
-                            cache.shape = Some(from_shape);
-                            cache.property_offset = cacheable_metadata
-                                .property_offset
-                                .expect("cacheable metadata has an offset");
-                            cache.writes_data_property = cacheable_metadata.writes_data_property;
-                        });
-                    }
-                    CacheableSetPropertyMetadataType::ChangePropertyInPrototypeChain => {
-                        caches.update(PropertyLookupCacheEntryType::ChangePropertyInPrototypeChain, |cache| {
-                            cache.key = cache_key;
-                            cache.shape = Some(from_shape);
-                            cache.property_offset = cacheable_metadata
-                                .property_offset
-                                .expect("cacheable metadata has an offset");
-                            let prototype = cacheable_metadata
-                                .prototype
-                                .expect("a property in the prototype chain has a holder");
-                            cache.prototype = Some(prototype);
-                            cache.prototype_chain_validity = prototype_chain_validity;
-                        });
-                    }
-                    CacheableSetPropertyMetadataType::NotCacheable => {}
-                }
-            }
-
-            if !succeeded && strict == Strict::Yes {
-                if base.is_object() {
-                    return vm.throw_completion(
-                        ErrorKind::TypeError,
-                        ErrorType::ReferenceNullishSetProperty,
-                        &[name, &base],
-                    );
-                }
-                return vm.throw_completion(
-                    ErrorKind::TypeError,
-                    ErrorType::ReferencePrimitiveSetProperty,
-                    &[name, &base.typeof_(vm), &base],
-                );
+            let entry = put_on_cache_miss(vm, base, object, this_value, value, name, strict)?;
+            if let (Some(cache), Some(mut entry)) = (caches, entry) {
+                entry.key = cache_key;
+                cache.update(entry.entry_type, |slot| *slot = entry);
             }
         }
         PutKind::Own => {
-            if let Some(caches) = caches {
-                for cache in caches.entries_for_shape(object.shape(), cache_key).as_slice() {
-                    // NB: Only the caches of keyed accesses have keys, and named accesses pass a constant 0.
-                    if cache_key != 0 && cache.key != cache_key {
-                        continue;
-                    }
-                    if cache.entry_type == PropertyLookupCacheEntryType::AddOwnProperty {
-                        // PutKind::Own is not currently emitted for platform
-                        // objects, but keep this aligned with the normal PutById
-                        // AddOwnProperty cache hit so a future bytecode path cannot
-                        // bypass subclass hooks for objects that require them.
-                        if cache.shape != Some(ShapeKey::of(object.shape())) {
-                            continue;
-                        }
-                        if !property_addition_is_cacheable(vm, &object, name) {
-                            continue;
-                        }
-                        let Some(new_shape) = cache.new_shape else {
-                            continue;
-                        };
-                        object.unsafe_set_shape(new_shape);
-                        object.initialize_direct(cache.property_offset, value);
-                        return Ok(());
-                    }
-                }
+            if let Some(caches) = caches
+                && let CachedPut::Done = put_through_cache(object, value, caches, cache_key, Some(name))
+            {
+                return Ok(());
             }
 
             let from_shape = object.shape();

@@ -14,8 +14,9 @@ use std::rc::Rc;
 
 use ak::{Utf16String, Utf16StringUnits};
 use libcrypto_rust::{
-    Argon2Inputs, Argon2Type, CShakeKind, CryptoError, EcCurve, KeyAlgorithm, KeyHandle, KeyInfo, KeyMaterial,
-    KmacKind, MlDsaSize, MlKemSize, OkpCurve, RsaJwkInteger, RsaSignaturePadding, SecretBytes, ShaHashKind,
+    Argon2Inputs, Argon2Type, CShakeKind, CryptoError, EcCurve, HYBRID_KEM_SEED_SIZE, HybridKemKind, KeyAlgorithm,
+    KeyHandle, KeyInfo, KeyMaterial, KmacKind, MlDsaSize, MlKemSize, OkpCurve, RsaJwkInteger, RsaSignaturePadding,
+    SecretBytes, ShaHashKind,
 };
 use libjs_rust::api::{
     ErrorKind, ErrorType, Gc, Object, PropertyKey, Realm, Trace, TypedArrayBase, TypedArrayKind, Value, Vm,
@@ -26,7 +27,8 @@ use crate::bindings::conversions::{
     to_unsigned_short_enforcing_range,
 };
 use crate::bindings::interface::Ref;
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
 use crate::crypto::crypto_bindings::{JsonWebKey, crypto_key_from_value};
 use crate::crypto::crypto_key::{CryptoKey, InternalAlgorithmData, KEY_USAGES, KeyType, KeyUsage};
 use crate::crypto::subtle_crypto::{
@@ -53,7 +55,7 @@ fn hash_algorithm_identifier_from_value(
     let algorithm = if let Some(hash_string) = hash_string {
         AlgorithmIdentifier::DOMString(hash_string)
     } else if hash_value.is_object() {
-        AlgorithmIdentifier::Object(hash_value.to_object(vm)?)
+        AlgorithmIdentifier::Object(Value::from_object(hash_value.to_object(vm)?).into())
     } else if hash_value.is_undefined() {
         return vm
             .throw_completion(ErrorKind::TypeError, ErrorType::MissingRequiredProperty, &[&"hash"])
@@ -210,14 +212,14 @@ pub(crate) trait AlgorithmMethods: Trace {
         None
     }
 
-    fn encrypt(&self, _cx: &CallContext, _key: Ref<CryptoKey>, _data: &Bytes) -> WebIdlResult<Bytes> {
+    fn encrypt(&self, _cx: &BrandedCallContext<'_>, _key: Ref<CryptoKey>, _data: &Bytes) -> WebIdlResult<Bytes> {
         Err(Exception::Dom(
             "NotSupportedError",
             Utf16String::from_utf8("encrypt is not supported"),
         ))
     }
 
-    fn decrypt(&self, _cx: &CallContext, _key: Ref<CryptoKey>, _data: &Bytes) -> WebIdlResult<Bytes> {
+    fn decrypt(&self, _cx: &BrandedCallContext<'_>, _key: Ref<CryptoKey>, _data: &Bytes) -> WebIdlResult<Bytes> {
         Err(Exception::Dom(
             "NotSupportedError",
             Utf16String::from_utf8("decrypt is not supported"),
@@ -226,7 +228,7 @@ pub(crate) trait AlgorithmMethods: Trace {
 
     fn sign(
         &self,
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         _algorithm: &AlgorithmParams,
         _key: Ref<CryptoKey>,
         _data: &Bytes,
@@ -239,7 +241,7 @@ pub(crate) trait AlgorithmMethods: Trace {
 
     fn verify(
         &self,
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         _algorithm: &AlgorithmParams,
         _key: Ref<CryptoKey>,
         _signature: &Bytes,
@@ -260,7 +262,7 @@ pub(crate) trait AlgorithmMethods: Trace {
 
     fn derive_bits(
         &self,
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         _algorithm: &AlgorithmParams,
         _key: Ref<CryptoKey>,
         _length: Option<u32>,
@@ -273,7 +275,7 @@ pub(crate) trait AlgorithmMethods: Trace {
 
     fn import_key(
         &self,
-        _cx: &CallContext,
+        _cx: &BrandedCallContext<'_>,
         _algorithm: &AlgorithmParams,
         _format: KeyFormat,
         _key_data: ImportKeyData,
@@ -288,7 +290,7 @@ pub(crate) trait AlgorithmMethods: Trace {
 
     fn generate_key(
         &self,
-        _cx: &CallContext,
+        _cx: &BrandedCallContext<'_>,
         _algorithm: &AlgorithmParams,
         _extractable: bool,
         _usages: &[KeyUsage],
@@ -299,7 +301,12 @@ pub(crate) trait AlgorithmMethods: Trace {
         ))
     }
 
-    fn export_key(&self, _cx: &CallContext, _format: KeyFormat, _key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _cx: &BrandedCallContext<'_>,
+        _format: KeyFormat,
+        _key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         Err(Exception::Dom(
             "NotSupportedError",
             Utf16String::from_utf8("exportKey is not supported"),
@@ -825,11 +832,11 @@ pub(crate) struct HmacImportParams {
 
 impl HmacImportParams {
     pub(crate) fn from_value(vm: &Vm, realm: Gc<Realm>, object: Gc<Object>) -> WebIdlResult<Self> {
-        let hash_value = object.get(vm, &PropertyKey::from_utf8("hash"))?;
+        let hash_value = object.get(vm, const { &PropertyKey::from_constant_string("hash") })?;
         let hash = hash_algorithm_identifier_from_value(vm, realm, hash_value, None)?;
 
         let mut length = None;
-        let length_property = PropertyKey::from_utf8("length");
+        let length_property = const { PropertyKey::from_constant_string("length") };
         if object.has_property(vm, &length_property)? {
             let length_value = object.get(vm, &length_property)?;
             length = Some(to_unsigned_long_enforcing_range(vm, length_value)?);
@@ -848,11 +855,11 @@ pub(crate) struct HmacKeyGenParams {
 
 impl HmacKeyGenParams {
     pub(crate) fn from_value(vm: &Vm, realm: Gc<Realm>, object: Gc<Object>) -> WebIdlResult<Self> {
-        let hash_value = object.get(vm, &PropertyKey::from_utf8("hash"))?;
+        let hash_value = object.get(vm, const { &PropertyKey::from_constant_string("hash") })?;
         let hash = hash_algorithm_identifier_from_value(vm, realm, hash_value, None)?;
 
         let mut length = None;
-        let length_property = PropertyKey::from_utf8("length");
+        let length_property = const { PropertyKey::from_constant_string("length") };
         if object.has_property(vm, &length_property)? {
             let length_value = object.get(vm, &length_property)?;
             length = Some(to_unsigned_long_enforcing_range(vm, length_value)?);
@@ -867,7 +874,13 @@ pub(crate) struct Hmac;
 
 impl AlgorithmMethods for Hmac {
     // https://w3c.github.io/webcrypto/#hmac-operations-sign
-    fn sign(&self, _: &CallContext, _: &AlgorithmParams, key: Ref<CryptoKey>, message: &Bytes) -> WebIdlResult<Bytes> {
+    fn sign(
+        &self,
+        _: &BrandedCallContext<'_>,
+        _: &AlgorithmParams,
+        key: Ref<CryptoKey>,
+        message: &Bytes,
+    ) -> WebIdlResult<Bytes> {
         // 1. Let mac be the result of performing the HMAC function described in Section 2 of [NIST-SP800-224] using the
         //    key represented by the [[handle]] internal slot of key, the hash function identified by the hash attribute
         //    of the [[algorithm]] internal slot of key and message as the message M.
@@ -885,7 +898,7 @@ impl AlgorithmMethods for Hmac {
     // https://w3c.github.io/webcrypto/#hmac-operations-verify
     fn verify(
         &self,
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key: Ref<CryptoKey>,
         signature: &Bytes,
@@ -913,7 +926,12 @@ impl AlgorithmMethods for Hmac {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. If the underlying cryptographic key material represented by the [[handle]] internal slot
         //    of key cannot be accessed, then throw an OperationError.
         // NB: The key handle is always accessible.
@@ -1023,7 +1041,7 @@ impl AlgorithmMethods for HmacKeyGenParams {
     // https://w3c.github.io/webcrypto/#hmac-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         usages: &[KeyUsage],
@@ -1115,7 +1133,7 @@ impl AlgorithmMethods for HmacImportParams {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key_format: KeyFormat,
         key_data: ImportKeyData,
@@ -1378,7 +1396,7 @@ impl KmacKeyGenParams {
     pub(crate) fn from_value(vm: &Vm, object: Gc<Object>) -> WebIdlResult<Self> {
         // NB: An absent length stays unset until the operation chooses its default.
         let mut length = None;
-        let length_property = PropertyKey::from_utf8("length");
+        let length_property = const { PropertyKey::from_constant_string("length") };
         if object.has_property(vm, &length_property)? {
             let length_value = object.get(vm, &length_property)?;
             length = Some(to_unsigned_long_enforcing_range(vm, length_value)?);
@@ -1398,7 +1416,7 @@ impl KmacImportParams {
     pub(crate) fn from_value(vm: &Vm, object: Gc<Object>) -> WebIdlResult<Self> {
         // NB: An absent length stays unset until the operation chooses its default.
         let mut length = None;
-        let length_property = PropertyKey::from_utf8("length");
+        let length_property = const { PropertyKey::from_constant_string("length") };
         if object.has_property(vm, &length_property)? {
             let length_value = object.get(vm, &length_property)?;
             length = Some(to_unsigned_long_enforcing_range(vm, length_value)?);
@@ -1428,7 +1446,7 @@ impl AlgorithmMethods for KmacParams {
     // https://wicg.github.io/webcrypto-modern-algos/#kmac-operations-sign
     fn sign(
         &self,
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         algorithm: &AlgorithmParams,
         key: Ref<CryptoKey>,
         message: &Bytes,
@@ -1484,7 +1502,7 @@ impl AlgorithmMethods for KmacParams {
     // https://wicg.github.io/webcrypto-modern-algos/#kmac-operations-verify
     fn verify(
         &self,
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         algorithm: &AlgorithmParams,
         key: Ref<CryptoKey>,
         signature: &Bytes,
@@ -1542,7 +1560,7 @@ impl AlgorithmMethods for KmacKeyGenParams {
     // https://wicg.github.io/webcrypto-modern-algos/#kmac-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         algorithm: &AlgorithmParams,
         extractable: bool,
         usages: &[KeyUsage],
@@ -1631,7 +1649,7 @@ impl AlgorithmMethods for KmacImportParams {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         algorithm: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
@@ -1816,7 +1834,12 @@ impl AlgorithmMethods for Kmac {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _cx: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _cx: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
         // NB: The key handle is always accessible.
 
@@ -1889,10 +1912,10 @@ pub(crate) struct HkdfParams {
 
 impl HkdfParams {
     pub(crate) fn from_value(vm: &Vm, realm: Gc<Realm>, object: Gc<Object>) -> WebIdlResult<Self> {
-        let hash_value = object.get(vm, &PropertyKey::from_utf8("hash"))?;
+        let hash_value = object.get(vm, const { &PropertyKey::from_constant_string("hash") })?;
         let hash = hash_algorithm_identifier_from_value(vm, realm, hash_value, None)?;
 
-        let salt_value = object.get(vm, &PropertyKey::from_utf8("salt"))?;
+        let salt_value = object.get(vm, const { &PropertyKey::from_constant_string("salt") })?;
         let Some(salt_source) = buffer_source_type_of(salt_value) else {
             return vm
                 .throw_completion(ErrorKind::TypeError, ErrorType::NotAnObjectOfType, &[&"BufferSource"])
@@ -1900,7 +1923,7 @@ impl HkdfParams {
         };
         let salt = get_a_copy_of_the_bytes(vm, salt_source)?;
 
-        let info_value = object.get(vm, &PropertyKey::from_utf8("info"))?;
+        let info_value = object.get(vm, const { &PropertyKey::from_constant_string("info") })?;
         let Some(info_source) = buffer_source_type_of(info_value) else {
             return vm
                 .throw_completion(ErrorKind::TypeError, ErrorType::NotAnObjectOfType, &[&"BufferSource"])
@@ -1922,7 +1945,7 @@ pub(crate) struct Pbkdf2Params {
 
 impl Pbkdf2Params {
     pub(crate) fn from_value(vm: &Vm, realm: Gc<Realm>, object: Gc<Object>) -> WebIdlResult<Self> {
-        let salt_value = object.get(vm, &PropertyKey::from_utf8("salt"))?;
+        let salt_value = object.get(vm, const { &PropertyKey::from_constant_string("salt") })?;
 
         let Some(salt_source) = buffer_source_type_of(salt_value) else {
             return vm
@@ -1932,10 +1955,10 @@ impl Pbkdf2Params {
 
         let salt = get_a_copy_of_the_bytes(vm, salt_source)?;
 
-        let iterations_value = object.get(vm, &PropertyKey::from_utf8("iterations"))?;
+        let iterations_value = object.get(vm, const { &PropertyKey::from_constant_string("iterations") })?;
         let iterations = to_unsigned_long_enforcing_range(vm, iterations_value)?;
 
-        let hash_value = object.get(vm, &PropertyKey::from_utf8("hash"))?;
+        let hash_value = object.get(vm, const { &PropertyKey::from_constant_string("hash") })?;
         let hash = hash_algorithm_identifier_from_value(vm, realm, hash_value, None)?;
 
         Ok(Self { salt, iterations, hash })
@@ -1955,7 +1978,7 @@ pub(crate) struct Argon2Params {
 
 impl Argon2Params {
     pub(crate) fn from_value(vm: &Vm, object: Gc<Object>) -> WebIdlResult<Self> {
-        let nonce_property = PropertyKey::from_utf8("nonce");
+        let nonce_property = const { PropertyKey::from_constant_string("nonce") };
         if !object.has_property(vm, &nonce_property)? {
             return vm
                 .throw_completion(ErrorKind::TypeError, ErrorType::MissingRequiredProperty, &[&"nonce"])
@@ -1985,7 +2008,7 @@ impl Argon2Params {
         let passes = extract_u32_value("passes")?;
 
         let mut version = None;
-        let version_property = PropertyKey::from_utf8("version");
+        let version_property = const { PropertyKey::from_constant_string("version") };
         if object.has_property(vm, &version_property)? {
             let version_value = object.get(vm, &version_property)?;
             version = Some(to_octet_enforcing_range(vm, version_value)?);
@@ -2032,7 +2055,7 @@ impl AlgorithmMethods for Hkdf {
     // https://w3c.github.io/webcrypto/#hkdf-operations-import-key
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
@@ -2131,7 +2154,7 @@ impl AlgorithmMethods for HkdfParams {
     // https://w3c.github.io/webcrypto/#hkdf-operations-derive-bits
     fn derive_bits(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         algorithm: &AlgorithmParams,
         key: Ref<CryptoKey>,
         length_optional: Option<u32>,
@@ -2220,7 +2243,7 @@ impl AlgorithmMethods for Pbkdf2Params {
     // https://w3c.github.io/webcrypto/#pbkdf2-operations-derive-bits
     fn derive_bits(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         algorithm: &AlgorithmParams,
         key: Ref<CryptoKey>,
         length_optional: Option<u32>,
@@ -2278,7 +2301,7 @@ impl AlgorithmMethods for Pbkdf2 {
     // https://w3c.github.io/webcrypto/#pbkdf2-operations-import-key
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
@@ -2335,7 +2358,7 @@ impl AlgorithmMethods for Argon2 {
     // https://wicg.github.io/webcrypto-modern-algos/#argon2-operations-import-key
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         algorithm: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
@@ -2440,7 +2463,7 @@ impl AlgorithmMethods for Argon2Params {
     // https://wicg.github.io/webcrypto-modern-algos/#argon2-operations-derive-bits
     fn derive_bits(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         algorithm: &AlgorithmParams,
         key: Ref<CryptoKey>,
         length: Option<u32>,
@@ -2513,7 +2536,7 @@ struct AesCbcParams {
 
 impl AesCbcParams {
     fn from_value(vm: &Vm, object: Gc<Object>) -> WebIdlResult<Self> {
-        let iv_value = object.get(vm, &PropertyKey::from_utf8("iv"))?;
+        let iv_value = object.get(vm, const { &PropertyKey::from_constant_string("iv") })?;
         let Some(iv_source) = buffer_source_type_of(iv_value) else {
             return vm
                 .throw_completion(ErrorKind::TypeError, ErrorType::NotAnObjectOfType, &[&"BufferSource"])
@@ -2533,7 +2556,7 @@ struct AesCtrParams {
 
 impl AesCtrParams {
     fn from_value(vm: &Vm, object: Gc<Object>) -> WebIdlResult<Self> {
-        let iv_value = object.get(vm, &PropertyKey::from_utf8("counter"))?;
+        let iv_value = object.get(vm, const { &PropertyKey::from_constant_string("counter") })?;
         let Some(iv_source) = buffer_source_type_of(iv_value) else {
             return vm
                 .throw_completion(ErrorKind::TypeError, ErrorType::NotAnObjectOfType, &[&"BufferSource"])
@@ -2541,7 +2564,7 @@ impl AesCtrParams {
         };
         let iv = get_a_copy_of_the_bytes(vm, iv_source)?;
 
-        let length_value = object.get(vm, &PropertyKey::from_utf8("length"))?;
+        let length_value = object.get(vm, const { &PropertyKey::from_constant_string("length") })?;
         let length = to_octet_enforcing_range(vm, length_value)?;
 
         Ok(Self { counter: iv, length })
@@ -2555,7 +2578,7 @@ struct AesKeyGenParams {
 
 impl AesKeyGenParams {
     fn from_value(vm: &Vm, object: Gc<Object>) -> WebIdlResult<Self> {
-        let length_value = object.get(vm, &PropertyKey::from_utf8("length"))?;
+        let length_value = object.get(vm, const { &PropertyKey::from_constant_string("length") })?;
         let length = to_unsigned_short_enforcing_range(vm, length_value)?;
 
         Ok(Self { length })
@@ -2569,7 +2592,7 @@ struct AesDerivedKeyParams {
 
 impl AesDerivedKeyParams {
     fn from_value(vm: &Vm, object: Gc<Object>) -> WebIdlResult<Self> {
-        let length_value = object.get(vm, &PropertyKey::from_utf8("length"))?;
+        let length_value = object.get(vm, const { &PropertyKey::from_constant_string("length") })?;
         let length = to_unsigned_short_enforcing_range(vm, length_value)?;
 
         Ok(Self { length })
@@ -2585,7 +2608,7 @@ struct AeadParams {
 
 impl AeadParams {
     fn from_value(vm: &Vm, object: Gc<Object>) -> WebIdlResult<Self> {
-        let iv_value = object.get(vm, &PropertyKey::from_utf8("iv"))?;
+        let iv_value = object.get(vm, const { &PropertyKey::from_constant_string("iv") })?;
         let Some(iv_source) = buffer_source_type_of(iv_value) else {
             return vm
                 .throw_completion(ErrorKind::TypeError, ErrorType::NotAnObjectOfType, &[&"BufferSource"])
@@ -2685,7 +2708,7 @@ impl AlgorithmMethods for AesCbc {
     }
 
     // https://w3c.github.io/webcrypto/#aes-cbc-operations-encrypt
-    fn encrypt(&self, cx: &CallContext, key: Ref<CryptoKey>, plaintext: &Bytes) -> WebIdlResult<Bytes> {
+    fn encrypt(&self, cx: &BrandedCallContext<'_>, key: Ref<CryptoKey>, plaintext: &Bytes) -> WebIdlResult<Bytes> {
         let AesParameters::Cbc(normalized_algorithm) = &self.parameters else {
             unreachable!("the operation uses Cbc parameters")
         };
@@ -2728,7 +2751,7 @@ impl AlgorithmMethods for AesCbc {
     }
 
     // https://w3c.github.io/webcrypto/#aes-cbc-operations-decrypt
-    fn decrypt(&self, cx: &CallContext, key: Ref<CryptoKey>, ciphertext: &Bytes) -> WebIdlResult<Bytes> {
+    fn decrypt(&self, cx: &BrandedCallContext<'_>, key: Ref<CryptoKey>, ciphertext: &Bytes) -> WebIdlResult<Bytes> {
         let AesParameters::Cbc(normalized_algorithm) = &self.parameters else {
             unreachable!("the operation uses Cbc parameters")
         };
@@ -2770,7 +2793,7 @@ impl AlgorithmMethods for AesCbc {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
@@ -2949,7 +2972,7 @@ impl AlgorithmMethods for AesCbc {
     // https://w3c.github.io/webcrypto/#aes-cbc-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -3012,7 +3035,12 @@ impl AlgorithmMethods for AesCbc {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _cx: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _cx: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
         // NB: The key handle is always accessible.
 
@@ -3118,7 +3146,7 @@ impl AlgorithmMethods for AesCtr {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
@@ -3289,7 +3317,12 @@ impl AlgorithmMethods for AesCtr {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _cx: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _cx: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
         // NB: The key handle is always accessible.
 
@@ -3391,7 +3424,7 @@ impl AlgorithmMethods for AesCtr {
     // https://w3c.github.io/webcrypto/#aes-ctr-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -3467,7 +3500,7 @@ impl AlgorithmMethods for AesCtr {
     }
 
     // https://w3c.github.io/webcrypto/#aes-ctr-operations-encrypt
-    fn encrypt(&self, cx: &CallContext, key: Ref<CryptoKey>, plaintext: &Bytes) -> WebIdlResult<Bytes> {
+    fn encrypt(&self, cx: &BrandedCallContext<'_>, key: Ref<CryptoKey>, plaintext: &Bytes) -> WebIdlResult<Bytes> {
         // NB: Steps 1 and 2 are performed by validate_encrypt_parameters().
         self.validate_encrypt_parameters(cx.realm())?;
         let AesParameters::Ctr(normalized_algorithm) = &self.parameters else {
@@ -3517,7 +3550,7 @@ impl AlgorithmMethods for AesCtr {
     }
 
     // https://w3c.github.io/webcrypto/#aes-ctr-operations-decrypt
-    fn decrypt(&self, cx: &CallContext, key: Ref<CryptoKey>, ciphertext: &Bytes) -> WebIdlResult<Bytes> {
+    fn decrypt(&self, cx: &BrandedCallContext<'_>, key: Ref<CryptoKey>, ciphertext: &Bytes) -> WebIdlResult<Bytes> {
         // NB: Steps 1 and 2 are performed by validate_decrypt_parameters().
         self.validate_decrypt_parameters(cx.realm())?;
         let AesParameters::Ctr(normalized_algorithm) = &self.parameters else {
@@ -3584,7 +3617,7 @@ impl AlgorithmMethods for AesGcm {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
@@ -3755,7 +3788,12 @@ impl AlgorithmMethods for AesGcm {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _cx: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _cx: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
         // NB: The key handle is always accessible.
 
@@ -3854,7 +3892,7 @@ impl AlgorithmMethods for AesGcm {
     }
 
     // https://w3c.github.io/webcrypto/#aes-gcm-operations-encrypt
-    fn encrypt(&self, cx: &CallContext, key: Ref<CryptoKey>, plaintext: &Bytes) -> WebIdlResult<Bytes> {
+    fn encrypt(&self, cx: &BrandedCallContext<'_>, key: Ref<CryptoKey>, plaintext: &Bytes) -> WebIdlResult<Bytes> {
         let AesParameters::Gcm(normalized_algorithm) = &self.parameters else {
             unreachable!("the operation uses Gcm parameters")
         };
@@ -3930,7 +3968,7 @@ impl AlgorithmMethods for AesGcm {
     }
 
     // https://w3c.github.io/webcrypto/#aes-gcm-operations-decrypt
-    fn decrypt(&self, cx: &CallContext, key: Ref<CryptoKey>, ciphertext: &Bytes) -> WebIdlResult<Bytes> {
+    fn decrypt(&self, cx: &BrandedCallContext<'_>, key: Ref<CryptoKey>, ciphertext: &Bytes) -> WebIdlResult<Bytes> {
         let AesParameters::Gcm(normalized_algorithm) = &self.parameters else {
             unreachable!("the operation uses Gcm parameters")
         };
@@ -3999,7 +4037,7 @@ impl AlgorithmMethods for AesGcm {
     // https://w3c.github.io/webcrypto/#aes-gcm-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -4076,7 +4114,7 @@ impl AlgorithmMethods for AesKw {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
@@ -4240,7 +4278,12 @@ impl AlgorithmMethods for AesKw {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _cx: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _cx: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
         // NB: The key handle is always accessible.
 
@@ -4342,7 +4385,7 @@ impl AlgorithmMethods for AesKw {
     // https://w3c.github.io/webcrypto/#aes-kw-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -4479,7 +4522,7 @@ impl AlgorithmMethods for AesOcb {
     }
 
     // https://wicg.github.io/webcrypto-modern-algos/#aes-ocb-operations-encrypt
-    fn encrypt(&self, cx: &CallContext, key: Ref<CryptoKey>, plaintext: &Bytes) -> WebIdlResult<Bytes> {
+    fn encrypt(&self, cx: &BrandedCallContext<'_>, key: Ref<CryptoKey>, plaintext: &Bytes) -> WebIdlResult<Bytes> {
         let AesParameters::Aead(normalized_algorithm) = &self.parameters else {
             unreachable!("the operation uses Aead parameters")
         };
@@ -4554,7 +4597,7 @@ impl AlgorithmMethods for AesOcb {
     }
 
     // https://wicg.github.io/webcrypto-modern-algos/#aes-ocb-operations-decrypt
-    fn decrypt(&self, cx: &CallContext, key: Ref<CryptoKey>, ciphertext: &Bytes) -> WebIdlResult<Bytes> {
+    fn decrypt(&self, cx: &BrandedCallContext<'_>, key: Ref<CryptoKey>, ciphertext: &Bytes) -> WebIdlResult<Bytes> {
         let AesParameters::Aead(normalized_algorithm) = &self.parameters else {
             unreachable!("the operation uses Aead parameters")
         };
@@ -4631,7 +4674,7 @@ impl AlgorithmMethods for AesOcb {
     // https://wicg.github.io/webcrypto-modern-algos/#aes-ocb-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -4693,7 +4736,7 @@ impl AlgorithmMethods for AesOcb {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
@@ -4860,7 +4903,12 @@ impl AlgorithmMethods for AesOcb {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _cx: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _cx: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
         // NB: The key handle is always accessible.
 
@@ -4980,7 +5028,7 @@ impl AlgorithmMethods for ChaCha20Poly1305 {
     }
 
     // https://wicg.github.io/webcrypto-modern-algos/#chacha20-poly1305-operations-encrypt
-    fn encrypt(&self, cx: &CallContext, key: Ref<CryptoKey>, plaintext: &Bytes) -> WebIdlResult<Bytes> {
+    fn encrypt(&self, cx: &BrandedCallContext<'_>, key: Ref<CryptoKey>, plaintext: &Bytes) -> WebIdlResult<Bytes> {
         let normalized_algorithm = self.parameters.as_ref().expect("the operation uses AEAD parameters");
 
         // NB: Steps 1 and 2 are performed by validate_encrypt_parameters().
@@ -5034,7 +5082,7 @@ impl AlgorithmMethods for ChaCha20Poly1305 {
     }
 
     // https://wicg.github.io/webcrypto-modern-algos/#chacha20-poly1305-operations-decrypt
-    fn decrypt(&self, cx: &CallContext, key: Ref<CryptoKey>, ciphertext: &Bytes) -> WebIdlResult<Bytes> {
+    fn decrypt(&self, cx: &BrandedCallContext<'_>, key: Ref<CryptoKey>, ciphertext: &Bytes) -> WebIdlResult<Bytes> {
         let normalized_algorithm = self.parameters.as_ref().expect("the operation uses AEAD parameters");
 
         // NB: Steps 1 and 2 are performed by validate_decrypt_parameters().
@@ -5082,7 +5130,7 @@ impl AlgorithmMethods for ChaCha20Poly1305 {
     // https://wicg.github.io/webcrypto-modern-algos/#chacha20-poly1305-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -5137,7 +5185,7 @@ impl AlgorithmMethods for ChaCha20Poly1305 {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
@@ -5263,7 +5311,12 @@ impl AlgorithmMethods for ChaCha20Poly1305 {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _cx: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _cx: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
         // NB: The key handle is always accessible.
 
@@ -5353,7 +5406,7 @@ impl RsaHashedKeyGenParams {
                 .map_err(Into::into);
         }
 
-        let hash_value = object.get(vm, &PropertyKey::from_utf8("hash"))?;
+        let hash_value = object.get(vm, const { &PropertyKey::from_constant_string("hash") })?;
         let hash = hash_algorithm_identifier_from_value(vm, realm, hash_value, None)?;
         let public_exponent = big_integer_from_api_big_integer(vm, public_exponent)?;
 
@@ -5384,7 +5437,7 @@ struct RsaHashedImportParams {
 
 impl RsaHashedImportParams {
     fn from_value(vm: &Vm, realm: Gc<Realm>, object: Gc<Object>) -> WebIdlResult<Self> {
-        let hash_value = object.get(vm, &PropertyKey::from_utf8("hash"))?;
+        let hash_value = object.get(vm, const { &PropertyKey::from_constant_string("hash") })?;
         let hash = hash_algorithm_identifier_from_value(vm, realm, hash_value, None)?;
         Ok(Self { hash })
     }
@@ -5397,7 +5450,7 @@ struct RsaOaepParams {
 
 impl RsaOaepParams {
     fn from_value(vm: &Vm, object: Gc<Object>) -> WebIdlResult<Self> {
-        let label_value = object.get(vm, &PropertyKey::from_utf8("label"))?;
+        let label_value = object.get(vm, const { &PropertyKey::from_constant_string("label") })?;
 
         let mut label = Bytes::new(Vec::new());
         if !label_value.is_nullish() {
@@ -5559,7 +5612,7 @@ impl RsaOaep {
 
 impl AlgorithmMethods for RsaOaep {
     // https://w3c.github.io/webcrypto/#rsa-oaep-operations-encrypt
-    fn encrypt(&self, _: &CallContext, key: Ref<CryptoKey>, plaintext: &Bytes) -> WebIdlResult<Bytes> {
+    fn encrypt(&self, _: &BrandedCallContext<'_>, key: Ref<CryptoKey>, plaintext: &Bytes) -> WebIdlResult<Bytes> {
         let RsaParameters::Oaep(normalized_algorithm) = &self.parameters else {
             unreachable!("the operation uses RSA-OAEP parameters")
         };
@@ -5600,7 +5653,7 @@ impl AlgorithmMethods for RsaOaep {
     }
 
     // https://w3c.github.io/webcrypto/#rsa-oaep-operations-decrypt
-    fn decrypt(&self, _: &CallContext, key: Ref<CryptoKey>, ciphertext: &Bytes) -> WebIdlResult<Bytes> {
+    fn decrypt(&self, _: &BrandedCallContext<'_>, key: Ref<CryptoKey>, ciphertext: &Bytes) -> WebIdlResult<Bytes> {
         let RsaParameters::Oaep(normalized_algorithm) = &self.parameters else {
             unreachable!("the operation uses RSA-OAEP parameters")
         };
@@ -5652,7 +5705,7 @@ impl AlgorithmMethods for RsaOaep {
     // https://w3c.github.io/webcrypto/#rsa-oaep-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -5764,7 +5817,7 @@ impl AlgorithmMethods for RsaOaep {
     // https://w3c.github.io/webcrypto/#rsa-oaep-operations-import-key
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key_format: KeyFormat,
         key_data: ImportKeyData,
@@ -6080,7 +6133,12 @@ impl AlgorithmMethods for RsaOaep {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. Let key be the key to be exported.
 
         // 2. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
@@ -6258,7 +6316,7 @@ impl AlgorithmMethods for RsaPss {
     // https://w3c.github.io/webcrypto/#rsa-pss-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -6361,7 +6419,13 @@ impl AlgorithmMethods for RsaPss {
     }
 
     // https://w3c.github.io/webcrypto/#rsa-pss-operations-sign
-    fn sign(&self, _: &CallContext, _: &AlgorithmParams, key: Ref<CryptoKey>, message: &Bytes) -> WebIdlResult<Bytes> {
+    fn sign(
+        &self,
+        _: &BrandedCallContext<'_>,
+        _: &AlgorithmParams,
+        key: Ref<CryptoKey>,
+        message: &Bytes,
+    ) -> WebIdlResult<Bytes> {
         // 1. If the [[type]] internal slot of key is not "private", then throw an InvalidAccessError.
         if key.key_type() != KeyType::Private {
             return Err(dom_error("InvalidAccessError", b"Key is not a private key"));
@@ -6406,7 +6470,7 @@ impl AlgorithmMethods for RsaPss {
     // https://w3c.github.io/webcrypto/#rsa-pss-operations-verify
     fn verify(
         &self,
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key: Ref<CryptoKey>,
         signature: &Bytes,
@@ -6454,7 +6518,7 @@ impl AlgorithmMethods for RsaPss {
     // https://w3c.github.io/webcrypto/#rsa-pss-operations-import-key
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key_format: KeyFormat,
         key_data: ImportKeyData,
@@ -6769,7 +6833,12 @@ impl AlgorithmMethods for RsaPss {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. Let key be the key to be exported.
 
         // 2. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
@@ -6946,7 +7015,7 @@ impl AlgorithmMethods for RsassaPkcs1 {
     // https://w3c.github.io/webcrypto/#rsassa-pkcs1-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -7051,7 +7120,13 @@ impl AlgorithmMethods for RsassaPkcs1 {
     }
 
     // https://w3c.github.io/webcrypto/#rsassa-pkcs1-operations-sign
-    fn sign(&self, _: &CallContext, _: &AlgorithmParams, key: Ref<CryptoKey>, message: &Bytes) -> WebIdlResult<Bytes> {
+    fn sign(
+        &self,
+        _: &BrandedCallContext<'_>,
+        _: &AlgorithmParams,
+        key: Ref<CryptoKey>,
+        message: &Bytes,
+    ) -> WebIdlResult<Bytes> {
         // 1. If the [[type]] internal slot of key is not "private", then throw an InvalidAccessError.
         if key.key_type() != KeyType::Private {
             return Err(dom_error("InvalidAccessError", b"Key is not a private key"));
@@ -7086,7 +7161,7 @@ impl AlgorithmMethods for RsassaPkcs1 {
     // https://w3c.github.io/webcrypto/#rsassa-pkcs1-operations-verify
     fn verify(
         &self,
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key: Ref<CryptoKey>,
         signature: &Bytes,
@@ -7130,7 +7205,7 @@ impl AlgorithmMethods for RsassaPkcs1 {
     // https://w3c.github.io/webcrypto/#rsassa-pkcs1-operations-import-key
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key_format: KeyFormat,
         key_data: ImportKeyData,
@@ -7447,7 +7522,12 @@ impl AlgorithmMethods for RsassaPkcs1 {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. Let key be the key to be exported.
 
         // 2. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
@@ -7602,7 +7682,7 @@ struct EcdsaParams {
 
 impl EcdsaParams {
     fn from_value(vm: &Vm, realm: Gc<Realm>, object: Gc<Object>) -> WebIdlResult<Self> {
-        let hash_value = object.get(vm, &PropertyKey::from_utf8("hash"))?;
+        let hash_value = object.get(vm, const { &PropertyKey::from_constant_string("hash") })?;
         let hash = hash_algorithm_identifier_from_value(vm, realm, hash_value, None)?;
         Ok(Self { hash })
     }
@@ -7628,7 +7708,10 @@ struct EcdhKeyDeriveParams {
 
 impl EcdhKeyDeriveParams {
     fn from_value(vm: &Vm, object: Gc<Object>) -> WebIdlResult<Self> {
-        let public_key = crypto_key_from_value(vm, object.get(vm, &PropertyKey::from_utf8("public"))?)?;
+        let public_key = crypto_key_from_value(
+            vm,
+            object.get(vm, const { &PropertyKey::from_constant_string("public") })?,
+        )?;
         Ok(Self { public_key })
     }
 }
@@ -8006,7 +8089,7 @@ impl AlgorithmMethods for Ecdsa {
     // https://w3c.github.io/webcrypto/#ecdsa-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -8105,7 +8188,13 @@ impl AlgorithmMethods for Ecdsa {
     }
 
     // https://w3c.github.io/webcrypto/#ecdsa-operations-sign
-    fn sign(&self, _: &CallContext, _: &AlgorithmParams, key: Ref<CryptoKey>, message: &Bytes) -> WebIdlResult<Bytes> {
+    fn sign(
+        &self,
+        _: &BrandedCallContext<'_>,
+        _: &AlgorithmParams,
+        key: Ref<CryptoKey>,
+        message: &Bytes,
+    ) -> WebIdlResult<Bytes> {
         let EcParameters::SignOrVerify(normalized_algorithm) = &self.parameters else {
             unreachable!("the operation uses EC SignOrVerify parameters")
         };
@@ -8175,7 +8264,7 @@ impl AlgorithmMethods for Ecdsa {
     // https://w3c.github.io/webcrypto/#ecdsa-operations-verify
     fn verify(
         &self,
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key: Ref<CryptoKey>,
         signature: &Bytes,
@@ -8260,7 +8349,7 @@ impl AlgorithmMethods for Ecdsa {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key_format: KeyFormat,
         key_data: ImportKeyData,
@@ -8722,7 +8811,12 @@ impl AlgorithmMethods for Ecdsa {
     }
 
     // https://w3c.github.io/webcrypto/#ecdsa-operations-export-key
-    fn export_key(&self, _: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         export_ec_key(format, key)
     }
 
@@ -8770,7 +8864,7 @@ impl AlgorithmMethods for Ecdh {
     // https://w3c.github.io/webcrypto/#ecdh-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -8900,7 +8994,7 @@ impl AlgorithmMethods for Ecdh {
     // https://w3c.github.io/webcrypto/#ecdh-operations-derive-bits
     fn derive_bits(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         algorithm: &AlgorithmParams,
         key: Ref<CryptoKey>,
         length_optional: Option<u32>,
@@ -9014,7 +9108,7 @@ impl AlgorithmMethods for Ecdh {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key_format: KeyFormat,
         key_data: ImportKeyData,
@@ -9428,7 +9522,12 @@ impl AlgorithmMethods for Ecdh {
     }
 
     // https://w3c.github.io/webcrypto/#ecdh-operations-export-key
-    fn export_key(&self, _: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         export_ec_key(format, key)
     }
 
@@ -9445,7 +9544,7 @@ struct Ed448Params {
 impl Ed448Params {
     fn from_value(vm: &Vm, object: Gc<Object>) -> WebIdlResult<Self> {
         let mut context = None;
-        let context_property = PropertyKey::from_utf8("context");
+        let context_property = const { PropertyKey::from_constant_string("context") };
         if object.has_property(vm, &context_property)? {
             let context_value = object.get(vm, &context_property)?;
             let Some(context_source) = buffer_source_type_of(context_value) else {
@@ -9508,7 +9607,7 @@ impl AlgorithmMethods for Ed25519 {
     // https://w3c.github.io/webcrypto/#ed25519-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -9581,7 +9680,7 @@ impl AlgorithmMethods for Ed25519 {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
@@ -9898,7 +9997,12 @@ impl AlgorithmMethods for Ed25519 {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. Let key be the CryptoKey to be exported.
 
         // 2. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
@@ -10009,7 +10113,13 @@ impl AlgorithmMethods for Ed25519 {
     }
 
     // https://w3c.github.io/webcrypto/#ed25519-operations-sign
-    fn sign(&self, _: &CallContext, _: &AlgorithmParams, key: Ref<CryptoKey>, message: &Bytes) -> WebIdlResult<Bytes> {
+    fn sign(
+        &self,
+        _: &BrandedCallContext<'_>,
+        _: &AlgorithmParams,
+        key: Ref<CryptoKey>,
+        message: &Bytes,
+    ) -> WebIdlResult<Bytes> {
         // 1. If the [[type]] internal slot of key is not "private", then throw an InvalidAccessError.
         if key.key_type() != KeyType::Private {
             return Err(dom_error("InvalidAccessError", b"Key is not a private key"));
@@ -10029,7 +10139,7 @@ impl AlgorithmMethods for Ed25519 {
     // https://w3c.github.io/webcrypto/#ed25519-operations-verify
     fn verify(
         &self,
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key: Ref<CryptoKey>,
         signature: &Bytes,
@@ -10077,7 +10187,7 @@ impl AlgorithmMethods for Ed448 {
     // https://wicg.github.io/webcrypto-secure-curves/#ed448-operations
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -10152,7 +10262,7 @@ impl AlgorithmMethods for Ed448 {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
@@ -10473,7 +10583,12 @@ impl AlgorithmMethods for Ed448 {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. Let key be the CryptoKey to be exported.
 
         // 2. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
@@ -10581,7 +10696,13 @@ impl AlgorithmMethods for Ed448 {
     }
 
     // https://wicg.github.io/webcrypto-secure-curves/#ed448-operations
-    fn sign(&self, _: &CallContext, _: &AlgorithmParams, key: Ref<CryptoKey>, message: &Bytes) -> WebIdlResult<Bytes> {
+    fn sign(
+        &self,
+        _: &BrandedCallContext<'_>,
+        _: &AlgorithmParams,
+        key: Ref<CryptoKey>,
+        message: &Bytes,
+    ) -> WebIdlResult<Bytes> {
         // 1. If the [[type]] internal slot of key is not "private", then throw an InvalidAccessError.
         if key.key_type() != KeyType::Private {
             return Err(dom_error("InvalidAccessError", b"Key is not a private key"));
@@ -10612,7 +10733,7 @@ impl AlgorithmMethods for Ed448 {
     // https://wicg.github.io/webcrypto-secure-curves/#ed448-operations
     fn verify(
         &self,
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key: Ref<CryptoKey>,
         signature: &Bytes,
@@ -10708,7 +10829,7 @@ impl AlgorithmMethods for X25519 {
     // https://w3c.github.io/webcrypto/#x25519-operations-derive-bits
     fn derive_bits(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         algorithm: &AlgorithmParams,
         key: Ref<CryptoKey>,
         length_optional: Option<u32>,
@@ -10777,7 +10898,7 @@ impl AlgorithmMethods for X25519 {
     // https://w3c.github.io/webcrypto/#x25519-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -10854,7 +10975,7 @@ impl AlgorithmMethods for X25519 {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key_format: KeyFormat,
         key_data: ImportKeyData,
@@ -11149,7 +11270,12 @@ impl AlgorithmMethods for X25519 {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // NB: This is a parameter to the function.
         // 1. Let key be the CryptoKey to be exported.
 
@@ -11281,7 +11407,7 @@ impl AlgorithmMethods for X448 {
     // https://wicg.github.io/webcrypto-secure-curves/#x448-operations
     fn derive_bits(
         &self,
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key: Ref<CryptoKey>,
         length_optional: Option<u32>,
@@ -11352,7 +11478,7 @@ impl AlgorithmMethods for X448 {
     // https://wicg.github.io/webcrypto-secure-curves/#x448-operations
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         usages: &[KeyUsage],
@@ -11425,7 +11551,12 @@ impl AlgorithmMethods for X448 {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. Let key be the CryptoKey to be exported.
 
         // 2. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
@@ -11536,7 +11667,7 @@ impl AlgorithmMethods for X448 {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
@@ -11850,6 +11981,35 @@ fn mldsa_size(name: &Utf16String) -> MlDsaSize {
     }
 }
 
+fn mlkem_size(name: &Utf16String) -> MlKemSize {
+    match name.as_units() {
+        Utf16StringUnits::Ascii(b"ML-KEM-512") => MlKemSize::MlKem512,
+        Utf16StringUnits::Ascii(b"ML-KEM-768") => MlKemSize::MlKem768,
+        Utf16StringUnits::Ascii(b"ML-KEM-1024") => MlKemSize::MlKem1024,
+        _ => unreachable!("the name identifies an ML-KEM parameter set"),
+    }
+}
+
+pub(crate) fn hybrid_kem_kind_from_name(name: &Utf16String) -> Option<HybridKemKind> {
+    match name.as_units() {
+        Utf16StringUnits::Ascii(b"MLKEM768-P256") => Some(HybridKemKind::MlKem768P256),
+        Utf16StringUnits::Ascii(b"MLKEM768-X25519") => Some(HybridKemKind::MlKem768X25519),
+        Utf16StringUnits::Ascii(b"MLKEM1024-P384") => Some(HybridKemKind::MlKem1024P384),
+        _ => None,
+    }
+}
+
+fn hybrid_kem_kind(name: &Utf16String) -> HybridKemKind {
+    hybrid_kem_kind_from_name(name).expect("the name identifies a hybrid KEM instance")
+}
+
+fn hybrid_kem_read_public_key(vm: &Vm, kind: HybridKemKind, bytes: &[u8]) -> WebIdlResult<Ref<CryptoKey>> {
+    let Some(key) = libcrypto_rust::hybrid_kem_read_public_key(kind, bytes) else {
+        return Err(dom_error("DataError", b"Invalid public key length"));
+    };
+    Ok(CryptoKey::create(vm, key))
+}
+
 // NB: A public key whose length belongs to another parameter set is not a key for this one.
 fn mldsa_read_public_key(vm: &Vm, size: MlDsaSize, bytes: &[u8]) -> WebIdlResult<Ref<CryptoKey>> {
     let Some(key) = libcrypto_rust::mldsa_read_public_key(size, bytes) else {
@@ -11901,7 +12061,7 @@ impl AlgorithmMethods for MlDsa {
     // https://wicg.github.io/webcrypto-modern-algos/#ml-dsa-operations-sign
     fn sign(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         params: &AlgorithmParams,
         key: Ref<CryptoKey>,
         message: &Bytes,
@@ -11964,7 +12124,7 @@ impl AlgorithmMethods for MlDsa {
     // https://wicg.github.io/webcrypto-modern-algos/#ml-dsa-operations-verify
     fn verify(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         params: &AlgorithmParams,
         key: Ref<CryptoKey>,
         signature: &Bytes,
@@ -12011,7 +12171,7 @@ impl AlgorithmMethods for MlDsa {
     // https://wicg.github.io/webcrypto-modern-algos/#ml-dsa-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         params: &AlgorithmParams,
         extractable: bool,
         usages: &[KeyUsage],
@@ -12094,7 +12254,7 @@ impl AlgorithmMethods for MlDsa {
     // https://wicg.github.io/webcrypto-modern-algos/#ml-dsa-operations-import-key
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         params: &AlgorithmParams,
         key_format: KeyFormat,
         key_data: ImportKeyData,
@@ -12458,7 +12618,12 @@ impl AlgorithmMethods for MlDsa {
         clippy::field_reassign_with_default,
         reason = "keep the dictionary assignments in specification order"
     )]
-    fn export_key(&self, cx: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         let vm = cx.vm();
 
         // 1. Let key be the CryptoKey to be exported.
@@ -12648,7 +12813,7 @@ impl AlgorithmMethods for MlKem {
     // https://wicg.github.io/webcrypto-modern-algos/#ml-kem-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         params: &AlgorithmParams,
         extractable: bool,
         usages: &[KeyUsage],
@@ -12669,15 +12834,7 @@ impl AlgorithmMethods for MlKem {
         //    by the name member of normalizedAlgorithm.
         // Note: In order to be able to export the seed (d, z), d and z need to be stored as part of the generated key
         //       material.
-        let size = if matches!(params.name.as_units(), Utf16StringUnits::Ascii(b"ML-KEM-512")) {
-            MlKemSize::MlKem512
-        } else if matches!(params.name.as_units(), Utf16StringUnits::Ascii(b"ML-KEM-768")) {
-            MlKemSize::MlKem768
-        } else if matches!(params.name.as_units(), Utf16StringUnits::Ascii(b"ML-KEM-1024")) {
-            MlKemSize::MlKem1024
-        } else {
-            unreachable!("the name identifies an ML-KEM parameter set")
-        };
+        let size = mlkem_size(&params.name);
         let maybe_key_pair = libcrypto_rust::mlkem_generate_key_pair(size);
 
         // 3. If the key generation step fails, then throw an OperationError.
@@ -12747,11 +12904,11 @@ impl AlgorithmMethods for MlKem {
     // https://wicg.github.io/webcrypto-modern-algos/#ml-kem-operations-import-key
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         params: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
-        _: bool,
+        extractable: bool,
         usages: &[KeyUsage],
     ) -> WebIdlResult<Ref<CryptoKey>> {
         let key;
@@ -12970,15 +13127,7 @@ impl AlgorithmMethods for MlKem {
             // 4. Let privateKey be the result of performing the ML-KEM.KeyGen_internal function described in
             //    Section 6.1 of [FIPS-203] with the parameter set indicated by the name member of
             //    normalizedAlgorithm, using the first 256 bits of data as d and the last 256 bits of data as z.
-            let size = if matches!(params.name.as_units(), Utf16StringUnits::Ascii(b"ML-KEM-512")) {
-                MlKemSize::MlKem512
-            } else if matches!(params.name.as_units(), Utf16StringUnits::Ascii(b"ML-KEM-768")) {
-                MlKemSize::MlKem768
-            } else if matches!(params.name.as_units(), Utf16StringUnits::Ascii(b"ML-KEM-1024")) {
-                MlKemSize::MlKem1024
-            } else {
-                unreachable!("the name identifies an ML-KEM parameter set")
-            };
+            let size = mlkem_size(&params.name);
             let private_key = libcrypto_rust::mlkem_private_key_from_seed(size, data.as_slice()).map_err(|error| {
                 Exception::Dom(
                     "OperationError",
@@ -12999,49 +13148,131 @@ impl AlgorithmMethods for MlKem {
                 name: params.name.clone(),
             });
         }
-        // FIXME: 2. If format is "jwk":
-        //       FIXME: 1. If keyData is a JsonWebKey dictionary:
-        //          Let jwk equal keyData.
-        //       FIXME: 1. Otherwise:
-        //          Throw a DataError.
-        //    FIXME: 2. If the priv field of jwk is present and if usages contains an entry which is not
-        //              "decapsulateKey" or "decapsulateBits" then throw a SyntaxError.
-        //    FIXME: 3. If the priv field of jwk is not present and if usages contains an entry which is not
-        //              "encapsulateKey" or "encapsulateBits" then throw a SyntaxError.
-        //    FIXME: 4. If the kty field of jwk is not "AKP", then throw a DataError.
-        //    FIXME: 5. If the alg field of jwk is not present, or its value does not identify the ML-KEM parameter set
-        //              indicated by the name member of normalizedAlgorithm, then throw a DataError.
-        // Note: The "alg" values registered in the IANA JSON Web Signature and Encryption Algorithms registry for the
-        //       ML-KEM parameter sets defined by this specification are ML-KEM-512, ML-KEM-768, and ML-KEM-1024.
-        //       Implementations should also accept other values from this registry that identify a JWE algorithm using
-        //       the same ML-KEM parameter set, provided that the JWE algorithm's JWK representation is compatible with
-        //       the representation defined here apart from the "alg" value. Examples include the values proposed in
-        //       [draft-ietf-jose-hpke-pq-pqt], once registered.
-        //    FIXME: 6. If usages is non-empty and the use field of jwk is present and is not equal to "enc", then throw
-        //              a DataError.
-        //    FIXME: 7. If the key_ops field of jwk is present, and is invalid according to the requirements of JSON Web
-        //              Key [JWK], or it does not contain all of the specified usages values, then throw a DataError.
-        //    FIXME: 8. If the ext field of jwk is present and has the value false and extractable is true, then throw a
-        //              DataError.
-        //       FIXME: 9. If the priv field of jwk is present:
-        //          FIXME: 1. If the priv attribute of jwk does not contain a valid base64url encoded seed representing
-        //                    an ML-KEM private key, then throw a DataError.
-        //          FIXME: 2. Let key be a new CryptoKey object that represents the ML-KEM private key identified by
-        //                    interpreting the priv attribute of jwk as a base64url encoded seed.
-        //          FIXME: 3. Set the [[type]] internal slot of key to "private".
-        //          FIXME: 4. If the pub attribute of jwk does not contain the base64url encoded public key representing
-        //                    the ML-KEM public key corresponding to key, then throw a DataError.
-        //       FIXME: 9. Otherwise:
-        //          FIXME: 1. If the pub attribute of jwk does not contain a valid base64url encoded public key
-        //                    representing an ML-KEM public key, then throw a DataError.
-        //          FIXME: 2. Let key be a new CryptoKey object that represents the ML-KEM public key identified by
-        //                    interpreting the pub attribute of jwk as a base64url encoded public key.
-        //          FIXME: 3. Set the [[type]] internal slot of key to "public".
-        //    FIXME: 10. Let algorithm be a new instance of a KeyAlgorithm object.
-        //    FIXME: 11. Set the name attribute of algorithm to the name member of normalizedAlgorithm.
-        //    FIXME: 12. Set the [[algorithm]] internal slot of key to algorithm.
-        // 2. Otherwise:
-        //    throw a NotSupportedError.
+        //    -> If format is "jwk":
+        else if format == KeyFormat::Jwk {
+            // 1. If keyData is a JsonWebKey dictionary:
+            //    Let jwk equal keyData.
+            // 1. Otherwise:
+            //    Throw a DataError.
+            let ImportKeyData::JsonWebKey(jwk) = key_data else {
+                return Err(dom_error("DataError", b"Data is not a JsonWebKey dictionary"));
+            };
+
+            // 2. If the priv field of jwk is present and if usages contains an entry which is not "decapsulateKey" or
+            //    "decapsulateBits" then throw a SyntaxError.
+            if jwk.r#priv.is_some()
+                && usages
+                    .iter()
+                    .any(|&usage| usage != KeyUsage::DecapsulateKey && usage != KeyUsage::DecapsulateBits)
+            {
+                return Err(dom_error("SyntaxError", b"Invalid key usage for a private key"));
+            }
+
+            // 3. If the priv field of jwk is not present and if usages contains an entry which is not "encapsulateKey"
+            //    or "encapsulateBits" then throw a SyntaxError.
+            if jwk.r#priv.is_none()
+                && usages
+                    .iter()
+                    .any(|&usage| usage != KeyUsage::EncapsulateKey && usage != KeyUsage::EncapsulateBits)
+            {
+                return Err(dom_error("SyntaxError", b"Invalid key usage for a public key"));
+            }
+
+            // 4. If the kty field of jwk is not "AKP", then throw a DataError.
+            if jwk.kty.as_ref() != Some(&Utf16String::from_ascii(b"AKP")) {
+                return Err(dom_error("DataError", b"Invalid key type"));
+            }
+
+            // 5. If the alg field of jwk is not present, or its value does not identify the ML-KEM parameter set
+            //    indicated by the name member of normalizedAlgorithm, then throw a DataError.
+            // Note: The "alg" values registered in the IANA JSON Web Signature and Encryption Algorithms registry for
+            //       the ML-KEM parameter sets defined by this specification are ML-KEM-512, ML-KEM-768, and
+            //       ML-KEM-1024. Implementations should also accept other values from this registry that identify a JWE
+            //       algorithm using the same ML-KEM parameter set, provided that the JWE algorithm's JWK representation
+            //       is compatible with the representation defined here apart from the "alg" value. Examples include the
+            //       values proposed in [draft-ietf-jose-hpke-pq-pqt], once registered.
+            if jwk.alg.as_ref() != Some(&params.name) {
+                return Err(dom_error("DataError", b"Invalid algorithm"));
+            }
+
+            // 6. If usages is non-empty and the use field of jwk is present and is not equal to "enc", then throw a
+            //    DataError.
+            if !usages.is_empty()
+                && jwk
+                    .r#use
+                    .as_ref()
+                    .is_some_and(|key_use| key_use != &Utf16String::from_ascii(b"enc"))
+            {
+                return Err(dom_error("DataError", b"Invalid use field"));
+            }
+
+            // 7. If the key_ops field of jwk is present, and is invalid according to the requirements of JSON Web Key
+            //    [JWK], or it does not contain all of the specified usages values, then throw a DataError.
+            validate_jwk_key_ops(&jwk, usages)?;
+
+            // 8. If the ext field of jwk is present and has the value false and extractable is true, then throw a
+            //    DataError.
+            if jwk.ext == Some(false) && extractable {
+                return Err(dom_error("DataError", b"Invalid ext field"));
+            }
+
+            // 9. If the priv field of jwk is present:
+            if let Some(private_seed) = &jwk.r#priv {
+                // 1. If the priv attribute of jwk does not contain a valid base64url encoded seed representing an
+                //    ML-KEM private key, then throw a DataError.
+                let seed = base64_url_bytes_decode(private_seed)?;
+                if seed.as_slice().len() * 8 != 512 {
+                    return Err(dom_error("DataError", b"Seed must be 512 bits long"));
+                }
+
+                // 2. Let key be a new CryptoKey object that represents the ML-KEM private key identified by
+                //    interpreting the priv attribute of jwk as a base64url encoded seed.
+                let private_key =
+                    libcrypto_rust::mlkem_private_key_from_seed(mlkem_size(&params.name), seed.as_slice())
+                        .map_err(data_error)?;
+                key = CryptoKey::create(cx.vm(), private_key);
+
+                // 3. Set the [[type]] internal slot of key to "private".
+                key.set_type(KeyType::Private);
+
+                // 4. If the pub attribute of jwk does not contain the base64url encoded public key representing the
+                //    ML-KEM public key corresponding to key, then throw a DataError.
+                let Some(public_bytes) = &jwk.r#pub else {
+                    return Err(dom_error("DataError", b"JsonWebKey does not contain public key"));
+                };
+                if base64_url_bytes_decode(public_bytes)?.as_slice() != libcrypto_rust::mlkem_public_bytes(key.handle())
+                {
+                    return Err(dom_error("DataError", b"JsonWebKey public key does not match"));
+                }
+            }
+            // 9. Otherwise:
+            else {
+                // 1. If the pub attribute of jwk does not contain a valid base64url encoded public key representing an
+                //    ML-KEM public key, then throw a DataError.
+                let Some(public_bytes) = &jwk.r#pub else {
+                    return Err(dom_error("DataError", b"JsonWebKey does not contain public key"));
+                };
+                let public_key = base64_url_bytes_decode(public_bytes)?;
+                if public_key.as_slice().len() != mlkem_size(&params.name).public_key_size() {
+                    return Err(dom_error("DataError", b"Invalid public key length"));
+                }
+
+                // 2. Let key be a new CryptoKey object that represents the ML-KEM public key identified by interpreting
+                //    the pub attribute of jwk as a base64url encoded public key.
+                key = CryptoKey::create(cx.vm(), libcrypto_rust::mlkem_read_public_key(public_key.as_slice()));
+
+                // 3. Set the [[type]] internal slot of key to "public".
+                key.set_type(KeyType::Public);
+            }
+
+            // 10. Let algorithm be a new instance of a KeyAlgorithm object.
+            // 11. Set the name attribute of algorithm to the name member of normalizedAlgorithm.
+            // 12. Set the [[algorithm]] internal slot of key to algorithm.
+            key.set_algorithm(InternalAlgorithmData::Key {
+                name: params.name.clone(),
+            });
+        }
+        //    -> Otherwise:
         else {
             // throw a NotSupportedError.
             return Err(dom_error("NotSupportedError", b"Invalid key format"));
@@ -13052,7 +13283,16 @@ impl AlgorithmMethods for MlKem {
     }
 
     // https://wicg.github.io/webcrypto-modern-algos/#ml-kem-operations-export-key
-    fn export_key(&self, _: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    #[allow(
+        clippy::field_reassign_with_default,
+        reason = "keep the dictionary assignments in specification order"
+    )]
+    fn export_key(
+        &self,
+        _: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. Let key be the CryptoKey to be exported.
 
         // 2. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be
@@ -13181,21 +13421,46 @@ impl AlgorithmMethods for MlKem {
             // 3. Let result be data.
             ExportKeyResult::Bytes(data)
         }
-        // FIXME: 3. If format is "jwk":
-        //    FIXME: 1. Let jwk be a new JsonWebKey dictionary.
-        //    FIXME: 2. Let keyAlgorithm be the [[algorithm]] internal slot of key.
-        //    FIXME: 3. Set the kty attribute of jwk to "AKP".
-        //    FIXME: 4. Set the alg attribute of jwk to the name member of keyAlgorithm.
-        //    FIXME: 5. Set the pub attribute of jwk to the base64url encoded public key corresponding to the [[handle]]
-        //              internal slot of key.
-        //       FIXME: 6. If the [[type]] internal slot of key is "private":
-        //          Set the priv attribute of jwk to the base64url encoded seed represented by the [[handle]] internal
-        //          slot of key.
-        //    FIXME: 7. Set the key_ops attribute of jwk to the usages attribute of key.
-        //    FIXME: 8. Set the ext attribute of jwk to the [[extractable]] internal slot of key.
-        //    FIXME: 9. Let result be jwk.
-        // 3. Otherwise:
-        //    throw a NotSupportedError.
+        //   -> If format is "jwk":
+        else if format == KeyFormat::Jwk {
+            // 1. Let jwk be a new JsonWebKey dictionary.
+            let mut jwk = JsonWebKey::default();
+
+            // 2. Let keyAlgorithm be the [[algorithm]] internal slot of key.
+
+            // 3. Set the kty attribute of jwk to "AKP".
+            jwk.kty = Some(Utf16String::from_ascii(b"AKP"));
+
+            // 4. Set the alg attribute of jwk to the name member of keyAlgorithm.
+            jwk.alg = Some(key.algorithm_name());
+
+            // 5. Set the pub attribute of jwk to the base64url encoded public key corresponding to the [[handle]]
+            //    internal slot of key.
+            jwk.r#pub = Some(base64_url_bytes_encode(&libcrypto_rust::mlkem_public_bytes(handle)));
+
+            // 6. If the [[type]] internal slot of key is "private":
+            if key.key_type() == KeyType::Private {
+                // Set the priv attribute of jwk to the base64url encoded seed represented by the [[handle]] internal
+                // slot of key.
+                let seed = libcrypto_rust::ml_seed_bytes(handle).map_err(operation_error)?;
+                jwk.r#priv = Some(base64_url_bytes_encode(&seed));
+            }
+
+            // 7. Set the key_ops attribute of jwk to the usages attribute of key.
+            jwk.key_ops = Some(
+                key.internal_usages()
+                    .iter()
+                    .map(|&usage| Utf16String::from_ascii(key_usage_to_string(usage).as_bytes()))
+                    .collect(),
+            );
+
+            // 8. Set the ext attribute of jwk to the [[extractable]] internal slot of key.
+            jwk.ext = Some(key.is_extractable());
+
+            // 9. Let result be jwk.
+            ExportKeyResult::JsonWebKey(jwk)
+        }
+        //   -> Otherwise:
         else {
             // throw a NotSupportedError.
             return Err(dom_error("NotSupportedError", b"Invalid key format"));
@@ -13232,15 +13497,7 @@ impl AlgorithmMethods for MlKem {
         // 4. Let sharedKey and ciphertext be the outputs that result from performing the ML-KEM.Encaps function
         //    described in Section 7.2 of [FIPS-203] with the parameter set indicated by the name member of algorithm,
         //    using the key represented by the [[handle]] internal slot of key as the ek input parameter.
-        let size = if matches!(params.name.as_units(), Utf16StringUnits::Ascii(b"ML-KEM-512")) {
-            MlKemSize::MlKem512
-        } else if matches!(params.name.as_units(), Utf16StringUnits::Ascii(b"ML-KEM-768")) {
-            MlKemSize::MlKem768
-        } else if matches!(params.name.as_units(), Utf16StringUnits::Ascii(b"ML-KEM-1024")) {
-            MlKemSize::MlKem1024
-        } else {
-            unreachable!("the name identifies an ML-KEM parameter set")
-        };
+        let size = mlkem_size(&params.name);
         let encapsulation = libcrypto_rust::mlkem_encapsulate(size, key.handle());
 
         // 5. If the ML-KEM.Encaps function returned an error, throw an OperationError.
@@ -13289,15 +13546,7 @@ impl AlgorithmMethods for MlKem {
         //    7.3 of [FIPS-203] with the parameter set indicated by the name member of algorithm, using the key
         //    represented by the [[handle]] internal slot of key as the dk input parameter, and ciphertext as the c input
         //    parameter.
-        let size = if matches!(params.name.as_units(), Utf16StringUnits::Ascii(b"ML-KEM-512")) {
-            MlKemSize::MlKem512
-        } else if matches!(params.name.as_units(), Utf16StringUnits::Ascii(b"ML-KEM-768")) {
-            MlKemSize::MlKem768
-        } else if matches!(params.name.as_units(), Utf16StringUnits::Ascii(b"ML-KEM-1024")) {
-            MlKemSize::MlKem1024
-        } else {
-            unreachable!("the name identifies an ML-KEM parameter set")
-        };
+        let size = mlkem_size(&params.name);
 
         let shared_key = libcrypto_rust::mlkem_decapsulate(size, key.handle(), ciphertext.as_slice()).map(Bytes::new);
 
@@ -13313,6 +13562,487 @@ impl AlgorithmMethods for MlKem {
     }
 
     // https://wicg.github.io/webcrypto-modern-algos/#ml-kem-operations-get-shared-key-length
+    fn get_shared_key_length(&self, _: Gc<Realm>) -> WebIdlResult<u32> {
+        // 1. Return 256.
+        Ok(256)
+    }
+}
+
+#[derive(Clone, Trace)]
+pub(crate) struct HybridKem;
+
+impl AlgorithmMethods for HybridKem {
+    // https://wicg.github.io/webcrypto-modern-algos/#hybrid-kems-operations-generate-key
+    fn generate_key(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        params: &AlgorithmParams,
+        extractable: bool,
+        usages: &[KeyUsage],
+    ) -> WebIdlResult<GeneratedKey> {
+        // 1. If usages contains an entry which is not one of "encapsulateKey", "encapsulateBits", "decapsulateKey" or
+        //    "decapsulateBits", then throw a SyntaxError.
+        for &usage in usages {
+            if usage != KeyUsage::EncapsulateKey
+                && usage != KeyUsage::EncapsulateBits
+                && usage != KeyUsage::DecapsulateKey
+                && usage != KeyUsage::DecapsulateBits
+            {
+                return Err(dom_error("SyntaxError", b"Invalid key usage"));
+            }
+        }
+
+        // 2. Generate a hybrid KEM key pair by performing the GenerateKeyPair function described in Section 5.2 of
+        //    [draft-irtf-cfrg-hybrid-kems-12] with the hybrid KEM instance indicated by the name member of
+        //    normalizedAlgorithm.
+        let maybe_key_pair = libcrypto_rust::hybrid_kem_generate_key_pair(hybrid_kem_kind(&params.name));
+
+        // 3. If the key generation step fails, then throw an OperationError.
+        let key_pair = maybe_key_pair.map_err(operation_error)?;
+
+        // 6. Let publicKey be a new CryptoKey representing the encapsulation key of the generated key pair.
+        let public_key = CryptoKey::create(cx.vm(), key_pair.public_key);
+
+        // 7. Set the [[type]] internal slot of publicKey to "public".
+        public_key.set_type(KeyType::Public);
+
+        // 4. Let algorithm be a new KeyAlgorithm object.
+        // 5. Set the name attribute of algorithm to the name attribute of normalizedAlgorithm.
+        // 8. Set the [[algorithm]] internal slot of publicKey to algorithm.
+        public_key.set_algorithm(InternalAlgorithmData::Key {
+            name: params.name.clone(),
+        });
+
+        // 9. Set the [[extractable]] internal slot of publicKey to true.
+        public_key.set_extractable(true);
+
+        // 10. Set the [[usages]] internal slot of publicKey to be the usage intersection of usages and [
+        //     "encapsulateKey", "encapsulateBits" ].
+        public_key.set_usages(usage_intersection(
+            usages,
+            &[KeyUsage::EncapsulateKey, KeyUsage::EncapsulateBits],
+        ));
+
+        // 11. Let privateKey be a new CryptoKey representing the decapsulation key of the generated key pair.
+        let private_key = CryptoKey::create(cx.vm(), key_pair.private_key);
+
+        // 12. Set the [[type]] internal slot of privateKey to "private".
+        private_key.set_type(KeyType::Private);
+
+        // 13. Set the [[algorithm]] internal slot of privateKey to algorithm.
+        private_key.set_algorithm(InternalAlgorithmData::Key {
+            name: params.name.clone(),
+        });
+
+        // 14. Set the [[extractable]] internal slot of privateKey to extractable.
+        private_key.set_extractable(extractable);
+
+        // 15. Set the [[usages]] internal slot of privateKey to be the usage intersection of usages and [
+        //     "decapsulateKey", "decapsulateBits" ].
+        private_key.set_usages(usage_intersection(
+            usages,
+            &[KeyUsage::DecapsulateKey, KeyUsage::DecapsulateBits],
+        ));
+
+        // 16. Let result be a new CryptoKeyPair dictionary.
+        // 17. Set the publicKey attribute of result to be publicKey.
+        // 18. Set the privateKey attribute of result to be privateKey.
+        let result = GeneratedKey::Pair {
+            public_key,
+            private_key,
+        };
+
+        // 19. Return result.
+        Ok(result)
+    }
+
+    // https://wicg.github.io/webcrypto-modern-algos/#hybrid-kems-operations-import-key
+    fn import_key(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        params: &AlgorithmParams,
+        format: KeyFormat,
+        key_data: ImportKeyData,
+        extractable: bool,
+        usages: &[KeyUsage],
+    ) -> WebIdlResult<Ref<CryptoKey>> {
+        let key;
+
+        // 1. Let keyData be the key data to be imported.
+
+        // 2. If format is "raw-public":
+        if format == KeyFormat::RawPublic {
+            // 1. If usages contains an entry which is not "encapsulateKey" or "encapsulateBits" then throw a
+            //    SyntaxError.
+            for &usage in usages {
+                if usage != KeyUsage::EncapsulateKey && usage != KeyUsage::EncapsulateBits {
+                    return Err(Exception::Dom(
+                        "SyntaxError",
+                        libjs_rust::api::utf16_formatted("Invalid key usage '{}'", &[&key_usage_to_string(usage)]),
+                    ));
+                }
+            }
+
+            // 2. Let data be keyData.
+            let ImportKeyData::Bytes(data) = key_data else {
+                unreachable!("raw key data contains bytes")
+            };
+
+            // 3. If the length in bytes of data is not the raw public key length, Nek, for the hybrid KEM instance
+            //    indicated by the name member of normalizedAlgorithm in Section 4 of
+            //    [draft-irtf-cfrg-concrete-hybrid-kems-04], then throw a DataError.
+            // 4. Let key be a new CryptoKey that represents the hybrid KEM public key data in data.
+            key = hybrid_kem_read_public_key(cx.vm(), hybrid_kem_kind(&params.name), data.as_slice())?;
+
+            // 5. Set the [[type]] internal slot of key to "public"
+            key.set_type(KeyType::Public);
+
+            // 6. Let algorithm be a new KeyAlgorithm.
+            // 7. Set the name attribute of algorithm to the name attribute of normalizedAlgorithm.
+            // 8. Set the [[algorithm]] internal slot of key to algorithm.
+            key.set_algorithm(InternalAlgorithmData::Key {
+                name: params.name.clone(),
+            });
+        }
+        //    -> If format is "raw-seed":
+        else if format == KeyFormat::RawSeed {
+            // 1. If usages contains an entry which is not "decapsulateKey" or "decapsulateBits" then throw a
+            //    SyntaxError.
+            for &usage in usages {
+                if usage != KeyUsage::DecapsulateKey && usage != KeyUsage::DecapsulateBits {
+                    return Err(Exception::Dom(
+                        "SyntaxError",
+                        libjs_rust::api::utf16_formatted("Invalid key usage '{}'", &[&key_usage_to_string(usage)]),
+                    ));
+                }
+            }
+
+            // 2. Let data be keyData.
+            let ImportKeyData::Bytes(data) = key_data else {
+                unreachable!("raw key data contains bytes")
+            };
+
+            // 3. If the length in bits of data is not 256 then throw a DataError.
+            if data.as_slice().len() != HYBRID_KEM_SEED_SIZE {
+                return Err(dom_error("DataError", b"Seed must be 256 bits long"));
+            }
+
+            // 4. Let keyPair be the result of performing the DeriveKeyPair function described in Section 5.5 of
+            //    [draft-irtf-cfrg-hybrid-kems-12] with the hybrid KEM instance indicated by the name member of
+            //    normalizedAlgorithm, using data as the seed input parameter.
+            let private_key =
+                libcrypto_rust::hybrid_kem_private_key_from_seed(hybrid_kem_kind(&params.name), data.as_slice());
+
+            // 5. If the DeriveKeyPair function returned an error, then throw an OperationError.
+            let private_key = private_key.map_err(operation_error)?;
+
+            // 6. Let key be a new CryptoKey that represents the hybrid KEM private key identified by the decapsulation
+            //    key of keyPair.
+            key = CryptoKey::create(cx.vm(), private_key);
+
+            // 7. Set the [[type]] internal slot of key to "private"
+            key.set_type(KeyType::Private);
+
+            // 8. Let algorithm be a new KeyAlgorithm.
+            // 9. Set the name attribute of algorithm to the name attribute of normalizedAlgorithm.
+            // 10. Set the [[algorithm]] internal slot of key to algorithm.
+            key.set_algorithm(InternalAlgorithmData::Key {
+                name: params.name.clone(),
+            });
+        }
+        //    -> If format is "jwk":
+        else if format == KeyFormat::Jwk {
+            // 1. If keyData is a JsonWebKey dictionary:
+            //    Let jwk equal keyData.
+            // 1. Otherwise:
+            //    Throw a DataError.
+            let ImportKeyData::JsonWebKey(jwk) = key_data else {
+                return Err(dom_error("DataError", b"Data is not a JsonWebKey dictionary"));
+            };
+
+            // 2. If the priv field of jwk is present and if usages contains an entry which is not "decapsulateKey" or
+            //    "decapsulateBits" then throw a SyntaxError.
+            if jwk.r#priv.is_some()
+                && usages
+                    .iter()
+                    .any(|&usage| usage != KeyUsage::DecapsulateKey && usage != KeyUsage::DecapsulateBits)
+            {
+                return Err(dom_error("SyntaxError", b"Invalid key usage for a private key"));
+            }
+
+            // 3. If the priv field of jwk is not present and if usages contains an entry which is not "encapsulateKey"
+            //    or "encapsulateBits" then throw a SyntaxError.
+            if jwk.r#priv.is_none()
+                && usages
+                    .iter()
+                    .any(|&usage| usage != KeyUsage::EncapsulateKey && usage != KeyUsage::EncapsulateBits)
+            {
+                return Err(dom_error("SyntaxError", b"Invalid key usage for a public key"));
+            }
+
+            // 4. If the kty field of jwk is not "AKP", then throw a DataError.
+            if jwk.kty.as_ref() != Some(&Utf16String::from_ascii(b"AKP")) {
+                return Err(dom_error("DataError", b"Invalid key type"));
+            }
+
+            // 5. If the alg field of jwk is not present, or its value does not identify the hybrid KEM instance
+            //    indicated by the name member of normalizedAlgorithm, then throw a DataError.
+            // Note: The "alg" values registered in the IANA JSON Web Signature and Encryption Algorithms registry for
+            //       the hybrid KEM instances defined by this specification are MLKEM768-P256, MLKEM768-X25519, and
+            //       MLKEM1024-P384. Implementations should also accept other values from this registry that identify a
+            //       JWE algorithm using the same hybrid KEM instance, provided that the JWE algorithm's JWK
+            //       representation is compatible with the representation defined here apart from the "alg" value.
+            //       Examples include the values proposed in [draft-ietf-jose-hpke-pq-pqt], once registered.
+            if jwk.alg.as_ref() != Some(&params.name) {
+                return Err(dom_error("DataError", b"Invalid algorithm"));
+            }
+
+            // 6. If usages is non-empty and the use field of jwk is present and is not equal to "enc", then throw a
+            //    DataError.
+            if !usages.is_empty()
+                && jwk
+                    .r#use
+                    .as_ref()
+                    .is_some_and(|key_use| key_use != &Utf16String::from_ascii(b"enc"))
+            {
+                return Err(dom_error("DataError", b"Invalid use field"));
+            }
+
+            // 7. If the key_ops field of jwk is present, and is invalid according to the requirements of JSON Web Key
+            //    [JWK], or it does not contain all of the specified usages values, then throw a DataError.
+            validate_jwk_key_ops(&jwk, usages)?;
+
+            // 8. If the ext field of jwk is present and has the value false and extractable is true, then throw a
+            //    DataError.
+            if jwk.ext == Some(false) && extractable {
+                return Err(dom_error("DataError", b"Invalid ext field"));
+            }
+
+            // 9. If the priv field of jwk is present:
+            if let Some(private_seed) = &jwk.r#priv {
+                // 1. If the priv attribute of jwk does not contain a valid base64url encoded 32-byte seed representing
+                //    a hybrid KEM private key, then throw a DataError.
+                let seed = base64_url_bytes_decode(private_seed)?;
+                if seed.as_slice().len() != HYBRID_KEM_SEED_SIZE {
+                    return Err(dom_error("DataError", b"Seed must be 256 bits long"));
+                }
+
+                // 2. Let key be a new CryptoKey object that represents the hybrid KEM private key identified by
+                //    interpreting the priv attribute of jwk as a base64url encoded seed.
+                let private_key =
+                    libcrypto_rust::hybrid_kem_private_key_from_seed(hybrid_kem_kind(&params.name), seed.as_slice())
+                        .map_err(data_error)?;
+                key = CryptoKey::create(cx.vm(), private_key);
+
+                // 3. Set the [[type]] internal slot of key to "private".
+                key.set_type(KeyType::Private);
+
+                // 4. If the pub attribute of jwk does not contain the base64url encoded public key representing the
+                //    hybrid KEM public key corresponding to key, then throw a DataError.
+                let Some(public_bytes) = &jwk.r#pub else {
+                    return Err(dom_error("DataError", b"JsonWebKey does not contain public key"));
+                };
+                if base64_url_bytes_decode(public_bytes)?.as_slice()
+                    != libcrypto_rust::hybrid_kem_public_bytes(key.handle())
+                {
+                    return Err(dom_error("DataError", b"JsonWebKey public key does not match"));
+                }
+            }
+            // 9. Otherwise:
+            else {
+                // 1. If the pub attribute of jwk does not contain a valid base64url encoded raw public key whose length
+                //    is Nek for the hybrid KEM instance indicated by the name member of normalizedAlgorithm in Section
+                //    4 of [draft-irtf-cfrg-concrete-hybrid-kems-04], then throw a DataError.
+                let Some(public_bytes) = &jwk.r#pub else {
+                    return Err(dom_error("DataError", b"JsonWebKey does not contain public key"));
+                };
+                let public_key = base64_url_bytes_decode(public_bytes)?;
+
+                // 2. Let key be a new CryptoKey object that represents the hybrid KEM public key identified by
+                //    interpreting the pub attribute of jwk as a base64url encoded public key.
+                key = hybrid_kem_read_public_key(cx.vm(), hybrid_kem_kind(&params.name), public_key.as_slice())?;
+
+                // 3. Set the [[type]] internal slot of key to "public".
+                key.set_type(KeyType::Public);
+            }
+
+            // 10. Let algorithm be a new instance of a KeyAlgorithm object.
+            // 11. Set the name attribute of algorithm to the name member of normalizedAlgorithm.
+            // 12. Set the [[algorithm]] internal slot of key to algorithm.
+            key.set_algorithm(InternalAlgorithmData::Key {
+                name: params.name.clone(),
+            });
+        }
+        //    -> Otherwise:
+        else {
+            // throw a NotSupportedError.
+            return Err(dom_error("NotSupportedError", b"Invalid key format"));
+        }
+
+        // 3. Return key.
+        Ok(key)
+    }
+
+    // https://wicg.github.io/webcrypto-modern-algos/#hybrid-kems-operations-export-key
+    #[allow(
+        clippy::field_reassign_with_default,
+        reason = "keep the dictionary assignments in specification order"
+    )]
+    fn export_key(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
+        let vm = cx.vm();
+
+        // 1. Let key be the CryptoKey to be exported.
+
+        // 2. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be
+        //    accessed, then throw an OperationError.
+        // NB: The key handle is always accessible.
+        let handle = key.handle();
+
+        // 3. If format is "raw-public":
+        let result = if format == KeyFormat::RawPublic {
+            // 1. If the [[type]] internal slot of key is not "public", then throw an InvalidAccessError.
+            if key.key_type() != KeyType::Public {
+                return Err(dom_error("InvalidAccessError", b"Key is not a public key"));
+            }
+
+            // 2. Let data be a byte sequence containing the raw octets of the key represented by the [[handle]]
+            //    internal slot of key.
+            let data = Bytes::new(copy_bytes(vm, libcrypto_rust::hybrid_kem_public_bytes(handle))?);
+
+            // 3. Let result be data.
+            ExportKeyResult::Bytes(data)
+        }
+        //   -> If format is "raw-seed":
+        else if format == KeyFormat::RawSeed {
+            // 1. If the [[type]] internal slot of key is not "private", then throw an InvalidAccessError.
+            if key.key_type() != KeyType::Private {
+                return Err(dom_error("InvalidAccessError", b"Key is not a private key"));
+            }
+
+            // 2. Let data be a byte sequence containing the 32-byte seed represented by the [[handle]] internal slot of
+            //    key.
+            let data = Bytes::new(copy_bytes(vm, libcrypto_rust::hybrid_kem_seed_bytes(handle))?);
+
+            // 3. Let result be data.
+            ExportKeyResult::Bytes(data)
+        }
+        //   -> If format is "jwk":
+        else if format == KeyFormat::Jwk {
+            // 1. Let jwk be a new JsonWebKey dictionary.
+            let mut jwk = JsonWebKey::default();
+
+            // 2. Let keyAlgorithm be the [[algorithm]] internal slot of key.
+
+            // 3. Set the kty attribute of jwk to "AKP".
+            jwk.kty = Some(Utf16String::from_ascii(b"AKP"));
+
+            // 4. Set the alg attribute of jwk to the name member of keyAlgorithm.
+            jwk.alg = Some(key.algorithm_name());
+
+            // 5. Set the pub attribute of jwk to the base64url encoded public key corresponding to the [[handle]]
+            //    internal slot of key.
+            jwk.r#pub = Some(base64_url_bytes_encode(libcrypto_rust::hybrid_kem_public_bytes(handle)));
+
+            // 6. If the [[type]] internal slot of key is "private":
+            if key.key_type() == KeyType::Private {
+                // Set the priv attribute of jwk to the base64url encoded 32-byte seed represented by the [[handle]]
+                // internal slot of key.
+                jwk.r#priv = Some(base64_url_bytes_encode(libcrypto_rust::hybrid_kem_seed_bytes(handle)));
+            }
+
+            // 7. Set the key_ops attribute of jwk to the usages attribute of key.
+            jwk.key_ops = Some(
+                key.internal_usages()
+                    .iter()
+                    .map(|&usage| Utf16String::from_ascii(key_usage_to_string(usage).as_bytes()))
+                    .collect(),
+            );
+
+            // 8. Set the ext attribute of jwk to the [[extractable]] internal slot of key.
+            jwk.ext = Some(key.is_extractable());
+
+            // 9. Let result be jwk.
+            ExportKeyResult::JsonWebKey(jwk)
+        }
+        //   -> Otherwise:
+        else {
+            // throw a NotSupportedError.
+            return Err(dom_error("NotSupportedError", b"Invalid key format"));
+        };
+
+        // 4. Return result.
+        Ok(result)
+    }
+
+    fn public_key_usages(&self) -> Option<Vec<KeyUsage>> {
+        Some(vec![KeyUsage::EncapsulateKey, KeyUsage::EncapsulateBits])
+    }
+
+    // https://wicg.github.io/webcrypto-modern-algos/#hybrid-kems-operations-encapsulate
+    fn encapsulate(
+        &self,
+        _: Gc<Realm>,
+        _: &AlgorithmParams,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<EncapsulatedBitsData> {
+        // 1. If the [[type]] internal slot of key is not "public", then throw an InvalidAccessError.
+        if key.key_type() != KeyType::Public {
+            return Err(dom_error("InvalidAccessError", b"Invalid key type"));
+        }
+
+        // 2. Let sharedKey and ciphertext be the outputs that result from performing the Encaps function for the hybrid
+        //    KEM instance indicated by the name member of algorithm in Section 4 of
+        //    [draft-irtf-cfrg-concrete-hybrid-kems-04], using the key represented by the [[handle]] internal slot of
+        //    key as the ek input parameter.
+        let encapsulation = libcrypto_rust::hybrid_kem_encapsulate(key.handle());
+
+        // 3. If the Encaps function returned an error, throw an OperationError.
+        let (shared_key, ciphertext) = encapsulation.map_err(operation_error)?;
+
+        // 4. Let result be a new EncapsulatedBits dictionary.
+        // 5. Set the sharedKey attribute of result to the result of creating an ArrayBuffer containing sharedKey.
+        // 6. Set the ciphertext attribute of result to the result of creating an ArrayBuffer containing ciphertext.
+        let result = EncapsulatedBitsData {
+            shared_key: Bytes::new(shared_key),
+            ciphertext: Bytes::new(ciphertext),
+        };
+
+        // 7. Return result.
+        Ok(result)
+    }
+
+    // https://wicg.github.io/webcrypto-modern-algos/#hybrid-kems-operations-decapsulate
+    fn decapsulate(
+        &self,
+        _: Gc<Realm>,
+        _: &AlgorithmParams,
+        key: Ref<CryptoKey>,
+        ciphertext: &Bytes,
+    ) -> WebIdlResult<Bytes> {
+        // 1. If the [[type]] internal slot of key is not "private", then throw an InvalidAccessError.
+        if key.key_type() != KeyType::Private {
+            return Err(dom_error("InvalidAccessError", b"Invalid key type"));
+        }
+
+        // 2. Let sharedKey be the output that results from performing the Decaps function for the hybrid KEM instance
+        //    indicated by the name member of algorithm in Section 4 of [draft-irtf-cfrg-concrete-hybrid-kems-04], using
+        //    the key represented by the [[handle]] internal slot of key as the dk input parameter, and ciphertext as
+        //    the ct input parameter.
+        let shared_key = libcrypto_rust::hybrid_kem_decapsulate(key.handle(), ciphertext.as_slice());
+
+        // 3. If the Decaps function returned an error, throw an OperationError.
+        let shared_key = shared_key.map_err(operation_error)?;
+
+        // 4. Return sharedKey.
+        Ok(Bytes::new(shared_key))
+    }
+
+    // https://wicg.github.io/webcrypto-modern-algos/#hybrid-kems-operations-get-shared-key-length
     fn get_shared_key_length(&self, _: Gc<Realm>) -> WebIdlResult<u32> {
         // 1. Return 256.
         Ok(256)

@@ -11,6 +11,8 @@
 //! interpreter.flap. The input is the exact byte stream the interpreter
 //! executes: operands are flat slot indices, labels are absolute byte offsets.
 
+use super::FrameLayout;
+use super::SlotKind;
 use ak::Zone;
 use ak::ZoneVec;
 
@@ -48,6 +50,13 @@ impl Operand {
     pub fn raw(self) -> u32 {
         self.0
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueSource {
+    Slot(Operand),
+    /// An int32 immediate of a specialized instruction.
+    Int32(i32),
 }
 
 /// Whether an instruction reads an operand, writes it, or both.
@@ -121,21 +130,20 @@ pub struct DecodeError {
     pub kind: DecodeErrorKind,
 }
 
-/// How a slow path that takes an instruction's `Op` record receives its
-/// operands, following Flap's `SlowPathLayout`. The record (`Op::Values`) has
-/// one value per scalar operand field, in field order, followed by the values
-/// of the operand array.
+/// How a slow path receives the operands of an instruction, following Flap's
+/// `SlowPathLayout`. The record (`op::NameValues`) has one value per scalar
+/// operand field, in field order, followed by the values of the operand array.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlowPathAbi {
-    /// `AsmSlowPathResult f(VM*, u32 pc, Op const*, Value input...)`: the
+    /// `AsmSlowPathResult f(VM*, u32 pc, op::Name const*, Value input...)`: the
     /// inputs are passed by value and the single output, if any, comes back as
     /// the second return word.
     Scalar,
-    /// `i64 f(VM*, u32 pc, Op const*, Op::Values& outputs, Value input...)`:
+    /// `i64 f(VM*, u32 pc, op::Name const*, op::NameValues& outputs, Value input...)`:
     /// inputs (and input/outputs) by value, outputs written to the record.
     ScalarInputs,
-    /// `i64 f(VM*, u32 pc, Op const*, Op::Values& values)`: everything in the
-    /// record, including the operand array.
+    /// `i64 f(VM*, u32 pc, op::Name const*, op::NameValues& values)`:
+    /// everything in the record, including the operand array.
     Record,
 }
 
@@ -145,8 +153,6 @@ pub struct SlowPathField {
     /// Byte offset of the operand within the instruction.
     pub instruction_offset: u32,
     pub role: OperandRole,
-    /// Whether the operand is an `Optional<Operand>`; absent ones read as the empty value.
-    pub optional: bool,
 }
 
 /// The operand array of an instruction, as seen by its slow path.
@@ -156,7 +162,6 @@ pub struct SlowPathArray {
     pub instruction_offset: u32,
     /// Byte offset of the one-byte element count within the instruction.
     pub count_offset: u32,
-    pub optional: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,6 +214,19 @@ pub fn inlining_size(instructions: &[DecodedInstruction]) -> usize {
         .count()
 }
 
+/// How many of the instructions of a callee with frames of `layout` count
+/// for the limits on inlining it: all but the definitions of fields with
+/// constant values, which are little more than a store each.
+pub fn inlined_instruction_count(instructions: &[DecodedInstruction], layout: &FrameLayout) -> usize {
+    instructions
+        .iter()
+        .filter(|decoded| match decoded.instruction {
+            Instruction::DefineField { value, .. } => !matches!(layout.slot_kind(value), SlotKind::Constant(_)),
+            _ => true,
+        })
+        .count()
+}
+
 impl Instruction<'_> {
     /// The property lookup cache whose entries compiled code speculates on
     /// for this instruction, as shape checks that exit with
@@ -219,7 +237,10 @@ impl Instruction<'_> {
             | Instruction::PutById { cache, .. }
             | Instruction::GetLength { cache, .. }
             | Instruction::GetByValue { cache, .. }
-            | Instruction::PutByValue { cache, .. } => Some(cache),
+            | Instruction::PutByValue { cache, .. }
+            | Instruction::GetPrivateById { cache, .. }
+            | Instruction::PutPrivateById { cache, .. }
+            | Instruction::DefineField { cache, .. } => Some(cache),
             _ => None,
         }
     }
@@ -323,8 +344,13 @@ pub fn decode_instruction<'a>(bytes: &[u8], pc: u32, zone: &'a Zone) -> Result<D
 
 /// The feedback slots of the instruction starting at byte offset `pc`, or `None` if it cannot be decoded.
 pub fn feedback_slots_at(bytes: &[u8], pc: u32) -> Option<FeedbackSlots> {
-    let (opcode, _) = opcode_and_length(bytes, pc).ok()?;
-    Some(feedback_slots_from_bytes(opcode, bytes, pc as usize))
+    feedback_slots_and_length_at(bytes, pc).map(|(slots, _)| slots)
+}
+
+/// Read the feedback slots and encoded length together when walking the bytecode.
+pub fn feedback_slots_and_length_at(bytes: &[u8], pc: u32) -> Option<(FeedbackSlots, u32)> {
+    let (opcode, length) = opcode_and_length(bytes, pc).ok()?;
+    Some((feedback_slots_from_bytes(opcode, bytes, pc as usize), length as u32))
 }
 
 /// Decodes a whole instruction stream into `zone`.
@@ -355,6 +381,7 @@ pub fn decode_all<'a>(bytes: &[u8], zone: &'a Zone) -> Result<&'a [DecodedInstru
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bytecode::test_support::assemble;
 
     fn operand(index: u32) -> Operand {
         Operand::from_raw(index)
@@ -393,14 +420,14 @@ mod tests {
             operands_with_roles(&decoded.instruction),
             [(7, OperandRole::Out), (12, OperandRole::In)]
         );
-        assert!(!decoded.instruction.is_terminator());
+        assert!(!decoded.instruction.opcode().is_terminator());
         assert!(OpCode::Mov.can_fall_through());
     }
 
     #[test]
-    fn decodes_hand_assembled_jump_if() {
+    fn decodes_hand_assembled_jump_nullish() {
         let mut bytes = vec![0; 16];
-        let mut jump = vec![OpCode::JumpIf as u8];
+        let mut jump = vec![OpCode::JumpNullish as u8];
         jump.push(5); // condition
         jump.extend(32u32.to_ne_bytes()); // true_target
         jump.extend(48u32.to_ne_bytes()); // false_target
@@ -412,7 +439,7 @@ mod tests {
         assert_eq!(decoded.next_pc(), 26);
         assert_eq!(
             decoded.instruction,
-            Instruction::JumpIf {
+            Instruction::JumpNullish {
                 condition: operand(5),
                 true_target: Label(32),
                 false_target: Label(48)
@@ -420,9 +447,9 @@ mod tests {
         );
         assert_eq!(jump_targets(&decoded.instruction), [32, 48]);
         assert_eq!(operands_with_roles(&decoded.instruction), [(5, OperandRole::In)]);
-        assert!(decoded.instruction.is_terminator());
-        assert!(OpCode::JumpIf.is_terminator());
-        assert!(!OpCode::JumpIf.can_fall_through());
+        assert!(decoded.instruction.opcode().is_terminator());
+        assert!(OpCode::JumpNullish.is_terminator());
+        assert!(!OpCode::JumpNullish.can_fall_through());
         assert!(OpCode::JumpTrue.is_terminator());
         assert!(OpCode::JumpTrue.can_fall_through());
         assert!(!OpCode::Return.can_fall_through());
@@ -443,7 +470,6 @@ mod tests {
 
         let decoded = decode_instruction(&bytes, 0, crate::test_zone()).unwrap();
         assert_eq!(decoded.length as usize, bytes.len());
-        assert_eq!(decoded.length as usize, call.encoded_size());
         assert_eq!(decoded.instruction, call);
         assert_eq!(
             operands_with_roles(&decoded.instruction),
@@ -456,7 +482,7 @@ mod tests {
                 (21, OperandRole::In),
             ]
         );
-        assert!(!decoded.instruction.is_terminator());
+        assert!(!decoded.instruction.opcode().is_terminator());
     }
 
     #[test]
@@ -473,25 +499,19 @@ mod tests {
                 dst: operand(6),
                 super_class: None,
                 proto_parent: None,
-                class_environment: operand(7),
+                class_environment: Some(operand(7)),
                 class_blueprint_index: 1,
                 lhs_name: Some(IdentifierTableIndex(4)),
                 computed_name: None,
-                element_keys_count: 3,
-                element_keys: crate::test_zone().alloc_slice_copy(&[Some(operand(8)), None, Some(operand(9))]),
+                element_keys_count: 2,
+                element_keys: crate::test_zone().alloc_slice_copy(&[operand(8), operand(9)]),
             },
             Instruction::GetBinding {
                 value_feedback: 0,
                 dst: operand(5),
-                identifier: IdentifierTableIndex(3),
                 cache: EnvironmentCoordinate { hops: 1, index: 2 },
             },
-            Instruction::CreateArguments {
-                dst: None,
-                kind: 1,
-                is_immutable: true,
-                creates_parameter_bindings: false,
-            },
+            Instruction::CreateArguments { dst: None, kind: 1 },
             Instruction::AddRhsInt32 {
                 arith_feedback: 0,
                 dst: operand(5),
@@ -507,27 +527,15 @@ mod tests {
                 dst: operand(5),
                 src: operand(6),
             },
-            Instruction::Yield {
-                continuation_label: Some(Label(0)),
-                value: operand(5),
-            },
-            Instruction::Yield {
-                continuation_label: None,
-                value: operand(5),
-            },
+            Instruction::Yield { value: operand(5) },
+            Instruction::Return { value: operand(5) },
         ];
-        let mut bytes = Vec::new();
-        for instruction in &instructions {
-            instruction.encode(&mut bytes);
-        }
-
-        let decoded = decode_all(&bytes, crate::test_zone()).unwrap();
+        let program = assemble(|_| instructions.to_vec());
+        let decoded = program.instructions();
         assert_eq!(decoded.len(), instructions.len());
-        let mut pc = 0;
-        for (decoded, instruction) in decoded.iter().zip(&instructions) {
-            assert_eq!(&decoded.instruction, instruction);
-            assert_eq!(decoded.pc, pc);
-            pc += u32::try_from(instruction.encoded_size()).unwrap();
+        for (index, decoded) in decoded.iter().enumerate() {
+            assert_eq!(decoded.instruction, instructions[index]);
+            assert_eq!(decoded.pc, program.offsets[index]);
         }
 
         assert_eq!(
@@ -548,9 +556,12 @@ mod tests {
             operands_with_roles(&decoded[7].instruction),
             [(5, OperandRole::Out), (6, OperandRole::InOut)]
         );
-        assert_eq!(jump_targets(&decoded[8].instruction), [0]);
+        assert!(jump_targets(&decoded[8].instruction).is_empty());
+        assert!(decoded[8].instruction.opcode().is_terminator());
+        assert!(decoded[8].instruction.opcode().can_fall_through());
+        assert_eq!(decoded[8].next_pc(), decoded[9].pc);
         assert!(jump_targets(&decoded[9].instruction).is_empty());
-        assert!(decoded[9].instruction.is_terminator());
+        assert!(decoded[9].instruction.opcode().is_terminator());
     }
 
     #[test]

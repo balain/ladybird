@@ -12,12 +12,10 @@
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/Geometry/DOMMatrix.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/Layout/LayoutRustBridge.h>
 #include <LibWeb/SVG/AttributeNames.h>
-#include <LibWeb/SVG/AttributeParsing.h>
 #include <LibWeb/SVG/SVGGeometryElement.h>
 #include <LibWeb/WebIDL/DOMException.h>
 
@@ -26,12 +24,6 @@ namespace Web::SVG {
 SVGGeometryElement::SVGGeometryElement(DOM::RustMadePrefix prefix)
     : SVGGraphicsElement(prefix)
 {
-}
-
-void SVGGeometryElement::visit_edges(Cell::Visitor& visitor)
-{
-    Base::visit_edges(visitor);
-    visitor.visit(m_path_length);
 }
 
 // The style of an element outside the document, where no rule reaches it: the style engine cascades its own
@@ -52,7 +44,7 @@ static CSS::InstalledStyle declared_only_style(Layout::BegunRead const& read, CS
     return CSS::InstalledStyle::adopt(CSS::StyleEngineFFI::style_engine_declared_only_record(
         style_computer.style_engine().host(),
         &read, document.style_node_id().value(),
-        CSS::element_box_type_adjustment_facts(element),
+        CSS::StyleEngineFFI::style_engine_element_box_type_adjustment_facts(&element),
         CSS::StyleEngineFFI::FfiElementDeclarationKind::SvgPresentationAttribute,
         declarations.data(),
         declarations.size(),
@@ -100,8 +92,8 @@ bool SVGGeometryElement::with_computed_values(Function<void(CSSPixelSize viewpor
     return true;
 }
 
-// The shape element whose geometry `measure` measures, with what the element parses and the given computed values,
-// which Rust builds the geometry from with the same shape builders layout uses.
+// The shape element whose geometry `measure` measures, with the given computed values, which Rust builds the geometry
+// from, along with what the element's attributes give it, with the same shape builders layout uses.
 template<typename Measure>
 static auto measure_geometry(SVGGeometryElement const& element, CSSPixelSize viewport_size, CSS::ComputedValues const& computed_values, Measure measure)
 {
@@ -110,27 +102,21 @@ static auto measure_geometry(SVGGeometryElement const& element, CSSPixelSize vie
     for (size_t index = 0; index < payloads.size(); ++index)
         payloads[index] = computed_values.style_group_payload(static_cast<CSS::StyleGroupIndex>(index));
     CSS::StyleRecordGroupsOverPayloads groups { payloads, computed_values.inherited_set_values(), computed_values.reset_bits() };
-    auto points = Layout::svg_shape_points(element);
-    static_assert(sizeof(Gfx::FloatPoint) == sizeof(Layout::RustFFI::FfiFloatPoint));
     Layout::RustFFI::FfiSvgGeometryElementShape shape {
-        .geometry = Layout::svg_geometry_facts(element),
+        .element = const_cast<SVGGeometryElement&>(element),
         .style = &groups,
-        .points = reinterpret_cast<Layout::RustFFI::FfiFloatPoint const*>(points.data()),
-        .point_count = points.size(),
         .viewport_size = viewport_size,
     };
     return measure(shape);
 }
 
-Vector<PathVertex> SVGGeometryElement::equivalent_path_vertices()
+void SVGGeometryElement::equivalent_path_vertices(void* context, void (*push)(void*, Layout::RustFFI::FfiPathVertex const*, size_t))
 {
-    Vector<PathVertex> vertices;
     with_computed_values([&](CSSPixelSize viewport_size, CSS::ComputedValues const& computed_values) {
         measure_geometry(*this, viewport_size, computed_values, [&](auto const& shape) {
-            Layout::RustFFI::svg_geometry_element_vertices(&shape, &vertices, append_path_vertices);
+            Layout::RustFFI::svg_geometry_element_vertices(&shape, context, push);
         });
     });
-    return vertices;
 }
 
 // https://svgwg.org/svg2-draft/types.html#__svg__SVGGeometryElement__isPointInFill
@@ -157,7 +143,7 @@ WebIDL::ExceptionOr<bool> SVGGeometryElement::is_point_in_fill(Bindings::DOMPoin
         });
     });
     if (!has_geometry)
-        return WebIDL::InvalidStateError::create(HTML::relevant_realm(*this), "The element's geometry cannot be computed"_utf16);
+        return WebIDL::InvalidStateError::create("The element's geometry cannot be computed"_utf16);
     return is_point_in_fill;
 }
 
@@ -178,30 +164,20 @@ WebIDL::ExceptionOr<bool> SVGGeometryElement::is_point_in_stroke(Bindings::DOMPo
     // FIXME: A single scale factor is only right for a uniform scale. Stroke a non-scaling stroke in the host
     //        coordinate space instead, so that a non-uniform scale or a skew is accounted for.
     float host_scale = 1;
-    if (auto ctm = get_ctm()) {
-        auto elements = ctm->elements();
-        host_scale = AK::sqrt(AK::fabs(static_cast<float>((elements[0] * elements[5]) - (elements[1] * elements[4]))));
-    }
+    if (Layout::RustFFI::FfiAffineTransform ctm; Layout::RustFFI::rust_svg_graphics_element_get_ctm(this, &ctm))
+        host_scale = AK::sqrt(AK::fabs(static_cast<float>((static_cast<double>(ctm.a) * ctm.d) - (static_cast<double>(ctm.b) * ctm.c))));
 
     // If current element is a non-rendered element, and the UA is not able to compute the geometry of the element,
     // then throw an InvalidStateError.
     bool is_point_in_stroke = false;
     auto has_geometry = with_computed_values([&](CSSPixelSize viewport_size, CSS::ComputedValues const& computed_values) {
         is_point_in_stroke = measure_geometry(*this, viewport_size, computed_values, [&](auto const& shape) {
-            // https://svgwg.org/svg2-draft/paths.html#PathLengthAttribute
-            // The user agent will scale all distance-along-a-path computations by the ratio of ‘pathLength’ to the
-            // user agent's own computed value for total path length.
-            // A value of zero is valid and must be treated as a scaling factor of infinity.
-            float dash_scale = 1;
-            if (auto path_length = author_path_length(); path_length.has_value() && *path_length == 0)
-                dash_scale = AK::Infinity<float>;
-            else if (path_length.has_value() && *path_length > 0)
-                dash_scale = Layout::RustFFI::svg_geometry_element_total_length(&shape) / *path_length;
-            return Layout::RustFFI::svg_geometry_element_stroke_contains(&shape, dash_scale, host_scale, static_cast<float>(point.x), static_cast<float>(point.y));
+            // NB: svg_geometry_element_stroke_contains() scales the dashes by the element's pathLength.
+            return Layout::RustFFI::svg_geometry_element_stroke_contains(&shape, host_scale, static_cast<float>(point.x), static_cast<float>(point.y));
         });
     });
     if (!has_geometry)
-        return WebIDL::InvalidStateError::create(HTML::relevant_realm(*this), "The element's geometry cannot be computed"_utf16);
+        return WebIDL::InvalidStateError::create("The element's geometry cannot be computed"_utf16);
     return is_point_in_stroke;
 }
 
@@ -235,7 +211,7 @@ WebIDL::ExceptionOr<GC::Ref<Geometry::DOMPoint>> SVGGeometryElement::get_point_a
         });
     });
     if (!point_along_path.has_value())
-        return WebIDL::InvalidStateError::create(HTML::relevant_realm(*this), "The element's path is empty"_utf16);
+        return WebIDL::InvalidStateError::create("The element's path is empty"_utf16);
 
     // 2. Let length be the user agent's computed value for the total length of the path, in user units.
     // 3. Clamp distance to [0, length].
@@ -250,21 +226,21 @@ void SVGGeometryElement::attribute_changed(Utf16FlyString const& name, Optional<
 {
     Base::attribute_changed(name, old_value, value, namespace_);
 
-    // The pathLength scales the dashes of the stroke, which layout reads with the element's geometry.
-    if (name == AttributeNames::pathLength && !namespace_.has_value() && old_value != value)
+    // The pathLength scales the dashes of the stroke, which layout reads with the element's geometry, which the
+    // endpoints of a line and the points of a polyline or polygon also give.
+    if (name.is_one_of(AttributeNames::pathLength, AttributeNames::x1, AttributeNames::y1, AttributeNames::x2, AttributeNames::y2, AttributeNames::points) && !namespace_.has_value() && old_value != value)
         set_needs_layout_update(DOM::SetNeedsLayoutReason::StyleChange);
 }
 
-Optional<float> SVGGeometryElement::author_path_length() const
-{
-    return parse_number(get_attribute_value(AttributeNames::pathLength));
 }
 
-GC::Ref<SVGAnimatedNumber> SVGGeometryElement::path_length()
+namespace Web::Layout::RustFFI {
+
+// NB: The motion path of an animateMotion element that refers to a shape element takes its vertices from this, see
+//     Rust/src/svg/animation.rs.
+void web_svg_geometry_element_equivalent_path_vertices(DOM::Node* node, void* context, void (*push)(void*, FfiPathVertex const*, size_t))
 {
-    if (!m_path_length)
-        m_path_length = SVGAnimatedNumber::create(*this, AttributeNames::pathLength, 0.f);
-    return *m_path_length;
+    as<SVG::SVGGeometryElement>(*node).equivalent_path_vertices(context, push);
 }
 
 }

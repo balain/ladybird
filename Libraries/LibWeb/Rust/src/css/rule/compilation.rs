@@ -10,11 +10,11 @@ use crate::css::container_conditions::ContainerConditionsData;
 use crate::css::ffi_support::FfiUtf16View;
 use crate::css::parser::query_parser::{FfiMediaEnvironment, MediaEnvironment};
 use crate::css::style_sheet::NativeStyleSheet;
-use std::ffi::c_void;
 use std::rc::Rc;
 
 mod publication;
-use publication::{NativeCompilationResult, NativeStylePublication, Publisher, SelectorInputs};
+pub(crate) use publication::{NativeCompilationResult, NativeStylePublication};
+use publication::{Publisher, SelectorInputs};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -42,73 +42,14 @@ pub struct NativeCompilationContext<'a> {
     pub gated_by_container_query: bool,
 }
 
-#[repr(C)]
-pub struct NativeCompilationCallbacks {
-    pub context: *const c_void,
-    pub import_source: unsafe extern "C" fn(*const c_void, u64, &NativeStyleSheet) -> *const c_void,
-    pub implicit_scope_root: unsafe extern "C" fn(*const c_void) -> u32,
-    pub visit_rule: unsafe extern "C" fn(
-        *const c_void,
-        *const c_void,
-        u64,
-        NativeRuleType,
-        &NativeCompilationContext,
-        NativeCompilationResult,
-    ) -> bool,
-}
-
-/// The host's compilation callbacks, which may be called with any source the host or `import_source` named.
+/// What a compilation asks of its caller about `sheet`, the sheet each rule it compiles is of.
 #[derive(Clone, Copy)]
-struct CompilationHost<'a> {
-    callbacks: &'a NativeCompilationCallbacks,
+pub(crate) struct CompilationHost<'a> {
+    pub implicit_scope_root: &'a dyn Fn(&NativeStyleSheet) -> u32,
+    pub visit_rule: &'a dyn Fn(&NativeStyleSheet, RuleRef<'_>, &NativeCompilationContext, NativeCompilationResult),
 }
 
-/// The host-side loading state of a sheet, opaque to Rust, as the host or `import_source` named it.
-#[derive(Clone, Copy)]
-struct HostSource(*const c_void);
-
-impl<'a> CompilationHost<'a> {
-    /// # Safety
-    /// The callbacks must be callable for `'a` with `source` and with each source `import_source` answers. They must not
-    /// mutate the graph, and must retain any native data they keep beyond a callback. `import_source` must answer the
-    /// host loading state of the native imported sheet it is given.
-    unsafe fn new(callbacks: &'a NativeCompilationCallbacks, source: *const c_void) -> (Self, HostSource) {
-        (Self { callbacks }, HostSource(source))
-    }
-
-    fn implicit_scope_root(self, source: HostSource) -> u32 {
-        // SAFETY: Guaranteed by the creator of the host.
-        unsafe { (self.callbacks.implicit_scope_root)(source.0) }
-    }
-
-    fn import_source(self, source: HostSource, identity: u64, imported: &NativeStyleSheet) -> HostSource {
-        // SAFETY: Guaranteed by the creator of the host.
-        HostSource(unsafe { (self.callbacks.import_source)(source.0, identity, imported) })
-    }
-
-    fn visit_rule(
-        self,
-        source: HostSource,
-        rule: RuleRef<'_>,
-        context: &NativeCompilationContext,
-        result: NativeCompilationResult,
-    ) -> bool {
-        // SAFETY: Guaranteed by the creator of the host.
-        unsafe {
-            (self.callbacks.visit_rule)(
-                self.callbacks.context,
-                source.0,
-                rule.identity(),
-                rule.rule_type(),
-                context,
-                result,
-            )
-        }
-    }
-}
-
-// These are borrowed traversal inputs, never fields of the parsed graph. Only scope roots and
-// the identity of each source's host-side loading state come from the document.
+// These are borrowed traversal inputs, never fields of the parsed graph. Only scope roots come from the document.
 #[derive(Clone)]
 struct CompilationContext {
     selectors: SelectorInputs,
@@ -119,6 +60,7 @@ struct CompilationContext {
     conditions_hold: bool,
     in_a_layer: bool,
     gated_by_container_query: bool,
+    in_starting_style: bool,
 }
 
 impl Default for CompilationContext {
@@ -132,6 +74,7 @@ impl Default for CompilationContext {
             conditions_hold: true,
             in_a_layer: false,
             gated_by_container_query: false,
+            in_starting_style: false,
         }
     }
 }
@@ -153,7 +96,7 @@ impl CompilationContext {
     fn within(
         &self,
         rule: RuleRef<'_>,
-        source: HostSource,
+        sheet: &NativeStyleSheet,
         environment: MediaEnvironment<'_>,
         host: CompilationHost<'_>,
         publication: Option<&Publisher<'_>>,
@@ -175,7 +118,7 @@ impl CompilationContext {
         }
         let mut implicit_root = 0;
         if rule.scope().is_some() {
-            implicit_root = host.implicit_scope_root(source);
+            implicit_root = (host.implicit_scope_root)(sheet);
             context.scopes.push(NativeCompilationScope {
                 identity: rule.identity(),
                 implicit_root,
@@ -190,6 +133,9 @@ impl CompilationContext {
         } else if rule.rule_type() == NativeRuleType::Import {
             context.containers.clear();
         }
+        if rule.rule_type() == NativeRuleType::StartingStyle {
+            context.in_starting_style = true;
+        }
         context
     }
 }
@@ -198,6 +144,7 @@ fn has_compiled_children(rule: RuleRef<'_>) -> bool {
     !matches!(
         rule.rule_type(),
         NativeRuleType::FontFeatureValues
+            | NativeRuleType::FontPaletteValues
             | NativeRuleType::CounterStyle
             | NativeRuleType::Function
             | NativeRuleType::LayerStatement
@@ -209,7 +156,6 @@ fn has_compiled_children(rule: RuleRef<'_>) -> bool {
 fn visit_rule(
     rule: RuleRef<'_>,
     sheet: &NativeStyleSheet,
-    source: HostSource,
     context: &CompilationContext,
     environment: MediaEnvironment<'_>,
     host: CompilationHost<'_>,
@@ -219,27 +165,19 @@ fn visit_rule(
     let result = publication.map_or_else(NativeCompilationResult::default, |publication| {
         publication.compile(rule, sheet, context, selectors.as_ref())
     });
-    if !host.visit_rule(source, rule, &context.view(), result) || !has_compiled_children(rule) {
+    (host.visit_rule)(sheet, rule, &context.view(), result);
+    if !has_compiled_children(rule) {
         return;
     }
     if rule.rule_type() == NativeRuleType::Import {
         if let Some(imported) = sheet.imported_sheet(rule.identity()) {
-            let nested = context.within(rule, source, environment, host, publication, selectors);
-            let imported_source = host.import_source(source, rule.identity(), &imported);
-            visit_list(
-                imported.rules(),
-                &imported,
-                imported_source,
-                &nested,
-                environment,
-                host,
-                publication,
-            );
+            let nested = context.within(rule, sheet, environment, host, publication, selectors);
+            visit_list(imported.rules(), &imported, &nested, environment, host, publication);
         }
     } else {
-        let nested = context.within(rule, source, environment, host, publication, selectors);
+        let nested = context.within(rule, sheet, environment, host, publication, selectors);
         let _ = rule.visit_children(&mut |child| {
-            visit_rule(child, sheet, source, &nested, environment, host, publication);
+            visit_rule(child, sheet, &nested, environment, host, publication);
             std::ops::ControlFlow::Continue(())
         });
     }
@@ -248,14 +186,13 @@ fn visit_rule(
 fn visit_list(
     list: &NativeRuleList,
     sheet: &NativeStyleSheet,
-    source: HostSource,
     context: &CompilationContext,
     environment: MediaEnvironment<'_>,
     host: CompilationHost<'_>,
     publication: Option<&Publisher<'_>>,
 ) {
     let _ = list.visit_rules(&mut |rule| {
-        visit_rule(rule, sheet, source, context, environment, host, publication);
+        visit_rule(rule, sheet, context, environment, host, publication);
         std::ops::ControlFlow::Continue(())
     });
 }
@@ -299,114 +236,126 @@ fn find_rule_path(
 
 /// Derive compilation inputs directly from the native sheet graph, including imported sheets.
 /// A zero rule identity visits the whole sheet; otherwise only that rule and its subtree are
-/// visited, with the same inherited context. Returning false from visit_rule skips its children.
-/// Selector replacement derives ancestor scopes without reevaluating media conditions.
-///
-/// # Safety
-/// The environment, source, and callbacks must remain valid for this call. Callbacks must not
-/// mutate the graph and must retain any native data they keep beyond a callback. import_source
-/// must return the host loading state corresponding to the supplied native imported sheet.
+/// visited, with the same inherited context.
 #[cfg(test)]
-pub(crate) unsafe fn style_sheet_visit_compilation(
+fn style_sheet_visit_compilation(
     sheet: &NativeStyleSheet,
     rule_identity: u64,
     purpose: NativeCompilationPurpose,
-    source: *const c_void,
     environment: FfiMediaEnvironment<'_>,
-    callbacks: &NativeCompilationCallbacks,
+    host: CompilationHost<'_>,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let (host, source) = unsafe { CompilationHost::new(callbacks, source) };
-    // SAFETY: Guaranteed by the caller.
-    let environment = environment.borrow();
-    visit_compilation(sheet, rule_identity, purpose, source, environment, host, None);
+    visit_compilation(sheet, rule_identity, purpose, environment.borrow(), host, None);
 }
 
-/// Compile a native stylesheet or inserted subtree into its document's style program.
-/// Host callbacks receive completed rule identities, not instructions to compile individual rules.
+/// Compile a native stylesheet or inserted subtree into its document's style program, the subtree before the first
+/// rule after it that the host published, or, for the purpose of selectors, update the selectors of the style rule
+/// `rule_identity` and its descendants. Host callbacks receive completed rule identities, not instructions to compile
+/// individual rules.
 ///
 /// # Safety
-/// The graph and callback requirements of style_sheet_visit_compilation apply. Publication
-/// must name a live document host, on its document's thread, and a sheet of its style engine. No
-/// engine borrow may span a host callback.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_sheet_compile(
+/// Publication must name a live document host, on its document's thread, and a sheet of its style engine. No engine
+/// borrow may span a host callback.
+pub(crate) unsafe fn style_sheet_compile(
     sheet: &NativeStyleSheet,
     rule_identity: u64,
-    source: *const c_void,
+    purpose: NativeCompilationPurpose,
     environment: FfiMediaEnvironment<'_>,
-    callbacks: &NativeCompilationCallbacks,
+    host: CompilationHost<'_>,
     publication: &NativeStylePublication,
 ) {
+    if purpose == NativeCompilationPurpose::Selectors {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { replace_selectors(sheet, rule_identity, environment, host, publication) };
+        return;
+    }
     // SAFETY: Guaranteed by the caller.
-    let publisher = unsafe { Publisher::new(publication) };
-    // SAFETY: Guaranteed by the caller.
-    let (host, source) = unsafe { CompilationHost::new(callbacks, source) };
-    // SAFETY: Guaranteed by the caller.
-    let environment = environment.borrow();
+    let mut publisher = unsafe { Publisher::new(publication) };
+    if rule_identity != 0 {
+        let successor = publisher
+            .host()
+            .published_rules()
+            .successor(publisher.sheet(), sheet, rule_identity);
+        publisher = publisher.before(successor);
+    }
     visit_compilation(
         sheet,
         rule_identity,
         NativeCompilationPurpose::Rules,
-        source,
-        environment,
+        environment.borrow(),
         host,
         Some(&publisher),
     );
     publisher.finish();
 }
 
-/// Compile `sheet`, a user agent sheet, into the rules the process keeps, unless the process already did: the documents
-/// of the process read those rather than each recording them.
-///
-/// # Safety
-///
-/// As for rust_style_sheet_compile, which `source`, `environment` and `callbacks` are given to.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_user_agent_style_sheet_publish(
+/// Compiles `sheet`, contents that a document's sheets share, which import nothing, into the sheet `sheet_id` of the document of `host`, and answers whether a rule declares transitions.
+pub(crate) fn compile_shared_contents(
     sheet: &NativeStyleSheet,
-    source: *const c_void,
-    environment: FfiMediaEnvironment<'_>,
-    callbacks: &NativeCompilationCallbacks,
-) {
-    if crate::render_state::process_style().has_user_agent_sheet(sheet.identity()) {
-        return;
-    }
-    let publisher = Publisher::of_user_agent_sheet();
-    // SAFETY: Guaranteed by the caller.
-    let (host, source) = unsafe { CompilationHost::new(callbacks, source) };
-    // SAFETY: Guaranteed by the caller.
-    let environment = environment.borrow();
+    environment: MediaEnvironment<'_>,
+    host: &crate::render_state::DocumentHost,
+    sheet_id: u32,
+) -> bool {
+    let declares_transitions = std::cell::Cell::new(false);
+    let compilation = CompilationHost {
+        // NB: The contents have no owner node, so an implicit scope roots at the root of the tree it is asked in.
+        implicit_scope_root: &|_| 0xffff_ffff,
+        visit_rule: &|_, _, _, result| {
+            declares_transitions.set(declares_transitions.get() || result.declares_transitions);
+        },
+    };
+    let publication = NativeStylePublication { host, sheet: sheet_id };
+    // SAFETY: The publication names the live host and a sheet of its engine, and the callbacks touch no graph.
+    let publisher = unsafe { Publisher::new(&publication) };
     visit_compilation(
         sheet,
         0,
         NativeCompilationPurpose::Rules,
-        source,
         environment,
-        host,
+        compilation,
         Some(&publisher),
     );
-    crate::css::style::rule_writes::publish_user_agent_sheet(sheet.identity(), publisher.into_rules());
+    publisher.finish();
+    declares_transitions.get()
+}
+
+/// Compile `sheet`, a user agent sheet, into the rules the process keeps, unless the process already did: the documents
+/// of the process read those rather than each recording them. A user agent sheet has no import, no scope and declares no
+/// transition.
+pub(crate) fn user_agent_style_sheet_publish(sheet: &NativeStyleSheet, environment: FfiMediaEnvironment<'_>) {
+    if crate::render_state::process_style().has_user_agent_sheet(sheet.identity()) {
+        return;
+    }
+    let publisher = Publisher::of_user_agent_sheet();
+    let compilation = CompilationHost {
+        implicit_scope_root: &|_| unreachable!("a user agent sheet has no implicit scope"),
+        visit_rule: &|_, _, _, result| assert!(!result.declares_transitions),
+    };
+    visit_compilation(
+        sheet,
+        0,
+        NativeCompilationPurpose::Rules,
+        environment.borrow(),
+        compilation,
+        Some(&publisher),
+    );
+    crate::css::style::rule_writes::publish_user_agent_sheet(sheet, publisher.into_rules());
 }
 
 /// Update the selectors of a style rule and its native descendants without materializing CSSOM.
 ///
 /// # Safety
-/// The graph, callback, and publication requirements of rust_style_sheet_compile apply.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_sheet_replace_selectors(
+/// The graph, callback, and publication requirements of style_sheet_compile apply.
+unsafe fn replace_selectors(
     sheet: &NativeStyleSheet,
     rule_identity: u64,
-    source: *const c_void,
     environment: FfiMediaEnvironment<'_>,
-    callbacks: &NativeCompilationCallbacks,
+    host: CompilationHost<'_>,
     publication: &NativeStylePublication,
 ) {
     let environment = environment.borrow();
     // SAFETY: Guaranteed by the caller.
     let publisher = unsafe { Publisher::new(publication) };
-    // SAFETY: Guaranteed by the caller.
-    let (host, source) = unsafe { CompilationHost::new(callbacks, source) };
     let mut path = Vec::new();
     if !find_rule_path(sheet.rules(), sheet, rule_identity, &mut path) {
         return;
@@ -416,18 +365,18 @@ pub unsafe extern "C" fn rust_style_sheet_replace_selectors(
         purpose: NativeCompilationPurpose::Selectors,
         ..Default::default()
     };
-    let mut target_source = source;
+    let mut target_sheet = sheet;
     for entry in &path {
         context = context.within(
             RuleRef::Materialized(&entry.rule),
-            target_source,
+            target_sheet,
             environment,
             host,
             Some(&publisher),
             None,
         );
         if let Some(imported) = &entry.imported {
-            target_source = host.import_source(target_source, entry.rule.identity, imported);
+            target_sheet = imported;
         }
     }
     // Bind each ancestor and descendant once. Traversal inputs keep the new parent binding
@@ -441,7 +390,7 @@ pub unsafe extern "C" fn rust_style_sheet_replace_selectors(
         {
             let nested = context.within(
                 RuleRef::Materialized(&rule),
-                target_source,
+                target_sheet,
                 environment,
                 host,
                 Some(&publisher),
@@ -475,7 +424,6 @@ pub unsafe extern "C" fn rust_style_sheet_replace_selectors(
             sheet,
             rule.identity,
             NativeCompilationPurpose::Rules,
-            source,
             environment,
             host,
             Some(&subtree),
@@ -488,7 +436,6 @@ fn visit_compilation(
     sheet: &NativeStyleSheet,
     rule_identity: u64,
     purpose: NativeCompilationPurpose,
-    source: HostSource,
     environment: MediaEnvironment<'_>,
     host: CompilationHost<'_>,
     publication: Option<&Publisher<'_>>,
@@ -498,66 +445,40 @@ fn visit_compilation(
         ..Default::default()
     };
     if rule_identity == 0 {
-        visit_list(sheet.rules(), sheet, source, &context, environment, host, publication);
+        visit_list(sheet.rules(), sheet, &context, environment, host, publication);
         return;
     }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Targeted traversal carries a rule identity in addition to the compilation inputs"
-    )]
     fn find(
         rule: RuleRef<'_>,
         identity: u64,
         sheet: &NativeStyleSheet,
-        source: HostSource,
         context: &CompilationContext,
         environment: MediaEnvironment<'_>,
         host: CompilationHost<'_>,
         publication: Option<&Publisher<'_>>,
     ) -> std::ops::ControlFlow<()> {
         if rule.identity() == identity {
-            visit_rule(rule, sheet, source, context, environment, host, publication);
+            visit_rule(rule, sheet, context, environment, host, publication);
             return std::ops::ControlFlow::Break(());
         }
         if !has_compiled_children(rule) {
             return std::ops::ControlFlow::Continue(());
         }
-        let nested = context.within(rule, source, environment, host, publication, None);
+        let nested = context.within(rule, sheet, environment, host, publication, None);
         if rule.rule_type() == NativeRuleType::Import {
             if let Some(imported) = sheet.imported_sheet(rule.identity()) {
-                let imported_source = host.import_source(source, rule.identity(), &imported);
                 return imported.rules().visit_rules(&mut |child| {
-                    find(
-                        child,
-                        identity,
-                        &imported,
-                        imported_source,
-                        &nested,
-                        environment,
-                        host,
-                        publication,
-                    )
+                    find(child, identity, &imported, &nested, environment, host, publication)
                 });
             }
             std::ops::ControlFlow::Continue(())
         } else {
-            rule.visit_children(&mut |child| {
-                find(child, identity, sheet, source, &nested, environment, host, publication)
-            })
+            rule.visit_children(&mut |child| find(child, identity, sheet, &nested, environment, host, publication))
         }
     }
-    let _ = sheet.rules().visit_rules(&mut |rule| {
-        find(
-            rule,
-            rule_identity,
-            sheet,
-            source,
-            &context,
-            environment,
-            host,
-            publication,
-        )
-    });
+    let _ = sheet
+        .rules()
+        .visit_rules(&mut |rule| find(rule, rule_identity, sheet, &context, environment, host, publication));
 }
 
 #[cfg(test)]
@@ -569,6 +490,7 @@ mod tests {
     use crate::css::rule::RulePayload;
     use crate::css::style_sheet::rust_style_sheet_create;
     use std::cell::RefCell;
+    use std::ffi::c_void;
 
     fn sheet(source: &str) -> Rc<NativeStyleSheet> {
         let units: Vec<_> = source.encode_utf16().collect();
@@ -1083,7 +1005,7 @@ mod tests {
 
     #[test]
     fn cssom_access_only_materializes_requested_rules_and_preserves_detached_identities() {
-        use crate::css::rule::{RULE_OWNER_ALLOCATIONS, rust_rule_list_clear, rust_rule_list_identity_at};
+        use crate::css::rule::{RULE_OWNER_ALLOCATIONS, rule_list_identity_at, rust_rule_list_clear};
 
         let source = sheet(
             "@media all { .first { color: red; } .second { color: blue; } }
@@ -1092,7 +1014,7 @@ mod tests {
         );
         let list = source.rules();
         let before = RULE_OWNER_ALLOCATIONS.get();
-        let identity = rust_rule_list_identity_at(list, 2);
+        let identity = rule_list_identity_at(list, 2);
         let mut path = Vec::new();
         assert!(list.find_path(identity, &mut path));
         assert_eq!(path, [2]);
@@ -1131,14 +1053,14 @@ mod tests {
     #[test]
     fn replacement_keeps_new_rules_shared_and_detaches_only_exposed_old_rules() {
         use crate::css::rule::{
-            RULE_OWNER_ALLOCATIONS, rust_rule_list_identity_at, rust_rule_list_remove_imports, rust_rule_list_replace,
+            RULE_OWNER_ALLOCATIONS, rule_list_identity_at, rust_rule_list_remove_imports, rust_rule_list_replace,
         };
 
         let old = sheet("@media all { .old { color: red; } .unread { color: blue; } } .other { width: 1px; }");
         let media = old.rules().rule_at(0);
         let child = media.child_rules().unwrap().rule_at(0);
         let replacement = sheet("@media all { .new { color: green; } } .last { width: 2px; }");
-        let expected_identity = rust_rule_list_identity_at(replacement.rules(), 0);
+        let expected_identity = rule_list_identity_at(replacement.rules(), 0);
         let before = RULE_OWNER_ALLOCATIONS.get();
         rust_rule_list_remove_imports(replacement.rules());
         rust_rule_list_replace(old.rules(), replacement.rules());
@@ -1250,26 +1172,6 @@ mod tests {
             let media = MediaList::new(Default::default());
             NativeStyleSheet::new(rules, media)
         }
-        unsafe extern "C" fn import(_: *const c_void, _: u64, sheet: &NativeStyleSheet) -> *const c_void {
-            std::ptr::from_ref(sheet).cast()
-        }
-        unsafe extern "C" fn root(_: *const c_void) -> u32 {
-            13
-        }
-        unsafe extern "C" fn visit(
-            context: *const c_void,
-            _: *const c_void,
-            _: u64,
-            _: NativeRuleType,
-            _: &NativeCompilationContext,
-            result: NativeCompilationResult,
-        ) -> bool {
-            if result.published {
-                unsafe { &*context.cast::<std::cell::Cell<usize>>() }.update(|count| count + 1);
-            }
-            true
-        }
-
         let rule_owners = RULE_OWNER_ALLOCATIONS.get();
         let declaration_owners = DECLARATION_OWNER_ALLOCATIONS.get();
         let descriptor_owners = crate::css::descriptor_block::DESCRIPTOR_OWNER_ALLOCATIONS.get();
@@ -1302,6 +1204,7 @@ mod tests {
                 Rc::from_raw(rust_style_sheet_create(
                     crate::css::ffi_support::RcRef::new(parsed_child.shared_rules()),
                     &media,
+                    std::ptr::null(),
                 ))
             };
             source.set_import(rule.identity(), Some(child.clone()));
@@ -1312,23 +1215,21 @@ mod tests {
         let child = loaded_child.unwrap();
         let host = crate::render_state::TestHost::new();
         let add_sheet = |host: &crate::render_state::TestHost| {
-            crate::css::style::rule_writes::style_engine_add_sheet(
-                host.host(),
-                crate::css::style::bridge::FfiCascadeOrigin::Author,
-            )
+            crate::css::style::rule_writes::add_sheet(host.host(), crate::css::style::bridge::FfiCascadeOrigin::Author)
         };
         let compiled_sheet = add_sheet(&host);
         let compiled = std::cell::Cell::new(0_usize);
-        let callbacks = NativeCompilationCallbacks {
-            context: (&raw const compiled).cast(),
-            import_source: import,
-            implicit_scope_root: root,
-            visit_rule: visit,
+        let callbacks = CompilationHost {
+            implicit_scope_root: &|_| 13,
+            visit_rule: &|_, _, _, result| {
+                if result.published {
+                    compiled.update(|count| count + 1);
+                }
+            },
         };
         let publication = NativeStylePublication {
             host: host.host(),
             sheet: compiled_sheet,
-            before: 0,
         };
         let environment = FfiMediaEnvironment::new(&[], None);
         let borrowed_environment = environment.borrow();
@@ -1359,30 +1260,24 @@ mod tests {
         });
         assert!(conditions > 9);
         unsafe {
-            rust_style_sheet_compile(
+            style_sheet_compile(
                 &source,
                 0,
-                Rc::as_ptr(&source).cast(),
+                NativeCompilationPurpose::Rules,
                 environment,
-                &callbacks,
+                callbacks,
                 &publication,
             );
         }
         assert_eq!(compiled.get(), 9);
-        crate::css::style_sheet::rust_style_sheet_publish_conditions(&source, host.host(), environment);
-        unsafe extern "C" fn prepare(_: *mut c_void) {}
-        let sheets = [Rc::as_ptr(&source)];
-        assert!(unsafe {
-            crate::css::style_sheet::rust_style_sheet_publish_layer_order(
-                sheets.as_ptr(),
-                sheets.len(),
-                host.host(),
-                0,
-                false,
-                std::ptr::null_mut(),
-                prepare,
-            )
-        });
+        crate::css::style_sheet::publish_conditions(&source, host.host(), environment, false);
+        assert!(crate::css::style_sheet::publish_layer_order(
+            std::slice::from_ref(&source),
+            host.host(),
+            0,
+            false,
+            || {}
+        ));
         let next = host
             .host()
             .published_rules()
@@ -1402,12 +1297,12 @@ mod tests {
             ..publication
         };
         unsafe {
-            rust_style_sheet_compile(
+            style_sheet_compile(
                 &source,
                 import_identity,
-                Rc::as_ptr(&source).cast(),
+                NativeCompilationPurpose::Rules,
                 environment,
-                &callbacks,
+                callbacks,
                 &imported_publication,
             );
         }
@@ -1522,12 +1417,12 @@ mod tests {
         };
         compiled.set(0);
         unsafe {
-            rust_style_sheet_compile(
+            style_sheet_compile(
                 &source,
                 0,
-                Rc::as_ptr(&source).cast(),
+                NativeCompilationPurpose::Rules,
                 environment,
-                &callbacks,
+                callbacks,
                 &exposed_publication,
             );
         }
@@ -1659,7 +1554,7 @@ mod tests {
 
     #[test]
     fn function_mutation_context_follows_native_membership() {
-        use crate::css::rule::{rust_rule_containing_function, rust_rule_list_clear};
+        use crate::css::rule::{containing_function, rust_rule_list_clear};
         let sheet = sheet("@function --f() { @media all { result: 1px; } }");
         let function = sheet.rules().materialized_rules()[0].clone();
         let body = function.child_rules().unwrap();
@@ -1670,12 +1565,12 @@ mod tests {
             .unwrap()
             .clone();
         let declarations = group.child_rules().unwrap().materialized_rules()[0].clone();
-        assert_eq!(rust_rule_containing_function(&function), Rc::as_ptr(&function));
-        assert_eq!(rust_rule_containing_function(&group), Rc::as_ptr(&function));
-        assert_eq!(rust_rule_containing_function(&declarations), Rc::as_ptr(&function));
+        assert_eq!(containing_function(&function), Rc::as_ptr(&function));
+        assert_eq!(containing_function(&group), Rc::as_ptr(&function));
+        assert_eq!(containing_function(&declarations), Rc::as_ptr(&function));
         rust_rule_list_clear(body);
-        assert!(rust_rule_containing_function(&group).is_null());
-        assert!(rust_rule_containing_function(&declarations).is_null());
+        assert!(containing_function(&group).is_null());
+        assert!(containing_function(&declarations).is_null());
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1694,27 +1589,16 @@ mod tests {
         struct Collection {
             rules: RefCell<Vec<CompiledRule>>,
         }
-        unsafe extern "C" fn import(_: *const c_void, _: u64, sheet: &NativeStyleSheet) -> *const c_void {
-            (sheet as *const NativeStyleSheet).cast()
-        }
-        unsafe extern "C" fn root(_: *const c_void) -> u32 {
-            13
-        }
-        unsafe extern "C" fn visit(
-            data: *const c_void,
-            source: *const c_void,
-            identity: u64,
-            rule_type: NativeRuleType,
-            context: &NativeCompilationContext,
-            _: NativeCompilationResult,
-        ) -> bool {
-            let collection = unsafe { &*data.cast::<Collection>() };
-            if rule_type == NativeRuleType::Style {
+        let collection = Collection {
+            rules: RefCell::default(),
+        };
+        let visit = |source: &NativeStyleSheet, rule: RuleRef<'_>, context: &NativeCompilationContext, _| {
+            if rule.rule_type() == NativeRuleType::Style {
                 let layer = context.layer_name.to_utf16().unwrap();
                 let scopes = unsafe { ak::slice_from_raw_parts(context.scopes, context.scope_count) };
                 collection.rules.borrow_mut().push(CompiledRule {
-                    identity,
-                    source,
+                    identity: rule.identity(),
+                    source: std::ptr::from_ref(source).cast(),
                     layer,
                     scopes: scopes
                         .iter()
@@ -1726,28 +1610,12 @@ mod tests {
                     gated_by_container_query: context.gated_by_container_query,
                 });
             }
-            true
-        }
-        let collection = Collection {
-            rules: RefCell::default(),
         };
-        let callbacks = NativeCompilationCallbacks {
-            context: (&raw const collection).cast(),
-            import_source: import,
-            implicit_scope_root: root,
-            visit_rule: visit,
+        let callbacks = CompilationHost {
+            implicit_scope_root: &|_| 13,
+            visit_rule: &visit,
         };
-        let environment = FfiMediaEnvironment::new(&[], None);
-        unsafe {
-            style_sheet_visit_compilation(
-                sheet,
-                identity,
-                purpose,
-                (sheet as *const NativeStyleSheet).cast(),
-                environment,
-                &callbacks,
-            );
-        }
+        style_sheet_visit_compilation(sheet, identity, purpose, FfiMediaEnvironment::new(&[], None), callbacks);
         collection.rules.into_inner()
     }
 

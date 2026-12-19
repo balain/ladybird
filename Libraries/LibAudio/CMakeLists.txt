@@ -3,10 +3,7 @@ set(SOURCES
     AudioFrameRingBase.cpp
     ClientConnection.cpp
     NullPlaybackStream.cpp
-    OutputSession.cpp
-    PlaybackStream.cpp
     RecordStream.cpp
-    RemotePlaybackStream.cpp
     RemoteRecordStream.cpp
     SampleSpecification.cpp
     SharedAudioFrameRing.cpp
@@ -34,6 +31,9 @@ compile_ipc(../../Services/AudioServer/AudioServerControl.ipc ../../Services/Aud
 compile_ipc(../../Services/AudioServer/AudioServerControlClient.ipc ../../Services/AudioServer/AudioServerControlClientEndpoint.h)
 
 ladybird_lib(LibAudio audio EXPLICIT_SYMBOL_EXPORT)
+# The Rust client of the AudioServer, which the crates of the processes that play through it link.
+test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libaudio_rust
+    ENVIRONMENT "LADYBIRD_BUILD_DIRECTORY=${CMAKE_BINARY_DIR}" "LADYBIRD_LIBRARY_DIRECTORY=$<TARGET_LINKER_FILE_DIR:LibAudio>")
 target_link_libraries(LibAudio PRIVATE LibCore LibIPC LibThreading)
 
 if (APPLE)

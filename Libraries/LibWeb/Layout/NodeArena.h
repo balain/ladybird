@@ -8,6 +8,7 @@
 
 #include <AK/Badge.h>
 #include <AK/Noncopyable.h>
+#include <AK/Optional.h>
 #include <AK/RefCounted.h>
 #include <AK/Types.h>
 #include <AK/Vector.h>
@@ -18,11 +19,11 @@
 #include <LibWeb/Forward.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Layout/RenderDocument.h>
+#include <LibWebCommon/PixelUnits.h>
 
 namespace Web::Layout {
 
 class Node;
-class TextNode;
 
 // A document's layout node arena, in the render state the document's style engine created, which the host reaches
 // only through the document's host. It is kept alive by the layout shells and paint objects that reach the arena.
@@ -34,12 +35,17 @@ public:
     explicit NodeArena(RenderDocument&);
     ~NodeArena();
 
-    void free_subtree(Layout::BegunRead const& read, Compositing::RustFFI::NodeSlotId);
     Node* node_if_live(Layout::BegunRead const& read, Compositing::RustFFI::NodeSlotId) const;
     RustFFI::DocumentHost* host() const { return m_render_document->host(); }
     RenderDocument const& render_document() const { return *m_render_document; }
 
     DOM::Document* document() const { return m_document.ptr(); }
+
+    // The size that the content of the document asks for, for a page that is as big as its content, as the popup of an
+    // extension is, if the last full layout measured it: as wide as the content's max-content width, or as its
+    // positioned boxes reach at that width, and as tall as the content is at the width the page has. The layout of the
+    // document has to be up to date.
+    Optional<CSSPixelSize> size_of_content() const;
     void set_document(Badge<DOM::Document>, DOM::Document* document) { m_document = document; }
     void visit_edges(GC::Cell::Visitor&) const;
 

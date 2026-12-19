@@ -35,7 +35,7 @@ There are some optional features that can be enabled during compilation that are
 - `ENABLE_JS_JIT`: builds the optimizing JIT for JavaScript. Enabled by default on x86-64 and AArch64 Linux and macOS and on x86-64 Windows, the platforms it generates code for. Without it, LibJS runs JavaScript in its interpreter alone, and the interpreter is built without the feedback collection and tier-up checks that only the JIT needs. See [the configuration of the JIT](../Libraries/LibJS/JIT/ARCHITECTURE.md#13-configuration).
 - `LADYBIRD_ENABLE_UPDATE_CHECK`: checks whether a newer release of Ladybird is available. Enabled by default. Without it, Ladybird never downloads the list of releases and has no menu item or notice about updates, and its setting in `about:settings` says that updates are managed externally. Turning it off also turns off `LADYBIRD_ENABLE_SPARKLE`.
 - `LADYBIRD_ENABLE_SPARKLE`: updates the macOS app with [Sparkle](https://sparkle-project.org). Enabled by default. Without it, vcpkg doesn't build Sparkle, which needs Xcode, and Ladybird links to the release page of a newer version instead of installing it.
-- `LADYBIRD_BASELINE_CPU_TARGET`: builds C++ and Rust for a common CPU target instead of the build machine. Disabled by default and enabled by the `Distribution` preset; explicitly set `-DLADYBIRD_BASELINE_CPU_TARGET=ON` when packaging binaries for older machines with another configuration. On x86-64 this is x86-64-v2 (SSE4.2 and POPCNT), so distributed binaries run without AVX, AVX2, BMI or LZCNT. Both the JavaScript and WebAssembly JITs remain available; WebAssembly selects newer instructions at runtime when supported.
+- `LADYBIRD_BASELINE_CPU_TARGET`: builds C++ and Rust for a common CPU target instead of the build machine. Disabled by default and enabled by the `Distribution` preset; explicitly set `-DLADYBIRD_BASELINE_CPU_TARGET=ON` when packaging binaries for older machines with another configuration. On x86-64 this is x86-64-v2 (SSE4.2 and POPCNT), so distributed binaries run without AVX, AVX2, BMI or LZCNT. On arm64 Linux this is ARMv8.0, so they run on CPUs such as the Cortex-A53 and Cortex-A72, and atomic operations use the large system extensions (LSE) when the CPU has them. Both the JavaScript and WebAssembly JITs remain available; WebAssembly selects newer instructions at runtime when supported.
 - `INCLUDE_WASM_SPEC_TESTS`: downloads and includes the WebAssembly spec testsuite tests. In order to use this option, you will need to install `prettier` and `wasm-tools`.
 - `BUILD_BROWSER_TESTS_ONLY`: only builds the tests that run the browser's own executables, such as the LibWeb test suite and the WebDriver tests, and leaves out the test programs for individual libraries. Enabled by the `Distribution` preset.
 - `LADYBIRD_CACHE_DIR`: sets the location of a shared cache of downloaded files. Should not need to be set manually unless managing a distribution package.
@@ -48,9 +48,11 @@ There are some optional features that can be enabled during compilation that are
 - `LADYBIRD_ENABLE_CCACHE`: compiles through ccache when it is installed. Enabled by default.
 - `LAGOM_USE_LINKER`: sets the linker to use, such as `lld` or `mold`, instead of the compiler's default. On Linux and the BSDs, LLD or mold is picked automatically when one of them is installed.
 - `LAGOM_LINK_POOL_SIZE`: sets the maximum number of link jobs that run at once.
-- `LADYBIRD_ENABLE_LTO`: enables link-time optimization. Disabled by default and enabled by the `Distribution` preset. Static builds with GCC need a lot of memory with it.
+- `LADYBIRD_ENABLE_LTO`: enables link-time optimization. Disabled by default and enabled by the `Distribution` preset. With Clang and LLD, except on Windows, it also covers the static libraries that vcpkg builds when LLD is at least as new as Clang, and the Rust code of a native build when LLD is at least as new as the LLVM of rustc. Static builds with GCC need a lot of memory with it.
+- `LADYBIRD_PGO_GENERATE`: instruments the C++ and Rust code to record a profile for profile-guided optimization. Needs Clang and a static build. See [Profile-guided optimization](#profile-guided-optimization) below.
+- `LADYBIRD_PGO_PROFILE`: sets a merged profile to optimize the C++ and Rust code with. Needs Clang. See [Profile-guided optimization](#profile-guided-optimization) below.
 - `LADYBIRD_ENABLE_CPPTRACE`: uses cpptrace for stack traces when it is available, and `backtrace.h` otherwise. Enabled by default.
-- `LADYBIRD_GENERATE_SYMBOL_FILES`: builds with debug information and writes the symbols of the installed executables to separate files. Enabled by the `Distribution` preset. Not supported with MSVC-style toolchains.
+- `LADYBIRD_GENERATE_SYMBOL_FILES`: builds with debug information and writes the symbols of the installed executables to separate files. Enabled by the `Distribution` preset.
 - `LADYBIRD_GENERATE_DSYM`: generates dSYM bundles for executables and libraries on macOS.
 - `LADYBIRD_VERSION`: sets the version of a release, such as `2026.46.0`. Empty for development builds.
 - `ENABLE_INSTALL_HEADERS`: installs the headers of the libraries. Enabled by default.
@@ -118,6 +120,34 @@ By default, ccache will include the plugins themselves in file hashes. So if a p
 will change, and you will be stuck with an uncached build. This setting will prevent ccache from using plugins in the
 file hashes.
 
+## Profile-guided optimization
+
+A build optimized with a profile places and inlines code by how often a workload runs it. Recording a profile takes
+three steps:
+
+1. Build with `LADYBIRD_PGO_GENERATE` enabled and `BUILD_SHARED_LIBS` disabled, for example with the `Distribution`
+   preset and `-DLADYBIRD_PGO_GENERATE=ON`. Link-time optimization can stay off in this build.
+2. Run the workloads with the `--disable-sandbox` flag, without which helper processes cannot write their counters,
+   and with `LLVM_PROFILE_FILE` set to a path that contains `%p` and `%m`, such as `/tmp/profiles/%p-%m.profraw`.
+   Each process writes its counts as it exits, and processes that get the same PID add theirs to one file. A process
+   that is killed or that crashes writes none. Helper processes do not die with the browser in such a build, so that
+   they write their counters as they exit. A helper that does not notice the browser exit, such as one that waits for
+   a debugger, stays behind.
+3. Merge the files with `llvm-profdata merge -o ladybird.profdata /tmp/profiles/*.profraw`. A process that is killed
+   during a write leaves an incomplete file, which fails the merge. Leave such files out, since a merge with
+   `--failure-mode=all` reports them but keeps what it could read of them. Clang and rustc have to be built on the same
+   major version of LLVM, and `llvm-profdata` has to come from that version too. With Apple Clang, use the
+   `llvm-profdata` of Xcode (`xcrun llvm-profdata`) instead, whose profiles both Apple Clang and rustc read.
+
+`Meta/record-pgo-profile.py` does steps 2 and 3 with the Speedometer 3 and JetStream 3 suites of
+[web-benchmarks](https://github.com/LadybirdBrowser/web-benchmarks), which is what the release builds are optimized
+for. On macOS, it merges with the `llvm-profdata` of Xcode unless `--llvm-profdata` names another.
+
+Then build with `LADYBIRD_PGO_PROFILE` set to the merged file. Both builds need the release of rustc that
+`rust-toolchain.toml` pins, because rustc names Rust functions after its release. The static libraries that vcpkg builds
+are not instrumented or optimized with the profile. The build does not notice when the file at that path changes, so
+give a new profile a new path.
+
 ## Building the Flatpak
 
 Ladybird has an in-tree Flatpak manifest that can be used to build a Flatpak package for Ladybird. The recommended way
@@ -136,6 +166,10 @@ This command will build the Flatpak bundle and install it into the local Flatpak
 to take a long time, as it will download and build all the dependencies of Ladybird as well. `flatpak-builder` will drop
 caches and build files in `.flatpak-builder`, as well as in the two subfolders `Build/repo` and `Build/flatpak`.
 
+The manifest builds Ladybird with the Rust release that `rust-toolchain.toml` pins, from the archives that
+`Meta/CMake/flatpak/rust-toolchain-sources.json` lists. After a change to `rust-toolchain.toml`, run
+`Meta/CMake/flatpak/generate-rust-toolchain-sources.py` to update that list.
+
 `flatpak-builder` 1.4.5 and newer record the license files of the dependencies, which the `LICENSES.txt` of the
 Flatpak reproduces. With an older version, `LICENSES.txt` only names the dependencies.
 
@@ -152,37 +186,29 @@ into a shell in the Flatpak sandbox:
 flatpak run --user --command=sh --devel org.ladybird.Ladybird
 ```
 
-## Building the Windows installer
+## Packaging Ladybird for Windows
 
-The native Windows build is still experimental, and so are its packages. There is no `Distribution` preset for Windows
-yet, and a build of another preset targets the CPU of the build machine. A browser that is to run on other machines
-has to target a common CPU instead, so turn on `LADYBIRD_BASELINE_CPU_TARGET` in the build directory and build again
-before packaging it. In a Visual Studio command prompt:
+Windows packages are built with the `Distribution` preset, which targets a common CPU and writes the symbols that the
+crash reports of the build can be read with. In a Visual Studio command prompt:
 
 ```
-cmake -B Build\release -DLADYBIRD_BASELINE_CPU_TARGET=ON
-py Meta\ladybird.py build
+py Meta\ladybird.py build --preset Distribution
 ```
 
 CPack packages what the `ladybird_Runtime` component installs: the browser and its helper processes, the DLLs from
-vcpkg that they load, the Qt plugins, the Visual C++ runtime and the resources. The installer is made with
-[Inno Setup](https://jrsoftware.org/isinfo.php) 6 or newer, whose compiler `ISCC.exe` has to be on the `PATH`, or
-named with `-D CPACK_INNOSETUP_EXECUTABLE=<path>`:
+vcpkg that they load, the Qt plugins, the Visual C++ runtime and the resources. They go into an archive that runs from
+wherever it is unpacked, and the symbols into an archive of their own:
 
 ```
-cd Build\release
-cpack -G INNOSETUP
+cd Build\distribution
+cpack -G ZIP -D CPACK_COMPONENTS_ALL="ladybird_Runtime;ladybird_Symbols" -D CPACK_COMPONENT_INCLUDE_TOPLEVEL_DIRECTORY=ON
 ```
 
-This writes `ladybird-Windows-AMD64.exe`, which installs Ladybird for the current user without administrator rights,
-or for all users with them, and adds it to the Start menu and to the list of installed apps. The installer is not
-signed, so Windows SmartScreen warns before it runs a downloaded copy.
+Keep the symbols archive, `ladybird-symbols-Windows-x64.zip`, for every build that is handed out, as described in
+[Crash reports](CrashReports.md). It contains each binary that the browser installs together with its PDB.
 
-The same files also fit in an archive, which runs from wherever it is unpacked:
-
-```
-cpack -G ZIP -D CPACK_COMPONENTS_ALL=ladybird_Runtime -D CPACK_COMPONENT_INCLUDE_TOPLEVEL_DIRECTORY=ON
-```
+The installer of a release is made from the browser archive outside of this repository, once the executables and DLLs
+in it are signed.
 
 ## Debugging without any optimizations
 

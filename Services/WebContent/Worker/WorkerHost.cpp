@@ -8,7 +8,6 @@
 #include <LibFetch/HTML/Scripting/RemoteEnvironmentSettings.h>
 #include <LibGC/Heap.h>
 #include <LibIPC/File.h>
-#include <LibJS/Runtime/ConsoleObject.h>
 #include <LibWeb/Bindings/DedicatedWorkerGlobalScope.h>
 #include <LibWeb/Bindings/MessageEvent.h>
 #include <LibWeb/Bindings/SharedWorkerGlobalScope.h>
@@ -31,6 +30,7 @@
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Loader/ResourceLoader.h>
+#include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
 #include <LibWebCommon/HTML/PolicyContainers.h>
 #include <WebContent/Worker/PageHost.h>
 #include <WebContent/Worker/WorkerHost.h>
@@ -61,7 +61,7 @@ void WorkerHost::run_closing_steps()
     m_worker_global_scope->forcibly_close_all_event_sources();
 
     // 17. Disentangle all the ports in the list of the worker's ports.
-    Web::HTML::MessagePort::disentangle_ports_of_realm(Web::HTML::relevant_realm(*m_worker_global_scope));
+    Web::HTML::MessagePort::disentangle_ports_of_environment(Web::HTML::relevant_settings_object(*m_worker_global_scope));
 
     // 18. Empty worker global scope's owner set.
     m_worker_global_scope->owner_set().clear();
@@ -73,7 +73,6 @@ void WorkerHost::run_closing_steps()
     Web::FileAPI::remove_entries_of_environment(*m_inside_settings, *m_worker_global_scope->page());
 
     // NB: The roots have to go before the heap does, and on_complete keeps this object alive until then.
-    m_console = nullptr;
     m_worker_global_scope = nullptr;
     m_inside_settings = nullptr;
     m_pending_shared_worker_connections.clear();
@@ -99,7 +98,7 @@ static Web::HTML::WorkerGlobalScope::Owner relevant_owner_to_add(Web::HTML::Seri
 }
 
 // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
-void WorkerHost::run(GC::Ref<Web::Page> page, Web::HTML::TransferDataEncoder message_port_data, Web::HTML::SerializedEnvironmentSettingsObject const& outside_settings_snapshot, Web::HTML::RequestCredentials credentials, bool is_shared, URL::Origin origin, Web::HTML::EnvironmentId environment_id, bool has_process_to_itself)
+void WorkerHost::run(GC::Ref<Web::Page> page, Web::HTML::TransferDataEncoder message_port_data, Web::HTML::SerializedEnvironmentSettingsObject const& outside_settings_snapshot, Web::HTML::RequestCredentials credentials, bool is_shared, URL::Origin origin, Web::HTML::EnvironmentId environment_id, bool has_process_to_itself, Optional<Web::ServiceWorker::ServiceWorkerDescriptor> active_service_worker)
 {
     m_is_shared = is_shared;
 
@@ -114,24 +113,16 @@ void WorkerHost::run(GC::Ref<Web::Page> page, Web::HTML::TransferDataEncoder mes
     // NB: A dedicated worker's agent is in its owner's agent cluster. A shared worker's is in a new one, whose
     //     cross-origin isolation mode is "none" until the worker's response sets it.
     auto agent_cluster_cross_origin_isolation_mode = is_shared ? Web::HTML::CrossOriginIsolationMode::None : outside_settings_snapshot.agent_cluster_cross_origin_isolation_mode;
-    auto realm_execution_context = Web::Bindings::create_a_new_javascript_realm(
-        JS::VM::the(),
-        agent_cluster_cross_origin_isolation_mode,
-        [page, is_shared](JS::Realm& realm) -> GC::Ref<JS::Object> {
-            // For the global object, if is shared is true, create a new SharedWorkerGlobalScope object.
-            if (is_shared) {
-                auto worker_global_scope = GC::Heap::the().allocate<Web::HTML::SharedWorkerGlobalScope>(page);
-                return Web::Bindings::create_global_object_wrapper(realm, GC::Ref { *worker_global_scope });
-            }
-            // Otherwise, create a new DedicatedWorkerGlobalScope object.
-            auto worker_global_scope = GC::Heap::the().allocate<Web::HTML::DedicatedWorkerGlobalScope>(page);
-            return Web::Bindings::create_global_object_wrapper(realm, GC::Ref { *worker_global_scope });
-        },
-        nullptr);
+    // For the global object, if is shared is true, create a new SharedWorkerGlobalScope object.
+    // Otherwise, create a new DedicatedWorkerGlobalScope object.
+    GC::Ref<Web::HTML::WorkerGlobalScope> global = is_shared
+        ? GC::Ref<Web::HTML::WorkerGlobalScope> { GC::Heap::the().allocate<Web::HTML::SharedWorkerGlobalScope>(page) }
+        : GC::Ref<Web::HTML::WorkerGlobalScope> { GC::Heap::the().allocate<Web::HTML::DedicatedWorkerGlobalScope>(page) };
+    auto realm_execution_context = Web::Bindings::create_a_new_javascript_realm(agent_cluster_cross_origin_isolation_mode, global);
 
     // 6. Let worker global scope be the global object of realm execution context's Realm component.
     // NOTE: This is the DedicatedWorkerGlobalScope or SharedWorkerGlobalScope object wrapped in the previous step.
-    auto worker_global_scope = GC::Ref { Web::Bindings::impl_from<Web::HTML::WorkerGlobalScope>(realm_execution_context->realm()->global_object()) };
+    auto worker_global_scope = GC::Ref { as<Web::HTML::WorkerGlobalScope>(Web::Bindings::global_of_realm_execution_context(realm_execution_context)) };
     m_worker_global_scope = worker_global_scope;
 
     // AD-HOC: The spec assumes when setting up the worker environment settings object that the URL is already set on
@@ -154,11 +145,11 @@ void WorkerHost::run(GC::Ref<Web::Page> page, Web::HTML::TransferDataEncoder mes
     auto inside_settings = Web::HTML::WorkerEnvironmentSettingsObject::setup(page, move(realm_execution_context), outside_settings_snapshot, unsafe_worker_creation_time, move(origin), move(environment_id));
     m_inside_settings = inside_settings;
 
+    // NB: The Hub determines the worker's active service worker.
+    inside_settings->active_service_worker = move(active_service_worker);
+
     // AD-HOC: Create a console object for the worker.
-    auto& console_object = *inside_settings->realm().intrinsics().console_object();
-    m_console = GC::Heap::the().allocate<Web::HTML::WorkerDebugConsoleClient>(console_object.console());
-    VERIFY(m_console);
-    console_object.console().set_client(*m_console);
+    Web::HTML::install_worker_debug_console_client(*inside_settings);
 
     // 8. Set worker global scope's name to options["name"].
     worker_global_scope->set_name(m_name);
@@ -193,17 +184,15 @@ void WorkerHost::run(GC::Ref<Web::Page> page, Web::HTML::TransferDataEncoder mes
                                  : Web::Fetch::Infrastructure::Request::Destination::Worker;
 
     // In both cases, let performFetch be the following perform the fetch hook given request, isTopLevel, and processCustomFetchResponse:
-    Web::HTML::PerformTheFetchHook perform_fetch = GC::create_function(inside_settings->heap(), GC::captures(inside_settings, outside_settings, worker_global_scope, is_shared, has_process_to_itself), [](auto& inside_settings, auto& outside_settings, auto& worker_global_scope, auto& is_shared, auto& has_process_to_itself, NonnullRefPtr<Web::Fetch::Infrastructure::Request> request, Web::HTML::TopLevelModule is_top_level, Web::HTML::ProcessCustomFetchResponse process_custom_fetch_response) -> Web::WebIDL::ExceptionOr<void> {
-        auto& realm = inside_settings->realm();
-
+    Web::HTML::PerformTheFetchHook perform_fetch = GC::create_function(inside_settings->heap(), GC::captures(inside_settings, outside_settings, worker_global_scope, is_shared, has_process_to_itself), [](auto& inside_settings, auto& outside_settings, auto& worker_global_scope, auto& is_shared, auto& has_process_to_itself, NonnullRefPtr<Web::Fetch::Infrastructure::Request> request, Web::HTML::TopLevelModule is_top_level, Web::HTML::ProcessCustomFetchResponse process_custom_fetch_response) {
         Web::Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { Web::Fetch::Engine::BodyIntent::ConsumeForCallback };
 
         // 1. If isTopLevel is false, fetch request with processResponseConsumeBody set to processCustomFetchResponse,
         //    and abort these steps.
         if (is_top_level == Web::HTML::TopLevelModule::No) {
             fetch_algorithms_input.process_response_consume_body = process_custom_fetch_response;
-            Web::Fetch::Fetching::fetch(realm, request, Web::Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
-            return {};
+            Web::Fetch::Fetching::fetch(*inside_settings, request, Web::Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
+            return;
         }
 
         // 2. Set request's reserved client to inside settings.
@@ -264,8 +253,7 @@ void WorkerHost::run(GC::Ref<Web::Page> page, Web::HTML::TransferDataEncoder mes
             // 10. Run processCustomFetchResponse with response and bodyBytes.
             process_custom_fetch_response->function()(response, body_bytes);
         });
-        Web::Fetch::Fetching::fetch(realm, request, Web::Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
-        return {};
+        Web::Fetch::Fetching::fetch(*inside_settings, request, Web::Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
     });
 
     // In both cases, let onComplete given script be the following steps:
@@ -275,10 +263,8 @@ void WorkerHost::run(GC::Ref<Web::Page> page, Web::HTML::TransferDataEncoder mes
         if (worker_global_scope->is_closing())
             return;
 
-        auto& realm = inside_settings->realm();
-
         // 1. If script is null or if script's error to rethrow is non-null, then:
-        if (!script || !script->error_to_rethrow().is_null()) {
+        if (!script || script->has_error_to_rethrow()) {
             // 1. Queue a global task on the DOM manipulation task source given worker's relevant global object to fire an event named error at worker.
             as<WebWorker::PageHost>(page->client()).did_fail_loading_worker_script();
 
@@ -286,7 +272,7 @@ void WorkerHost::run(GC::Ref<Web::Page> page, Web::HTML::TransferDataEncoder mes
             inside_settings->discard_environment();
 
             // 3. Abort these steps.
-            auto reason = script ? script->error_to_rethrow().to_utf16_string_without_side_effects().to_utf8() : "script was null"_string;
+            auto reason = script ? script->error_to_rethrow_description().to_utf8() : "script was null"_string;
             dbgln("DedicatedWorkerHost: Unable to fetch script {} because {}", url, reason);
             return;
         }
@@ -303,7 +289,7 @@ void WorkerHost::run(GC::Ref<Web::Page> page, Web::HTML::TransferDataEncoder mes
         //         (step 5) to connect_shared_worker_impl. Each connecting page gets its own pair
         //         since the connect event fires once per owner, not once at worker startup.
         if (!is_shared) {
-            inside_port = Web::HTML::MessagePort::create_from_transfer(realm, move(message_port_data));
+            inside_port = Web::HTML::MessagePort::create_from_transfer(*inside_settings, move(message_port_data));
 
             // 1. Set inside port's message event target to worker global scope.
             inside_port->set_message_event_target(*worker_global_scope);
@@ -313,7 +299,7 @@ void WorkerHost::run(GC::Ref<Web::Page> page, Web::HTML::TransferDataEncoder mes
         }
 
         // 6. Create a new WorkerLocation object and associate it with worker global scope.
-        worker_global_scope->set_location(Web::HTML::WorkerLocation::create(*worker_global_scope));
+        // NB: The location getter creates it on first use, which cannot be observed from script.
 
         // FIXME: 7. Closing orphan workers: Start monitoring the worker such that no sooner than it
         //     stops being a protected worker, and no later than it stops being a permissible worker,
@@ -335,7 +321,7 @@ void WorkerHost::run(GC::Ref<Web::Page> page, Web::HTML::TransferDataEncoder mes
             as<Web::HTML::ModuleScript>(*script).run();
         protected_this->notify_script_ran();
 
-        as<WebWorker::PageHost>(page->client()).did_finish_loading_worker_script(Web::HTML::is_secure_context(*inside_settings));
+        as<WebWorker::PageHost>(page->client()).did_finish_loading_worker_script(Web::HTML::is_secure_context(*inside_settings), inside_settings->creation_url);
 
         // FIXME: 11. Enable outside port's port message queue.
 
@@ -354,8 +340,9 @@ void WorkerHost::run(GC::Ref<Web::Page> page, Web::HTML::TransferDataEncoder mes
             protected_this->flush_pending_shared_worker_connections();
         }
 
-        // FIXME: 14. Enable the client message queue of the ServiceWorkerContainer object whose associated service
-        //     worker client is worker global scope's relevant settings object.
+        // 14. Enable the client message queue of the ServiceWorkerContainer object whose associated service worker
+        //     client is worker global scope's relevant settings object.
+        Web::ServiceWorker::enable_client_message_queue(*inside_settings);
 
         // 15. Event loop: Run the responsible event loop specified by inside settings until it is destroyed.
         // NB: The event loop runs on from here, and the steps after it are in run_closing_steps().
@@ -367,19 +354,13 @@ void WorkerHost::run(GC::Ref<Web::Page> page, Web::HTML::TransferDataEncoder mes
         // -> "classic":
         //    Fetch a classic worker script given url, outside settings, destination, inside settings, and with
         //    onComplete and performFetch as defined below.
-        if (auto err = Web::HTML::fetch_classic_worker_script(m_url, outside_settings, destination, inside_settings, perform_fetch, on_complete); err.is_error()) {
-            dbgln("Failed to run worker script");
-            on_complete->function()(nullptr);
-        }
+        Web::HTML::fetch_classic_worker_script(m_url, outside_settings, destination, inside_settings, perform_fetch, on_complete);
     } else {
         // -> "module":
         //    Fetch a module worker script graph given url, outside settings, destination, the value of the credentials
         //    member of options, inside settings, and with onComplete and performFetch as defined below.
         VERIFY(m_type == Web::HTML::WorkerType::Module);
-        if (auto err = Web::HTML::fetch_module_worker_script_graph(m_url, outside_settings, destination, inside_settings, perform_fetch, on_complete, static_cast<Web::Fetch::Infrastructure::Request::CredentialsMode>(credentials)); err.is_error()) {
-            dbgln("Failed to run worker script");
-            on_complete->function()(nullptr);
-        }
+        Web::HTML::fetch_module_worker_script_graph(m_url, outside_settings, destination, inside_settings, perform_fetch, on_complete, static_cast<Web::Fetch::Infrastructure::Request::CredentialsMode>(credentials));
     }
 }
 
@@ -404,25 +385,22 @@ void WorkerHost::connect_shared_worker_impl(Web::HTML::TransferDataEncoder messa
 
     // 11.5.5. Let insidePort be a new MessagePort in insideSettings's realm.
     // 11.5.6. Entangle outsidePort and insidePort.
-    auto& realm = m_inside_settings->realm();
-    auto inside_port = Web::HTML::MessagePort::create_from_transfer(realm, move(message_port_data));
+    auto inside_port = Web::HTML::MessagePort::create_from_transfer(*m_inside_settings, move(message_port_data));
 
     // 11.5.7. Queue a global task on the DOM manipulation task source given workerGlobalScope to
     //         fire an event named connect at workerGlobalScope, using MessageEvent, with the data
     //         attribute initialized to the empty string, the ports attribute initialized to a new
     //         frozen array containing only insidePort, and the source attribute initialized to
     //         insidePort.
-    Web::HTML::queue_global_task(Web::HTML::Task::Source::DOMManipulation, Web::HTML::relevant_global_object(*m_worker_global_scope), GC::create_function(GC::Heap::the(), GC::captures(GC::Root { *m_worker_global_scope }, inside_port), [](auto& worker_global_scope, auto& inside_port) {
-        auto& realm = worker_global_scope->realm();
-        auto& vm = realm.vm();
-        Web::HTML::TemporaryExecutionContext const context(realm);
+    Web::HTML::queue_global_task(Web::HTML::Task::Source::DOMManipulation, Web::HTML::relevant_settings_object(*m_worker_global_scope), GC::create_function(GC::Heap::the(), GC::captures(GC::Root { *m_worker_global_scope }, inside_port), [](auto& worker_global_scope, auto& inside_port) {
+        auto& settings_object = Web::HTML::relevant_settings_object(*worker_global_scope);
+        Web::HTML::TemporaryExecutionContext const context(settings_object);
 
         Web::HTML::MessageEventInit event_init {};
-        event_init.data = GC::Ref { vm.empty_string() };
         event_init.ports.append(inside_port);
         event_init.source = inside_port;
 
-        auto message_event = Web::HTML::create_message_event(realm, Web::HTML::EventNames::connect, event_init);
+        auto message_event = Web::HTML::create_message_event(Web::HighResolutionTime::current_high_resolution_time(settings_object), Web::HTML::EventNames::connect, event_init);
         worker_global_scope->dispatch_event(message_event);
     }));
 

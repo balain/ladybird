@@ -255,9 +255,7 @@ impl Allocator {
             (*descriptor).usable = false;
             AtomicPtr::from_ptr(&raw mut (*descriptor).evacuation).store(core::ptr::null_mut(), Ordering::Relaxed);
             (*descriptor).allocated = [0; CELL_BITMAP_WORDS];
-        }
-        for word in 0..CELL_BITMAP_WORDS {
-            self.mark_word(block, word).store(0, Ordering::Relaxed);
+            (*descriptor).clear_marks();
         }
         // SAFETY: The block is ours now, and its header is for C++ to fill in.
         unsafe { (self.config.initialize_block)(self.config.context, block as *mut c_void) };
@@ -521,46 +519,59 @@ impl Allocator {
             (*descriptor).pending_sweep = false;
             (*descriptor).being_swept = true;
         }
-        let kept = self.lists.borrow().kept_by_pins.get(&block).copied();
+        // SAFETY: Only the thread that owns the block changes which of its cells are pinned.
+        let kept = unsafe { (*descriptor).kept_by_pins }.then(|| self.lists.borrow().kept_by_pins[&block]);
         let mut kept_cell_died = false;
         // SAFETY: As above.
         let cell_size = unsafe { (*descriptor).cell_size } as usize;
         let collected_before = stats.collected_cells;
+        // The bitmaps have room for a block of the smallest cells. Only the
+        // words up to the last cell of this allocator can hold allocated bits.
+        let words = self.cells().1.div_ceil(64);
+        // A block being swept keeps its descriptor. Borrow it only for the read, since a
+        // destructor can call back into the allocator before we read the next word.
+        let dead_cells = move |word: usize| {
+            // SAFETY: As above. Only this thread changes the allocated bits, and the marks are atomic.
+            let descriptor = unsafe { &*descriptor };
+            descriptor.allocated[word] & !descriptor.mark_word(word).load(Ordering::Relaxed)
+        };
         if self.frees_without_touching_cells() {
             // OPTIMIZATION: Cells without a destructor need nothing done but their allocated bits cleared, so the sweep
             //               never reads the cells that died, whose cache misses were most of its time.
-            let allocated = self.allocated(block);
-            for word in 0..CELL_BITMAP_WORDS {
-                let dead = allocated[word] & !self.mark_word(block, word).load(Ordering::Relaxed);
+            for word in 0..words {
+                let dead = dead_cells(word);
                 if dead == 0 {
                     continue;
                 }
-                kept_cell_died |= kept.is_some_and(|kept| kept[word] & dead != 0);
-                allocated[word] &= !dead;
+                kept_cell_died |= kept.as_ref().is_some_and(|kept| kept[word] & dead != 0);
+                // SAFETY: Only this thread writes the allocated bits of its block.
+                unsafe { (*descriptor).allocated[word] &= !dead };
                 stats.collected_cells += dead.count_ones() as usize;
             }
-        }
-        for word in 0..CELL_BITMAP_WORDS {
-            loop {
-                // NB: Read again after each destructor, which may have allocated or freed cells elsewhere.
-                let dead = self.allocated(block)[word] & !self.mark_word(block, word).load(Ordering::Relaxed);
-                if dead == 0 {
-                    break;
+        } else {
+            for word in 0..words {
+                loop {
+                    // NB: Read again after each destructor, which may have allocated or freed cells elsewhere.
+                    let dead = dead_cells(word);
+                    if dead == 0 {
+                        break;
+                    }
+                    let index = word * 64 + dead.trailing_zeros() as usize;
+                    kept_cell_died |= kept.as_ref().is_some_and(|kept| bitmap::get(kept, index));
+                    let cell = self.cell_address(block, index);
+                    // SAFETY: The cell is allocated.
+                    let moved_since_hashed = unsafe { has_moved_since_hashed(cell) };
+                    // NB: The cell stays allocated while its destructor runs, so nothing that it allocates takes its slot.
+                    // SAFETY: The cell is allocated and nothing marked it, so nothing reaches it any more.
+                    unsafe { (self.config.free_cell)(self.config.context, cell as *mut c_void, true) };
+                    if moved_since_hashed {
+                        // SAFETY: The cell is one of the heap's, and moved since it was hashed.
+                        unsafe { forget_identity_hash(self.config.heap, cell) };
+                    }
+                    // SAFETY: As above. The destructor has returned and the cell is still allocated.
+                    unsafe { bitmap::clear(&mut (*descriptor).allocated, index) };
+                    stats.collected_cells += 1;
                 }
-                let index = word * 64 + dead.trailing_zeros() as usize;
-                kept_cell_died |= kept.is_some_and(|kept| bitmap::get(&kept, index));
-                let cell = self.cell_address(block, index);
-                // SAFETY: The cell is allocated.
-                let moved_since_hashed = unsafe { has_moved_since_hashed(cell) };
-                // NB: The cell stays allocated while its destructor runs, so nothing that it allocates takes its slot.
-                // SAFETY: The cell is allocated and nothing marked it, so nothing reaches it any more.
-                unsafe { (self.config.free_cell)(self.config.context, cell as *mut c_void, true) };
-                if moved_since_hashed {
-                    // SAFETY: The cell is one of the heap's, and moved since it was hashed.
-                    unsafe { forget_identity_hash(self.config.heap, cell) };
-                }
-                bitmap::clear(self.allocated(block), index);
-                stats.collected_cells += 1;
             }
         }
         // SAFETY: As above.
@@ -570,8 +581,11 @@ impl Allocator {
             self.forget_cells_kept_by_pins(block);
         }
         stats.swept_blocks += 1;
-        let live = bitmap::count(self.allocated(block));
-        self.clear_marks(block);
+        // SAFETY: As above. The sweep has finished with the marks of this block.
+        let live = unsafe {
+            (*descriptor).clear_marks();
+            bitmap::count(&(*descriptor).allocated)
+        };
         if live == 0 {
             stats.freed_blocks += self.release_block(block, defer_decommit);
             return;
@@ -590,12 +604,6 @@ impl Allocator {
         !cfg!(feature = "address-sanitizer")
             && !self.destroys_cells
             && !unsafe { has_cells_moved_since_hashed(self.config.heap) }
-    }
-
-    fn clear_marks(&self, block: usize) {
-        for word in 0..CELL_BITMAP_WORDS {
-            self.mark_word(block, word).store(0, Ordering::Relaxed);
-        }
     }
 
     fn forget_cells_kept_by_pins(&self, block: usize) {
@@ -795,21 +803,6 @@ pub unsafe extern "C" fn rust_gc_allocator_sweep_pending_block(
 ) {
     // SAFETY: Forwarded from the caller.
     abort_on_panic(|| unsafe { allocator_from(allocator) }.sweep_pending_block(block as usize, stats));
-}
-
-/// # Safety
-///
-/// As for allocator_from().
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_gc_allocator_has_blocks_pending_sweep(allocator: *const Allocator) -> bool {
-    // SAFETY: Forwarded from the caller.
-    abort_on_panic(|| {
-        !unsafe { allocator_from(allocator) }
-            .lists
-            .borrow()
-            .pending_sweep
-            .is_empty()
-    })
 }
 
 /// # Safety

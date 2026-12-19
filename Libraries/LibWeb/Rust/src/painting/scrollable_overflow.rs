@@ -10,6 +10,7 @@ use crate::layout::LayoutNodeArena;
 use crate::layout::node_data::{NodeFlag, NodeKind, NodeSlotId};
 use crate::layout::node_facts;
 use crate::painting::paint_read::{GeometryRead, PaintRead};
+use crate::painting::record::change_ticks::RowPaintChange;
 use crate::painting::visual_context::dirty::VisualContextBoxDirtyKind;
 
 pub(crate) struct PhysicalOverflowDirections {
@@ -98,12 +99,12 @@ pub(crate) struct ScrollableOverflowState {
     pub(crate) recalculation_requests: Vec<NodeSlotId>,
     pub(crate) scroll_offset_clamp_candidates: Vec<NodeSlotId>,
     pub(crate) geometry_changed: bool,
-    pub(crate) scrollability_changed: bool,
+    pub(crate) needs_visual_context_update: bool,
 }
 
 impl ScrollableOverflowState {
     pub(crate) fn change_awaits_preparation(&self) -> bool {
-        self.geometry_changed || self.scrollability_changed
+        self.geometry_changed || self.needs_visual_context_update
     }
 }
 
@@ -113,25 +114,37 @@ impl LayoutNodeArena {
         node: NodeSlotId,
         had_scrollable_overflow: bool,
         has_scrollable_overflow: bool,
-        changed_outside_layout: bool,
+        other_paint_changes: RowPaintChange,
     ) {
-        use crate::painting::record::change_ticks::RowPaintChange;
-        if changed_outside_layout {
-            self.scrollable_overflow.geometry_changed = true;
-        }
-        self.note_paint_change(
-            node,
-            RowPaintChange::SCROLL_METADATA | RowPaintChange::DRAWING | RowPaintChange::HIT_TESTING,
-        );
+        self.note_paint_change(node, RowPaintChange::EVERYTHING_IT_PAINTS | other_paint_changes);
+        self.update_viewport_background_and_scroll_state(node, had_scrollable_overflow, has_scrollable_overflow);
+    }
+
+    /// The caller has already invalidated the paint of the box itself.
+    pub(crate) fn update_viewport_background_and_scroll_state(
+        &mut self,
+        node: NodeSlotId,
+        had_scrollable_overflow: bool,
+        has_scrollable_overflow: bool,
+    ) {
         // The root background covers the viewport united with the overflow of the viewport box.
         if self.node_kind_if_live(node) == Some(NodeKind::Viewport)
             && let Some(source) = self.paint_state().root_background_source
         {
             self.note_paint_change(source.root_layout_node, RowPaintChange::DRAWING);
+            if self
+                .paintable_visual_context_node_handles(source.root_layout_node)
+                .is_some_and(|handles| !handles.backgrounds.is_empty())
+            {
+                self.scrollable_overflow.needs_visual_context_update = true;
+                self.note_visual_context_box_dirty(
+                    source.root_layout_node,
+                    VisualContextBoxDirtyKind::RecommittedInPlace,
+                );
+            }
         }
         if had_scrollable_overflow != has_scrollable_overflow {
-            self.scrollable_overflow.scrollability_changed = true;
-            self.note_paint_change(node, RowPaintChange::EVERYTHING_IT_PAINTS);
+            self.scrollable_overflow.needs_visual_context_update = true;
             self.paintable_rows_mut()
                 .note_paint_change_in_paint_subtree(node, RowPaintChange::SCROLL_METADATA);
             self.note_visual_context_box_dirty(node, VisualContextBoxDirtyKind::ScrollableOverflowFlipped);
@@ -224,11 +237,7 @@ impl OverflowStyle {
         }
     }
 
-    fn transform_matches(&self, style: crate::css::computed_value_views::ComputedValuesView<'_>) -> bool {
-        let new = style.transform();
-        if std::ptr::eq(self.transform.as_ptr().cast(), new) {
-            return true;
-        }
+    fn transform_matches(&self, new: &crate::css::computed_value_types::TransformValues) -> bool {
         // SAFETY: This snapshot retains the immutable group until it is replaced or dropped.
         let old = unsafe { self.transform.deref() };
         old.transformations == new.transformations
@@ -289,13 +298,20 @@ impl LayoutNodeArena {
         let Some(style) = self.node_style_if_live(slot) else {
             return;
         };
-        let (transform_changed, overflow_changed) = self
-            .paintable_side_data(slot)
-            .overflow_style
-            .as_ref()
-            .map_or((false, false), |previous| {
-                (!previous.transform_matches(style), !previous.overflow_matches(style))
-            });
+        let (transform_changed, overflow_changed) =
+            if let Some(previous) = &self.paintable_side_data(slot).overflow_style {
+                let transform = style.transform();
+                let same_group = std::ptr::eq(previous.transform.as_ptr().cast(), transform);
+                let overflow_changed = !previous.overflow_matches(style);
+                // Keeping the same snapshot avoids a write to the paintable row and a
+                // retain/release pair on the transform group.
+                if same_group && !overflow_changed {
+                    return;
+                }
+                (!same_group && !previous.transform_matches(transform), overflow_changed)
+            } else {
+                (false, false)
+            };
         let overflow_style = OverflowStyle::new(style);
         self.paintable_side_data_mut(slot).overflow_style = Some(overflow_style);
         if transform_changed {

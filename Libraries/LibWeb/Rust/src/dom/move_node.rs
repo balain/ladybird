@@ -7,6 +7,7 @@
 //! Moving a node into a new parent, which keeps the state that removing and inserting it would lose.
 //! https://dom.spec.whatwg.org/#move
 
+use super::element::is_custom;
 use super::hooks;
 use super::hooks::IsSubtreeRoot;
 use super::hooks::MoveScope;
@@ -29,7 +30,11 @@ use super::slots::assign_slots_after_unlinking;
 use super::steps::moving_steps_do_nothing;
 use super::traversal::run_node_iterator_pre_remove_steps;
 use super::tree::for_each_shadow_including_inclusive_descendant;
+use super::tree::shadow_including_inclusive_descendants;
 use super::tree_version::bump_dom_tree_version;
+use crate::html::custom_element_reactions::enqueue_a_custom_element_callback_reaction;
+use crate::html::custom_element_registry::LifecycleCallback;
+use crate::html::named_properties;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -200,14 +205,20 @@ pub(crate) fn move_node(
 
     // NB: The elements with IDs of a subtree that moves within a connected document move between the maps of elements
     //     by ID of the trees it moves between, see id_map.rs.
+    // NB: So do the potentially named elements of the document, see html/named_properties.rs.
     if node.is_connected() {
         let new_root = node.root();
-        for_each_shadow_including_inclusive_descendant(node, &mut |inclusive_descendant| {
+        let mut moved_named_elements = named_properties::MovedElements::default();
+        for inclusive_descendant in shadow_including_inclusive_descendants(node) {
             id_map::element_moved(main_thread, inclusive_descendant, old_parent_root, new_root);
-        });
+            moved_named_elements.note(main_thread, inclusive_descendant);
+        }
+        moved_named_elements.finish(main_thread, node.document());
     }
 
-    // NB: The callback does what the move does for the style engine and layout, see hooks::after_move_link().
+    crate::css::style::arrival_walk::record_node_moved(main_thread, node, old_parent, new_parent);
+    // NB: The callback does the rest of what the move does for the style engine and layout, see
+    //     hooks::after_move_link().
     hooks::after_move_link(main_thread, scope, node, old_parent, old_parent_root, new_parent);
 
     // 22. If newParent is a shadow host whose shadow root’s slot assignment is "named" and node is a slottable, then
@@ -233,16 +244,18 @@ pub(crate) fn move_node(
 
         // 2. If inclusiveDescendant is custom and newParent is connected, then enqueue a custom element callback
         //    reaction with inclusiveDescendant, callback name "connectedMoveCallback", and « ».
+        if is_custom(inclusive_descendant) && new_parent.is_connected() {
+            enqueue_a_custom_element_callback_reaction(
+                main_thread,
+                inclusive_descendant,
+                LifecycleCallback::ConnectedMoveCallback,
+            );
+        }
+
         // 3. Run the moving steps with inclusiveDescendant, isSubtreeRoot, and oldParent.
         //    NOTE: Because the move algorithm is a separate primitive from insert and remove, it does not invoke the
         //          insertion steps or removing steps for inclusiveDescendant.
-        hooks::run_moving_steps(
-            main_thread,
-            inclusive_descendant,
-            is_subtree_root,
-            old_parent,
-            new_parent,
-        );
+        hooks::run_moving_steps(main_thread, inclusive_descendant, is_subtree_root, old_parent);
     });
 
     // 26. Queue a tree mutation record for oldParent with « », « node », oldPreviousSibling, and oldNextSibling.

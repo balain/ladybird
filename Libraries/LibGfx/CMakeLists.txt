@@ -1,10 +1,8 @@
 set(SOURCES
-    AffineTransform.cpp
     Bitmap.cpp
     BitmapSequence.cpp
     CMYKBitmap.cpp
     Color.cpp
-    ColorConversion.cpp
     ColorSpace.cpp
     Cursor.cpp
     Font/FaceDescription.cpp
@@ -99,6 +97,8 @@ endif()
 
 if (APPLE)
     target_link_libraries(LibGfx PRIVATE "-framework Metal" "-framework Accelerate" "-framework CoreFoundation" "-framework CoreGraphics" "-framework CoreText")
+    # VideoSurfaceImage.mm reads the limits of video frames from LibMediaCodecs/VocabularyRustFFI.h.
+    add_dependencies(LibGfx libmedia_vocabulary_headers-ffi-headers)
 endif()
 
 if (HAS_DIRECTX)

@@ -18,24 +18,35 @@
 #include <QColor>
 #include <Qt>
 
+class QDialog;
 class QDrag;
 class QMargins;
+class QTimer;
 class QWheelEvent;
 class QWidget;
+
+#if defined(AK_OS_MACOS) && defined(__OBJC__)
+@class NSView;
+#endif
 
 namespace Ladybird {
 
 #if defined(AK_OS_MACOS)
-// The CGDirectDisplayID of the screen the widget's window is on, or of the main screen while it has no window yet.
+// The CGDirectDisplayID of the screen the widget's window is on.
 Optional<u64> appkit_display_id_for_window(QWidget&);
 // Whether the screen the widget's window is on can show content brighter than SDR white, at its brightest setting.
 Optional<float> appkit_window_screen_high_dynamic_range_headroom(QWidget&);
-Function<void()> observe_appkit_screen_parameters_changes(QObject&, void (*)(QObject&));
+Function<void()> observe_appkit_screen_parameters_changes(QTimer&);
 void hide_appkit_window_title(QWidget&);
 void make_appkit_window_resizable(QWidget&);
 void keep_appkit_window_visible_while_inactive(QWidget&);
 // For windows that animate their own showing and hiding.
 void disable_appkit_window_animations(QWidget&);
+// For dialogs that draw all of their own background. Opens the dialog as a sheet, without the background AppKit gives
+// every sheet.
+void open_appkit_sheet_without_background(QDialog&);
+void show_appkit_link_cursor(bool is_over_link);
+int appkit_window_corner_radius();
 void ensure_appkit_window_is_exposed(QWidget&);
 void set_appkit_window_content_aspect_ratio(QWidget&, Gfx::IntSize);
 // The Core Animation layer that shows the widget's own surface, or null if the widget has no native window.
@@ -45,6 +56,8 @@ void offset_appkit_window_controls(QWidget&, int x_offset, int y_offset);
 // to their offset right away, before the next frame is drawn.
 void reapply_appkit_window_control_offsets(QWidget&);
 void install_appkit_event_capture();
+// A window in the background that the pointer was let into stops reacting to it once the setting keeps it out.
+void appkit_background_window_pointer_setting_changed();
 // Popups, such as popovers and menus, move along with the window they hang from, and cannot be moved on their own.
 void install_appkit_popup_attachment();
 // What AppKit says of a flick's momentum at the scroll event a wheel event came from, which Qt does not pass on.
@@ -56,6 +69,9 @@ enum class AppKitScrollMomentumTransition {
 Optional<AppKitScrollMomentumTransition> take_appkit_scroll_momentum_transition_for(QWheelEvent const&);
 u64 appkit_scroll_gesture_of(QWheelEvent const&);
 void* latest_appkit_scroll_event_of_fingers_in(u64 gesture);
+#    ifdef __OBJC__
+NSView* appkit_view_of(QWidget&);
+#    endif
 void make_appkit_window_first_responder(QWidget&);
 void install_appkit_first_responder_repair();
 // Rounds the corners of a native child widget's view, which shows what is below it through them, and outlines it.

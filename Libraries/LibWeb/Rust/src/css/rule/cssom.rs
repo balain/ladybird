@@ -14,19 +14,145 @@ use ak::Utf16String;
 use super::{NativeRule, NativeRuleList, NativeRuleType, RuleInsertionResult, RulePayload, RuleRemovalResult};
 use crate::css::css_string::CssString;
 use crate::css::css_tokenizer::TokenizerInput;
-use crate::css::descriptor_block::FfiDescriptorBlock;
-use crate::css::descriptor_metadata::descriptor_metadata;
+use crate::css::declaration_block::DeclarationBlock;
+use crate::css::descriptor_block::{DescriptorData, FfiDescriptorBlock, serialize_descriptors};
+use crate::css::descriptor_metadata::{CUSTOM_DESCRIPTOR_ID, descriptor_longhands, descriptor_metadata};
 use crate::css::font_feature_values::FontFeatureValuesRuleKind;
 use crate::css::parser::descriptor_parser::parse_descriptor_text;
 use crate::css::parser::query_parser::{FfiQueryHandle, serialized_query_condition, supports_query_matches};
 use crate::css::parser::syntax::SyntaxNode;
 use crate::css::parser::syntax_parser::{
-    PageSelectorList, parse_keyframe_selector_list, parse_page_selector_list, serialized_page_selectors,
+    PageSelectorList, RuleContext, parse_declaration_block_contents, parse_descriptor_block_text, parse_keyframe_rule,
+    parse_keyframe_selector_list, parse_one_native_rule, parse_page_selector_list, serialized_page_selectors,
 };
+use crate::css::parser::value_parser::ParseContext;
+use crate::css::parser::value_parser::RandomFunctionIndex;
+use crate::css::property_metadata::is_custom_property_name;
 use crate::css::serialize::{
     SerializationMode, StringUnits, TextSink, serialize_a_string, serialize_an_identifier, serialize_style_value,
 };
+use crate::css::style_value::{ShorthandPayload, StyleValueData};
 use crate::css::style_value_arc::StyleValueArc;
+
+fn rule_context_for_rule(rule_type: NativeRuleType) -> RuleContext {
+    match rule_type {
+        NativeRuleType::Container => RuleContext::AtContainer,
+        NativeRuleType::CounterStyle => RuleContext::AtCounterStyle,
+        NativeRuleType::Style | NativeRuleType::NestedDeclarations => RuleContext::Style,
+        NativeRuleType::Media => RuleContext::AtMedia,
+        NativeRuleType::FontFace => RuleContext::AtFontFace,
+        NativeRuleType::FontFeatureValues => RuleContext::AtFontFeatureValues,
+        NativeRuleType::FontPaletteValues => RuleContext::AtFontPaletteValues,
+        NativeRuleType::Function => RuleContext::AtFunction,
+        NativeRuleType::Keyframes => RuleContext::AtKeyframes,
+        NativeRuleType::Keyframe => RuleContext::Keyframe,
+        NativeRuleType::Supports => RuleContext::AtSupports,
+        NativeRuleType::Scope => RuleContext::AtScope,
+        NativeRuleType::LayerBlock => RuleContext::AtLayer,
+        NativeRuleType::Margin => RuleContext::Margin,
+        NativeRuleType::Page => RuleContext::AtPage,
+        NativeRuleType::PositionTry => RuleContext::AtPositionTry,
+        NativeRuleType::Property => RuleContext::AtProperty,
+        NativeRuleType::StartingStyle => RuleContext::AtStartingStyle,
+        NativeRuleType::Import
+        | NativeRuleType::LayerStatement
+        | NativeRuleType::Namespace
+        | NativeRuleType::FunctionDeclarations => unreachable!(),
+    }
+}
+
+// https://drafts.csswg.org/css-nesting-1/#nested-group-rules
+fn rule_type_is_allowed_in_style_rules(rule_type: NativeRuleType) -> bool {
+    matches!(
+        rule_type,
+        NativeRuleType::Style
+            | NativeRuleType::NestedDeclarations
+            | NativeRuleType::Container
+            | NativeRuleType::LayerBlock
+            | NativeRuleType::LayerStatement
+            | NativeRuleType::Media
+            | NativeRuleType::Scope
+            | NativeRuleType::StartingStyle
+            | NativeRuleType::Supports
+    )
+}
+
+pub fn parse_a_keyframe_rule(rule: &Utf16String) -> Option<Rc<NativeRule>> {
+    if rule.is_empty() {
+        return None;
+    }
+    parse_keyframe_rule(rule.as_units().into())
+}
+
+/// Steps 3 and 4 of https://drafts.csswg.org/cssom/#insert-a-css-rule, with the nested flag set, for a rule whose
+/// ancestors, innermost first, are of `ancestors`. An error is the message of the SyntaxError to throw.
+pub fn parse_a_nested_rule_to_insert(
+    rule: &Utf16String,
+    ancestors: &[NativeRuleType],
+    sheet_rules: Option<&NativeRuleList>,
+) -> Result<Rc<NativeRule>, &'static str> {
+    let source: TokenizerInput<'_> = rule.as_units().into();
+    let contexts: Vec<RuleContext> = ancestors
+        .iter()
+        .rev()
+        .map(|&rule_type| rule_context_for_rule(rule_type))
+        .collect();
+    // AD-HOC: The spec doesn't include a declared_namespaces parameter, but we need it to handle parsing of namespaced
+    //         selectors.
+    let declared_namespaces = sheet_rules.and_then(NativeRuleList::namespace_context);
+    let random_function_index = RandomFunctionIndex::default();
+    let parse_context = ParseContext {
+        declared_namespaces: declared_namespaces.as_deref(),
+        random_function_index: Some(&random_function_index),
+        ..ParseContext::default()
+    };
+
+    // 3. Set new rule to the results of performing parse a CSS rule on argument rule.
+    let mut new_rule = parse_one_native_rule(source, contexts.clone(), true, &parse_context);
+    if new_rule.is_none() {
+        let starts_with = |prefix: &str| match string_units(rule) {
+            StringUnits::Ascii(bytes) => bytes.trim_ascii_start().starts_with(prefix.as_bytes()),
+            StringUnits::Utf16(units) => {
+                let start = units
+                    .iter()
+                    .position(|&unit| !u8::try_from(unit).is_ok_and(|unit| unit.is_ascii_whitespace()));
+                units[start.unwrap_or(units.len())..]
+                    .iter()
+                    .copied()
+                    .take(prefix.len())
+                    .eq(prefix.bytes().map(u16::from))
+            }
+        };
+        if starts_with("@import") || starts_with("@namespace") {
+            new_rule = parse_one_native_rule(source, Vec::new(), false, &parse_context);
+        } else if starts_with("@") && contexts.contains(&RuleContext::Style) {
+            // NB: An at-rule that can't be nested in a style rule is no syntax error, but a rule that the next step fails
+            //     to insert, with a HierarchyRequestError. One that can be nested failed for another reason.
+            new_rule = parse_one_native_rule(source, Vec::new(), false, &parse_context)
+                .filter(|rule| !rule_type_is_allowed_in_style_rules(rule.rule_type));
+        }
+    }
+
+    // 4. If new rule is a syntax error, and nested is set, perform the following substeps:
+    if let Some(new_rule) = new_rule {
+        return Ok(new_rule);
+    }
+    // - Set declarations to the results of performing parse a CSS declaration block, on argument rule.
+    let declarations = parse_declaration_block_contents(source, contexts, &parse_context);
+
+    // - If declarations is empty, throw a SyntaxError exception.
+    if declarations.is_empty() {
+        return Err("Unable to parse CSS declarations block.");
+    }
+
+    // - Otherwise, set new rule to a new nested declarations rule with declarations as it contents.
+    Ok(NativeRule::new(
+        NativeRuleType::NestedDeclarations,
+        RulePayload::NestedDeclarations(Box::new(DeclarationBlock::new(declarations))),
+        None,
+        None,
+    ))
+}
 
 /// The at-rule id of @counter-style, as the descriptors of the generated metadata know it.
 const COUNTER_STYLE_AT_RULE: u8 = 3;
@@ -121,6 +247,15 @@ pub fn is_valid_animation_name(name: &Utf16String) -> bool {
     crate::css::parser::value_parser::is_valid_animation_name(name.as_units().into())
 }
 
+/// The id and the name of the descriptor of the at-rule that the property names, if it names one.
+fn descriptor_name(at_rule: u8, property: &[u16]) -> Option<(u8, Vec<u16>)> {
+    if is_custom_property_name(property) {
+        return Some((CUSTOM_DESCRIPTOR_ID, property.to_vec()));
+    }
+    let metadata = descriptor_metadata(at_rule, property)?;
+    Some((metadata.id, metadata.name.encode_utf16().collect()))
+}
+
 impl NativeRule {
     /// The rule that the pointer points to, which keeps its reference.
     ///
@@ -157,6 +292,11 @@ impl NativeRule {
         self.set_selector_text(text.as_units().into(), sheet_rules)
     }
 
+    pub fn serialized_declarations(&self) -> Utf16String {
+        self.declaration_block()
+            .map_or_else(Utf16String::default, crate::NativeDeclarationBlock::cssom_serialized)
+    }
+
     /// Whether the rule has an empty block of declarations or descriptors.
     pub fn has_no_declarations(&self) -> bool {
         match &self.payload {
@@ -173,6 +313,7 @@ impl NativeRule {
             | RulePayload::FunctionDeclarations(block)
             | RulePayload::Page { descriptors: block, .. } => block,
             RulePayload::CounterStyle(rule) => rule.descriptor_block(),
+            RulePayload::FontPaletteValues(rule) => rule.descriptor_block(),
             _ => unreachable!("expected a rule with descriptors"),
         }
     }
@@ -184,6 +325,161 @@ impl NativeRule {
         let data = self.descriptor_block().data();
         let descriptor = data.descriptors.iter().find(|descriptor| descriptor.id == id)?;
         Some(value_text(&descriptor.value))
+    }
+
+    pub fn descriptors_length(&self) -> usize {
+        self.descriptor_block().data().descriptors.len()
+    }
+
+    pub fn descriptors_item(&self, index: usize) -> Utf16String {
+        let data = self.descriptor_block().data();
+        utf16(
+            data.descriptors
+                .get(index)
+                .map_or(&[][..], |descriptor| descriptor.name.units()),
+        )
+    }
+
+    /// https://drafts.csswg.org/cssom/#serialize-a-css-declaration-block
+    pub fn descriptors_serialized(&self) -> Utf16String {
+        serialize_descriptors(&self.descriptor_block().data()).into_utf16_string()
+    }
+
+    /// https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-getpropertyvalue
+    pub fn descriptor_property_value(&self, at_rule: u8, property: &Utf16String) -> Utf16String {
+        // 1. If property is not a custom property, follow these substeps: ...
+        // NB: These substeps only apply to shorthands, and descriptors cannot be shorthands.
+
+        // 2. If property is a case-sensitive match for a property name of a CSS declaration in the declarations, then
+        //    return the result of invoking serialize a CSS value of that declaration.
+        // 3. Return the empty string.
+        descriptor_name(at_rule, &property.to_utf16())
+            .and_then(|(id, name)| self.descriptor_block().get(id, &name))
+            .map_or_else(|| utf16(&[]), |value| value_text(&value))
+    }
+
+    /// https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-setproperty
+    /// Runs steps 2 and 4 to 9, and returns whether the descriptors were updated.
+    pub fn set_descriptor_property(
+        &self,
+        at_rule: u8,
+        property: &Utf16String,
+        value: &Utf16String,
+        priority: &Utf16String,
+        prepare: impl FnOnce(),
+    ) -> bool {
+        // 2. If property is not a custom property, follow these substeps:
+        //    1. Let property be property converted to ASCII lowercase.
+        //    2. If property is not a case-sensitive match for a supported CSS property, then return.
+        let Some((id, name)) = descriptor_name(at_rule, &property.to_utf16()) else {
+            return false;
+        };
+
+        // 4. If priority is not the empty string and is not an ASCII case-insensitive match for the string "important", then return.
+        if !priority.is_empty() && !String::from_utf16_lossy(&priority.to_utf16()).eq_ignore_ascii_case("important") {
+            return false;
+        }
+
+        // 5. Let component value list be the result of parsing value for property property.
+        // 6. If component value list is null, then return.
+        let Some(component_value_list) = parse_descriptor_text(at_rule, &name, &value.to_utf16()) else {
+            return false;
+        };
+        prepare();
+        let block = self.descriptor_block();
+        let set = |id: u8, name: Vec<u16>, value: StyleValueArc| {
+            block.set(DescriptorData {
+                name: CssString::from_utf16(&name),
+                id,
+                value,
+            })
+        };
+
+        // 7. Let updated be false.
+        // 8. If property is a shorthand property, then for each longhand property longhand that property maps to, in canonical order, follow these substeps:
+        let longhands = descriptor_longhands(at_rule, id);
+        if let (false, StyleValueData::Shorthand(shorthand)) = (longhands.is_empty(), component_value_list.as_ref()) {
+            let ShorthandPayload {
+                sub_properties, values, ..
+            } = &**shorthand;
+            let mut updated = false;
+            for longhand in longhands {
+                let Some(index) = sub_properties
+                    .as_slice()
+                    .iter()
+                    .position(|property| *property == longhand.property_id)
+                else {
+                    continue;
+                };
+                // 1. Let longhand result be the result of set the CSS declaration longhand with the appropriate value(s)
+                //    from component value list, with the important flag set if priority is not the empty string, and unset
+                //    otherwise, and with the list of declarations being the declarations.
+                // 2. If longhand result is true, let updated be true.
+                updated |= set(
+                    longhand.descriptor_id,
+                    longhand.name.encode_utf16().collect(),
+                    values.as_slice()[index].clone().into_arc(),
+                );
+            }
+            return updated;
+        }
+        // 9. Otherwise, let updated be the result of set the CSS declaration property with value component value list,
+        //    with the important flag set if priority is not the empty string, and unset otherwise, and with the list of
+        //    declarations being the declarations.
+        set(id, name, component_value_list)
+    }
+
+    /// https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-removeproperty
+    /// Runs steps 2 to 6, and returns the value and whether a declaration was removed.
+    pub fn remove_descriptor_property(
+        &self,
+        at_rule: u8,
+        property: &Utf16String,
+        prepare: impl FnOnce(),
+    ) -> (Utf16String, bool) {
+        if property.to_utf16().iter().any(|&unit| unit >= 0x80) {
+            return (utf16(&[]), false);
+        }
+
+        // 2. If property is not a custom property, let property be property converted to ASCII lowercase.
+        // AD-HOC: We compare names case-insensitively instead.
+
+        // 3. Let value be the return value of invoking getPropertyValue() with property as argument.
+        let value = self.descriptor_property_value(at_rule, property);
+
+        // 4. Let removed be false.
+        let descriptor = descriptor_name(at_rule, &property.to_utf16());
+        prepare();
+        let block = self.descriptor_block();
+        let Some((id, name)) = descriptor else {
+            return (value, false);
+        };
+        let longhands = descriptor_longhands(at_rule, id);
+
+        // 5. If property is a shorthand property, for each longhand property longhand that property maps to:
+        //    1. If longhand is not a property name of a CSS declaration in the declarations, continue.
+        //    2. Remove that CSS declaration and let removed be true.
+        // 6. Otherwise, if property is a case-sensitive match for a property name of a CSS declaration in the
+        //    declarations, remove that CSS declaration and let removed be true.
+        let removed = if longhands.is_empty() {
+            block.remove(id, &name)
+        } else {
+            longhands.iter().fold(false, |removed, longhand| {
+                let name: Vec<u16> = longhand.name.encode_utf16().collect();
+                block.remove(longhand.descriptor_id, &name) | removed
+            })
+        };
+        (value, removed)
+    }
+
+    /// https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-csstext
+    /// Runs steps 2 and 3.
+    pub fn set_descriptors_css_text(&self, at_rule: u8, text: &Utf16String) {
+        // 2. Empty the declarations.
+        // 3. Parse the given value and, if the return value is not the empty list, insert the items in the list into the
+        //    declarations, in specified order.
+        self.descriptor_block()
+            .replace(parse_descriptor_block_text(at_rule, &text.to_utf16()));
     }
 
     /// https://drafts.csswg.org/css-animations-1/#dom-csskeyframesrule-name
@@ -487,6 +783,23 @@ impl NativeRule {
         rule
     }
 
+    fn font_palette_values(&self) -> &crate::css::font_palette_values::FfiFontPaletteValues {
+        let RulePayload::FontPaletteValues(rule) = &self.payload else {
+            unreachable!("expected a @font-palette-values rule")
+        };
+        rule
+    }
+
+    pub fn font_palette_values_name(&self) -> Utf16String {
+        Utf16String::from_utf16(self.font_palette_values().name().units())
+    }
+
+    /// The descriptor of a @font-palette-values rule, serialized, or the empty string if the rule does not have it.
+    pub fn font_palette_values_descriptor(&self, name: &str) -> Utf16String {
+        self.descriptor_text(crate::css::font_palette_values::FONT_PALETTE_VALUES_AT_RULE, name)
+            .unwrap_or_else(|| utf16(&[]))
+    }
+
     pub fn counter_style_name(&self) -> Utf16String {
         self.counter_style().name_text()
     }
@@ -588,13 +901,7 @@ impl NativeRuleList {
     }
 
     pub fn cssom_identity_at(&self, index: usize) -> u64 {
-        super::rust_rule_list_identity_at(self, index)
-    }
-
-    /// The path of indices from the list down to the rule with the identity.
-    pub fn cssom_path_to_rule(&self, identity: u64) -> Option<Vec<usize>> {
-        let mut path = Vec::new();
-        self.find_path(identity, &mut path).then_some(path)
+        super::rule_list_identity_at(self, index)
     }
 
     pub fn cssom_insert_rule(&self, index: usize, rule: Rc<NativeRule>, nested: bool) -> RuleInsertionResult {

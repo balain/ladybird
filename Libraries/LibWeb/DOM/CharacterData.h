@@ -18,8 +18,7 @@ namespace Web::DOM {
 
 // The callbacks libweb_rust makes as it replaces the data of a CharacterData node (see Rust/src/dom/character_data.rs).
 struct RustCharacterDataHooks {
-    static void character_data_replaced(Node*, size_t old_data, size_t offset, size_t count, size_t data_length, u8 steps);
-    static AbstractRange* selection_range(Node* document);
+    static void character_data_replaced(Node*, size_t old_data, u8 steps);
 };
 
 // https://dom.spec.whatwg.org/#characterdata
@@ -36,9 +35,7 @@ public:
 
     unsigned length_in_utf16_code_units() const { return m_character_data_core.data.length_in_code_units(); }
 
-    WebIDL::ExceptionOr<Utf16String> substring_data(size_t offset_in_utf16_code_units, size_t count_in_utf16_code_units) const;
     WebIDL::ExceptionOr<void> append_data(Utf16View const&);
-    WebIDL::ExceptionOr<void> delete_data(size_t offset_in_utf16_code_units, size_t count_in_utf16_code_units);
     WebIDL::ExceptionOr<void> replace_data(size_t offset_in_utf16_code_units, size_t count_in_utf16_code_units, Utf16View const&);
 
     Unicode::Segmenter& grapheme_segmenter() const;
@@ -71,7 +68,7 @@ private:
     virtual size_t external_memory_size() const override;
 
     WebIDL::ExceptionOr<void> replace_data(size_t offset, size_t count, Utf16View const&, Utf16String const* data_string);
-    void did_replace_data(Utf16String const& old_data, size_t offset, size_t count, size_t data_length);
+    void did_replace_data(Utf16String const& old_data);
 
     RustFFI::CharacterDataCore m_character_data_core;
 };

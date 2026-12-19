@@ -1,0 +1,53 @@
+title: "Action"
+title of the tab: "Tab"
+global title: "Global"
+badge: "7"
+badge colors: [255,0,0,255], [1,2,3,255]
+not a color: error: The color is not a color
+user settings: {"isOnToolbar":true}
+enabled: false, true
+state: {"title":"Tab","badgeText":"7","badgeBackgroundColor":[255,0,0,255],"badgeTextColor":[1,2,3,255],"enabled":false,"hasOptionsPage":true,"popup":null}
+click while disabled: ""
+click: ""
+onClicked: tab true, button 0
+set: undefined
+with image data: {"title":"Tab","badgeText":"7","badgeBackgroundColor":[255,0,0,255],"badgeTextColor":[1,2,3,255],"enabled":true,"hasOptionsPage":true,"popup":null,"icon":"2x2","iconFirstPixel":[0,255,0,255]}
+set: undefined
+outside: error: The icon's path is not a file of the extension
+with an icon file: {"title":"Tab","badgeText":"7","badgeBackgroundColor":[255,0,0,255],"badgeTextColor":[1,2,3,255],"enabled":true,"hasOptionsPage":true,"popup":null,"icon":"3x3","iconFirstPixel":[0,0,255,255]}
+set: undefined
+with an SVG icon: {"title":"Tab","badgeText":"7","badgeBackgroundColor":[255,0,0,255],"badgeTextColor":[1,2,3,255],"enabled":true,"hasOptionsPage":true,"popup":null,"icon":"64x32","iconFirstPixel":[0,255,0,255]}
+set: undefined
+with a large icon: {"title":"Tab","badgeText":"7","badgeBackgroundColor":[255,0,0,255],"badgeTextColor":[1,2,3,255],"enabled":true,"hasOptionsPage":true,"popup":null,"icon":"64x32","iconFirstPixel":[255,255,255,255]}
+null: undefined
+empty: undefined
+with the icon of the manifest: {"title":"Tab","badgeText":"7","badgeBackgroundColor":[255,0,0,255],"badgeTextColor":[1,2,3,255],"enabled":true,"hasOptionsPage":true,"popup":null}
+rgb(255 0 0): undefined, [255,0,0,255]
+rgba(0, 0, 255, 0.5): undefined, [0,0,255,128]
+transparent: undefined, [0,0,0,0]
+nope: error: The color is not a color, [0,0,0,0]
+with a transparent badge: {"title":"Tab","badgeText":"7","badgeBackgroundColor":[0,0,0,0],"badgeTextColor":[1,2,3,255],"enabled":true,"hasOptionsPage":true,"popup":null}
+popup: ""
+popup of the tab: "<base>/war/action-page.html?popup"
+global popup: ""
+outside popup: error: The popup is not a file of the extension
+missing tab: error: No tab with ID 1000000000
+window: error: windowId is not supported
+click with a popup: ""
+popup opened: ?popup
+popup: ""
+click: ""
+onClicked: tab true, button 0
+other tab: "<base>/war/action-page.html?other"
+after navigation: ""
+after close: error: No tab with ID <id>
+options tabs: 1
+options page again in its tab: true
+options tabs: 1
+chrome.action: undefined, chrome.browserAction: undefined
+badge: undefined
+shown: false
+shown after show(): true
+title: "Page action"
+page action: true
+page action has an options page: false

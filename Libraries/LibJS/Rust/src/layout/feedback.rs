@@ -202,6 +202,7 @@ pub mod keyed_feedback_bits {
     pub const TYPED_ARRAY_SHIFT: u32 = 9;
     /// GetLength receivers with the array's magical length property.
     pub const MAGICAL_LENGTH: u32 = 1 << 24;
+    pub const DIRECT_INDEXED_GETTER: u32 = 1 << 25;
 
     pub const fn typed_array_bit(kind: u8) -> u32 {
         1 << (TYPED_ARRAY_SHIFT + kind as u32)

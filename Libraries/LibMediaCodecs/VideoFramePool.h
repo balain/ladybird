@@ -15,8 +15,9 @@
 #include <LibCore/AnonymousBuffer.h>
 #include <LibGfx/YUVData.h>
 #include <LibMediaCodecs/Export.h>
-#include <LibMediaCodecs/VideoFrame.h>
+#include <LibMediaCodecs/Limits.h>
 #include <LibMediaCodecs/VideoFrameMetadata.h>
+#include <LibMediaCodecs/VideoFramePixels.h>
 #include <LibMediaCodecs/VideoSurface.h>
 
 namespace Media {
@@ -68,6 +69,7 @@ public:
     // next acquire.
     void shed_storage();
 
+    u32 held_slot_count() const;
     size_t allocated_byte_count() const;
 
 private:
@@ -95,7 +97,7 @@ private:
 
 class MEDIACODECS_API VideoSurfaceBudget final : public AtomicRefCounted<VideoSurfaceBudget> {
 public:
-    static constexpr u32 MAX_HELD_SURFACE_COUNT = 8;
+    static constexpr u32 MAX_HELD_SURFACE_COUNT = MAX_HELD_VIDEO_SURFACE_COUNT;
 
     ~VideoSurfaceBudget();
 
@@ -114,10 +116,7 @@ private:
     Function<void()> m_storage_freed_callback;
 };
 
-// Views the planes laid out within a frame's buffer, failing if they do not fit its capacity.
-MEDIACODECS_API ErrorOr<Gfx::YUVData> yuv_data_in_buffer(Core::AnonymousBuffer const&, Gfx::IntSize, u8 bit_depth, Subsampling, CodingIndependentCodePoints const&);
-
-// Refuses a frame the pixels could not hold, releasing them.
-MEDIACODECS_API ErrorOr<NonnullRefPtr<VideoFrame>> create_received_video_frame(VideoFrameMetadata const&, VideoFramePixels, u64 sender_id, Function<void()> on_release);
+// Views the planes laid out within a pool slot's bytes, for a decoder to fill.
+MEDIACODECS_API ErrorOr<Gfx::YUVData> yuv_data_in_slot(Bytes, Gfx::IntSize, u8 bit_depth, Subsampling, CodingIndependentCodePoints const&, Optional<Gfx::AlphaType> = {});
 
 }

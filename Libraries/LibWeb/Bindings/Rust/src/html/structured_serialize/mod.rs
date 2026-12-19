@@ -23,6 +23,7 @@ pub(crate) mod transfer_record;
 pub(crate) mod writer;
 
 use ak::Utf16String;
+use libjs_rust::api::NAMES;
 use libjs_rust::api::{
     Array, ArrayBuffer, ArrayBufferOrder, ArrayBufferShared, BigIntObject, BooleanObject, ByteLength, DataView, Date,
     ErrorKind, ErrorType as JsErrorType, Gc, Map, MarkedVec, Must, NumberObject, Object, PrimitiveString, PropertyKey,
@@ -40,10 +41,13 @@ use crate::bindings::interface::{
 use crate::bindings::structured_data::{
     SerializationReader, SerializationWriter, TransferDataReader, TransferDataWriter, Transferable,
 };
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::StoredValue;
+use crate::bindings::world::with_call_context;
+use crate::bindings::{Exception, WebIdlResult};
 use crate::html::image_bitmap::ImageBitmap;
 use crate::html::message_port::MessagePort;
-use crate::html::offscreen_canvas;
+use crate::html::offscreen_canvas::OffscreenCanvas;
 use crate::html::structured_serialize::cpp::{
     SharedPixelBuffers, current_settings_object_agent_cluster,
     current_settings_object_cross_origin_isolated_capability, data_clone_error_from_serialization_error,
@@ -53,8 +57,7 @@ use crate::html::structured_serialize::memory::{DeserializationMemory, Serializa
 use crate::html::structured_serialize::message_record::MessageRecord;
 use crate::html::structured_serialize::reader::StructuredSerializeReader;
 use crate::html::structured_serialize::serializable::{
-    SERIALIZABLE_PAYLOAD_VERSION, SerializableSteps, serializable_interface_name,
-    serializable_interface_storage_identifier, serializable_steps,
+    SERIALIZABLE_PAYLOAD_VERSION, serializable_interface_name, serializable_interface_storage_identifier,
 };
 use crate::html::structured_serialize::transfer_data_holder::TransferDataHolder;
 use crate::html::structured_serialize::transfer_record::{TransferRecord, TransferRecordRef};
@@ -62,8 +65,6 @@ use crate::html::structured_serialize::writer::StructuredSerializeWriter;
 use crate::streams::readable_stream::ReadableStream;
 use crate::streams::transform_stream::TransformStream;
 use crate::streams::writable_stream::WritableStream;
-use crate::webidl::dom_exception::{self, DOMExceptionFields};
-use crate::webidl::quota_exceeded_error::{self, QuotaExceededErrorFields};
 
 /// HTML::ValueTag, the tags of the values of a record, which are part of the stable storage serialization format.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -170,7 +171,7 @@ enum TransferablePlatformObject {
     WritableStream(Ref<WritableStream>),
     TransformStream(Ref<TransformStream>),
     ImageBitmap(Ref<ImageBitmap>),
-    OffscreenCanvas(Gc<Object>),
+    OffscreenCanvas(Ref<OffscreenCanvas>),
 }
 
 impl TransferablePlatformObject {
@@ -191,7 +192,7 @@ impl TransferablePlatformObject {
         if let Some(image_bitmap) = implementation_if_wrapper(object) {
             return Some(Self::ImageBitmap(image_bitmap));
         }
-        offscreen_canvas::is_offscreen_canvas(object).then_some(Self::OffscreenCanvas(object))
+        implementation_if_wrapper(object).map(Self::OffscreenCanvas)
     }
 
     /// The identifier of the primary interface of the object.
@@ -214,7 +215,7 @@ impl TransferablePlatformObject {
             Self::WritableStream(stream) => stream.detached().get(),
             Self::TransformStream(stream) => stream.detached().get(),
             Self::ImageBitmap(image_bitmap) => image_bitmap.detached().get(),
-            Self::OffscreenCanvas(object) => offscreen_canvas::is_detached(object),
+            Self::OffscreenCanvas(offscreen_canvas) => offscreen_canvas.detached().get(),
         }
     }
 
@@ -225,21 +226,21 @@ impl TransferablePlatformObject {
             Self::WritableStream(stream) => stream.detached().set(true),
             Self::TransformStream(stream) => stream.detached().set(true),
             Self::ImageBitmap(image_bitmap) => image_bitmap.detached().set(true),
-            // NB: The [[Detached]] internal slot of an OffscreenCanvas is its detached context mode, which its transfer
-            //     steps set.
-            Self::OffscreenCanvas(_) => {}
+            Self::OffscreenCanvas(offscreen_canvas) => offscreen_canvas.detached().set(true),
         }
     }
 
     // https://html.spec.whatwg.org/multipage/structured-data.html#transfer-steps
-    fn transfer_steps(self, cx: &mut CallContext, data_holder: &mut TransferDataWriter) -> WebIdlResult<()> {
+    fn transfer_steps(self, cx: &BrandedCallContext<'_>, data_holder: &mut TransferDataWriter) -> WebIdlResult<()> {
         match self {
             Self::MessagePort(port) => MessagePort::transfer_steps(&port, cx, data_holder),
             Self::ReadableStream(stream) => ReadableStream::transfer_steps(&stream, cx, data_holder),
             Self::WritableStream(stream) => WritableStream::transfer_steps(&stream, cx, data_holder),
             Self::TransformStream(stream) => TransformStream::transfer_steps(&stream, cx, data_holder),
             Self::ImageBitmap(image_bitmap) => ImageBitmap::transfer_steps(&image_bitmap, cx, data_holder),
-            Self::OffscreenCanvas(object) => offscreen_canvas::transfer_steps(object, data_holder),
+            Self::OffscreenCanvas(offscreen_canvas) => {
+                OffscreenCanvas::transfer_steps(&offscreen_canvas, cx, data_holder)
+            }
         }
     }
 }
@@ -252,16 +253,20 @@ fn transferable_interface_name(transfer_type: TransferType) -> Option<u16> {
         TransferType::WritableStream => WritableStream::INTERFACE_NAME,
         TransferType::TransformStream => TransformStream::INTERFACE_NAME,
         TransferType::ImageBitmap => ImageBitmap::INTERFACE_NAME,
-        TransferType::OffscreenCanvas => offscreen_canvas::interface_name(),
+        TransferType::OffscreenCanvas => OffscreenCanvas::INTERFACE_NAME,
         TransferType::ArrayBuffer | TransferType::ResizableArrayBuffer => return None,
     })
 }
 
 /// The wrapper of a new object of `T` in the realm of the data holder, after the transfer-receiving steps of `T`.
-fn receive_transferred<T: Transferable>(cx: &CallContext, data_holder: &mut TransferDataReader) -> WebIdlResult<Value> {
-    let mut cx = CallContext::new(cx.vm(), data_holder.realm());
-    let object = T::transfer_receiving_steps(&mut cx, data_holder)?;
-    Ok(Value::from_object(wrap(&cx, object)))
+fn receive_transferred<T: Transferable>(
+    cx: &BrandedCallContext<'_>,
+    data_holder: &mut TransferDataReader,
+) -> WebIdlResult<Value> {
+    with_call_context(cx.vm(), data_holder.realm(), |cx| {
+        let object = T::transfer_receiving_steps(cx, data_holder)?;
+        Ok(Value::from_object(wrap(cx, object)))
+    })
 }
 
 /// Error, followed by the native errors of LibJS, in the order of JS_ENUMERATE_NATIVE_ERRORS, which IPC records hold.
@@ -865,7 +870,7 @@ impl<'memory> Serializer<'_, '_, 'memory> {
             // 18. Otherwise, if value has an [[ErrorData]] internal slot and value is not a platform object:
             else if object.downcast::<libjs_rust::api::Error>().is_some() && !object.is_platform_object() {
                 // 1. Let name be ? Get(value, "name").
-                let name = object.get(vm, &vm.names.name)?;
+                let name = object.get(vm, &NAMES.name)?;
 
                 // 2. If name is not one of "Error", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", or "URIError", then set name to "Error".
                 let mut error_type = ErrorType::Error;
@@ -878,7 +883,7 @@ impl<'memory> Serializer<'_, '_, 'memory> {
                 }
 
                 // 3. Let valueMessageDesc be ? value.[[GetOwnProperty]]("message").
-                let value_message_descriptor = object.internal_get_own_property(vm, &vm.names.message)?;
+                let value_message_descriptor = object.internal_get_own_property(vm, &NAMES.message)?;
 
                 // 4. Let message be undefined if IsDataDescriptor(valueMessageDesc) is false, and ? ToString(valueMessageDesc.[[Value]]) otherwise.
                 let mut message = None;
@@ -890,7 +895,7 @@ impl<'memory> Serializer<'_, '_, 'memory> {
 
                 // FIXME: Spec bug - https://github.com/whatwg/html/issues/11321
                 // MISSING STEP: Let valueCauseDesc be ? value.[[GetOwnProperty]]("cause").
-                let value_cause_descriptor = object.internal_get_own_property(vm, &vm.names.cause)?;
+                let value_cause_descriptor = object.internal_get_own_property(vm, &NAMES.cause)?;
 
                 // MISSING STEP: Let cause be undefined if IsDataDescriptor(valueCauseDesc) is false, and ? ToString(valueCauseDesc.[[Value]]) otherwise.
                 let mut cause = None;
@@ -1039,24 +1044,16 @@ impl<'memory> Serializer<'_, '_, 'memory> {
             }
             // 3. Otherwise, if value is a platform object that is a serializable object, then perform the serialization steps for value's primary interface, given value, serialized, and forStorage.
             else if let Some(interface_name) = serializable_interface_name(object) {
-                match serializable_steps(interface_name) {
-                    SerializableSteps::DOMException => {
-                        dom_exception::serialization_steps(&DOMExceptionFields::of(object), serialized);
-                    }
-                    SerializableSteps::QuotaExceededError => {
-                        quota_exceeded_error::serialization_steps(&QuotaExceededErrorFields::of(object), serialized);
-                    }
-                    SerializableSteps::Rust => {
-                        let realm = self.realm.expect("an object is serialized in a realm");
-                        serializable::serialization_steps(
-                            interface_name,
-                            &CallContext::new(vm, realm),
-                            object,
-                            &mut SerializationWriter::new(self),
-                            self.for_storage,
-                        )?;
-                    }
-                }
+                let realm = self.realm.expect("an object is serialized in a realm");
+                with_call_context(vm, realm, |cx| {
+                    serializable::serialization_steps(
+                        interface_name,
+                        cx,
+                        object,
+                        &mut SerializationWriter::new(self),
+                        self.for_storage,
+                    )
+                })?;
             }
             // 4. Otherwise, for each key in ! EnumerableOwnProperties(value, key):
             else {
@@ -1153,7 +1150,7 @@ fn array_buffer_from_bytes(
 }
 
 pub(crate) struct Deserializer<'a, 'vm, 'memory> {
-    cx: &'a CallContext<'vm>,
+    cx: &'a BrandedCallContext<'vm>,
     serialized: &'a StructuredSerializeReader<'a>,
     memory: &'a DeserializationMemory<'memory>,
 }
@@ -1601,7 +1598,7 @@ impl Deserializer<'_, '_, '_> {
                 if let Some(cause) = cause {
                     error.create_non_enumerable_data_property_or_throw(
                         vm,
-                        &vm.names.cause,
+                        &NAMES.cause,
                         Value::from_string(PrimitiveString::create(vm, cause)),
                     );
                 }
@@ -1640,26 +1637,13 @@ impl Deserializer<'_, '_, '_> {
 
                 // 3. Set value to a new instance of the interface identified by interfaceName, created in targetRealm.
                 // 4. Set deep to true.
-                // NB: The deserialization steps of an interface implemented in Rust, and those that run here for
-                //     C++ objects, create the new instance from what they read, so
-                //     they run here, at the position in memory that the instance has, rather than in step 25.4.
+                // NB: The deserialization steps create the new instance from what they read, so they run here, at the
+                //     position in memory that the instance has, rather than in step 25.4.
                 let memory_index = self.memory.size();
                 self.memory.append(Value::UNDEFINED);
-                let value = match serializable_steps(interface_name) {
-                    SerializableSteps::DOMException => {
-                        let fields = dom_exception::deserialization_steps(self.serialized)?;
-                        Value::from_object(dom_exception::create(realm, &fields))
-                    }
-                    SerializableSteps::QuotaExceededError => {
-                        let fields = quota_exceeded_error::deserialization_steps(self.serialized)?;
-                        Value::from_object(quota_exceeded_error::create(realm, &fields))
-                    }
-                    SerializableSteps::Rust => serializable::deserialization_steps(
-                        interface_name,
-                        self.cx,
-                        &mut SerializationReader::new(self),
-                    )?,
-                };
+                let value = self.cx.with_brand(|cx| {
+                    serializable::deserialization_steps(interface_name, cx, &mut SerializationReader::new(self))
+                })?;
                 self.memory.set(memory_index, value);
                 return Ok(value);
             }
@@ -1748,11 +1732,30 @@ impl Deserializer<'_, '_, '_> {
     }
 }
 
+/// An object of a transfer list: an object, or the stored value of one that a member whose bindings brand its script
+/// values received.
+pub(crate) trait TransferListEntry: Copy {
+    fn object(self) -> Gc<Object>;
+}
+
+impl TransferListEntry for Gc<Object> {
+    fn object(self) -> Gc<Object> {
+        self
+    }
+}
+
+/// NB: The bindings convert each entry of a transfer list to an object, which script of the world of the call passed.
+impl TransferListEntry for StoredValue {
+    fn object(self) -> Gc<Object> {
+        self.raw().as_object()
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializewithtransfer
 pub(crate) fn structured_serialize_with_transfer(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     value: Value,
-    transfer_list: &[Gc<Object>],
+    transfer_list: &[impl TransferListEntry],
 ) -> WebIdlResult<TransferRecordRef> {
     let vm = cx.vm();
 
@@ -1761,11 +1764,12 @@ pub(crate) fn structured_serialize_with_transfer(
 
     // 2. For each transferable of transferList:
     for transferable in transfer_list {
+        let transferable = transferable.object();
         let as_array_buffer = transferable.downcast::<ArrayBuffer>();
 
         // 1. If transferable has neither an [[ArrayBufferData]] internal slot nor a [[Detached]] internal slot, then throw a "DataCloneError" DOMException.
         // NB: The platform objects that have a [[Detached]] internal slot are the transferable objects.
-        if as_array_buffer.is_none() && TransferablePlatformObject::from_object(*transferable).is_none() {
+        if as_array_buffer.is_none() && TransferablePlatformObject::from_object(transferable).is_none() {
             return Err(data_clone_error("Cannot transfer type"));
         }
 
@@ -1774,7 +1778,7 @@ pub(crate) fn structured_serialize_with_transfer(
             return Err(data_clone_error("Cannot transfer shared array buffer"));
         }
 
-        let transferable_value = Value::from_object(*transferable);
+        let transferable_value = Value::from_object(transferable);
 
         // 3. If memory[transferable] exists, then throw a "DataCloneError" DOMException.
         if memory.contains(transferable_value) {
@@ -1787,8 +1791,9 @@ pub(crate) fn structured_serialize_with_transfer(
 
     // 3. Let serialized be ? StructuredSerializeInternal(value, false, memory).
     // NB: The record may leave the process, so it is a message record, which names the stores of its SharedArrayBuffers.
-    //     The data holders share the pixels of ImageBitmaps through its shared memory.
-    let serialized = StructuredSerializeWriter::new_for_message(vm);
+    //     The data holders share the pixels of ImageBitmaps through its shared memory. It carries the immutable bytes
+    //     of Blobs, which its routes out of the process copy.
+    let serialized = StructuredSerializeWriter::new_for_message_sharing_bytes(vm);
     structured_serialize_internal(
         vm,
         Some(cx.realm()),
@@ -1814,9 +1819,10 @@ pub(crate) fn structured_serialize_with_transfer(
 
     // 5. For each transferable of transferList:
     for transferable in transfer_list {
+        let transferable = transferable.object();
         let array_buffer = transferable.downcast::<ArrayBuffer>();
         let is_detached = array_buffer.is_some_and(|array_buffer| array_buffer.is_detached());
-        let platform_object = TransferablePlatformObject::from_object(*transferable);
+        let platform_object = TransferablePlatformObject::from_object(transferable);
 
         // 1. If transferable has an [[ArrayBufferData]] internal slot and IsDetachedBuffer(transferable) is true, then throw a "DataCloneError" DOMException.
         if is_detached {
@@ -1877,9 +1883,8 @@ pub(crate) fn structured_serialize_with_transfer(
             // FIXME: 4. If transferable's primary interface is decorated with [SameAgentCluster], then restrict dataHolder to the same agent cluster.
 
             // 5. Perform the appropriate transfer steps for the interface identified by interfaceName, given transferable and dataHolder.
-            let mut steps_cx = CallContext::new(vm, cx.realm());
             let mut writer = TransferDataWriter::new(&data_holder, cx.realm(), Some(&image_bitmap_pixels));
-            platform_object.transfer_steps(&mut steps_cx, &mut writer)?;
+            with_call_context(vm, cx.realm(), |cx| platform_object.transfer_steps(cx, &mut writer))?;
 
             // 6. Set transferable.[[Detached]] to true.
             platform_object.set_detached();
@@ -1915,7 +1920,7 @@ pub(crate) struct DeserializedTransferRecord<'vm> {
 
 // https://html.spec.whatwg.org/multipage/structured-data.html#structureddeserializewithtransfer
 pub(crate) fn structured_deserialize_with_transfer<'vm>(
-    cx: &CallContext<'vm>,
+    cx: &BrandedCallContext<'vm>,
     serialize_with_transfer_result: TransferRecordRef,
 ) -> WebIdlResult<DeserializedTransferRecord<'vm>> {
     let target_realm = cx.realm();
@@ -1929,6 +1934,15 @@ pub(crate) fn structured_deserialize_with_transfer<'vm>(
 
     // 4. Let transferredValues be a new empty List.
     let transferred_values = MarkedVec::new(cx.vm());
+
+    // NB: The Blobs that are deserialized take their immutable bytes over from the record, as transferred values take
+    //     their data holders, so a Blob with bytes from another process holds them alone and counts them when made.
+    let shared_bytes = serialize_with_transfer_result
+        .serialized
+        .borrow_mut(cx.vm())
+        .as_mut()
+        .map(|record| core::mem::take(&mut record.shared_bytes))
+        .unwrap_or_default();
 
     let serialized = serialize_with_transfer_result.serialized.borrow();
     let serialized = serialized
@@ -1957,7 +1971,7 @@ pub(crate) fn structured_deserialize_with_transfer<'vm>(
     }
 
     // 6. Let deserialized be ? StructuredDeserialize(serializeWithTransferResult.[[Serialized]], targetRealm, memory).
-    let serialized = StructuredSerializeReader::new_message(target_realm, serialized);
+    let serialized = StructuredSerializeReader::new_message_sharing_bytes(target_realm, serialized, shared_bytes);
     let deserialized = with_temporary_execution_context(target_realm, || {
         structured_deserialize_internal(cx, &serialized, &memory, false)
     })?;
@@ -1972,7 +1986,7 @@ pub(crate) fn structured_deserialize_with_transfer<'vm>(
 // AD-HOC: This non-standard overload is meant to extract just one transferrable value from a serialized transfer record.
 //         It's primarily useful for an object's transfer receiving steps to deserialize a nested value.
 pub(crate) fn structured_deserialize_with_transfer_internal(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     data_holder: &mut TransferDataReader,
 ) -> WebIdlResult<Value> {
     let vm = cx.vm();
@@ -2034,7 +2048,7 @@ pub(crate) fn structured_deserialize_with_transfer_internal(
             TransferType::WritableStream => receive_transferred::<WritableStream>(cx, data_holder)?,
             TransferType::TransformStream => receive_transferred::<TransformStream>(cx, data_holder)?,
             TransferType::ImageBitmap => receive_transferred::<ImageBitmap>(cx, data_holder)?,
-            TransferType::OffscreenCanvas => offscreen_canvas::create_from_transfer(data_holder)?,
+            TransferType::OffscreenCanvas => receive_transferred::<OffscreenCanvas>(cx, data_holder)?,
             TransferType::ArrayBuffer | TransferType::ResizableArrayBuffer => {
                 unreachable!("the type names an interface")
             }
@@ -2071,7 +2085,10 @@ pub(crate) fn structured_serialize_for_message(
 
 // https://html.spec.whatwg.org/multipage/structured-data.html#structureddeserialize
 // NB: In the realm of the call.
-pub(crate) fn structured_deserialize_message(cx: &CallContext, serialized: &MessageRecord) -> WebIdlResult<Value> {
+pub(crate) fn structured_deserialize_message(
+    cx: &BrandedCallContext<'_>,
+    serialized: &MessageRecord,
+) -> WebIdlResult<Value> {
     let target_realm = cx.realm();
     let serialized = StructuredSerializeReader::new_message(target_realm, serialized);
     let memory = DeserializationMemory::new(cx.vm());
@@ -2081,7 +2098,7 @@ pub(crate) fn structured_deserialize_message(cx: &CallContext, serialized: &Mess
 }
 
 // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeforstorage
-pub(crate) fn structured_serialize_for_storage(cx: &CallContext, value: Value) -> WebIdlResult<Vec<u8>> {
+pub(crate) fn structured_serialize_for_storage(cx: &BrandedCallContext<'_>, value: Value) -> WebIdlResult<Vec<u8>> {
     let vm = cx.vm();
     let memory = SerializationMemory::new(vm);
     let serialized = StructuredSerializeWriter::new(vm, SerializationType::Storage);
@@ -2102,7 +2119,10 @@ pub(crate) fn structured_serialize_for_storage(cx: &CallContext, value: Value) -
 // https://html.spec.whatwg.org/multipage/structured-data.html#structureddeserialize
 // NB: The bytes of a storage record, which throws a "DataCloneError" DOMException for bytes after its value, in the realm
 //     of the call.
-pub(crate) fn structured_deserialize_for_storage(cx: &CallContext, serialized: &[u8]) -> WebIdlResult<Value> {
+pub(crate) fn structured_deserialize_for_storage(
+    cx: &BrandedCallContext<'_>,
+    serialized: &[u8],
+) -> WebIdlResult<Value> {
     let target_realm = cx.realm();
     let serialized = StructuredSerializeReader::new_storage(target_realm, serialized)?;
     let memory = DeserializationMemory::new(cx.vm());
@@ -2133,7 +2153,7 @@ pub(crate) fn structured_serialize_internal<'memory>(
 }
 
 pub(crate) fn structured_deserialize_internal(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     serialized: &StructuredSerializeReader,
     memory: &DeserializationMemory,
     check_fully_consumed: bool,

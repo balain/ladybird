@@ -8,8 +8,22 @@
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalEnvironmentSettingsObject.h>
 #include <LibWebView/CanonicalWindow.h>
+#include <LibWebView/ServiceWorkerRegistry.h>
 
 namespace WebView {
+
+static u64 s_next_creation_order { 1 };
+
+CanonicalEnvironmentSettingsObject::CanonicalEnvironmentSettingsObject(Web::HTML::EnvironmentId id)
+    : m_id(move(id))
+    , m_creation_order(s_next_creation_order++)
+{
+}
+
+CanonicalEnvironmentSettingsObject::~CanonicalEnvironmentSettingsObject()
+{
+    ServiceWorkerRegistry::environment_was_discarded(m_id);
+}
 
 bool CanonicalEnvironmentSettingsObject::may_use_cookies_of(URL::URL const& url) const
 {
@@ -28,6 +42,18 @@ URL::Origin const& CanonicalWindowEnvironmentSettingsObject::origin() const
 {
     // Return the origin of window's associated Document.
     return m_window.associated_document().origin();
+}
+
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#set-up-a-window-environment-settings-object
+Optional<URL::URL> CanonicalWindowEnvironmentSettingsObject::creation_url() const
+{
+    // 6. Set settings object's creation URL to creationURL, [...]
+    // AD-HOC: This is the URL that the window's associated Document was created with, also for a window that a
+    //         navigation reuses, as in the document's process.
+    //         https://github.com/whatwg/html/issues/2456
+    if (!m_window.has_associated_document())
+        return {};
+    return m_window.associated_document().creation_url();
 }
 
 Optional<URL::Origin> CanonicalWindowEnvironmentSettingsObject::top_level_origin() const

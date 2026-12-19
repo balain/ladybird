@@ -8,9 +8,9 @@
 //! what its other declarations substitute against them.
 
 use super::super::custom_property_cascade::{
-    PreparedCustomFunctions, SubstitutionAttributes, SubstitutionInputs, engine_resolution_context,
-    substitute_against_stores, value_calls_custom_functions, value_reads_attributes, value_reads_conditions,
-    value_reads_inherited_values, value_reads_substitution_subject,
+    PreparedCustomFunctions, StyleQueryReferences, SubstitutionAttributes, SubstitutionInputs,
+    engine_resolution_context, substitute_against_stores, value_calls_custom_functions, value_computes_element_numbers,
+    value_reads_attributes, value_reads_conditions, value_reads_inherited_values, value_reads_substitution_subject,
 };
 use super::super::*;
 use crate::css::cascaded_properties::resolve_declared_custom_properties;
@@ -88,9 +88,58 @@ type CachedStore = ([Option<Arc<CustomPropertyStore>>; 2], Option<Arc<CustomProp
 #[derive(Clone, Copy)]
 pub(in crate::css::style) struct CustomPropertyStores<'a> {
     pub(in crate::css::style) own: Option<&'a Arc<CustomPropertyStore>>,
+    /// Its own as the properties its font computes from substitute it, resolved against the style it inherits.
+    pub(in crate::css::style) own_of_font_longhands: Option<&'a Arc<CustomPropertyStore>>,
     pub(in crate::css::style) inherited: Option<&'a Arc<CustomPropertyStore>>,
     pub(in crate::css::style) substitutions: &'a std::cell::RefCell<SubstitutionCache>,
     pub(in crate::css::style) subject: &'a dyn SubstitutingSubject,
+}
+
+/// Whether the element's own font computes from `property`: a font longhand, the writing mode its logical viewport
+/// units resolve in, or a shorthand of some. Line-height computes against that font.
+fn property_makes_own_font(property: u16) -> bool {
+    use crate::css::property_metadata;
+    let makes_own_font = |longhand: u16| {
+        longhand == property_metadata::property_id::WRITING_MODE
+            || (longhand != property_metadata::property_id::LINE_HEIGHT
+                && crate::css::style_compute::computes_in_font_phases(longhand))
+    };
+    match property_metadata::property_is_shorthand(property) {
+        true => property_metadata::expanded_longhands_for_shorthand(property)
+            .iter()
+            .any(|&longhand| makes_own_font(longhand)),
+        false => makes_own_font(property),
+    }
+}
+
+/// What the substitutions in `property` compute against: the style of `subject` itself, but for what computes from
+/// `property`, which is the style it inherits.
+fn style_query_inputs_for_property(
+    subject: &dyn SubstitutingSubject,
+    property: u16,
+) -> Option<crate::css::cascaded_properties::StyleQueryInputs> {
+    use crate::css::property_metadata::property_id as prop;
+    if property_makes_own_font(property) {
+        return subject.inherited_style_query_inputs();
+    }
+    let mut inputs = subject.style_query_inputs()?;
+    if !matches!(property, prop::LINE_HEIGHT | prop::COLOR_SCHEME | prop::COLOR) {
+        return Some(inputs);
+    }
+    let inherited = subject.inherited_style_query_inputs()?;
+    match property {
+        prop::LINE_HEIGHT => {
+            inputs.length.font_metrics.line_height = inherited.length.font_metrics.line_height;
+            inputs.length.font_metrics_depend_on_viewport_metrics |=
+                inherited.length.font_metrics_depend_on_viewport_metrics;
+        }
+        prop::COLOR_SCHEME => {
+            inputs.color_scheme = inherited.color_scheme;
+            inputs.current_color = inherited.current_color;
+        }
+        _ => inputs.current_color = inherited.current_color,
+    }
+    Some(inputs)
 }
 
 /// What a substitution reads of the element or pseudo-element it substitutes for,
@@ -100,8 +149,17 @@ pub(in crate::css::style) trait SubstitutingSubject {
     /// The element, and the kind of its pseudo-element the substitution is for, if any.
     fn target(&self) -> (StyleNodeID, Option<u8>);
 
-    /// What the conditions of an `if()` compute against.
+    /// What the conditions of an `if()` and the numbers of an `ident()` or a `random-item()` key compute against.
     fn style_query_inputs(&self) -> Option<crate::css::cascaded_properties::StyleQueryInputs>;
+
+    /// What they compute against in a property that what they read computes from: the style the element inherits.
+    fn inherited_style_query_inputs(&self) -> Option<crate::css::cascaded_properties::StyleQueryInputs> {
+        self.style_query_inputs()
+    }
+
+    fn style_query_references(&self) -> Option<&StyleQueryReferences> {
+        None
+    }
 
     /// The custom functions the element's calls reach, with the declarations their conditions
     /// select for it.
@@ -110,6 +168,41 @@ pub(in crate::css::style) trait SubstitutingSubject {
     /// Resolve the container-relative lengths of `length` against the element's query
     /// containers.
     fn apply_container_unit_bases(&self, length: &mut crate::css::style_compute::FfiLengthResolutionContext);
+
+    /// https://drafts.csswg.org/css-values-5/#random-caching
+    /// The base value of a random caching key of the element, from its name and whether the key's element is null.
+    /// A key not drawn yet reads as 0, and is noted for the pass to draw before it styles the element again.
+    fn random_base_value(&self, name: &[u16], element_shared: bool) -> f64;
+}
+
+/// A subject as the properties its own font computes from substitute for it: its conditions compute against the style
+/// it inherits.
+pub(in crate::css::style) struct AgainstInheritedStyle<'a>(pub(in crate::css::style) &'a dyn SubstitutingSubject);
+
+impl SubstitutingSubject for AgainstInheritedStyle<'_> {
+    fn target(&self) -> (StyleNodeID, Option<u8>) {
+        self.0.target()
+    }
+
+    fn style_query_inputs(&self) -> Option<crate::css::cascaded_properties::StyleQueryInputs> {
+        self.0.inherited_style_query_inputs()
+    }
+
+    fn style_query_references(&self) -> Option<&StyleQueryReferences> {
+        self.0.style_query_references()
+    }
+
+    fn custom_functions(&self) -> Option<PreparedCustomFunctions<'_>> {
+        self.0.custom_functions()
+    }
+
+    fn apply_container_unit_bases(&self, length: &mut crate::css::style_compute::FfiLengthResolutionContext) {
+        self.0.apply_container_unit_bases(length);
+    }
+
+    fn random_base_value(&self, name: &[u16], element_shared: bool) -> f64 {
+        self.0.random_base_value(name, element_shared)
+    }
 }
 
 use super::records::HeldCustomProperties;
@@ -119,7 +212,8 @@ pub(in crate::css::style) struct DrivenWithRegisteredProperties {
     pub(in crate::css::style) computed: super::compute::ComputedElement,
     /// What `registered_custom_property_store` answered.
     pub(in crate::css::style) registered: Option<(HeldCustomProperties, bool)>,
-    /// Whether the element's computation read a style of its own it did not hold yet.
+    /// Whether the element's computation read another style of its own than the one it holds now. Only a bounded number
+    /// of drives of an element answer that it did.
     pub(in crate::css::style) computes_again: bool,
 }
 
@@ -139,8 +233,9 @@ pub(in crate::css::style) fn drive_with_registered_properties<E>(
     loop {
         let driven = drive(computed_store.as_ref())?;
         match driven.registered {
+            // NB: What the custom properties computed to read another style than the one the element holds now.
+            _ if driven.computes_again => computed_store = None,
             Some((store, true)) if computed_store.is_none() => computed_store = Some(store),
-            _ if driven.computes_again => {}
             Some((store, _)) => return Ok((driven.computed, Some(store))),
             None => return Ok((driven.computed, None)),
         }
@@ -347,6 +442,12 @@ impl RetainedState {
         });
         let style_query = subject.and_then(SubstitutingSubject::style_query_inputs);
         let functions = subject.and_then(SubstitutingSubject::custom_functions);
+        let mut references = subject
+            .and_then(SubstitutingSubject::style_query_references)
+            .map(std::cell::RefCell::borrow_mut);
+        let random_base_value = |name: &[u16], element_shared: bool| {
+            subject.map_or(0.0, |subject| subject.random_base_value(name, element_shared))
+        };
         let mut resolution_context = engine_resolution_context(
             &parse_context,
             Some(&cascaded_store),
@@ -357,6 +458,8 @@ impl RetainedState {
             style_query.as_ref(),
             functions.as_ref(),
         );
+        resolution_context.inputs.random_base_value = subject.is_some().then_some(&random_base_value as _);
+        resolution_context.style_query_dependencies = references.as_deref_mut();
         // https://drafts.csswg.org/css-values-5/#random-caching
         // A random function in a registered value computes against the base value its random
         // caching key draws once. The keys not drawn yet are drawn between passes, and the
@@ -437,6 +540,15 @@ impl RetainedState {
         property: u16,
         written: &RetainedStyleValueData,
     ) -> RetainedStyleValueData {
+        let address = |store: Option<&Arc<CustomPropertyStore>>| store.map(Arc::as_ptr);
+        let stores =
+            match address(stores.own) != address(stores.own_of_font_longhands) && property_makes_own_font(property) {
+                true => CustomPropertyStores {
+                    own: stores.own_of_font_longhands,
+                    ..stores
+                },
+                false => stores,
+            };
         // A value reading the element itself substitutes for the element alone.
         if value_reads_substitution_subject(written.data()) {
             return self.substitute_for_subject(stores, property, written);
@@ -506,6 +618,7 @@ impl RetainedState {
             style_query: None,
             style_query_references: None,
             functions: None,
+            random_base_value: None,
         };
         substitute_against_stores(store, inheritance_store, &inputs, property, &[], written)
     }
@@ -531,16 +644,22 @@ impl RetainedState {
                 self.html_element_namespace,
             )
         });
-        let style_query = (functions.is_some() || value_reads_conditions(written.data()))
-            .then(|| stores.subject.style_query_inputs())
+        let reads_style_query_inputs = functions.is_some()
+            || value_reads_conditions(written.data())
+            || value_computes_element_numbers(written.data());
+        let style_query = reads_style_query_inputs
+            .then(|| style_query_inputs_for_property(stores.subject, property))
             .flatten();
+        let random_base_value =
+            |name: &[u16], element_shared: bool| stores.subject.random_base_value(name, element_shared);
         let inputs = SubstitutionInputs {
             document: &self.document_style_computation_inputs,
             media: &self.document_media,
             attributes: attributes.as_ref(),
             style_query: style_query.as_ref(),
-            style_query_references: None,
+            style_query_references: stores.subject.style_query_references(),
             functions: functions.as_ref(),
+            random_base_value: Some(&random_base_value),
         };
         substitute_against_stores(
             stores.own.map(Arc::as_ref),

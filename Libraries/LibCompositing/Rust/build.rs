@@ -7,7 +7,8 @@
 use std::env;
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+
+use ladybird_build_support::{generate_ffi_header, generate_ffi_header_strict};
 
 #[path = "generate/webgl_wire.rs"]
 mod webgl_wire;
@@ -15,61 +16,6 @@ mod webgl_wire;
 #[allow(dead_code, reason = "the model is for the generators of the other crates as well")]
 #[path = "generate/webgl_wire_model.rs"]
 mod webgl_wire_model;
-
-// AK::Optional is not trivial for calls under every C++ ABI: Apple clang returns it through memory, where Rust
-// returns the matching #[repr(C)] struct in registers. Keep it out of extern "C" signatures; pass a plain
-// #[repr(C)] struct and convert it to an Optional on the C++ side.
-fn reject_optional_in_extern_c_signatures(header: &Path) {
-    let text = std::fs::read_to_string(header).unwrap_or_default();
-    for block in text.split("extern \"C\" {").skip(1) {
-        let (signatures, _) = block.split_once("}  // extern \"C\"").unwrap_or((block, ""));
-        if let Some(line) = signatures.lines().find(|line| line.contains("Optional<")) {
-            panic!(
-                "{}: AK::Optional in an extern \"C\" signature: {line}",
-                header.display()
-            );
-        }
-    }
-}
-
-fn generate_ffi_header(config: cbindgen::Config, sources: &[PathBuf], out_dir: &Path, header: &Path) {
-    let builder = sources
-        .iter()
-        .fold(cbindgen::Builder::new().with_config(config), |builder, source| {
-            builder.with_src(source)
-        });
-    builder.generate().map_or_else(
-        |error| match error {
-            cbindgen::Error::ParseSyntaxError { .. } => {
-                // Do nothing, the build will fail later with a nicer error message when compiling with rustc
-            }
-            other => panic!("{other:?}"),
-        },
-        |bindings| {
-            let output_header = out_dir.join(header);
-            std::fs::create_dir_all(output_header.parent().unwrap()).unwrap();
-            bindings.write_to_file(&output_header);
-            reject_optional_in_extern_c_signatures(&output_header);
-        },
-    );
-}
-
-fn generate_ffi_header_strict(config: cbindgen::Config, sources: &[PathBuf], out_dir: &Path, header: &Path) {
-    let builder = sources
-        .iter()
-        .fold(cbindgen::Builder::new().with_config(config), |builder, source| {
-            builder.with_src(source)
-        });
-    builder.generate().map_or_else(
-        |error| panic!("{error}"),
-        |bindings| {
-            let output_header = out_dir.join(header);
-            std::fs::create_dir_all(output_header.parent().unwrap()).unwrap();
-            bindings.write_to_file(&output_header);
-            reject_optional_in_extern_c_signatures(&output_header);
-        },
-    );
-}
 
 fn expose_css_pixel_types_as_web_types(config: &mut cbindgen::Config) {
     for (rust_name, cpp_name) in [
@@ -139,7 +85,6 @@ fn expose_shared_abi_types_as_cpp_types(config: &mut cbindgen::Config) {
         ("FillRoundedRectRing", "Compositing::FillRoundedRectRing"),
         ("ReplayClip", "Compositing::ReplayClip"),
         ("ReplayLayer", "Compositing::ReplayLayer"),
-        ("ReplayMask", "Compositing::ReplayMask"),
         ("CanvasId", "Compositing::CanvasId"),
         ("VideoSinkHandle", "Media::VideoSinkHandle"),
         ("Canvas2DPaintKind", "Compositing::Canvas2DPaintKind"),
@@ -203,52 +148,9 @@ fn public_type_names(path: &Path) -> Result<Vec<String>, Box<dyn Error>> {
     Ok(names)
 }
 
-// The variants of DisplayListCommandType in declaration order, which is the order of their discriminants.
-fn display_list_command_type_variants(path: &Path) -> Result<Vec<String>, Box<dyn Error>> {
-    let source = std::fs::read_to_string(path)?;
-    let (_, body) = source
-        .split_once("pub enum DisplayListCommandType {")
-        .ok_or("DisplayListCommandType not found")?;
-    let (body, _) = body.split_once('}').ok_or("unterminated DisplayListCommandType")?;
-    let variants: Vec<String> = body
-        .lines()
-        .map(|line| line.trim().trim_end_matches(','))
-        .filter(|line| !line.is_empty() && !line.starts_with("//"))
-        .map(String::from)
-        .collect();
-    if variants.is_empty() || variants.iter().any(|name| !name.chars().all(|c| c.is_alphanumeric())) {
-        return Err(format!("unparsable DisplayListCommandType variants: {variants:?}").into());
-    }
-    Ok(variants)
-}
-
-fn display_list_payload_alignment(path: &Path) -> Result<String, Box<dyn Error>> {
-    let source = std::fs::read_to_string(path)?;
-    let value = source
-        .lines()
-        .find_map(|line| line.strip_prefix("pub const COMMAND_ALIGNMENT: usize = "))
-        .and_then(|rest| rest.strip_suffix(';'))
-        .ok_or("COMMAND_ALIGNMENT not found")?;
-    if value.is_empty() || !value.chars().all(|c| c.is_ascii_digit()) {
-        return Err(format!("unparsable COMMAND_ALIGNMENT: {value}").into());
-    }
-    Ok(value.to_string())
-}
-
 fn generate_ipc_definitions(manifest_dir: &Path, out_dir: &Path) -> Result<(), Box<dyn Error>> {
     let source_dir = manifest_dir.join("../../..");
-    let generator = source_dir.join("Meta/Generators/generate_ipc_definitions.py");
-    println!("cargo:rerun-if-changed={}", generator.display());
-    for module in ["lexer.py", "utils.py"] {
-        println!(
-            "cargo:rerun-if-changed={}",
-            source_dir.join("Meta/Utils").join(module).display()
-        );
-    }
-
-    println!("cargo:rerun-if-env-changed=PYTHON");
-    let python = env::var_os("PYTHON").unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
-    for (definition, generated_file) in [
+    let definitions = [
         (
             "Libraries/LibCompositing/DisplayList/DisplayListProperties.ipc",
             "DisplayListProperties.rs",
@@ -299,21 +201,10 @@ fn generate_ipc_definitions(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             "Services/Compositor/RenderClockServer.ipc",
             "RenderClockServerEndpoint.rs",
         ),
-    ] {
-        let definition = source_dir.join(definition);
-        println!("cargo:rerun-if-changed={}", definition.display());
-        let status = Command::new(&python)
-            .arg(&generator)
-            .arg("--input")
-            .arg(&definition)
-            .arg("--rust-output")
-            .arg(out_dir.join(generated_file))
-            .status()?;
-        if !status.success() {
-            return Err(format!("IPC compiler failed for {}", definition.display()).into());
-        }
-    }
-    Ok(())
+    ];
+    ladybird_build_support::generate_ipc_rust_modules(
+        definitions.map(|(definition, generated_file)| (source_dir.join(definition), out_dir.join(generated_file))),
+    )
 }
 
 /// The vocabulary of the WebGL command stream, which src/webgl/vocabulary.rs includes.
@@ -551,53 +442,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     .into_iter()
     .map(String::from)
     .collect();
-    // The commands of the canvas 2D stream go into a list of their own, as only the canvas player plays them.
-    let variants = display_list_command_type_variants(&commands_source)?;
-    let mut after_includes = String::new();
-    // The replay resolves these commands for the frame and hands the painter what they draw, or plays them itself.
-    let commands_the_replay_resolves = [
-        "FillRect",
-        "FillRectWithRoundedCorners",
-        "PaintScrollBar",
-        "DrawCompositedContext",
-        "DeclareMaskContent",
-        "DrawIsolatedGroup",
-        "PaintVectorImage",
-    ];
-    let belongs_to_list = |macro_name: &str, name: &str| {
-        let is_canvas_2d_command = name.starts_with("Canvas2D");
-        match macro_name {
-            "ENUMERATE_CANVAS_2D_COMMANDS" => is_canvas_2d_command,
-            "ENUMERATE_DISPLAY_LIST_COMMANDS_PLAYED_AS_RECORDED" => {
-                !is_canvas_2d_command
-                    && !name.starts_with("Compositor")
-                    && !commands_the_replay_resolves.contains(&name)
-            }
-            _ => !is_canvas_2d_command,
-        }
-    };
-    for macro_name in [
-        "ENUMERATE_DISPLAY_LIST_COMMANDS",
-        "ENUMERATE_DISPLAY_LIST_COMMANDS_PLAYED_AS_RECORDED",
-        "ENUMERATE_CANVAS_2D_COMMANDS",
-    ] {
-        after_includes.push_str(&format!("\n#define {macro_name}(V)"));
-        for name in variants.iter().filter(|name| belongs_to_list(macro_name, name)) {
-            after_includes.push_str(&format!(" \\\n    V({name})"));
-        }
-        after_includes.push('\n');
-    }
-    after_includes.push_str(&format!(
-        "\nnamespace Compositing {{\n\n// Every record and every payload starts at a multiple of this.\nconstexpr size_t display_list_payload_alignment = {};\n\n}}",
-        display_list_payload_alignment(&manifest_dir.join("src/display_list/builder.rs"))?
-    ));
-    commands_config.after_includes = Some(after_includes);
-    for name in &variants {
-        commands_config.export.pre_body.insert(
-            name.clone(),
-            format!("    static constexpr DisplayListCommandType command_type = DisplayListCommandType::{name};"),
-        );
-    }
     generate_ffi_header_strict(
         commands_config,
         &[commands_source, scroll_table_source],

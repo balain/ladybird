@@ -1,41 +1,43 @@
-$1d8ca011 postfix-increment-private-member.js:1:1
+$c0a90f43 postfix-increment-private-member.js:1:1
   Registers: 8
   Blocks:    1
+  Environment layout 0:
+    [0] `C` StrictImmutable = <Empty>
   Constants:
     [0] = Undefined
-    [1] = String("nextId")
 
 block0:
   [   0] EnterWithOwnEnvironments
   [   1] GetLexicalEnvironment dst:reg4
   [   3] Mov dst:reg5, src:Undefined
-  [   6] CreateLexicalEnvironment dst:reg7, parent:reg4, capacity:1, is_catch_environment:false
-  [  12] CreateVariable `C`, is_immutable:true, is_global:false, is_strict:true
-  [  19] CreatePrivateEnvironment
-  [  1a] AddPrivateName `#c`
-  [  1d] SetLexicalEnvironment environment:reg4
-  [  1f] NewClass dst:reg6, class_environment:reg7, class_blueprint_index:0, element_keys_are_in_array:false, element_keys:[element_keys:String("nextId")]
-  [  2f] LeavePrivateEnvironment
-  [  30] DynamicInitializeLexicalBinding `C`, src:reg6
-  [  36] GetGlobal value_feedback:0, dst:reg6, `C`
-  [  3e] CallConstruct call_feedback:0, dst:reg6, callee:reg6
-  [  44] GetById dst:reg7, base:reg6, `nextId`
-  [  4b] Call call_feedback:1, dst:reg5, callee:reg7, this_value:reg6
-  [  52] End value:reg5
+  [   6] CreateLexicalEnvironment dst:reg7, parent:reg4, layout:0
+  [   d] CreatePrivateEnvironment
+  [   e] AddPrivateName `#c`
+  [  11] SetLexicalEnvironment environment:reg4
+  [  13] NewClass dst:reg6, class_environment:reg7, class_blueprint_index:0, element_keys_are_in_array:false
+  [  21] LeavePrivateEnvironment
+  [  22] DynamicInitializeLexicalBinding `C`, src:reg6
+  [  28] GetGlobal value_feedback:0, dst:reg6, `C`
+  [  30] CallConstruct call_feedback:0, dst:reg6, callee:reg6
+  [  36] GetById dst:reg7, base:reg6, `nextId`
+  [  3d] Call call_feedback:1, dst:reg5, callee:reg7, this_value:reg6
+  [  44] End value:reg5
 
 
-C$16234245
+C$f7dce27b postfix-increment-private-member.js:1:1
   Registers: 5
   Blocks:    1
   Constants:
-    [0] = Undefined
+    [0] = Int32(0)
+    [1] = Undefined
 
 block0:
   [   0] Enter
-  [   1] End value:Undefined
+  [   1] DefineField object:this, index:0, value:Int32(0), has_fixed_name:false
+  [   b] End value:Undefined
 
 
-nextId$b3dd4d62 postfix-increment-private-member.js:4:9
+nextId$f48e49a6 postfix-increment-private-member.js:4:9
   Registers: 7
   Blocks:    1
   Constants:
@@ -44,7 +46,7 @@ nextId$b3dd4d62 postfix-increment-private-member.js:4:9
 block0:
   [   0] Enter
   [   1] GetPrivateById dst:reg5, base:this, `#c`
-  [   6] PostfixIncrement arith_feedback:0, dst:reg6, src:reg5
-  [   b] PutPrivateById base:this, `#c`, src:reg5
-  [  10] Add arith_feedback:1, dst:reg5, lhs:String("id-"), rhs:reg6
-  [  16] Return value:reg5
+  [   8] PostfixIncrement arith_feedback:0, dst:reg6, src:reg5
+  [   d] PutPrivateById base:this, `#c`, src:reg5
+  [  14] Add arith_feedback:1, dst:reg5, lhs:String("id-"), rhs:reg6
+  [  1a] Return value:reg5

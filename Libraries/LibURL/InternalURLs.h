@@ -12,14 +12,20 @@
 
 namespace URL {
 
-#define ENUMERATE_INTERNAL_URLS \
-    __URL_ENUMERATE(bookmarks)  \
-    __URL_ENUMERATE(downloads)  \
-    __URL_ENUMERATE(history)    \
-    __URL_ENUMERATE(newtab)     \
-    __URL_ENUMERATE(settings)   \
-    __URL_ENUMERATE(sync)       \
-    __URL_ENUMERATE(version)    \
+#define ENUMERATE_INTERNAL_URLS  \
+    __URL_ENUMERATE(about)       \
+    __URL_ENUMERATE(bookmarks)   \
+    __URL_ENUMERATE(certificate) \
+    __URL_ENUMERATE(crashes)     \
+    __URL_ENUMERATE(downloads)   \
+    __URL_ENUMERATE(extensions)  \
+    __URL_ENUMERATE(history)     \
+    __URL_ENUMERATE(licenses)    \
+    __URL_ENUMERATE(newtab)      \
+    __URL_ENUMERATE(settings)    \
+    __URL_ENUMERATE(support)     \
+    __URL_ENUMERATE(sync)        \
+    __URL_ENUMERATE(version)     \
     __URL_ENUMERATE(welcome)
 
 #define __URL_ENUMERATE(url)                                        \
@@ -33,8 +39,13 @@ ENUMERATE_INTERNAL_URLS
 
 inline bool is_webui_url(URL const& url)
 {
-#define __URL_ENUMERATE(internal_url)  \
-    if (url == about_##internal_url()) \
+    if (url.scheme() != "about"sv)
+        return false;
+
+    auto path = url.serialize_path();
+
+#define __URL_ENUMERATE(internal_url) \
+    if (path == #internal_url##sv)    \
         return true;
     ENUMERATE_INTERNAL_URLS
 #undef __URL_ENUMERATE

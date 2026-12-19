@@ -6,16 +6,15 @@
 
 //! SVGAnimatedString, https://svgwg.org/svg2-draft/types.html#InterfaceSVGAnimatedString
 
-use core::ffi::c_void;
-
 use ak::{Utf16FlyString, Utf16String};
-use libjs_rust::api::{Trace, Vm};
+use libjs_rust::api::Trace;
 
-use crate::bindings::interface::{InterfaceCell, Wrappable, allocate, cell_into_abi};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::WebIdlResult;
+use crate::bindings::dom_node::DomNode;
+use crate::bindings::interface::{Ref, Wrappable, allocate};
+use crate::bindings::world::BrandedCallContext;
 use crate::dom::element::CppElement;
-
-const XLINK_NAMESPACE: &str = "http://www.w3.org/1999/xlink";
+use crate::svg::reflection::reflected_object;
 
 /// The deprecated attribute that an SVGAnimatedString additionally reflects: ‘xlink:href’, the only one there is.
 #[derive(Clone)]
@@ -28,9 +27,9 @@ struct DeprecatedReflectedAttribute {
 impl DeprecatedReflectedAttribute {
     fn xlink_href() -> Self {
         Self {
-            local_name: Utf16FlyString::from_utf8("href"),
-            prefix: Utf16FlyString::from_utf8("xlink"),
-            namespace: Utf16FlyString::from_utf8(XLINK_NAMESPACE),
+            local_name: ak::fly_string!("href"),
+            prefix: ak::fly_string!("xlink"),
+            namespace: ak::fly_string!("http://www.w3.org/1999/xlink"),
         }
     }
 
@@ -50,6 +49,20 @@ pub(crate) struct SVGAnimatedString {
 }
 
 impl Wrappable for SVGAnimatedString {}
+
+impl SVGAnimatedString {
+    /// The SVGAnimatedString of the reflecting IDL attribute of `this` that reflects `attribute`, which additionally
+    /// reflects the deprecated ‘xlink:href’ attribute if `reflects_xlink_href` is true.
+    pub(crate) fn reflect(this: &DomNode, attribute: &'static str, reflects_xlink_href: bool) -> Ref<Self> {
+        reflected_object(this, attribute, 0, None, |vm, element, reflected_attribute| {
+            allocate(vm, |_| Self {
+                element,
+                reflected_attribute,
+                deprecated_reflected_attribute: reflects_xlink_href.then(DeprecatedReflectedAttribute::xlink_href),
+            })
+        })
+    }
+}
 
 impl SVGAnimatedString {
     fn reflected_attribute_value(&self) -> Option<Utf16String> {
@@ -82,12 +95,12 @@ impl SVGAnimatedString {
     }
 
     // https://svgwg.org/svg2-draft/types.html#__svg__SVGAnimatedString__baseVal
-    pub(crate) fn base_val(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn base_val(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.value())
     }
 
     // https://svgwg.org/svg2-draft/types.html#__svg__SVGAnimatedString__baseVal
-    pub(crate) fn set_base_val(&self, _: &mut CallContext, base_val: Utf16String) -> WebIdlResult<()> {
+    pub(crate) fn set_base_val(&self, _: &BrandedCallContext<'_>, base_val: Utf16String) -> WebIdlResult<()> {
         // 1. If the reflected attribute is not present, the SVGAnimatedString object is defined to additionally
         //    reflect a second, deprecated attribute, and that deprecated attribute is present, then set that
         //    deprecated attribute to the specified value.
@@ -110,35 +123,7 @@ impl SVGAnimatedString {
     }
 
     // https://svgwg.org/svg2-draft/types.html#__svg__SVGAnimatedString__animVal
-    pub(crate) fn anim_val(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn anim_val(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.value())
     }
-}
-
-/// A new SVGAnimatedString of the attribute of the element with the name, a raw AK::Utf16String that C++ hands over,
-/// which additionally reflects the deprecated ‘xlink:href’ attribute if `reflects_xlink_href` is true.
-///
-/// # Safety
-///
-/// `element` must be a live SVGElement.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_svg_animated_string_create(
-    element: *mut c_void,
-    reflected_attribute: Utf16String,
-    reflects_xlink_href: bool,
-) -> *mut c_void {
-    let vm = Vm::of_this_thread();
-    // SAFETY: The caller passes a live element.
-    let element = unsafe { CppElement::from_raw(element) };
-    cell_into_abi(allocate(vm, |_| SVGAnimatedString {
-        element,
-        reflected_attribute: Utf16FlyString::from_utf16_string(&reflected_attribute),
-        deprecated_reflected_attribute: reflects_xlink_href.then(DeprecatedReflectedAttribute::xlink_href),
-    }))
-}
-
-/// The baseVal of the SVGAnimatedString that `animated_string` is, with a reference of its own.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_svg_animated_string_base_val(animated_string: &InterfaceCell) -> usize {
-    animated_string.implementation::<SVGAnimatedString>().value().into_raw()
 }

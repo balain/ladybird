@@ -10,8 +10,9 @@ use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::{Trace, Vm};
 use libweb_rust::parse_svg_transform;
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::dom::element::CppElement;
 use crate::geometry::dictionaries::DOMMatrix2DInit;
 use crate::geometry::dom_matrix_read_only::DOMMatrixReadOnly;
@@ -20,7 +21,7 @@ use crate::svg::svg_list::{
     SVGList, SVGListInterface, detach_and_remove_all, ensure_not_read_only, reserialize_reflected_attribute,
     svg_list_members, synchronize_items,
 };
-use crate::svg::svg_transform::{self, SVGTransform, Value};
+use crate::svg::svg_transform::{self, SVGTransform, TransformValue};
 
 // https://svgwg.org/svg2-draft/coords.html#InterfaceSVGTransformList
 #[derive(Trace)]
@@ -97,11 +98,19 @@ impl SVGTransformList {
         //    is not present or invalid).
         // NB: The initial value of the transform presentation attributes is none, which is also what an invalid value
         //     is treated as. A value of none has no transform functions.
-        let value: Vec<Value> = parse_svg_transform(this.list.attribute_value().as_units())
-            .unwrap_or_default()
-            .into_iter()
-            .map(Value::from_transform)
-            .collect();
+        let attribute = this.list.attribute_value();
+        let values = if this.list.is_read_only() {
+            // SAFETY: The bindings synchronize reflected attributes on the main thread.
+            let main_thread = unsafe { libweb_rust::dom::bindings::OnMainThreadByContract::new() };
+            libweb_rust::svg_animation::sample_transform_list(
+                main_thread,
+                this.list.element().cell(),
+                attribute.as_units(),
+            )
+        } else {
+            parse_svg_transform(attribute.as_units()).unwrap_or_default()
+        };
+        let value: Vec<TransformValue> = values.into_iter().map(TransformValue::from_transform).collect();
         synchronize_items(
             this,
             vm,
@@ -114,14 +123,17 @@ impl SVGTransformList {
     // https://svgwg.org/svg2-draft/coords.html#__svg__SVGTransformList__createSVGTransformFromMatrix
     pub(crate) fn create_svg_transform_from_matrix(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         matrix: DOMMatrix2DInit,
     ) -> WebIdlResult<Ref<SVGTransform>> {
         create_svg_transform_from_matrix(cx.vm(), &matrix)
     }
 
     // https://svgwg.org/svg2-draft/coords.html#__svg__SVGTransformList__consolidate
-    pub(crate) fn consolidate(this: &Ref<Self>, cx: &mut CallContext) -> WebIdlResult<Option<Ref<SVGTransform>>> {
+    pub(crate) fn consolidate(
+        this: &Ref<Self>,
+        cx: &BrandedCallContext<'_>,
+    ) -> WebIdlResult<Option<Ref<SVGTransform>>> {
         let vm = cx.vm();
 
         // 1. If the SVGTransformList object is read only, then throw a NoModificationAllowedError.

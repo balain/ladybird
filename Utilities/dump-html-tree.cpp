@@ -11,6 +11,8 @@
 #include <LibCore/ElapsedTimer.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/File.h>
+#include <LibGC/Cell.h>
+#include <LibGC/Heap.h>
 #include <LibGfx/Color.h>
 #include <LibGfx/Palette.h>
 #include <LibMain/Main.h>
@@ -42,9 +44,9 @@ class DumpHTMLTreePageClient final : public Web::PageClient {
     GC_DECLARE_ALLOCATOR(DumpHTMLTreePageClient);
 
 public:
-    static GC::Ref<DumpHTMLTreePageClient> create(JS::VM& vm)
+    static GC::Ref<DumpHTMLTreePageClient> create()
     {
-        return vm.heap().allocate<DumpHTMLTreePageClient>();
+        return GC::Heap::the().allocate<DumpHTMLTreePageClient>();
     }
 
     virtual ~DumpHTMLTreePageClient() override = default;
@@ -81,7 +83,7 @@ private:
         m_palette_impl = Gfx::PaletteImpl::create_with_anonymous_buffer(buffer);
     }
 
-    virtual void visit_edges(JS::Cell::Visitor& visitor) override
+    virtual void visit_edges(GC::Cell::Visitor& visitor) override
     {
         Base::visit_edges(visitor);
         visitor.visit(m_page);
@@ -294,7 +296,7 @@ static GC::Ref<Web::DOM::Document> parse_html(Web::Page& page, Web::DOM::Documen
     document->set_custom_element_registry(Web::HTML::CustomElementRegistry::create_global(*document));
 
     auto parser = Web::HTML::HTMLParser::create_from_byte_string(document, input, Web::HTML::ParserScriptingMode::Disabled, "UTF-8"sv);
-    parser->run(URL::about_blank());
+    parser->run_and_record_source();
     return document;
 }
 
@@ -347,8 +349,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     Web::Platform::FontPlugin::install(*new Web::Platform::FontPlugin(false));
     Web::Bindings::initialize_agent(Web::HTML::AgentType::SimilarOriginWindow);
 
-    auto& vm = Web::Bindings::main_thread_vm();
-    auto page_client = DumpHTMLTreePageClient::create(vm);
+    auto page_client = DumpHTMLTreePageClient::create();
     auto page = Web::Page::create(page_client);
     page->set_is_scripting_enabled(false);
     page_client->set_page(page);

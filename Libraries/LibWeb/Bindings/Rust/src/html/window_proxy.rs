@@ -6,59 +6,249 @@
 
 //! The internal methods of the WindowProxy exotic object,
 //! https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-windowproxy-exotic-object, as the hooks of its host
-//! class. LibWeb's C++ code keeps the WindowProxy and its [[Window]], in the host data of the object.
+//! class. LibWeb's C++ code keeps the WindowProxy and its [[Window]], in the host data of the object. The object is
+//! created here, in the realm that first hands the WindowProxy to script, and follows its [[Window]] here: into the
+//! realm that the [[Window]] has in the wrapper world of the WindowProxy.
 
 use core::ffi::c_void;
+use core::ptr::NonNull;
 
 use libjs_rust::api::{
-    Gc, JSCompletion, JSGetCacheMetadata, JSHostObjectHooks, JSObject, JSPropertyDescriptor, JSPropertyKey,
-    JSSetCacheMetadata, JSValue, JSValueSink, Must, Object, PrimitiveString, PropertyDescriptor, PropertyKey,
-    PropertyLookupPhase, ThrowCompletionOr, Value, Vm, append_to_sink_of_hook, completion_into_abi,
-    get_cache_metadata_lent_to_hook, lookup_phase_lent_to_hook, object_from_abi, property_descriptor_for_hook,
-    property_descriptor_lent_to_hook, property_key_lent_to_hook,
+    Gc, HostObject, JS_HOST_CLASS_IS_PLATFORM_OBJECT, JS_HOST_CLASS_MAY_INTERFERE_WITH_INDEXED_PROPERTY_ACCESS,
+    JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS, JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE,
+    JS_HOST_CLASS_NOT_ELIGIBLE_FOR_OWN_PROPERTY_ENUMERATION_FAST_PATH, JS_HOST_CLASS_OBJECT,
+    JS_HOST_CLASS_REQUIRES_SLOW_ADD_OWN_PROPERTY, JSCompletion, JSGetCacheMetadata, JSHostClass, JSHostObjectHooks,
+    JSObject, JSPropertyDescriptor, JSPropertyKey, JSSetCacheMetadata, JSValue, JSValueSink, Must, Object,
+    PrimitiveString, PropertyDescriptor, PropertyKey, PropertyLookupPhase, Realm, ThrowCompletionOr, Value, Vm,
+    append_to_sink_of_hook, completion_into_abi, get_cache_metadata_lent_to_hook, host_data_of,
+    lookup_phase_lent_to_hook, object_from_abi, property_descriptor_for_hook, property_descriptor_lent_to_hook,
+    property_key_lent_to_hook,
 };
 
+use crate::bindings::conversions::{
+    window_proxy_cell, window_proxy_from_object, window_proxy_object, window_proxy_of_realm,
+};
 use crate::bindings::cpp_cell::vm_of_cell;
+use crate::bindings::realm_data::wrapper_world_if_set_up;
+use crate::bindings::world_boundary::verify_value_is_of_world_of_realm;
+use crate::bindings::world_realms::realm_of_world_for_window;
+use crate::bindings::wrapper::{main_world_wrapper, preserve_wrapper, wrap_wrappable_in_realm};
 use crate::html::cross_origin::{
     CrossOriginObject, cross_origin_get, cross_origin_get_own_property_helper, cross_origin_own_property_keys,
     cross_origin_property_fallback, cross_origin_security_error, cross_origin_set,
 };
 
 unsafe extern "C" {
-    /// W's wrapper in the realm of the WindowProxy, with whether that realm is of the main world, if
-    /// IsPlatformObjectSameOrigin(W) is true, and null otherwise, where W is the value of the [[Window]] internal slot of
-    /// the WindowProxy.
-    fn web_html_window_proxy_same_origin_window_wrapper(
-        object: *mut JSObject,
-        is_of_main_world: &mut bool,
-    ) -> *mut JSObject;
+    /// The exotic object of the WindowProxy, or null if no realm handed it to script yet.
+    fn web_html_window_proxy_object(window_proxy: *mut c_void) -> *mut c_void;
+
+    /// Makes the exotic object, which has none yet, that of the WindowProxy.
+    fn web_html_window_proxy_set_object(window_proxy: *mut c_void, object: *mut c_void);
+
+    /// W, as its Bindings::Wrappable, if it is a Window of this process, and null otherwise, where W is the value of
+    /// the [[Window]] internal slot of the WindowProxy.
+    fn web_html_window_proxy_window(window_proxy: *mut c_void) -> *mut c_void;
+
+    /// W, as its Bindings::Wrappable, if IsPlatformObjectSameOrigin(W) is true, and null otherwise, where W is the
+    /// value of the [[Window]] internal slot of the WindowProxy.
+    fn web_html_window_proxy_same_origin_window(window_proxy: *mut c_void) -> *mut c_void;
 
     /// IsPlatformObjectSameOrigin(W).
-    fn web_html_window_proxy_is_same_origin(object: *mut JSObject) -> bool;
+    fn web_html_window_proxy_is_same_origin(window_proxy: *mut c_void) -> bool;
 
     /// The size of the document-tree child navigables of W's associated Document.
-    fn web_html_window_proxy_document_tree_child_navigable_count(object: *mut JSObject) -> u32;
+    fn web_html_window_proxy_document_tree_child_navigable_count(window_proxy: *mut c_void) -> u32;
 
     /// The active WindowProxy, or null, of the document-tree child navigable of W's associated Document at the index
     /// in their order, if there is one at the index.
-    fn web_html_window_proxy_document_tree_child_navigable(object: *mut JSObject, index: u32, value: &mut u64) -> bool;
+    fn web_html_window_proxy_document_tree_child_navigable(
+        window_proxy: *mut c_void,
+        index: u32,
+        active_window_proxy: &mut *mut c_void,
+    ) -> bool;
 
     /// The active WindowProxy, or null, of the named object of W with the name, if the name, a borrowed
     /// AK::Utf16FlyString, is in W's document-tree child navigable target name property set.
     fn web_html_window_proxy_document_tree_child_navigable_target_named(
-        object: *mut JSObject,
+        window_proxy: *mut c_void,
         name: usize,
-        value: &mut u64,
+        active_window_proxy: &mut *mut c_void,
     ) -> bool;
-
-    /// The object whose [[CrossOriginPropertyDescriptorMap]] CrossOriginGetOwnPropertyHelper(W, P) uses.
-    fn web_html_window_proxy_cross_origin_object(object: *mut JSObject) -> *mut JSObject;
 }
 
-/// The hooks of the host class of WindowProxy objects, which C++ defines.
+/// The host class of WindowProxy objects.
+pub(crate) static WINDOW_PROXY_CLASS: JSHostClass = JSHostClass::new(
+    JS_HOST_CLASS_OBJECT,
+    "WindowProxy",
+    None,
+    (&raw const WINDOW_PROXY_HOOKS).cast(),
+    JS_HOST_CLASS_IS_PLATFORM_OBJECT
+        | JS_HOST_CLASS_REQUIRES_SLOW_ADD_OWN_PROPERTY
+        | JS_HOST_CLASS_NOT_ELIGIBLE_FOR_OWN_PROPERTY_ENUMERATION_FAST_PATH
+        | JS_HOST_CLASS_MAY_INTERFERE_WITH_INDEXED_PROPERTY_ACCESS
+        | JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE
+        | JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS,
+);
+
+/// A new exotic object of the WindowProxy, an HTML::WindowProxy, in the realm.
+///
+/// NB: Direct getters read the wrappable slot of any platform object without checking what it holds, so it stays
+///     empty here. [[Window]] is not an implementation object that this proxy wraps.
+fn create_window_proxy_object(vm: &Vm, realm: Gc<Realm>, window_proxy: NonNull<c_void>) -> Gc<Object> {
+    // SAFETY: The class is of the object kind, and the WindowProxy is a live cell, which the object keeps alive.
+    let object = unsafe { HostObject::create(vm, realm, &WINDOW_PROXY_CLASS, None, None, Some(window_proxy)) };
+    object.upcast::<Object>()
+}
+
+/// The exotic object of the WindowProxy, an HTML::WindowProxy, if a realm handed the WindowProxy to script.
+///
+/// # Safety
+///
+/// `window_proxy` must be a live HTML::WindowProxy.
+pub(crate) unsafe fn window_proxy_object_if_created(window_proxy: NonNull<c_void>) -> Option<Gc<Object>> {
+    // SAFETY: Guaranteed by the caller.
+    let object = NonNull::new(unsafe { web_html_window_proxy_object(window_proxy.as_ptr()) })?;
+    // SAFETY: The WindowProxy keeps its object alive.
+    Some(unsafe { Gc::from_non_null(object.cast()) })
+}
+
+/// The exotic object of the WindowProxy, an HTML::WindowProxy, which this creates in the realm if no realm handed the
+/// WindowProxy to script before.
+///
+/// # Safety
+///
+/// `window_proxy` must be a live HTML::WindowProxy, and `realm` a realm of LibWeb.
+pub(crate) unsafe fn ensure_window_proxy_object(
+    vm: &Vm,
+    window_proxy: NonNull<c_void>,
+    realm: Gc<Realm>,
+) -> Gc<Object> {
+    // SAFETY: Guaranteed by the caller.
+    if let Some(object) = unsafe { window_proxy_object_if_created(window_proxy) } {
+        return object;
+    }
+    let object = create_window_proxy_object(vm, realm, window_proxy);
+    // SAFETY: Guaranteed by the caller, and the object is new.
+    unsafe { web_html_window_proxy_set_object(window_proxy.as_ptr(), object.as_ptr().cast()) };
+    // SAFETY: Guaranteed by the caller.
+    let window = NonNull::new(unsafe { web_html_window_proxy_window(window_proxy.as_ptr()) });
+    if window.is_some() {
+        // SAFETY: C++ returns a live Window.
+        unsafe { follow_window(vm, object, window) };
+    }
+    object
+}
+
+/// Whether the WindowProxy object in the realm is of the main world. Only a proxy of the main world that stands for a
+/// Window of another process is in the empty realm: that of another world is in a realm of its world.
+fn is_of_main_world(vm: &Vm, realm: Gc<Realm>) -> bool {
+    realm == vm.empty_realm() || wrapper_world_if_set_up(vm, realm).is_some_and(|world| world.is_main_world())
+}
+
+/// Retargets the WindowProxy object at its [[Window]], a Window of this process, or at none for one of another process.
+///
+/// # Safety
+///
+/// `window` must be absent or the start of the cell of a live Window.
+unsafe fn follow_window(vm: &Vm, object: Gc<Object>, window: Option<NonNull<c_void>>) {
+    let realm = object.shape().realm();
+    if !is_of_main_world(vm, realm) {
+        object.set_prototype(vm, None);
+        // NB: The proxy of a world other than the main one goes to the realm that its [[Window]], a Window of this
+        //     process, has in the world, which this creates if there is none, so that it does not pin the realm of a
+        //     Window it followed before, and so that the realm of a call on it is that of its [[Window]], as for the
+        //     main world. One that a realm that is being set up creates stays there, as the realm is that of the Window
+        //     it is created for, see follow_window_of_global_this_value(). One whose [[Window]] is of another process
+        //     stays where it is.
+        let (Some(world), Some(window)) = (wrapper_world_if_set_up(vm, realm), window) else {
+            return;
+        };
+        // SAFETY: Guaranteed by the caller.
+        let window_realm = unsafe { realm_of_world_for_window(vm, world, window) };
+        if object.shape().realm() != window_realm {
+            object.set_realm_and_prototype(vm, window_realm, None);
+        }
+        return;
+    }
+
+    let Some(window) = window else {
+        // A Window of another process has no realm here, so the proxy belongs to none instead of pinning the realm of
+        // the Window it followed.
+        object.set_realm_and_prototype(vm, vm.empty_realm(), None);
+        return;
+    };
+
+    // OPTIMIZATION: Model the current Window wrapper as an engine-internal prototype of the stable WindowProxy.
+    //               WindowProxy's [[GetPrototypeOf]] still exposes Window's public prototype, while ordinary property
+    //               caches can guard and load through this hidden link. Retargeting the proxy after navigation changes
+    //               its shape and invalidates those caches naturally.
+
+    // The proxy's shape keeps its realm alive, so it follows the Window instead of pinning the realm it was created in.
+    // SAFETY: Guaranteed by the caller.
+    let window_wrapper = unsafe { main_world_wrapper(window) }.expect("a Window has a wrapper in its principal realm");
+    object.set_realm_and_prototype(vm, window_wrapper.shape().realm(), Some(window_wrapper));
+}
+
+/// Retargets the WindowProxy object that is the global this value of a new realm of a world other than the main one, if
+/// it is one, at its [[Window]], once the realm is set up. A proxy that the realm created while it was being set up is
+/// in the realm, whose Window may not be the [[Window]] of the proxy when the realm is for a Window that is no longer the
+/// active one of its browsing context.
+pub(crate) fn follow_window_of_global_this_value(vm: &Vm, realm: Gc<Realm>) {
+    let global_this_value = realm.global_environment().global_this_value();
+    let Some(window_proxy) = window_proxy_from_object(global_this_value) else {
+        return;
+    };
+    // SAFETY: The object keeps its WindowProxy alive.
+    let window = NonNull::new(unsafe { web_html_window_proxy_window(window_proxy_cell(window_proxy)) });
+    // SAFETY: C++ returns null or a live Window.
+    unsafe { follow_window(vm, global_this_value, window) };
+}
+
+/// Creates the exotic object of a WindowProxy, an HTML::WindowProxy, whose [[Window]] is of another process, in no
+/// realm.
+///
+/// # Safety
+///
+/// `window_proxy` must be a live HTML::WindowProxy without an object.
 #[unsafe(no_mangle)]
-#[allow(non_upper_case_globals, reason = "C++ names the hooks by this symbol")]
-pub static web_html_window_proxy_hooks: JSHostObjectHooks = JSHostObjectHooks {
+pub unsafe extern "C" fn web_html_create_window_proxy_object_in_no_realm(window_proxy: NonNull<c_void>) -> *mut c_void {
+    let vm = Vm::of_this_thread();
+    create_window_proxy_object(vm, vm.empty_realm(), window_proxy)
+        .as_ptr()
+        .cast()
+}
+
+/// Retargets the exotic object of a WindowProxy at its new [[Window]], given as its Bindings::Wrappable, or null for a
+/// Window of another process.
+///
+/// # Safety
+///
+/// `object` must be a live WindowProxy object, and `window` null or the start of the cell of a live Window.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_html_window_proxy_object_did_change_window(object: NonNull<c_void>, window: *mut c_void) {
+    let vm = Vm::of_this_thread();
+    // SAFETY: Guaranteed by the caller.
+    unsafe { follow_window(vm, Gc::from_non_null(object.cast()), NonNull::new(window)) };
+}
+
+/// The WindowProxy, an HTML::WindowProxy, whose exotic object is the [[GlobalThisValue]] of the [[GlobalEnv]] of the
+/// relevant realm of the Window, given as its Bindings::Wrappable.
+///
+/// # Safety
+///
+/// `window` must be the start of the cell of a live Window of a browsing context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_html_global_this_window_proxy_of_window(window: NonNull<c_void>) -> *mut c_void {
+    // SAFETY: Guaranteed by the caller.
+    let window_wrapper = unsafe { main_world_wrapper(window) }.expect("a Window has a wrapper in its principal realm");
+    let global_this_value = window_wrapper.shape().realm().global_environment().global_this_value();
+    host_data_of(&global_this_value)
+        .expect("the global this value of a Window is a WindowProxy")
+        .as_ptr()
+}
+
+/// The hooks of the host class of WindowProxy objects.
+static WINDOW_PROXY_HOOKS: JSHostObjectHooks = JSHostObjectHooks {
     get_prototype_of: Some(get_prototype_of),
     set_prototype_of: Some(set_prototype_of),
     is_extensible: Some(is_extensible),
@@ -72,15 +262,14 @@ pub static web_html_window_proxy_hooks: JSHostObjectHooks = JSHostObjectHooks {
     own_property_keys: Some(own_property_keys),
     is_cacheable_for_inherited_property: None,
     error_data: None,
-    finalize: None,
     get_indexed_value: None,
+    has_own_index: None,
     preserve_identity: None,
 };
 
 /// A WindowProxy object that a hook runs on.
 #[derive(Clone, Copy)]
 struct WindowProxy {
-    pointer: *mut JSObject,
     object: Gc<Object>,
 }
 
@@ -94,7 +283,6 @@ impl WindowProxy {
         unsafe {
             (
                 Self {
-                    pointer,
                     object: object_from_abi(pointer),
                 },
                 vm_of_cell(pointer.cast_const().cast::<c_void>()),
@@ -102,62 +290,94 @@ impl WindowProxy {
         }
     }
 
+    /// The HTML::WindowProxy that the object is of, which its host data holds.
+    #[inline(always)]
+    fn cell(self) -> *mut c_void {
+        host_data_of(&self.object)
+            .expect("the object of a WindowProxy holds the WindowProxy")
+            .as_ptr()
+    }
+
     /// W's wrapper in the realm of this WindowProxy, with whether the realm is of the main world, if
     /// IsPlatformObjectSameOrigin(W) is true.
     #[inline(always)]
-    fn same_origin_window(self) -> Option<(Gc<Object>, bool)> {
-        let mut is_of_main_world = false;
-        // SAFETY: The object is a live WindowProxy object.
-        let window = unsafe { web_html_window_proxy_same_origin_window_wrapper(self.pointer, &mut is_of_main_world) };
-        // SAFETY: C++ returns null or a live wrapper.
-        (!window.is_null()).then(|| (unsafe { object_from_abi(window) }, is_of_main_world))
+    fn same_origin_window(self, vm: &Vm) -> Option<(Gc<Object>, bool)> {
+        // SAFETY: The WindowProxy is live.
+        let window = NonNull::new(unsafe { web_html_window_proxy_same_origin_window(self.cell()) })?;
+        let realm = self.object.shape().realm();
+        // SAFETY: C++ returns a live Window, and a same-origin Window is in a realm of LibWeb.
+        let wrapper = unsafe { wrap_wrappable_in_realm(vm, realm, window) };
+        Some((wrapper, is_of_main_world(vm, realm)))
     }
 
     /// IsPlatformObjectSameOrigin(W).
     #[inline(always)]
     fn is_platform_object_same_origin(self) -> bool {
-        // SAFETY: The object is a live WindowProxy object.
-        unsafe { web_html_window_proxy_is_same_origin(self.pointer) }
+        // SAFETY: The WindowProxy is live.
+        unsafe { web_html_window_proxy_is_same_origin(self.cell()) }
     }
 
     fn document_tree_child_navigable_count(self) -> u32 {
-        // SAFETY: The object is a live WindowProxy object.
-        unsafe { web_html_window_proxy_document_tree_child_navigable_count(self.pointer) }
+        // SAFETY: The WindowProxy is live.
+        unsafe { web_html_window_proxy_document_tree_child_navigable_count(self.cell()) }
     }
 
     /// The active WindowProxy of children[index], where children is the sorted document-tree child navigables of W's
     /// associated Document, if index is less than children's size.
-    fn document_tree_child_navigable(self, index: u32) -> Option<Value> {
-        let mut value = 0;
-        // SAFETY: The object is a live WindowProxy object.
-        unsafe { web_html_window_proxy_document_tree_child_navigable(self.pointer, index, &mut value) }.then(|| {
-            // SAFETY: C++ writes null or a live WindowProxy object.
-            unsafe { Value::from_raw(value) }
-        })
+    fn document_tree_child_navigable(self, vm: &Vm, index: u32) -> Option<Value> {
+        let mut active_window_proxy = core::ptr::null_mut();
+        // SAFETY: The WindowProxy is live.
+        unsafe { web_html_window_proxy_document_tree_child_navigable(self.cell(), index, &mut active_window_proxy) }
+            .then(|| self.active_window_proxy_value(vm, active_window_proxy))
     }
 
     /// The active WindowProxy of the named object of W with the name P, if P is in W's document-tree child navigable
     /// target name property set.
-    fn document_tree_child_navigable_target_named(self, name: &ak::Utf16FlyString) -> Option<Value> {
-        let mut value = 0;
-        // SAFETY: The object is a live WindowProxy object, and C++ borrows the name for the call.
+    fn document_tree_child_navigable_target_named(self, vm: &Vm, name: &ak::Utf16FlyString) -> Option<Value> {
+        let mut active_window_proxy = core::ptr::null_mut();
+        // SAFETY: The WindowProxy is live, and C++ borrows the name for the call.
         unsafe {
             web_html_window_proxy_document_tree_child_navigable_target_named(
-                self.pointer,
+                self.cell(),
                 name.raw_identity(),
-                &mut value,
+                &mut active_window_proxy,
             )
         }
-        .then(|| {
-            // SAFETY: C++ writes null or a live WindowProxy object.
-            unsafe { Value::from_raw(value) }
-        })
+        .then(|| self.active_window_proxy_value(vm, active_window_proxy))
+    }
+
+    /// The object of an active WindowProxy that C++ wrote, of the main world, as script of the wrapper world of this
+    /// WindowProxy sees it, or null.
+    fn active_window_proxy_value(self, vm: &Vm, active_window_proxy: *mut c_void) -> Value {
+        let realm = self.object.shape().realm();
+        let window_proxy = if is_of_main_world(vm, realm) {
+            // SAFETY: C++ writes null or a live WindowProxy of the main world, which is in a realm of that world.
+            unsafe { window_proxy_object(active_window_proxy) }
+        } else {
+            // SAFETY: C++ writes null or a live WindowProxy, and the realm of a WindowProxy of another world is LibWeb's.
+            unsafe { window_proxy_of_realm(active_window_proxy, realm) }
+        };
+        let value = window_proxy.map_or(Value::NULL, |window_proxy| Value::from_object(window_proxy.wrapper()));
+        verify_value_is_of_world_of_realm(vm, realm, value, "the child navigable of", &|| "WindowProxy".into());
+        value
     }
 
     /// CrossOriginGetOwnPropertyHelper(W, P).
     fn cross_origin_get_own_property_helper(self, vm: &Vm, property_key: &PropertyKey) -> Option<PropertyDescriptor> {
-        // SAFETY: The object is a live WindowProxy object, and C++ returns a live object.
-        let object = unsafe { object_from_abi(web_html_window_proxy_cross_origin_object(self.pointer)) };
+        // SAFETY: The WindowProxy is live.
+        let object = match NonNull::new(unsafe { web_html_window_proxy_window(self.cell()) }) {
+            // NB: The map of W's wrapper in the realm of the WindowProxy holds the cross-origin property descriptors
+            //     that the WindowProxy hands out, so the wrapper lives as long as W does from now on, and later
+            //     accesses through the WindowProxy reuse them.
+            Some(window) => {
+                // SAFETY: C++ returns a live Window, and the realm of a proxy of a Window of this process is LibWeb's.
+                let wrapper = unsafe { wrap_wrappable_in_realm(vm, self.object.shape().realm(), window) };
+                preserve_wrapper(vm, wrapper);
+                wrapper
+            }
+            // A Window hosted by another process uses the map of the WindowProxy object.
+            None => self.object,
+        };
         cross_origin_get_own_property_helper(vm, object, CrossOriginObject::Window, property_key)
     }
 }
@@ -170,7 +390,7 @@ unsafe extern "C" fn get_prototype_of(object: *mut JSObject) -> JSCompletion {
     // 1. Let W be the value of the [[Window]] internal slot of this.
 
     // 2. If IsPlatformObjectSameOrigin(W) is true, then return ! OrdinaryGetPrototypeOf(W).
-    if let Some((window, _)) = this.same_origin_window() {
+    if let Some((window, _)) = this.same_origin_window(vm) {
         return completion_into_abi(Ok(window.internal_get_prototype_of(vm).must()));
     }
 
@@ -238,7 +458,7 @@ fn window_proxy_get_own_property(
         //    1. Sort children in ascending order, with navigableA being less than navigableB if navigableA's
         //       container was inserted into W's associated Document earlier than navigableB's container was.
         //    2. Set value to children[index]'s active WindowProxy.
-        let value = this.document_tree_child_navigable(index);
+        let value = this.document_tree_child_navigable(vm, index);
 
         // 5. If value is undefined, then:
         let Some(value) = value else {
@@ -269,7 +489,7 @@ fn window_proxy_get_own_property(
     // 3. If IsPlatformObjectSameOrigin(W) is true, then return ! OrdinaryGetOwnProperty(W, P).
     // NOTE: This is a willful violation of the JavaScript specification's invariants of the essential internal methods
     //       to maintain compatibility with existing web content. See tc39/ecma262 issue #672 for more information.
-    if let Some((window, _)) = this.same_origin_window() {
+    if let Some((window, _)) = this.same_origin_window(vm) {
         return window.internal_get_own_property(vm, property_key);
     }
 
@@ -283,7 +503,7 @@ fn window_proxy_get_own_property(
 
     // 6. If property is undefined and P is in W's document-tree child navigable target name property set, then:
     if property_key.is_string()
-        && let Some(value) = this.document_tree_child_navigable_target_named(property_key.as_string())
+        && let Some(value) = this.document_tree_child_navigable_target_named(vm, property_key.as_string())
     {
         // 1. Let value be the active WindowProxy of the named object of W with the name P.
 
@@ -328,7 +548,7 @@ unsafe extern "C" fn define_own_property(
     let same_origin_window = if property_key.is_number() {
         this.is_platform_object_same_origin().then_some(None)
     } else {
-        this.same_origin_window().map(|(window, _)| Some(window))
+        this.same_origin_window(vm).map(|(window, _)| Some(window))
     };
     let result = if let Some(window) = same_origin_window {
         match window {
@@ -382,7 +602,7 @@ unsafe extern "C" fn get(
     // NOTE: this is passed rather than W as OrdinaryGet and CrossOriginGet will invoke the [[GetOwnProperty]] internal
     //       method.
     if !property_key.is_number() {
-        if let Some((window, is_of_main_world)) = this.same_origin_window() {
+        if let Some((window, is_of_main_world)) = this.same_origin_window(vm) {
             // OPTIMIZATION: For non-index properties, [[GetOwnProperty]] and [[GetPrototypeOf]] on a same-origin
             //               WindowProxy both delegate to its Window object. Start OrdinaryGet there directly so stable
             //               accessor results and other ordinary lookup optimizations remain available.
@@ -453,7 +673,7 @@ unsafe extern "C" fn set(
         return completion_into_abi(Ok(false));
     }
     if !property_key.is_number()
-        && let Some((window, _)) = this.same_origin_window()
+        && let Some((window, _)) = this.same_origin_window(vm)
     {
         // 2. Return ? OrdinarySet(W, P, V, Receiver).
         return completion_into_abi(window.internal_set(
@@ -491,7 +711,7 @@ unsafe extern "C" fn delete_property(object: *mut JSObject, property_key: JSProp
         return completion_into_abi(Ok(descriptor.is_none()));
     }
     if !property_key.is_number()
-        && let Some((window, _)) = this.same_origin_window()
+        && let Some((window, _)) = this.same_origin_window(vm)
     {
         // 2. Return ? OrdinaryDelete(W, P).
         return completion_into_abi(window.internal_delete(vm, property_key));
@@ -527,7 +747,7 @@ unsafe extern "C" fn own_property_keys(object: *mut JSObject, keys: *mut JSValue
 
     // 4. If IsPlatformObjectSameOrigin(W) is true, then return the concatenation of keys and
     //    OrdinaryOwnPropertyKeys(W).
-    if let Some((window, _)) = this.same_origin_window() {
+    if let Some((window, _)) = this.same_origin_window(vm) {
         let own_keys = window.internal_own_property_keys(vm).must();
         for index in 0..own_keys.len() {
             append(own_keys.get(index).expect("the index is in bounds"));

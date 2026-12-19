@@ -31,11 +31,6 @@ static CacheDigest digest_from_ffi(FFI::FfiCacheDigest const& digest)
     return CacheDigest::from_bytes({ digest.bytes, sizeof(digest.bytes) }).release_value();
 }
 
-static void append_byte_string_from_ffi(void* ctx, ReadonlyBytes bytes)
-{
-    static_cast<Vector<ByteString>*>(ctx)->append(ByteString { bytes });
-}
-
 static void append_header_from_ffi(void* ctx, ReadonlyBytes name, ReadonlyBytes value)
 {
     static_cast<HeaderList*>(ctx)->append({ ByteString { name }, ByteString { value } });
@@ -51,20 +46,6 @@ String serialize_url_for_cache_storage(URL::URL const& url)
     return url.serialize(URL::ExcludeFragment::Yes);
 }
 
-CacheKey create_cache_key(StringView url, StringView method)
-{
-    return { MUST(String::from_utf8(url)), MUST(String::from_utf8(method)) };
-}
-
-// https://httpwg.org/specs/rfc9111.html#caching.negotiated.responses
-Optional<Vector<ByteString>> vary_field_names(HeaderList const& response_headers)
-{
-    Vector<ByteString> field_names;
-    if (!FFI::http_vary_field_names(lend_to_ffi(response_headers).span(), &field_names, append_byte_string_from_ffi))
-        return {};
-    return field_names;
-}
-
 Optional<CacheDigest> create_vary_key(HeaderList const& request_headers, HeaderList const& response_headers)
 {
     FFI::FfiCacheDigest vary_key {};
@@ -77,17 +58,6 @@ Optional<CacheDigest> create_vary_key(HeaderList const& request_headers, HeaderL
 bool is_cacheable(StringView method, HTTP::HeaderList const& request_headers)
 {
     return FFI::http_is_cacheable_request(method.bytes(), lend_to_ffi(request_headers).span());
-}
-
-// https://httpwg.org/specs/rfc9110.html#preconditions
-bool has_preconditions(HeaderList const& request_headers)
-{
-    return FFI::http_has_preconditions(lend_to_ffi(request_headers).span());
-}
-
-bool request_permits_stale_responses(CacheMode cache_mode, HeaderList const& request_headers)
-{
-    return FFI::http_request_permits_stale_responses(to_underlying(cache_mode), lend_to_ffi(request_headers).span());
 }
 
 // https://httpwg.org/specs/rfc9111.html#response.cacheability

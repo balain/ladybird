@@ -8,8 +8,8 @@
 
 use core::cell::Cell;
 use core::ops::Deref;
-use core::ptr::NonNull;
 
+use libjs_rust::api::NAMES;
 use libjs_rust::api::{
     Array, Attribute, EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ErrorType, Gc, HostObject, JSHostClass,
     Object, PropertyAttributes, PropertyKey, RawNativeFunctionPointer, Realm, ThrowCompletionOr, Trace, Value, Vm,
@@ -21,7 +21,8 @@ use crate::bindings::conversions::ToJs;
 use crate::bindings::interface::{
     Interface, SecurityCheckType, define_operation, perform_a_security_check, this_object,
 };
-use crate::bindings::services::web_bindings_ensure_web_iterator_prototype;
+use crate::bindings::intrinsics::ensure_iterator_prototype_object;
+use crate::bindings::world::BrandedCallContext;
 
 // https://webidl.spec.whatwg.org/#default-iterator-object-kind
 #[derive(Clone, Copy)]
@@ -53,7 +54,7 @@ pub(crate) trait PairIterable: Interface {
     type Target: Trace + 'static;
 
     /// The target of an iteration of the kind over the object that the wrapper wraps.
-    fn iteration_target(cx: &CallContext, wrapper: Gc<Object>, kind: IterationKind) -> Self::Target;
+    fn iteration_target(cx: &BrandedCallContext<'_>, wrapper: Gc<Object>, kind: IterationKind) -> Self::Target;
 
     // https://webidl.spec.whatwg.org/#dfn-value-pairs-to-iterate-over
     fn value_pairs_to_iterate_over(target: &Self::Target) -> impl Deref<Target = [(Self::Key, Self::Value)]> + '_;
@@ -93,7 +94,7 @@ pub(crate) fn define_pair_iterator_properties(
     prototype.define_direct_property(
         vm,
         &PropertyKey::from(vm.well_known_symbols().iterator),
-        prototype.get_without_side_effects(vm, &vm.names.entries),
+        prototype.get_without_side_effects(vm, &NAMES.entries),
         PropertyAttributes::new(Attribute::CONFIGURABLE | Attribute::WRITABLE),
     );
 }
@@ -101,28 +102,26 @@ pub(crate) fn define_pair_iterator_properties(
 /// A newly created default iterator object for the interface, with the object as its target, the kind, and index set
 /// to 0, in the realm of the call context.
 pub(crate) fn create_default_iterator<T: DefaultIteratorClasses>(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     wrapper: Gc<Object>,
     kind: IterationKind,
 ) -> Value {
     let vm = cx.vm();
     let realm = cx.realm();
-    let target = T::iteration_target(cx, wrapper, kind);
+    let target = cx.with_brand(|cx| T::iteration_target(cx, wrapper, kind));
     let iterator = T::ITERATOR_CELL_CLASS.allocate(vm, |_| DefaultIterator {
         target,
         kind,
         index: Cell::new(0),
     });
-    // SAFETY: The realm is live, and the interface has a pair iterator.
-    let prototype = unsafe { web_bindings_ensure_web_iterator_prototype(realm.as_ptr().cast(), T::INTERFACE_NAME) };
-    let prototype = NonNull::new(prototype.cast::<Object>()).expect("LibWeb returns the iterator prototype object");
-    // SAFETY: LibWeb returns a live object, the iterator class has no hooks, and the host data is a live cell.
+    let prototype = ensure_iterator_prototype_object(vm, realm, T::INTERFACE_NAME);
+    // SAFETY: The iterator class has no hooks, and the host data is a live cell.
     let object = unsafe {
         HostObject::create(
             vm,
             realm,
             T::iterator_class(),
-            Some(Gc::from_non_null(prototype)),
+            Some(prototype),
             None,
             Some(iterator.as_non_null().cast()),
         )
@@ -204,12 +203,12 @@ fn iterator_result<K: ToJs, V: ToJs>(cx: &CallContext, pair: (K, V), kind: Itera
         //     1. Let idlKey be pair's key.
         //     2. Let key be the result of converting idlKey to a JavaScript value.
         //     3. result is key.
-        IterationKind::Key => key.to_js(cx)?,
+        IterationKind::Key => cx.with_brand(|cx| key.to_js(cx))?,
         // -> "value"
         //     1. Let idlValue be pair's value.
         //     2. Let value be the result of converting idlValue to a JavaScript value.
         //     3. result is value.
-        IterationKind::Value => value.to_js(cx)?,
+        IterationKind::Value => cx.with_brand(|cx| value.to_js(cx))?,
         // -> "key+value"
         //     1. Let idlKey be pair's key.
         //     2. Let idlValue be pair's value.
@@ -220,8 +219,8 @@ fn iterator_result<K: ToJs, V: ToJs>(cx: &CallContext, pair: (K, V), kind: Itera
         //     7. Perform ! CreateDataPropertyOrThrow(array, "1", value).
         //     8. result is array.
         IterationKind::KeyAndValue => {
-            let key = key.to_js(cx)?;
-            let value = value.to_js(cx)?;
+            let key = cx.with_brand(|cx| key.to_js(cx))?;
+            let value = cx.with_brand(|cx| value.to_js(cx))?;
             Value::from_object(Array::create_from(cx.vm(), cx.realm(), &[key, value]).upcast::<Object>())
         }
     };
@@ -252,11 +251,8 @@ pub(crate) fn entries<T: DefaultIteratorClasses>(vm: &Vm) -> ThrowCompletionOr<V
 
     // 4. Return a newly created default iterator object for definition, with jsValue as its target, "key+value" as its
     //    kind, and index set to 0.
-    Ok(create_default_iterator::<T>(
-        &CallContext::new(vm, realm),
-        js_value,
-        IterationKind::KeyAndValue,
-    ))
+    Ok(CallContext::new(vm, realm)
+        .with_brand(|cx| create_default_iterator::<T>(cx, js_value, IterationKind::KeyAndValue)))
 }
 
 /// The steps of the "keys" method of the interface prototype object,
@@ -269,11 +265,7 @@ pub(crate) fn keys<T: DefaultIteratorClasses>(vm: &Vm) -> ThrowCompletionOr<Valu
 
     // 4. Return a newly created default iterator object for definition, with jsValue as its target, "key" as its kind,
     //    and index set to 0.
-    Ok(create_default_iterator::<T>(
-        &CallContext::new(vm, realm),
-        js_value,
-        IterationKind::Key,
-    ))
+    Ok(CallContext::new(vm, realm).with_brand(|cx| create_default_iterator::<T>(cx, js_value, IterationKind::Key)))
 }
 
 /// The steps of the "values" method of the interface prototype object,
@@ -286,11 +278,7 @@ pub(crate) fn values<T: DefaultIteratorClasses>(vm: &Vm) -> ThrowCompletionOr<Va
 
     // 4. Return a newly created default iterator object for definition, with jsValue as its target, "value" as its
     //    kind, and index set to 0.
-    Ok(create_default_iterator::<T>(
-        &CallContext::new(vm, realm),
-        js_value,
-        IterationKind::Value,
-    ))
+    Ok(CallContext::new(vm, realm).with_brand(|cx| create_default_iterator::<T>(cx, js_value, IterationKind::Value)))
 }
 
 /// The steps of the "forEach" method of the interface prototype object,
@@ -311,7 +299,7 @@ pub(crate) fn for_each<T: DefaultIteratorClasses>(vm: &Vm) -> ThrowCompletionOr<
     }
 
     // 5. Let idlObject be the IDL interface type value that represents a reference to jsValue.
-    let idl_object = T::iteration_target(&cx, js_value, IterationKind::KeyAndValue);
+    let idl_object = cx.with_brand(|cx| T::iteration_target(cx, js_value, IterationKind::KeyAndValue));
 
     // 6. Let pairs be idlObject's list of value pairs to iterate over.
     // 7. Let i be 0.
@@ -333,8 +321,8 @@ pub(crate) fn for_each<T: DefaultIteratorClasses>(vm: &Vm) -> ThrowCompletionOr<
 
         // 2. Invoke idlCallback with « pair's value, pair's key, idlObject » and with thisArg as the callback this
         //    value.
-        let value = value.to_js(&cx)?;
-        let key = key.to_js(&cx)?;
+        let value = cx.with_brand(|cx| value.to_js(cx))?;
+        let key = cx.with_brand(|cx| key.to_js(cx))?;
         call(vm, callback, this_arg, &[value, key, Value::from_object(js_value)])?;
 
         // 3. Set pairs to idlObject's current list of value pairs to iterate over. (It might have changed.)

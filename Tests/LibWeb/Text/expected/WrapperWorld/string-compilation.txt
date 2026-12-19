@@ -1,0 +1,2 @@
+ran in the extension world: setTimeout, setInterval, eval, Function
+ran in the main world: nothing

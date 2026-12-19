@@ -1,0 +1,12 @@
+A page of the extension:
+fetch() of its own file: loaded
+remote script: error
+violation: script-src-elem http:
+violation: script-src-elem http:
+A web page whose policy allows nothing but its inline script:
+web accessible image: loaded 2x3
+web accessible fetch(): loaded
+fetch() of a file that is not web accessible: TypeError
+image of its own origin: error
+web accessible frame: loaded
+violation: img-src http:

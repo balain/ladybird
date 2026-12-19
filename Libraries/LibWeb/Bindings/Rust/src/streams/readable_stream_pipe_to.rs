@@ -17,11 +17,11 @@ use libjs_rust::api::{
 
 use crate::bindings::interface::{Ref, with_temporary_execution_context_and_callbacks};
 use crate::bindings::promise::{
-    ReactionSteps, WebIdlPromise, create_promise, create_resolved_promise, exception_value,
-    get_promise_for_wait_for_all, is_promise_fulfilled, mark_promise_as_handled, promise_realm, queue_a_microtask,
-    react_to_promise, reject_promise, resolve_promise,
+    exception_value, get_promise_for_wait_for_all, is_promise_fulfilled, queue_a_microtask,
 };
-use crate::bindings::{CallContext, Exception, MustNotThrow, WebIdlResult};
+use crate::bindings::world::with_call_context;
+use crate::bindings::world::{self, BrandedCallContext, ReactionSteps, StoredPromise, StoredValue};
+use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
 use crate::dom::abort_signal::{AbortAlgorithm, AbortSignal};
 use crate::streams::read_request::ReadRequest;
 use crate::streams::readable_stream::{
@@ -48,11 +48,11 @@ enum ShutdownAction {
     /// ! ReadableStreamCancel(source, dest.[[storedError]])
     CancelSourceWithDestinationError,
     /// ! ReadableStreamCancel(source, destClosed)
-    CancelSource(Value),
+    CancelSource(StoredValue),
     /// ! WritableStreamDefaultWriterCloseWithErrorPropagation(writer)
     CloseDestination,
     /// Getting a promise to wait for all of the actions of the abortAlgorithm, given the signal's abort reason.
-    AbortAlgorithm(Value),
+    AbortAlgorithm(StoredValue),
 }
 
 /// What shutting down the pipe does once every chunk that has been read has been written.
@@ -61,16 +61,16 @@ enum ShutdownSteps {
     /// The steps of shutting down with an action, passing along originalError if it was given.
     WithAction {
         action: ShutdownAction,
-        original_error: Option<Value>,
+        original_error: Option<StoredValue>,
     },
     /// The steps of shutting down, passing along error if it was given.
-    WithoutAction { error: Option<Value> },
+    WithoutAction { error: Option<StoredValue> },
 }
 
 /// The state of a pipe, https://streams.spec.whatwg.org/#ref-for-in-parallel
 #[derive(Trace)]
 pub(crate) struct PipeTo {
-    promise: WebIdlPromise,
+    promise: StoredPromise,
     source: Ref<ReadableStream>,
     destination: Ref<WritableStream>,
     reader: Ref<ReadableStreamDefaultReader>,
@@ -78,8 +78,8 @@ pub(crate) struct PipeTo {
     signal: GcRefCell<Option<Ref<AbortSignal>>>,
     #[gc(untraced)]
     signal_algorithm_id: Cell<Option<u64>>,
-    last_write_promise: Cell<Option<WebIdlPromise>>,
-    unwritten_chunks: GcRefCell<VecDeque<Value>>,
+    last_write_promise: Cell<Option<StoredPromise>>,
+    unwritten_chunks: GcRefCell<VecDeque<StoredValue>>,
     #[gc(untraced)]
     prevent_close: bool,
     #[gc(untraced)]
@@ -99,16 +99,20 @@ impl EmbedderValue for PipeTo {
 pub(crate) type PipeToRef = Gc<EmbedderCell<PipeTo>>;
 
 impl PipeTo {
-    /// The context of the realm of promise.
-    fn context<'vm>(&self, vm: &'vm Vm) -> CallContext<'vm> {
-        CallContext::new(vm, promise_realm(self.promise))
+    /// Runs the steps with a context of the realm of promise.
+    fn with_context<R>(&self, vm: &Vm, steps: impl for<'w> FnOnce(&BrandedCallContext<'w>) -> R) -> R {
+        with_call_context(vm, self.promise.realm(), steps)
     }
 
     /// The reaction to the reader's and the writer's closed promises and to the rejection of the writer's ready
     /// promise, which checks whether the pipe has to shut down.
-    fn on_shutdown(cx: &CallContext, this: PipeToRef, _: Value) -> WebIdlResult<Value> {
+    fn on_shutdown<'p>(
+        cx: &BrandedCallContext<'p>,
+        this: PipeToRef,
+        _: world::Value<'p>,
+    ) -> WebIdlResult<world::Value<'p>> {
         Self::check_for_error_and_close_states(this, cx.vm());
-        Ok(Value::UNDEFINED)
+        Ok(world::Value::UNDEFINED)
     }
 
     fn process(this: PipeToRef, vm: &Vm) {
@@ -119,20 +123,19 @@ impl PipeTo {
         let ready_promise = this.writer.ready_promise();
 
         if let Some(ready_promise) = ready_promise
-            && is_promise_fulfilled(ready_promise)
+            && is_promise_fulfilled(ready_promise.raw())
         {
             Self::read_chunk(this, vm);
             return;
         }
 
         if let Some(ready_promise) = ready_promise {
-            react_to_promise(
+            ready_promise.react(
                 vm,
-                ready_promise,
                 this,
                 Some(|cx, this, _| {
                     Self::read_chunk(this, cx.vm());
-                    Ok(Value::UNDEFINED)
+                    Ok(world::Value::UNDEFINED)
                 }),
                 Some(Self::on_shutdown),
             );
@@ -141,25 +144,25 @@ impl PipeTo {
 
     // abortAlgorithm
     fn abort_algorithm(this: PipeToRef, vm: &Vm, signal: &AbortSignal) {
-        with_temporary_execution_context_and_callbacks(promise_realm(this.promise), || {
+        with_temporary_execution_context_and_callbacks(this.promise.realm(), || {
             // 1. Let error be signal’s abort reason.
-            let error = signal.reason();
+            let error = signal.reason().raw();
 
             // 5. Shutdown with an action consisting of getting a promise to wait for all of the actions in actions,
             //    and with error.
-            Self::shutdown_with_action(this, vm, ShutdownAction::AbortAlgorithm(error), Some(error));
+            Self::shutdown_with_action(this, vm, ShutdownAction::AbortAlgorithm(error.into()), Some(error));
         });
     }
 
     /// Performs the action that the pipe shuts down with.
-    fn perform_action(this: PipeToRef, cx: &CallContext, action: ShutdownAction) -> WebIdlPromise {
+    fn perform_action(this: PipeToRef, cx: &BrandedCallContext<'_>, action: ShutdownAction) -> StoredPromise {
         let vm = cx.vm();
         match action {
             ShutdownAction::AbortDestination => writable_stream_abort(cx, this.destination, this.source.stored_error()),
             ShutdownAction::CancelSourceWithDestinationError => {
                 readable_stream_cancel(cx, this.source, this.destination.stored_error())
             }
-            ShutdownAction::CancelSource(error) => readable_stream_cancel(cx, this.source, error),
+            ShutdownAction::CancelSource(error) => readable_stream_cancel(cx, this.source, error.raw()),
             ShutdownAction::CloseDestination => {
                 writable_stream_default_writer_close_with_error_propagation(vm, this.writer)
             }
@@ -171,11 +174,11 @@ impl PipeTo {
                 if !this.prevent_abort {
                     // 1. If dest.[[state]] is "writable", return ! WritableStreamAbort(dest, error).
                     if this.destination.state() == WritableStreamState::Writable {
-                        actions.push(writable_stream_abort(cx, this.destination, error));
+                        actions.push(writable_stream_abort(cx, this.destination, error.raw()));
                     }
                     // 2. Otherwise, return a promise resolved with undefined.
                     else {
-                        actions.push(create_resolved_promise(vm, cx.realm(), Value::UNDEFINED));
+                        actions.push(StoredPromise::create_resolved(vm, cx.realm(), world::Value::UNDEFINED));
                     }
                 }
 
@@ -183,15 +186,19 @@ impl PipeTo {
                 if !this.prevent_cancel {
                     // 1. If source.[[state]] is "readable", return ! ReadableStreamCancel(source, error).
                     if this.source.state() == ReadableStreamState::Readable {
-                        actions.push(readable_stream_cancel(cx, this.source, error));
+                        actions.push(readable_stream_cancel(cx, this.source, error.raw()));
                     }
                     // 2. Otherwise, return a promise resolved with undefined.
                     else {
-                        actions.push(create_resolved_promise(vm, cx.realm(), Value::UNDEFINED));
+                        actions.push(StoredPromise::create_resolved(vm, cx.realm(), world::Value::UNDEFINED));
                     }
                 }
 
-                get_promise_for_wait_for_all(vm, cx.realm(), &actions.to_vec())
+                let raw_actions = MarkedVec::with_capacity(vm, actions.len());
+                for action in actions.values().iter() {
+                    raw_actions.push(action.raw());
+                }
+                StoredPromise::from(get_promise_for_wait_for_all(vm, cx.realm(), &raw_actions.values()))
             }
         }
     }
@@ -206,7 +213,10 @@ impl PipeTo {
         // 2. Set shuttingDown to true.
         this.shutting_down.set(true);
 
-        let steps = ShutdownSteps::WithAction { action, original_error };
+        let steps = ShutdownSteps::WithAction {
+            action,
+            original_error: original_error.map(StoredValue::from),
+        };
 
         // 3. If dest.[[state]] is "writable" and ! WritableStreamCloseQueuedOrInFlight(dest) is false,
         if this.destination.state() == WritableStreamState::Writable
@@ -233,7 +243,9 @@ impl PipeTo {
         // 2. Set shuttingDown to true.
         this.shutting_down.set(true);
 
-        let steps = ShutdownSteps::WithoutAction { error };
+        let steps = ShutdownSteps::WithoutAction {
+            error: error.map(StoredValue::from),
+        };
 
         // 3. If dest.[[state]] is "writable" and ! WritableStreamCloseQueuedOrInFlight(dest) is false,
         if this.destination.state() == WritableStreamState::Writable
@@ -252,30 +264,29 @@ impl PipeTo {
 
     /// The steps of shutting down that follow waiting until every chunk that has been read has been written.
     fn on_pending_writes_complete(this: PipeToRef, vm: &Vm, steps: ShutdownSteps) {
-        with_temporary_execution_context_and_callbacks(promise_realm(this.promise), || match steps {
+        with_temporary_execution_context_and_callbacks(this.promise.realm(), || match steps {
             ShutdownSteps::WithAction { action, original_error } => {
                 // 4. Let p be the result of performing action.
-                let promise = Self::perform_action(this, &this.context(vm), action);
+                let promise = this.with_context(vm, |cx| Self::perform_action(this, cx, action));
 
-                react_to_promise(
+                promise.react(
                     vm,
-                    promise,
                     (this, original_error),
                     // 5. Upon fulfillment of p, finalize, passing along originalError if it was given.
                     Some(|cx, (this, original_error), _| {
-                        Self::finish(this, cx.vm(), original_error);
-                        Ok(Value::UNDEFINED)
+                        Self::finish(this, cx.vm(), original_error.map(StoredValue::raw));
+                        Ok(world::Value::UNDEFINED)
                     }),
                     // 6. Upon rejection of p with reason newError, finalize with newError.
                     Some(|cx, (this, _), new_error| {
-                        Self::finish(this, cx.vm(), Some(new_error));
-                        Ok(Value::UNDEFINED)
+                        Self::finish(this, cx.vm(), Some(new_error.raw()));
+                        Ok(world::Value::UNDEFINED)
                     }),
                 );
             }
             ShutdownSteps::WithoutAction { error } => {
                 // 4. Finalize, passing along error if it was given.
-                Self::finish(this, vm, error);
+                Self::finish(this, vm, error.map(StoredValue::raw));
             }
         });
     }
@@ -295,14 +306,14 @@ impl PipeTo {
 
     // chunk steps, given chunk, of the read request of the pipe
     pub(crate) fn read_request_chunk_steps(this: PipeToRef, vm: &Vm, chunk: Value) {
-        this.unwritten_chunks.borrow_mut(vm).push_back(chunk);
+        this.unwritten_chunks.borrow_mut(vm).push_back(chunk.into());
 
         if Self::check_for_error_and_close_states(this, vm) {
             return;
         }
 
-        queue_a_microtask(vm, promise_realm(this.promise), this, |vm, this| {
-            with_temporary_execution_context_and_callbacks(promise_realm(this.promise), || {
+        queue_a_microtask(vm, this.promise.realm(), this, |vm, this| {
+            with_temporary_execution_context_and_callbacks(this.promise.realm(), || {
                 Self::write_chunk(this, vm);
                 Self::process(this, vm);
             });
@@ -334,8 +345,8 @@ impl PipeTo {
         let Some(chunk) = this.unwritten_chunks.borrow_mut(vm).pop_front() else {
             return;
         };
-        let promise = writable_stream_default_writer_write(vm, this.writer, chunk);
-        mark_promise_as_handled(vm, promise);
+        let promise = writable_stream_default_writer_write(vm, this.writer, chunk.raw());
+        promise.mark_as_handled(vm);
 
         this.last_write_promise.set(Some(promise));
     }
@@ -348,7 +359,7 @@ impl PipeTo {
 
     fn wait_for_pending_writes_to_complete(this: PipeToRef, vm: &Vm, steps: ShutdownSteps) {
         let Some(last_write_promise) = this.last_write_promise.take() else {
-            queue_a_microtask(vm, promise_realm(this.promise), (this, steps), |vm, (this, steps)| {
+            queue_a_microtask(vm, this.promise.realm(), (this, steps), |vm, (this, steps)| {
                 Self::on_pending_writes_complete(this, vm, steps);
             });
             return;
@@ -356,15 +367,9 @@ impl PipeTo {
 
         let run_complete_steps: ReactionSteps<(PipeToRef, ShutdownSteps)> = |cx, (this, steps), _| {
             Self::on_pending_writes_complete(this, cx.vm(), steps);
-            Ok(Value::UNDEFINED)
+            Ok(world::Value::UNDEFINED)
         };
-        react_to_promise(
-            vm,
-            last_write_promise,
-            (this, steps),
-            Some(run_complete_steps),
-            Some(run_complete_steps),
-        );
+        last_write_promise.react(vm, (this, steps), Some(run_complete_steps), Some(run_complete_steps));
     }
 
     // https://streams.spec.whatwg.org/#rs-pipeTo-finalize
@@ -389,9 +394,9 @@ impl PipeTo {
 
         match error {
             // 5. If error was given, reject promise with error.
-            Some(error) => reject_promise(vm, this.promise, error),
+            Some(error) => this.promise.reject(vm, error),
             // 6. Otherwise, resolve promise with undefined.
-            None => resolve_promise(vm, this.promise, Value::UNDEFINED),
+            None => this.promise.resolve(vm, world::Value::UNDEFINED),
         }
 
         this.reader.set_pipe_to(None);
@@ -478,7 +483,7 @@ impl PipeTo {
             // 2. Let destClosed be a new TypeError.
             let destination_closed = exception_value(
                 vm,
-                promise_realm(this.promise),
+                this.promise.realm(),
                 Exception::type_error("Destination stream was closed during piping operation"),
             );
 
@@ -488,7 +493,7 @@ impl PipeTo {
                 Self::shutdown_with_action(
                     this,
                     vm,
-                    ShutdownAction::CancelSource(destination_closed),
+                    ShutdownAction::CancelSource(destination_closed.into()),
                     Some(destination_closed),
                 );
             }
@@ -504,14 +509,14 @@ impl PipeTo {
 
 // https://streams.spec.whatwg.org/#readable-stream-pipe-to
 pub(crate) fn readable_stream_pipe_to(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     source: Ref<ReadableStream>,
     destination: Ref<WritableStream>,
     prevent_close: bool,
     prevent_abort: bool,
     prevent_cancel: bool,
     signal: Option<Ref<AbortSignal>>,
-) -> WebIdlPromise {
+) -> StoredPromise {
     let vm = cx.vm();
 
     // 1. Assert: source implements ReadableStream.
@@ -543,7 +548,7 @@ pub(crate) fn readable_stream_pipe_to(
     // NOTE: This is internal to the state of the pipe.
 
     // 13. Let promise be a new promise.
-    let promise = create_promise(vm, cx.realm());
+    let promise = StoredPromise::create(vm, cx.realm());
 
     let this = PIPE_TO_CLASS.allocate(vm, |_| PipeTo {
         promise,
@@ -564,22 +569,10 @@ pub(crate) fn readable_stream_pipe_to(
     reader.set_pipe_to(Some(this));
 
     if let Some(reader_closed_promise) = reader.generic().closed_promise() {
-        react_to_promise(
-            vm,
-            reader_closed_promise,
-            this,
-            Some(PipeTo::on_shutdown),
-            Some(PipeTo::on_shutdown),
-        );
+        reader_closed_promise.react(vm, this, Some(PipeTo::on_shutdown), Some(PipeTo::on_shutdown));
     }
     if let Some(writer_closed_promise) = writer.closed_promise() {
-        react_to_promise(
-            vm,
-            writer_closed_promise,
-            this,
-            Some(PipeTo::on_shutdown),
-            Some(PipeTo::on_shutdown),
-        );
+        writer_closed_promise.react(vm, this, Some(PipeTo::on_shutdown), Some(PipeTo::on_shutdown));
     }
 
     // 14. If signal is not undefined,
@@ -601,7 +594,7 @@ pub(crate) fn readable_stream_pipe_to(
                 Ok(Value::UNDEFINED)
             },
             0,
-            &PropertyKey::from_utf8(""),
+            const { &PropertyKey::from_constant_string("") },
             Some(cx.realm()),
             None,
             None,

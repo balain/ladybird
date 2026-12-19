@@ -8,8 +8,15 @@
 //! https://html.spec.whatwg.org/multipage/webappapis.html#getting-the-current-value-of-the-event-handler, which
 //! compiles an event handler whose value is an internal raw uncompiled handler into a function, and the callback of the
 //! listener that activating an event handler adds,
-//! https://html.spec.whatwg.org/multipage/webappapis.html#activate-an-event-handler. The event handler map stays in
-//! LibWeb's C++ EventTarget, which finds the event handlers in it and hands an uncompiled one over to be compiled here.
+//! https://html.spec.whatwg.org/multipage/webappapis.html#activate-an-event-handler. The event handler maps are
+//! libweb_rust's (see dom::event_handlers there), which finds the event handlers in them and hands an uncompiled one
+//! over to be compiled here.
+//!
+//! The event handlers that script of a wrapper world other than the main one gets and sets through the event handler
+//! IDL attributes are of that world: they are in an event handler map of the event target for that world, apart from
+//! the main world's, so that script of one world never gets a handler function of another world, which would give it
+//! the global of that world. Each world's event handler runs on dispatch, through a listener of its own. Content
+//! attributes only set the main world's event handlers.
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -20,91 +27,65 @@ use libjs_rust::api::{
     compile_dynamic_function, new_object_environment,
 };
 
-use crate::bindings::CallContext;
-use crate::bindings::callback::CallbackFunction;
+use libweb_rust::dom::event_handlers::{self, CurrentEventHandlerValue, UncompiledEventHandler};
+
+use crate::bindings::callback::{CallbackFunction, create_callback_type};
 use crate::bindings::dom_node::wrap_wrappable;
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
 use crate::bindings::interface::report_an_exception_to_global_object;
-use crate::dom::event_handler_processing::create_event_handler_listener_function;
+use crate::bindings::realm_data::wrapper_world_of;
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::with_call_context;
+use crate::dom::event_handler_processing::{
+    create_event_handler_listener_function, create_other_world_event_handler_listener_function,
+};
 use crate::html::environments::realm_execution_context;
 
-/// An event handler whose value is an internal raw uncompiled handler, as LibWeb's C++ code writes it where it finds
-/// one while getting the current value of an event handler: the event target whose event handler map has it, the
-/// HTML::EventHandler, and the raw word of its name, the key of the map. DOM::UncompiledEventHandler in
-/// DOM/EventTarget.h has the same layout.
-#[repr(C)]
-pub(crate) struct UncompiledEventHandler {
-    event_target: *mut c_void,
-    event_handler: *mut c_void,
-    name: usize,
-}
-
-impl UncompiledEventHandler {
-    /// No event handler, which LibWeb overwrites with the uncompiled handler it finds.
-    pub(crate) const fn none() -> Self {
-        Self {
-            event_target: core::ptr::null_mut(),
-            event_handler: core::ptr::null_mut(),
-            name: 0,
-        }
-    }
-
-    /// Whether LibWeb wrote an uncompiled handler.
-    #[inline(always)]
-    pub(crate) fn is_some(&self) -> bool {
-        !self.event_handler.is_null()
-    }
-}
-
 unsafe extern "C" {
-    /// Steps 3.1 to 3.6 of getting the current value of the event handler: writes element (null if there is none),
-    /// document, form owner (null if there is none), each as the event target it is, settings object, and body, an
-    /// AK::Utf16String that the event handler lends, and returns false if scripting is disabled for document.
+    /// Steps 3.1, 3.2, 3.5 and 3.6 of getting the current value of the event handler of the event target: writes
+    /// element (null if there is none), document, form owner (null if there is none), each as the event target it is,
+    /// and settings object, and returns false if scripting is disabled for document.
     fn web_dom_uncompiled_event_handler(
-        uncompiled_handler: &UncompiledEventHandler,
+        event_target: *mut c_void,
         element: *mut *mut c_void,
         document: *mut *mut c_void,
         form_owner: *mut *mut c_void,
         settings_object: *mut *mut c_void,
-        body: *mut usize,
     ) -> bool;
-
-    /// Sets the value of the HTML::EventHandler to the WebIDL::CallbackType, or to null.
-    fn web_dom_set_event_handler_value(event_handler: *mut c_void, value: *mut c_void);
-
-    /// A new WebIDL::CallbackType of the object, whose callback context is the settings object.
-    fn web_bindings_create_callback_with_context(callable: *mut c_void, callback_context: *mut c_void) -> *mut c_void;
 }
 
-/// The result of getting the current value of an event handler, given what LibWeb found while getting it: the callback,
-/// a WebIDL::CallbackType, which is null if the value is null or an internal raw uncompiled handler, and the
-/// uncompiled handler that LibWeb writes for the latter.
+/// The result of getting the current value of an event handler, given what libweb_rust found while getting it, which
+/// compiles an event handler whose value is an internal raw uncompiled handler.
 #[inline(always)]
-pub(crate) fn current_value_of_event_handler(
-    vm: &Vm,
-    callback: *mut c_void,
-    uncompiled_handler: &UncompiledEventHandler,
-) -> Option<CallbackFunction> {
-    if !callback.is_null() {
-        // SAFETY: LibWeb returns a live WebIDL::CallbackType.
-        return Some(unsafe { CallbackFunction::from_raw(callback) });
+pub(crate) fn current_value_of_event_handler(vm: &Vm, value: CurrentEventHandlerValue) -> Option<CallbackFunction> {
+    match value {
+        CurrentEventHandlerValue::Null => None,
+        // SAFETY: libweb_rust returns a live WebIDL::CallbackType.
+        CurrentEventHandlerValue::Callback(callback) => Some(unsafe { CallbackFunction::from_raw(callback.as_ptr()) }),
+        CurrentEventHandlerValue::Uncompiled(uncompiled_handler) => compile_event_handler(vm, &uncompiled_handler),
     }
-    if !uncompiled_handler.is_some() {
-        return None;
-    }
-    compile_event_handler(vm, uncompiled_handler)
 }
 
 /// The value of an event handler IDL attribute, the object of the current value of the event handler, or null, given
-/// what LibWeb found while getting the current value, as current_value_of_event_handler() takes it.
+/// what libweb_rust found while getting the current value, as current_value_of_event_handler() takes it.
 #[inline(always)]
-pub(crate) fn event_handler_idl_attribute_value(
-    vm: &Vm,
-    callback: *mut c_void,
-    uncompiled_handler: &UncompiledEventHandler,
-) -> Value {
-    current_value_of_event_handler(vm, callback, uncompiled_handler)
+pub(crate) fn event_handler_idl_attribute_value(vm: &Vm, value: CurrentEventHandlerValue) -> Value {
+    current_value_of_event_handler(vm, value)
         .map_or(Value::NULL, |callback| Value::from_object(callback.callback_object()))
+}
+
+/// The Bindings::WrapperWorld of the running script if it is a world other than the main one, which has event handlers
+/// of its own. None in the main world.
+#[inline(always)]
+pub(crate) fn other_world_of_running_script(vm: &Vm) -> Option<NonNull<c_void>> {
+    let realm = vm
+        .current_realm()
+        .expect("an event handler IDL attribute is used in a realm");
+    let world = wrapper_world_of(vm, realm);
+    if world.is_main_world() {
+        return None;
+    }
+    NonNull::new(world.as_ptr())
 }
 
 /// Step 3 of getting the current value of the event handler, for the event handler, whose value is an internal raw
@@ -113,11 +94,10 @@ pub(crate) fn event_handler_idl_attribute_value(
 #[cold]
 #[inline(never)]
 pub(crate) fn compile_event_handler(vm: &Vm, uncompiled_handler: &UncompiledEventHandler) -> Option<CallbackFunction> {
-    let event_handler = uncompiled_handler.event_handler;
     // NB: Reporting a syntax error runs script, which can remove the event handler from the map, so the name is taken
     //     with a reference of its own.
-    // SAFETY: LibWeb writes the raw word of the key of the map, a live fly string.
-    let name = unsafe { Utf16FlyString::from_raw_borrowed(uncompiled_handler.name) };
+    // SAFETY: libweb_rust hands over the raw word of the key of the map, a live fly string.
+    let name = unsafe { Utf16FlyString::from_raw_borrowed(uncompiled_handler.name()) };
 
     // 3. If eventHandler's value is an internal raw uncompiled handler, then:
     //    1. If eventTarget is an element, then let element be eventTarget, and document be element's node document.
@@ -133,22 +113,21 @@ pub(crate) fn compile_event_handler(vm: &Vm, uncompiled_handler: &UncompiledEven
     let mut document = core::ptr::null_mut();
     let mut form_owner = core::ptr::null_mut();
     let mut settings_object = core::ptr::null_mut();
-    let mut body = 0;
-    // SAFETY: LibWeb wrote a live uncompiled handler, and the out parameters outlive the call.
+    // SAFETY: The event target is live, and the out parameters outlive the call.
     if !unsafe {
         web_dom_uncompiled_event_handler(
-            uncompiled_handler,
+            uncompiled_handler.event_target().as_ptr().cast(),
             &raw mut element,
             &raw mut document,
             &raw mut form_owner,
             &raw mut settings_object,
-            &raw mut body,
         )
     } {
         return None;
     }
-    // SAFETY: LibWeb writes the body that the live event handler lends, which is taken with a reference of its own.
-    let body = unsafe { Utf16String::from_raw_borrowed(body) };
+    // NB: The body is taken with a reference of its own.
+    // SAFETY: The handler's event target is live, and the bindings run on the main thread.
+    let body: Utf16String = unsafe { event_handlers::uncompiled_event_handler_body(uncompiled_handler) }?;
     // SAFETY: LibWeb writes the live relevant settings object of document.
     let settings_object = unsafe { CppEnvironmentSettingsObject::from_raw(settings_object) };
     let element = NonNull::new(element);
@@ -192,8 +171,8 @@ pub(crate) fn compile_event_handler(vm: &Vm, uncompiled_handler: &UncompiledEven
         Ok(function_data) => function_data,
         Err(parser_error) => {
             // 1. Set eventHandler's value to null.
-            // SAFETY: The event handler is live, as the stack keeps it.
-            unsafe { web_dom_set_event_handler_value(event_handler, core::ptr::null_mut()) };
+            // SAFETY: The handler's event target is live, and the bindings run on the main thread.
+            unsafe { event_handlers::set_uncompiled_event_handler_value(uncompiled_handler, None) };
 
             // 2. Let syntaxError be a new SyntaxError exception associated with settings object's realm which
             //    describes the error while parsing. It should be based on location, where the script body originated.
@@ -229,63 +208,62 @@ pub(crate) fn compile_event_handler(vm: &Vm, uncompiled_handler: &UncompiledEven
     //    scope
     //        1. Let realm be settings object's realm.
     let realm = settings_object.realm();
-    let cx = CallContext::new(vm, realm);
+    with_call_context(vm, realm, |cx| {
+        //        2. Let scope be realm.[[GlobalEnv]].
+        let mut scope: Gc<Environment> = realm.global_environment().upcast();
 
-    //        2. Let scope be realm.[[GlobalEnv]].
-    let mut scope: Gc<Environment> = realm.global_environment().upcast();
+        //        3. If eventHandler is an element's event handler, then set scope to NewObjectEnvironment(document, true,
+        //           scope).
+        //           (Otherwise, eventHandler is a Window object's event handler.)
+        if element.is_some() {
+            scope = new_object_environment_of(cx, document, scope);
+        }
 
-    //        3. If eventHandler is an element's event handler, then set scope to NewObjectEnvironment(document, true,
-    //           scope).
-    //           (Otherwise, eventHandler is a Window object's event handler.)
-    if element.is_some() {
-        scope = new_object_environment_of(&cx, document, scope);
-    }
+        //        4. If form owner is not null, then set scope to NewObjectEnvironment(form owner, true, scope).
+        if let Some(form_owner) = form_owner {
+            scope = new_object_environment_of(cx, form_owner, scope);
+        }
 
-    //        4. If form owner is not null, then set scope to NewObjectEnvironment(form owner, true, scope).
-    if let Some(form_owner) = form_owner {
-        scope = new_object_environment_of(&cx, form_owner, scope);
-    }
+        //        5. If element is not null, then set scope to NewObjectEnvironment(element, true, scope).
+        if let Some(element) = element {
+            scope = new_object_environment_of(cx, element, scope);
+        }
 
-    //        5. If element is not null, then set scope to NewObjectEnvironment(element, true, scope).
-    if let Some(element) = element {
-        scope = new_object_environment_of(&cx, element, scope);
-    }
+        //        6. Return scope.
 
-    //        6. Return scope.
+        //    PrivateEnvironment
+        //        null
+        let function = EcmascriptFunctionObject::create_from_function_data(vm, realm, function_data, Some(scope), None);
 
-    //    PrivateEnvironment
-    //        null
-    let function = EcmascriptFunctionObject::create_from_function_data(vm, realm, function_data, Some(scope), None);
+        // 10. Remove settings object's realm execution context from the JavaScript execution context stack.
+        assert_eq!(
+            vm.running_execution_context(),
+            Some(realm_execution_context),
+            "the realm execution context of the settings object is running"
+        );
+        vm.pop_execution_context();
 
-    // 10. Remove settings object's realm execution context from the JavaScript execution context stack.
-    assert_eq!(
-        vm.running_execution_context(),
-        Some(realm_execution_context),
-        "the realm execution context of the settings object is running"
-    );
-    vm.pop_execution_context();
+        // 11. Set function.[[ScriptOrModule]] to null.
+        function.set_script_or_module(ScriptOrModule::Empty);
 
-    // 11. Set function.[[ScriptOrModule]] to null.
-    function.set_script_or_module(ScriptOrModule::Empty);
+        // 12. Set eventHandler's value to the result of creating a Web IDL EventHandler callback function object whose
+        //     object reference is function and whose callback context is settings object.
+        // FIXME: Update this comment once the ShadowRealm proposal is merged to pass realm.
+        let callback = CallbackFunction::create(vm, function.upcast(), &settings_object);
+        // SAFETY: The handler's event target and the callback are live, and the bindings run on the main thread.
+        unsafe {
+            event_handlers::set_uncompiled_event_handler_value(uncompiled_handler, NonNull::new(callback.as_ptr()));
+        }
 
-    // 12. Set eventHandler's value to the result of creating a Web IDL EventHandler callback function object whose
-    //     object reference is function and whose callback context is settings object.
-    // FIXME: Update this comment once the ShadowRealm proposal is merged to pass realm.
-    // SAFETY: The function, the settings object and the event handler are live, and LibWeb returns a live callback.
-    let callback = unsafe {
-        let callback = web_bindings_create_callback_with_context(function.as_ptr().cast(), settings_object.as_ptr());
-        web_dom_set_event_handler_value(event_handler, callback);
-        CallbackFunction::from_raw(callback)
-    };
-
-    // 4. Return eventHandler's value.
-    Some(callback)
+        // 4. Return eventHandler's value.
+        Some(callback)
+    })
 }
 
 /// NewObjectEnvironment(object, true, scope), where object is the wrapper of the event target in the realm of the call
 /// context.
 fn new_object_environment_of(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     event_target: NonNull<c_void>,
     scope: Gc<Environment>,
 ) -> Gc<Environment> {
@@ -296,14 +274,23 @@ fn new_object_environment_of(
 
 /// The callback of the listener that step 4 of activating an event handler creates, for C++: a WebIDL::CallbackType of
 /// a new function in the associated realm of the event handler's value if that is a callback, and otherwise in the
-/// realm of the settings object.
+/// realm of the settings object. For an event handler of `other_world`, a wrapper world other than the main one, whose
+/// value is a callback of that world, the function runs the event handler processing algorithm with the event handler
+/// of that world.
 /// https://html.spec.whatwg.org/multipage/webappapis.html#activate-an-event-handler
 #[unsafe(no_mangle)]
 pub extern "C" fn web_dom_create_event_handler_listener_callback(
     event_handler_value: *mut c_void,
     settings_object: *mut c_void,
+    other_world: *mut c_void,
 ) -> *mut c_void {
     let vm = Vm::of_this_thread();
+    if !other_world.is_null() {
+        // SAFETY: LibWeb passes a live WebIDL::CallbackType for an event handler of a world other than the main one.
+        let realm = unsafe { CallbackFunction::from_raw(event_handler_value) }.associated_realm();
+        let function = create_other_world_event_handler_listener_function(vm, realm);
+        return create_callback_type(vm, function.upcast(), &settings_object_of_realm(vm, realm));
+    }
     let realm: Gc<Realm> = if event_handler_value.is_null() {
         // SAFETY: LibWeb passes a live settings object where the value is not a callback.
         unsafe { CppEnvironmentSettingsObject::from_raw(settings_object) }.realm()
@@ -320,11 +307,5 @@ pub extern "C" fn web_dom_create_event_handler_listener_callback(
     let function = create_event_handler_listener_function(vm, realm);
 
     // NB: The callback context is the settings object of the realm.
-    // SAFETY: The function and the settings object are live, and LibWeb returns a live callback.
-    unsafe {
-        web_bindings_create_callback_with_context(
-            function.as_ptr().cast(),
-            settings_object_of_realm(vm, realm).as_ptr(),
-        )
-    }
+    create_callback_type(vm, function.upcast(), &settings_object_of_realm(vm, realm))
 }

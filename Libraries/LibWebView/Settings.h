@@ -69,6 +69,7 @@ enum class ColorTheme : u8 {
 struct Appearance {
     bool show_all_tabs_button { true };
     bool show_sidebar_button { true };
+    bool show_home_button { false };
     bool show_menu_bar { false };
 #if defined(AK_OS_MACOS)
     bool always_show_scrollbars { false };
@@ -107,7 +108,14 @@ enum class VerticalTabsPosition : u8 {
     Right,
 };
 
+enum class HorizontalTabMinWidthPreset : u8 {
+    Small,
+    Medium,
+    Large,
+};
+
 struct TabSettings {
+    HorizontalTabMinWidthPreset horizontal_tab_min_width_preset { HorizontalTabMinWidthPreset::Small };
     bool vertical_tabs_enabled { false };
     bool vertical_tabs_expanded { true };
     bool vertical_tabs_expand_on_hover { false };
@@ -116,10 +124,13 @@ struct TabSettings {
     // buttons, and there is no toolbar row. The sidebar is then always on the left.
     bool everything_in_sidebar { false };
     Optional<u16> vertical_tabs_expanded_width;
+    Optional<u16> extension_side_panel_width;
     // A tab that was hidden for this many minutes is discarded, unless it does something the user would notice. Zero
     // means that tabs are kept however long they are hidden.
     u32 discard_hidden_tabs_after_minutes { 120 };
     TabProcesses tab_processes { TabProcesses::PerOrigin };
+    // A WebContent process is launched ahead of time, so the next new tab opens faster. The waiting process uses memory.
+    bool keep_spare_web_content_process { false };
 };
 
 struct SearchEngineSettings {
@@ -176,8 +187,12 @@ enum class ConfigVariableID : u8 {
     SplitDownloadsWithoutValidators,
     RestartStalledConnections,
     DisableHighDynamicRangeSurfaces,
+    AllowUnsignedExtensions,
     OfferToTrustSelfSignedCertificates,
     OfferToTrustInvalidCertificates,
+#if defined(AK_OS_MACOS)
+    IgnorePointerInBackgroundWindows,
+#endif
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
     UpdateCheckInterval,
 #endif
@@ -264,6 +279,8 @@ struct WEBVIEW_API SettingsData {
     String m_custom_content_blocker_filters;
 
     DNSSettings m_dns_settings { SystemDNS() };
+    bool m_dns_settings_are_automatic { false };
+    Vector<String> m_dns_exceptions;
 
     Array<JsonValue, static_cast<size_t>(ConfigVariableID::Count)> m_config_variables {};
 };
@@ -287,6 +304,10 @@ public:
 
     // Called with the settings as they are, whenever they have changed.
     Function<void(JsonValue const&)> on_persist;
+    // Called with each change to the force-dark choices of private windows, which are never persisted: the host, and
+    // its choice, or none once reset.
+    Function<void(String const& host, Optional<bool> enabled)> on_private_force_dark_change;
+    Function<void()> on_private_host_settings_forgotten;
 
     JsonValue serialize_json() const;
 
@@ -306,6 +327,7 @@ public:
     static URL::URL const& default_new_tab_page_url();
     URL::URL const& new_tab_page_url() const { return m_new_tab_page_url; }
     void set_new_tab_page_url(URL::URL);
+    bool is_builtin_new_tab_page(URL::URL const&) const;
 
     // Read only at launch, so a change applies at the next launch.
     bool restore_previous_session() const { return m_restore_previous_session; }
@@ -330,6 +352,18 @@ public:
     bool force_dark_for_host(StringView host) const;
     void set_force_dark_for_host(String const& host, bool enabled);
 
+    // Private windows start from the profile's choices, and keep their own in memory only, for as long as the private
+    // session lasts.
+    bool force_dark_for_host(StringView host, IsPrivate) const;
+    void set_force_dark_for_host(String const& host, bool enabled, IsPrivate);
+    HashMap<String, bool> force_dark_per_host(IsPrivate) const;
+    bool has_private_force_dark_for_host(StringView host) const { return m_private_force_dark_per_host.contains(host); }
+    void reset_private_force_dark_for_host(StringView host);
+    double zoom_for_host(StringView host, IsPrivate) const;
+    void set_zoom_for_host(String const& host, double zoom_level, IsPrivate);
+    // Runs as the private session ends, so no private view is left to tell.
+    void forget_private_host_settings();
+
     double zoom_for_host(StringView host) const;
     void set_zoom_for_host(String const& host, double zoom_level);
 
@@ -347,6 +381,7 @@ public:
     SearchEngineSettings const& search_engine_settings() const { return m_search_engine_settings; }
     void set_search_engine_settings(SearchEngineSettings);
     Optional<SearchEngine> find_search_engine_by_name(StringView name) const;
+    ReadonlySpan<SearchEngine> custom_search_engines() const { return m_custom_search_engines; }
 
     static Optional<SearchEngine> parse_custom_search_engine(JsonValue const&);
     void add_custom_search_engine(SearchEngine);
@@ -397,7 +432,14 @@ public:
 
     static DNSSettings parse_dns_settings(JsonValue const&);
     DNSSettings const& dns_settings() const { return m_dns_settings; }
-    void set_dns_settings(DNSSettings const&, bool override_by_command_line = false);
+    // is_automatic: the settings page shows the server under the "Auto" type, which found or was given its transport.
+    void set_dns_settings(DNSSettings const&, bool override_by_command_line = false, bool is_automatic = false);
+    bool dns_settings_are_automatic() const { return m_dns_settings_are_automatic; }
+
+    // Domains whose names are looked up with the system resolver instead of a custom DNS server.
+    static Vector<String> parse_dns_exceptions(JsonValue const&);
+    Vector<String> const& dns_exceptions() const { return m_dns_exceptions; }
+    void set_dns_exceptions(Vector<String>);
 
     JsonValue const& config_variable(ConfigVariableID) const;
     bool config_variable_as_bool(ConfigVariableID) const;
@@ -429,6 +471,9 @@ private:
     ByteString m_settings_path;
     bool m_last_save_failed { false };
     bool m_dns_override_by_command_line { false };
+
+    HashMap<String, bool> m_private_force_dark_per_host;
+    HashMap<String, double> m_private_zoom_per_host;
 
     Vector<SettingsObserver&> m_observers;
 };

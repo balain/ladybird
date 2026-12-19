@@ -163,6 +163,16 @@ pub fn string_to_number(string: &[u16]) -> f64 {
     if text.is_empty() {
         return 0.0;
     }
+    // Short decimal integers are common in form fields and tabular data. Up to 15 digits fit
+    // exactly in a double, so we can validate and accumulate them together without rounding.
+    if text.len() <= 15
+        && let Some(integer) = text.iter().try_fold(0i64, |value, &unit| {
+            let digit = unit.wrapping_sub(u16::from(b'0'));
+            (digit <= 9).then_some(value * 10 + i64::from(digit))
+        })
+    {
+        return integer as f64;
+    }
     if equals_ascii(text, "Infinity") || equals_ascii(text, "+Infinity") {
         return f64::INFINITY;
     }
@@ -465,29 +475,14 @@ pub fn to_index(number: f64) -> Result<u64, NumericOperationError> {
 pub fn to_integer_or_infinity(number: f64) -> f64 {
     // 1. Let number be ? ToNumber(argument).
 
-    // 2. If number is NaN, +0𝔽, or -0𝔽, return 0.
-    if number.is_nan() || number == 0.0 {
-        return 0.0;
+    // OPTIMIZATION: Truncation preserves infinities. Normalize NaN and both signs of zero to +0,
+    //               including the negative zero produced by truncating a number between -1 and 0.
+    let integer = number.trunc();
+    if integer == 0.0 || integer.is_nan() {
+        0.0
+    } else {
+        integer
     }
-
-    // 3. If number is +∞𝔽, return +∞.
-    // 4. If number is -∞𝔽, return -∞.
-    if number.is_infinite() {
-        return number;
-    }
-
-    // 5. Let integer be floor(abs(ℝ(number))).
-    let mut integer = number.abs().floor();
-
-    // 6. If number < -0𝔽, set integer to -integer.
-    // NOTE: The zero check is required as 'integer' is a double here but an MV in the spec,
-    //       which doesn't have negative zero.
-    if number < 0.0 && integer != 0.0 {
-        integer = -integer;
-    }
-
-    // 7. Return integer.
-    integer
 }
 
 fn is_integral_number(number: f64) -> bool {

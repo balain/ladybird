@@ -8,14 +8,16 @@
 //! PerformanceEventTiming, https://w3c.github.io/event-timing/#sec-performance-event-timing
 
 use core::cell::{Cell, RefCell};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use ak::Utf16String;
 use libjs_rust::api::{GcRefCell, Trace, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::css::css_rule::wrap_cpp_cell;
 use crate::paint_timing::paint_timing::is_exposed_for_paint_timing;
 use crate::performance_timeline::performance_entry::{AnyPerformanceEntry, PerformanceEntry};
@@ -35,7 +37,11 @@ pub(crate) struct PerformanceEventTiming {
     #[gc(untraced)]
     target_selector: RefCell<Utf16String>,
     pub(crate) interaction_id: Cell<u64>,
+    /// The order in which the entries were created, which is the order in which their events were dispatched.
+    pub(crate) dispatch_order: u64,
 }
+
+static NEXT_DISPATCH_ORDER: AtomicU64 = AtomicU64::new(0);
 
 impl Wrappable for PerformanceEventTiming {}
 
@@ -71,6 +77,7 @@ impl PerformanceEventTiming {
             event_target: GcRefCell::new(None),
             target_selector: RefCell::new(Utf16String::default()),
             interaction_id: Cell::new(interaction_id),
+            dispatch_order: NEXT_DISPATCH_ORDER.fetch_add(1, Ordering::Relaxed),
         });
         let any_entry = AnyPerformanceEntry::PerformanceEventTiming(timing_entry);
         any_entry.entry().set_object(any_entry);
@@ -88,32 +95,33 @@ impl PerformanceEventTiming {
             event_target: GcRefCell::new(self.event_target.borrow().clone()),
             target_selector: RefCell::new(self.target_selector.borrow().clone()),
             interaction_id: Cell::new(self.interaction_id.get()),
+            dispatch_order: self.dispatch_order,
         });
         let any_entry = AnyPerformanceEntry::PerformanceEventTiming(copy);
         any_entry.entry().set_object(any_entry);
         copy
     }
 
-    pub(crate) fn processing_start(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn processing_start(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.processing_start)
     }
 
-    pub(crate) fn processing_end(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn processing_end(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.processing_end.get())
     }
 
-    pub(crate) fn cancelable(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn cancelable(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.cancelable)
     }
 
     // https://w3c.github.io/event-timing/#dom-performanceeventtiming-target
-    pub(crate) fn target(&self, cx: &mut CallContext) -> WebIdlResult<Option<CppInterface>> {
+    pub(crate) fn target(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<CppInterface>> {
         let event_target = self.event_target.borrow();
 
         // 1. If this's eventTarget is not exposed for paint timing given null, return null.
         let Some(event_target) = event_target
             .as_ref()
-            .filter(|target| is_exposed_for_paint_timing(target))
+            .filter(|target| is_exposed_for_paint_timing(target, None))
         else {
             return Ok(None);
         };
@@ -122,11 +130,11 @@ impl PerformanceEventTiming {
         Ok(Some(wrap_cpp_cell(cx, event_target)))
     }
 
-    pub(crate) fn target_selector(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn target_selector(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.target_selector.borrow().clone())
     }
 
-    pub(crate) fn interaction_id(&self, _: &mut CallContext) -> WebIdlResult<u64> {
+    pub(crate) fn interaction_id(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u64> {
         Ok(self.interaction_id.get())
     }
 

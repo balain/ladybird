@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibGC/WeakInlines.h>
 #include <LibWeb/MediaCapture/MediaStreamTrack.h>
 #include <LibWeb/MediaCapture/VideoPictureSource.h>
 
@@ -32,7 +33,7 @@ void VideoPictureSource::deliver(NonnullRefPtr<Media::I420Picture> const& pictur
     auto tracks = m_tracks;
     for (auto const& track : tracks) {
         if (track)
-            track->deliver_video_picture(picture, captured_at);
+            track->media().deliver_video_picture(picture, captured_at);
     }
 }
 
@@ -42,7 +43,7 @@ void VideoPictureSource::end_tracks_for_lost_source()
     auto tracks = m_tracks;
     for (auto const& track : tracks) {
         if (track)
-            track->video_source_ended();
+            track->media().video_source_ended();
     }
 }
 

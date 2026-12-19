@@ -10,7 +10,6 @@
 #include <LibWeb/CSS/MediaList.h>
 #include <LibWeb/CSS/StyleComputeFFI.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
-#include <LibWeb/CSS/StyleSheetInvalidation.h>
 #include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Dump.h>
@@ -25,9 +24,6 @@ void* web_media_list_create(Parser::ValueParserFFI::MediaList const*);
 void web_media_list_set_associated_style_sheet(void* list, void* sheet);
 void web_media_list_set_associated_rule(void* list, void* rule);
 Parser::ValueParserFFI::MediaList* web_media_list_share_native_list(void* list);
-
-// Declared in Bindings/Rust/src/css/media_list.rs.
-void web_css_media_list_changed(void* style_sheet, void* rule);
 }
 
 GC::Ref<MediaList> MediaList::create(RustMediaList const& media)
@@ -50,38 +46,6 @@ void MediaList::set_associated_rule(GC::Ref<CSSRule> rule)
     web_media_list_set_associated_rule(this, rule.ptr());
 }
 
-void web_css_media_list_changed(void* style_sheet_cell, void* rule_cell)
-{
-    auto* style_sheet = static_cast<CSSStyleSheet*>(style_sheet_cell);
-    auto* rule = static_cast<CSSRule*>(rule_cell);
-
-    // Both owners reach the same place: the sheet whose rules the gate belongs to.
-    RefPtr<StyleSheetState> sheet;
-    if (style_sheet)
-        sheet = style_sheet->state();
-    else if (rule)
-        sheet = rule->parent_style_sheet();
-    if (!sheet)
-        return;
-
-    if (rule)
-        stop_sharing_compiled_style_sheet(*sheet);
-    invalidate_style_sheet_for_media_change(*sheet);
-}
-
-void invalidate_style_sheet_for_media_change(StyleSheetState& sheet)
-{
-    sheet.invalidate_owners();
-    sheet.synchronize_fonts_after_rule_change();
-
-    // Which of the sheet's rules are gated is published from here rather than from the transition
-    // `evaluate_media_queries` reports, because a list that has just been reparsed has evaluated
-    // nothing: a freshly parsed query reads as not matching, so turning a condition off looks like
-    // no change at all. Saying the state outright leaves it to the engine to reject what did not
-    // move, which it does.
-    record_stylesheet_rule_conditions(sheet);
-}
-
 MediaEnvironmentSnapshot::MediaEnvironmentSnapshot(DOM::Document const& document)
 {
     auto window = document.window();
@@ -92,6 +56,33 @@ MediaEnvironmentSnapshot::MediaEnvironmentSnapshot(DOM::Document const& document
         Length::ResolutionContext::for_document(document), all_container_relative_length_units_mask);
 
     window->query_media_features(m_values.span());
+}
+
+MediaEnvironmentSnapshot MediaEnvironmentSnapshot::of_a_page_with_scripting()
+{
+    MediaEnvironmentSnapshot snapshot;
+    Parser::ValueParserFFI::MediaFeatureEnvironment environment {
+        .inner_width = 800,
+        .inner_height = 600,
+        .screen_width = 800,
+        .screen_height = 600,
+        .web_exposed_screen_width = 800,
+        .web_exposed_screen_height = 600,
+        .screen_shows_high_dynamic_range = false,
+        .prefers_dark_color_scheme = false,
+        .preferred_contrast = Parser::ValueParserFFI::PREFERRED_CONTRAST_NO_PREFERENCE,
+        .prefers_reduced_motion = false,
+        .device_pixel_ratio = 1,
+        .scripting_is_enabled = true,
+    };
+    Parser::ValueParserFFI::rust_css_query_media_features(&environment, snapshot.m_values.data(), snapshot.m_values.size());
+    return snapshot;
+}
+
+bool RustMediaList::evaluate(DOM::Document const& document) const
+{
+    MediaEnvironmentSnapshot environment { document };
+    return Parser::ValueParserFFI::rust_media_list_evaluate(m_list, environment.ffi_environment(&document.steady_viewport_for_media_query_lists()));
 }
 
 void RustMediaList::dump(StringBuilder& builder, int indent_levels) const

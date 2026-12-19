@@ -10,8 +10,9 @@ use super::css_rule::CSSRule;
 use super::css_rule::RuleText;
 use super::css_rule::impl_rule_wrappable;
 use super::css_style_properties::CSSStyleProperties;
+use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Inherits, Ref, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
 use libweb_rust::NativeRule;
@@ -55,26 +56,26 @@ impl CSSKeyframeRule {
     }
 
     // https://drafts.csswg.org/css-animations/#dom-csskeyframerule-keytext
-    pub(crate) fn key_text(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn key_text(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.serialized_key_text())
     }
 
     // https://drafts.csswg.org/css-animations/#dom-csskeyframerule-keytext
-    pub(crate) fn set_key_text(&self, _: &mut CallContext, _: Utf16String) -> WebIdlResult<()> {
+    pub(crate) fn set_key_text(&self, _: &BrandedCallContext<'_>, _: Utf16String) -> WebIdlResult<()> {
         // FIXME: Parse the value as a keyframe selector and replace the keys of the rule with it.
         Ok(())
     }
 
     // https://drafts.csswg.org/css-animations/#dom-csskeyframerule-style
-    pub(crate) fn style(&self, cx: &mut CallContext) -> WebIdlResult<Ref<CSSStyleProperties>> {
+    pub(crate) fn style(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<CSSStyleProperties>> {
         Ok(self.rule.declarations_object(cx))
     }
 
-    pub(crate) fn serialized(&self, vm: &Vm) -> Utf16String {
+    pub(crate) fn serialized(&self, _: &Vm) -> Utf16String {
         let mut text = RuleText::default();
         text.push(&self.serialized_key_text());
         text.push_str(" { ");
-        text.push(&self.rule.serialized_declarations(vm));
+        text.push(&self.rule.serialized_declarations());
         text.push_str(" }");
         text.finish()
     }

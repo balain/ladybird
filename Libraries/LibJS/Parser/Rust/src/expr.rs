@@ -53,6 +53,18 @@ pub(crate) fn is_name_like(kind: T) -> bool {
     kind == T::Name || kind == T::EscapedKeyword || kind as u8 >= T::KIn as u8
 }
 
+struct ArgumentList {
+    list: u32,
+    /// Whether the sweep builds an array of the arguments.
+    in_array: bool,
+}
+
+impl ArgumentList {
+    fn call_tag(&self, plain: u8, array: u8) -> u8 {
+        if self.in_array { array } else { plain }
+    }
+}
+
 impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
     pub(crate) fn parse_expression(&mut self, no_in: bool, cover_ok: bool) -> u32 {
         let start = self.tok_start;
@@ -63,11 +75,18 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         let mark = self.scratch.len();
         self.scratch.push(first);
         while self.eat(T::Comma) {
+            self.discard_last_item();
             let next = self.parse_assign(no_in, cover_ok);
             self.scratch.push(next);
         }
         let list = self.finish_list(mark);
         self.ast.push(tag::SEQUENCE, start, list, 0)
+    }
+
+    fn discard_last_item(&mut self) {
+        let item = *self.scratch.last().expect("a comma comes after something");
+        self.note_result_use(item, result_use::NONE);
+        self.mark(tag::MARK_DISCARD, 0);
     }
 
     pub(crate) fn parse_assign(&mut self, no_in: bool, cover_ok: bool) -> u32 {
@@ -155,6 +174,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             return test;
         }
         let operator_pos = self.tok_start;
+        self.note_result_use(test, result_use::TEST);
         self.mark(tag::MARK_CONDITIONAL_TEST, 0);
         self.next();
         let consequent = self.parse_assign(false, false);
@@ -203,9 +223,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             let right_start = self.tok_start;
             let operand = self.parse_unary(false, false, no_in);
             let right = self.parse_binary_operators(operand, right_start, right_precedence, no_in);
-            if self.ast.tag[right as usize] == tag::PRIVATE_NAME {
-                self.fail(right_start, "A private name can only be the left side of `in`");
-            }
+            self.check_right_operand(right, right_start);
             let _ = left_start;
             left = self.ast.push(
                 tag::BINARY_BASE + (kind as u8 - T::Nullish as u8),
@@ -219,6 +237,12 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
                     "`??` cannot be mixed with `||` or `&&` without parentheses",
                 );
             }
+        }
+    }
+
+    fn check_right_operand(&mut self, right: u32, start: u32) {
+        if self.ast.tag[right as usize] == tag::PRIVATE_NAME {
+            self.fail(start, "A private name can only be the left side of `in`");
         }
     }
 
@@ -276,6 +300,9 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
                     if kind == T::KTypeof {
                         self.mark_at(tag::MARK_TYPEOF, 0, start);
                     }
+                    if kind == T::KVoid {
+                        self.note_result_use(argument, result_use::NONE);
+                    }
                     if kind == T::KDelete {
                         self.note_arguments_property_called_or_deleted(argument);
                         self.mark_at(tag::MARK_DELETE, 0, start);
@@ -323,7 +350,9 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             }
             let operator_pos = self.tok_start;
             self.next();
+            let right_start = self.tok_start;
             let right = self.parse_operand(false, false, no_in);
+            self.check_right_operand(right, right_start);
             return self.ast.push(
                 tag::BINARY_BASE + (T::StarStar as u8 - T::Nullish as u8),
                 operator_pos,
@@ -424,7 +453,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
                     let position = if optional_chained { chain_pos } else { operator_pos };
                     self.note_arguments_property_called_or_deleted(base);
                     self.mark_at(tag::MARK_CALLEE, 0, position);
-                    let arguments = self.parse_arguments(position);
+                    let arguments = self.parse_arguments(position, false);
                     if is_eval {
                         let scope = self.scopes.last_mut().unwrap();
                         scope.has_eval = true;
@@ -434,17 +463,13 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
                         self.uses_this_from_environment |= self.in_arrow;
                     }
                     let call_tag = if self.ast.tag[callee as usize] == tag::SUPER_CALLEE {
-                        tag::SUPER_CALL
+                        arguments.call_tag(tag::SUPER_CALL, tag::SUPER_CALL_ARRAY)
                     } else if self.marks && is_eval {
-                        if self.arguments_in_array {
-                            tag::CALL_DIRECT_EVAL_ARRAY
-                        } else {
-                            tag::CALL_DIRECT_EVAL
-                        }
+                        arguments.call_tag(tag::CALL_DIRECT_EVAL, tag::CALL_DIRECT_EVAL_ARRAY)
                     } else {
-                        self.call_tag(tag::CALL)
+                        arguments.call_tag(tag::CALL, tag::CALL_ARRAY)
                     };
-                    base = self.ast.push(call_tag, operator_pos, base, arguments);
+                    base = self.ast.push(call_tag, operator_pos, base, arguments.list);
                 }
                 T::Backtick => {
                     if optional_chained {
@@ -476,10 +501,13 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
                     self.mark(tag::MARK_OPTIONAL, u32::from(chain_pos == operator_pos));
                     match self.tok {
                         T::LParen => {
-                            let arguments = self.parse_arguments(chain_pos);
-                            base = self
-                                .ast
-                                .push(self.call_tag(tag::OPT_CALL), operator_pos, base, arguments);
+                            let arguments = self.parse_arguments(chain_pos, false);
+                            base = self.ast.push(
+                                arguments.call_tag(tag::OPT_CALL, tag::CALL_ARRAY),
+                                operator_pos,
+                                base,
+                                arguments.list,
+                            );
                         }
                         T::LBracket => {
                             self.next();
@@ -559,37 +587,26 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         self.ast.push(member_tag, start, base, name)
     }
 
-    /// What a call with the list of arguments that was parsed last is, of a tree for a sweep too.
-    #[inline(always)]
-    fn call_tag(&self, plain: u8) -> u8 {
-        if self.marks && self.arguments_in_array {
-            tag::CALL_ARRAY
-        } else {
-            plain
-        }
-    }
-
-    /// The arguments of a call, from the `(`, of a call that is at `position`.
-    fn parse_arguments(&mut self, position: u32) -> u32 {
+    /// The arguments of a call, or the cover grammar of an async arrow's parameters.
+    fn parse_arguments(&mut self, position: u32, cover_ok: bool) -> ArgumentList {
         self.next();
         let mark = self.scratch.len();
         let mut in_array = false;
         while self.tok != T::RParen && self.tok != T::Eof {
-            if !in_array && self.marks && self.scratch.len() - mark == self.inline_argument_limit {
+            let spread = self.tok == T::Ellipsis;
+            if self.marks && !in_array && (spread || self.scratch.len() - mark == self.inline_argument_limit) {
                 self.mark_array_start(self.scratch.len() - mark, position);
                 in_array = true;
             }
-            let item = if self.tok == T::Ellipsis {
-                let start = self.tok_start;
-                if !in_array {
-                    self.mark_array_start(self.scratch.len() - mark, position);
-                    in_array = true;
-                }
+            let start = self.tok_start;
+            if spread {
                 self.next();
-                let argument = self.parse_assign(false, false);
-                self.ast.push(tag::SPREAD, start, argument, 0)
+            }
+            let argument = self.parse_assign(false, cover_ok);
+            let item = if spread {
+                let trailing = u32::from(cover_ok && self.tok == T::Comma);
+                self.ast.push(tag::SPREAD, start, argument, trailing)
             } else {
-                let argument = self.parse_assign(false, false);
                 if in_array {
                     self.mark(tag::MARK_APPEND, 0);
                 }
@@ -601,8 +618,10 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             }
         }
         self.expect(T::RParen);
-        self.arguments_in_array = in_array;
-        self.finish_list(mark)
+        ArgumentList {
+            list: self.finish_list(mark),
+            in_array,
+        }
     }
 
     /// `async(...)`, which is a call unless `=>` follows.
@@ -618,38 +637,8 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         let saved_cover_error = self.cover_error;
         self.cover_error = NONE;
         self.open_scope(0);
-        self.next();
-        let mark = self.scratch.len();
-        let params_start = self.prev_start;
-        let mut in_array = false;
-        while self.tok != T::RParen && self.tok != T::Eof {
-            if !in_array && self.marks && self.scratch.len() - mark == self.inline_argument_limit {
-                self.mark_array_start(self.scratch.len() - mark, params_start);
-                in_array = true;
-            }
-            let item = if self.tok == T::Ellipsis {
-                let item_start = self.tok_start;
-                if !in_array {
-                    self.mark_array_start(self.scratch.len() - mark, params_start);
-                    in_array = true;
-                }
-                self.next();
-                let argument = self.parse_assign(false, true);
-                let trailing = (self.tok == T::Comma) as u32;
-                self.ast.push(tag::SPREAD, item_start, argument, trailing)
-            } else {
-                let argument = self.parse_assign(false, true);
-                if in_array {
-                    self.mark(tag::MARK_APPEND, 0);
-                }
-                argument
-            };
-            self.scratch.push(item);
-            if self.tok != T::RParen {
-                self.expect_comma_or(T::RParen);
-            }
-        }
-        self.expect(T::RParen);
+        let params_start = self.tok_start;
+        let arguments = self.parse_arguments(params_start, true);
         if self.tok == T::Arrow && !self.nl_before {
             if self.yield_pos != 0 || self.await_pos != 0 {
                 self.fail(start, "Yield or await expression in arrow function parameters");
@@ -664,8 +653,15 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             self.await_pos = old_await;
             self.await_ident_pos = old_await_ident;
             self.cover_error = NONE;
-            let list = self.finish_list(mark);
-            return self.parse_arrow_from_cover(start, params_start, marks, list, true, no_in, saved_cover_error);
+            return self.parse_arrow_from_cover(
+                start,
+                params_start,
+                marks,
+                arguments.list,
+                true,
+                no_in,
+                saved_cover_error,
+            );
         }
         if self.cover_error != NONE {
             self.fail(
@@ -684,7 +680,6 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             self.await_ident_pos = old_await_ident;
         }
         self.close_scope();
-        let list = self.finish_list(mark);
         self.note_use(N_ASYNC);
 
         // 13.3.6.1 Runtime Semantics: Evaluation, https://tc39.es/ecma262/#sec-function-calls-runtime-semantics-evaluation
@@ -695,12 +690,8 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         if self.marks {
             self.mark_node(base as usize, tag::MARK_CALLEE, 0, params_start);
         }
-        let call_tag = if self.marks && in_array {
-            tag::CALL_ARRAY
-        } else {
-            tag::CALL
-        };
-        self.ast.push(call_tag, params_start, base, list)
+        let call_tag = arguments.call_tag(tag::CALL, tag::CALL_ARRAY);
+        self.ast.push(call_tag, params_start, base, arguments.list)
     }
 
     fn check_identifier_reserved(&mut self, name: u32, pos: u32) {
@@ -991,23 +982,22 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         let atom = self.parse_atom(false, true);
         let callee = self.parse_subscripts(atom, callee_start, true, false);
         self.leave();
-        let has_arguments = self.tok == T::LParen;
-        let arguments = if has_arguments {
-            self.parse_arguments(start)
+        let arguments = if self.tok == T::LParen {
+            self.parse_arguments(start, false)
         } else {
-            self.finish_list(self.scratch.len())
+            ArgumentList {
+                list: self.finish_list(self.scratch.len()),
+                in_array: false,
+            }
         };
-        let new_tag = if self.marks && has_arguments && self.arguments_in_array {
-            tag::NEW_ARRAY
-        } else {
-            tag::NEW
-        };
-        self.ast.push(new_tag, start, callee, arguments)
+        let new_tag = arguments.call_tag(tag::NEW, tag::NEW_ARRAY);
+        self.ast.push(new_tag, start, callee, arguments.list)
     }
 
     fn parse_template(&mut self, tagged: bool) -> u32 {
         let start = self.tok_start;
         let mark = self.scratch.len();
+        let mut in_array = false;
         loop {
             let chunk = self.pos;
             let (tail, invalid) = self.read_template_chunk();
@@ -1035,7 +1025,16 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             }
             self.tok_end = self.pos;
             self.next();
+            // NB: The first argument of a tag is the template object.
+            let argument_count = (self.scratch.len() - mark) / 2 + 1;
+            if tagged && self.marks && argument_count == self.inline_argument_limit {
+                self.mark_array_start(argument_count, start);
+                in_array = true;
+            }
             let expression = self.parse_expression(false, false);
+            if in_array {
+                self.mark(tag::MARK_APPEND, 0);
+            }
             self.scratch.push(expression);
             if self.tok != T::RBrace {
                 self.unexpected();
@@ -1044,7 +1043,19 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             }
         }
         let list = self.finish_list(mark);
-        self.ast.push(tag::TEMPLATE, start, list, 0)
+        self.ast.push(tag::TEMPLATE, start, list, u32::from(in_array))
+    }
+
+    /// Whether the node is a number, a boolean, null or a hole, which an array can be created with directly.
+    fn is_primitive_literal(&self, node: u32) -> bool {
+        match self.ast.tag[node as usize] {
+            tag::NUM | tag::TRUE | tag::FALSE | tag::NULL | tag::HOLE => true,
+            tag::UNARY => {
+                self.ast.b[node as usize] == T::Minus as u32
+                    && self.ast.tag[self.ast.a[node as usize] as usize] == tag::NUM
+            }
+            _ => false,
+        }
     }
 
     fn parse_array(&mut self) -> u32 {
@@ -1052,12 +1063,15 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         let subtree = self.begin_subtree();
         self.next();
         let mark = self.scratch.len();
-        let mut has_spread = false;
+        let mut in_array = false;
+        let mut is_primitive = true;
         while self.tok != T::RBracket && self.tok != T::Eof {
             let is_spread = self.tok == T::Ellipsis;
-            if is_spread && !has_spread {
-                self.mark_array_start(self.scratch.len() - mark, start);
-                has_spread = true;
+            let count = self.scratch.len() - mark;
+            // NB: Primitive literals take no registers, and an array of nothing else is created from all of them at once.
+            if !in_array && (is_spread || self.marks && !is_primitive && count >= self.inline_argument_limit) {
+                self.mark_array_start(count, start);
+                in_array = true;
             }
             let item = match self.tok {
                 T::Comma => self.ast.push(tag::HOLE, self.tok_start, 0, 0),
@@ -1070,9 +1084,10 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
                 }
                 _ => self.parse_assign(false, true),
             };
-            if has_spread && !is_spread {
+            if in_array && !is_spread {
                 self.mark(tag::MARK_APPEND, 0);
             }
+            is_primitive = is_primitive && self.is_primitive_literal(item);
             self.scratch.push(item);
             if self.tok != T::RBracket {
                 self.expect_comma_or(T::RBracket);
@@ -1085,7 +1100,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             self.ast.b[subtree as usize] = (self.scratch.len() - mark) as u32;
         }
         let list = self.finish_list(mark);
-        let array_tag = if self.marks && has_spread {
+        let array_tag = if self.marks && in_array {
             tag::ARRAY_SPREAD
         } else {
             tag::ARRAY
@@ -1152,9 +1167,8 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         }
         self.expect(T::RBrace);
         if self.marks {
-            // NB: A literal of nothing but plain properties can cache its shape.
-            let is_simple = self.scratch.len() > mark
-                && !has_proto
+            // NB: A literal of nothing but plain properties can cache its shape. The mark says how many it has.
+            let is_simple = !has_proto
                 && self.scratch[mark..].iter().all(|&property| {
                     let property = property as usize;
                     match self.ast.tag[property] {
@@ -1173,7 +1187,8 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
                         _ => false,
                     }
                 });
-            self.ast.a[object_mark] = u32::from(is_simple);
+            let property_count = (self.scratch.len() - mark) as u32;
+            self.ast.a[object_mark] = if is_simple { property_count } else { 0 };
         }
         let list = self.finish_list(mark);
         self.ast.push(
@@ -1333,6 +1348,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
                     last_is_comma = true;
                     break;
                 }
+                self.discard_last_item();
             }
             first = false;
             if self.tok == T::Ellipsis {
@@ -1686,16 +1702,20 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
                 if self.marks && literal_tag != tag::ARRAY_PATTERN {
                     let mark = self.ast.b[node as usize];
                     self.ast.tag[mark as usize] = tag::EMPTY;
-                    // NB: The mark where the array starts to be built comes right before the rest element.
+                    // NB: The marks for building the array come right after the mark of the literal or an element.
                     if literal_tag == tag::ARRAY_SPREAD {
-                        let before_rest = if count >= 2 {
-                            self.ast.extra[(list + count - 1) as usize]
-                        } else {
-                            mark
-                        };
-                        let array_start = before_rest as usize + 1;
-                        assert_eq!(self.ast.tag[array_start], tag::MARK_ARRAY_START);
-                        self.ast.tag[array_start] = tag::EMPTY;
+                        for i in 0..=count {
+                            let before = if i == 0 {
+                                mark
+                            } else {
+                                self.ast.extra[(list + i) as usize]
+                            };
+                            let mut row = before as usize + 1;
+                            while matches!(self.ast.tag.get(row), Some(&(tag::MARK_APPEND | tag::MARK_ARRAY_START))) {
+                                self.ast.tag[row] = tag::EMPTY;
+                                row += 1;
+                            }
+                        }
                     }
                 }
             }

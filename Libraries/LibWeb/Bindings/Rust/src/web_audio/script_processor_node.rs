@@ -25,11 +25,12 @@ use super::audio_buffer::AudioBuffer;
 use super::audio_node::{AnyAudioNode, AudioNode, ChannelCountMode};
 use super::audio_processing_event::AudioProcessingEvent;
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
-use crate::bindings::event_target::CppEvent;
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::with_temporary_execution_context_and_callbacks;
 use crate::bindings::interface::{Inherits, Ref, Wrappable, Wrapped, allocate};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
+use crate::dom::event::{Event, EventInit};
 
 // https://webaudio.github.io/web-audio-api/#ScriptProcessorNode
 #[derive(Trace)]
@@ -104,7 +105,7 @@ impl ScriptProcessorNode {
     pub(crate) const DEFAULT_BUFFER_SIZE: i32 = 1024;
 
     pub(crate) fn create(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         context: AnyBaseAudioContext,
         buffer_size: i32,
         number_of_input_channels: u32,
@@ -193,10 +194,13 @@ impl ScriptProcessorNode {
             (start_frame + (config.block_count * config.buffer_size) as u64) as f64 / f64::from(sample_rate);
         let realm = self.node.context_value().realm();
         with_temporary_execution_context_and_callbacks(realm, || {
-            let event =
-                CppEvent::create_for_owner(realm, &Utf16String::from_ascii(b"audioprocess"), false, false, false);
+            let event = Event::new::<AudioProcessingEvent>(
+                realm,
+                &Utf16String::from_ascii(b"audioprocess"),
+                &EventInit::default(),
+            );
             let event = AudioProcessingEvent::create(vm, event, playback_time, input_buffer, output_buffer);
-            self.node.event_target().dispatch_event(&event.event);
+            self.node.event_target().dispatch_event(event);
         });
 
         // https://webaudio.github.io/web-audio-api/#acquire-the-content
@@ -269,7 +273,7 @@ impl ScriptProcessorNode {
         Ok(())
     }
 
-    pub(crate) fn buffer_size(&self, _: &mut CallContext) -> WebIdlResult<i32> {
+    pub(crate) fn buffer_size(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
         Ok(self.buffer_size.get())
     }
 
@@ -282,7 +286,7 @@ impl ScriptProcessorNode {
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-audionode-channelcount
-    pub(crate) fn set_channel_count_override(&self, _: &mut CallContext, _: u32) -> WebIdlResult<()> {
+    pub(crate) fn set_channel_count_override(&self, _: &BrandedCallContext<'_>, _: u32) -> WebIdlResult<()> {
         // ScriptProcessorNode: The channel count cannot be changed, and an NotSupportedError exception MUST be thrown for
         // any attempt to change the value.
         Err(Exception::Dom(
@@ -293,7 +297,7 @@ impl ScriptProcessorNode {
 
     pub(crate) fn set_channel_count_mode_override(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         channel_count_mode: ChannelCountMode,
     ) -> WebIdlResult<()> {
         // https://webaudio.github.io/web-audio-api/#audionode-channelcountmode-constraints

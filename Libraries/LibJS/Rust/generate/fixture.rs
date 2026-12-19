@@ -39,7 +39,10 @@ pub fn parse(text: &str) -> ParsedLayout {
 }
 
 fn normalize_integer(value: &str) -> String {
-    if let Some(hex) = value.strip_prefix("0x") {
+    if let Some(hex) = value
+        .strip_prefix("0x")
+        .filter(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
         return u64::from_str_radix(hex, 16).map_or_else(|_| value.to_string(), |number| number.to_string());
     }
     value.to_string()
@@ -86,6 +89,8 @@ const SHARED_CONSTANTS: &[&str] = &[
     "ENVIRONMENT_COORDINATE_INVALID",
     "ENVIRONMENT_COORDINATE_SIZE",
     "UTF16_SHORT_STRING_FLAG",
+    "UTF16_STATIC_STRING_FLAG",
+    "UTF16_STATIC_STRING_OFFSET_SHIFT",
     "UTF16_SHORT_STRING_BYTE_COUNT_SHIFT_COUNT",
     "UTF16_SHORT_STRING_BYTE_COUNT_AND_FLAG",
     "UTF16_SHORT_STRING_STORAGE",

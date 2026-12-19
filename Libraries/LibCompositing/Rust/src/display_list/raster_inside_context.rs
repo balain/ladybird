@@ -9,7 +9,6 @@
 //! that the context is inside.
 
 use crate::display_list::commands::{ContextRef, DisplayListCommandRun, EffectNodeIndex};
-use crate::display_list::effect_clip_plan::EffectClipPlan;
 use crate::display_list::effect_geometry::{FiltersOfEffects, nearest_effects_at_or_above_where};
 use crate::display_list::placement::{FiltersAndClipsOfList, RasterSpaceGeometry, WhatEverySpaceOfTreeShares};
 use crate::display_list::reach::Reach;
@@ -21,6 +20,10 @@ use libgfx_rust::{FloatMatrix4x4, FloatPoint, FloatRect, translation_matrix};
 use libipc_rust::wire::{Decode, Encode};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
+
+/// The most device pixels that a snapshot has on a side.
+pub const MAXIMUM_SNAPSHOT_LENGTH: i32 = 8192;
 
 #[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
 pub struct RasterInsideContext {
@@ -86,7 +89,7 @@ pub fn geometry_inside_context<'a>(
         &clips_left_out,
         &tree.effects_at_and_above(context.effect),
     );
-    let scroll_offsets: Rc<[FloatPoint]> = scroll_offsets.into();
+    let scroll_offsets: Arc<[FloatPoint]> = scroll_offsets.into();
     let world = WorldTransformsWorkedOutAsRead::new(
         tree,
         scroll_offsets.clone(),
@@ -95,11 +98,11 @@ pub fn geometry_inside_context<'a>(
         EntriesWorkedOutAsRead::default(),
     );
     RasterSpaceGeometry::with_world_leaving_clips_to_composite(
-        tree,
         scroll_offsets,
         Rc::new(world),
         &what_every_space_of_tree_shares,
         clips_left_out.into(),
+        false,
     )
 }
 
@@ -112,9 +115,9 @@ pub fn bounds_of_runs_inside_context(
     context: ContextRef,
     geometry: &RasterSpaceGeometry,
 ) -> Reach<FloatRect> {
-    let Some(effect_clips) = EffectClipPlan::new(tree, runs) else {
+    if !tree.display_list_contexts_are_valid(runs) {
         return Reach::Nothing;
-    };
+    }
     let composited_effect = context.effect;
     let innermost_composited_effect_by_effect_index =
         nearest_effects_at_or_above_where(tree, |effect, _| effect == composited_effect);
@@ -122,7 +125,6 @@ pub fn bounds_of_runs_inside_context(
     let list = FiltersAndClipsOfList {
         tree,
         filters: &filters_inside_context,
-        effect_clips: &effect_clips,
     };
     let mut rastered_bounds_of_clips_by_first_and_end_clip = HashMap::new();
     let mut clips_without_rastered_bounds = Vec::new();

@@ -6,14 +6,15 @@
 
 //! Compiled bytecode together with everything needed to run it, as owned Rust values.
 
-use core::num::NonZeroU32;
 use std::sync::Arc;
 
 use ak::Utf16String;
+use libjs_abi::ClassElementKind;
+use num_bigint::BigInt;
 
 use super::constant::AbstractOperationKind;
 use super::constant::WellKnownSymbolKind;
-use super::operand::PropertyKeyTableIndex;
+use super::operand::{IdentifierTableIndex, StringTableIndex};
 use super::source_map::{SourceMapEntries, SourceOffset};
 use crate::compile::SharedFunctionDescription;
 use crate::compile::utf16_string_memory_size;
@@ -44,8 +45,8 @@ pub enum ConstantValue {
     Undefined,
     Empty,
     String(Utf16String),
-    /// The text of the literal, boxed once more so that a constant takes 16 bytes: a BigInt literal is rare.
-    BigInt(Box<Box<str>>),
+    /// Boxed to keep constants at 16 bytes, as BigInts are rare.
+    BigInt(Box<BigInt>),
     /// A VM-specific well-known symbol resolved when the Executable is materialized.
     WellKnownSymbol(WellKnownSymbolKind),
     /// A NativeJavaScriptBackedFunction intrinsic resolved when the Executable is materialized.
@@ -60,11 +61,38 @@ pub struct PendingSharedFunctionData {
     /// The name of the class field whose initializer the function is, and whether the name is private.
     pub class_field_initializer_name: Option<Box<(Utf16String, bool)>>,
     pub should_eager_compile: bool,
-    pub precompiled_function: Option<Arc<PrecompiledFunction>>,
 }
 
 // NB: Code has these bytes for every function it creates, until the code is linked for the last time.
-const _: () = assert!(size_of::<PendingSharedFunctionData>() == 64);
+const _: () = assert!(size_of::<PendingSharedFunctionData>() == 32);
+
+/// A declarative environment's slots, in coordinate order. The same index serves the
+/// compiler (including lazy children) and runtime lookups by name.
+#[derive(Default, Debug)]
+pub struct EnvironmentLayout {
+    pub names: indexmap::IndexSet<ak::Utf16FlyString, foldhash::quality::RandomState>,
+    pub flags: smallvec::SmallVec<[u8; 8]>,
+    pub is_catch_environment: bool,
+}
+
+impl EnvironmentLayout {
+    pub(crate) fn add_binding(&mut self, name: ak::Utf16FlyString, flags: u8) -> usize {
+        let (index, inserted) = self.names.insert_full(name);
+        assert!(inserted);
+        self.flags.push(flags);
+        index
+    }
+
+    pub(crate) fn memory_size(&self) -> usize {
+        // IndexSet stores each name with its hash and keeps a separate table of
+        // indices. Estimate the latter from the set's capacity, since the table's
+        // bucket count and padding are private.
+        let capacity = self.names.capacity();
+        let entries = capacity * size_of::<(ak::Utf16FlyString, usize)>();
+        let indices = capacity * (size_of::<usize>() + size_of::<u8>());
+        size_of::<Self>() + entries + indices + if self.flags.spilled() { self.flags.capacity() } else { 0 }
+    }
+}
 
 /// Metadata computed from scope analysis for a SharedFunctionInstanceData.
 #[derive(Clone)]
@@ -74,15 +102,11 @@ pub struct FunctionSfdMetadata {
     pub uses_this: bool,
     pub this_value_needs_environment_resolution: bool,
     pub function_environment_needed: bool,
-    /// Whether the code of the function can change the running lexical environment.
-    pub creates_environment: bool,
-    pub function_environment_bindings_count: usize,
-    pub var_environment_bindings_count: usize,
-    pub might_need_arguments: bool,
+    pub function_environment_layout: Option<Arc<EnvironmentLayout>>,
     pub contains_eval: bool,
 }
 
-/// GC-free compiled bytecode for a function that top-level code will immediately invoke.
+/// GC-free compiled bytecode for a function.
 pub struct PrecompiledFunction {
     pub executable: Arc<ExecutableData>,
     pub metadata: FunctionSfdMetadata,
@@ -91,7 +115,14 @@ pub struct PrecompiledFunction {
 impl PrecompiledFunction {
     /// The bytes of this function's code, without the functions kept for its payloads.
     pub fn memory_size(&self) -> usize {
-        size_of::<Self>() + size_of_val(&*self.metadata.parameter_names) + self.executable.memory_size()
+        size_of::<Self>()
+            + size_of_val(&*self.metadata.parameter_names)
+            + self
+                .metadata
+                .function_environment_layout
+                .as_deref()
+                .map_or(0, EnvironmentLayout::memory_size)
+            + self.executable.memory_size()
     }
 
     /// This function again, sharing its code.
@@ -103,32 +134,78 @@ impl PrecompiledFunction {
     }
 }
 
-#[derive(Clone, Copy)]
-pub enum PendingLiteralValueKind {
-    None,
-    Number,
-    BooleanTrue,
-    BooleanFalse,
+/// The value of a field whose initializer is a literal.
+#[derive(Clone)]
+pub enum PendingLiteralValue {
+    Number(f64),
+    Boolean(bool),
     Null,
-    String,
+    String(Utf16String),
+}
+
+impl PendingLiteralValue {
+    fn external_memory_size(&self) -> usize {
+        match self {
+            Self::String(string) => utf16_string_memory_size(string),
+            _ => 0,
+        }
+    }
+}
+
+/// The value that an instance field of a class starts with.
+pub enum InstanceFieldValue {
+    Undefined,
+    Literal(PendingLiteralValue),
+    /// The initializer, a function of its own, returns the value.
+    ResultOfInitializer,
+}
+
+/// An instance field of a class, in the order of [[Fields]] of the constructor.
+pub struct InstanceField {
+    /// Whether the field has the same name for every evaluation of the class, unlike computed and private names.
+    pub has_fixed_name: bool,
+    pub value: InstanceFieldValue,
+}
+
+/// What the code of a class constructor adds to `this`.
+#[derive(Default)]
+pub struct InstanceElements {
+    pub has_private_methods: bool,
+    pub fields: Vec<InstanceField>,
+}
+
+impl InstanceElements {
+    pub fn is_empty(&self) -> bool {
+        !self.has_private_methods && self.fields.is_empty()
+    }
+
+    pub fn memory_size(&self) -> usize {
+        size_of::<Self>()
+            + self.fields.capacity() * size_of::<InstanceField>()
+            + self
+                .fields
+                .iter()
+                .map(|field| match &field.value {
+                    InstanceFieldValue::Literal(value) => value.external_memory_size(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+    }
 }
 
 pub struct PendingClassElement {
-    pub kind: u8,
+    pub kind: ClassElementKind,
     pub is_static: bool,
     pub is_private: bool,
-    pub private_identifier: Option<Utf16String>,
+    pub identifier: Option<Utf16String>,
     pub shared_function_data_index: Option<u32>,
-    pub has_initializer: bool,
-    pub literal_value_kind: PendingLiteralValueKind,
-    pub literal_value_number: f64,
-    pub literal_value_string: Option<Utf16String>,
+    pub literal_value: Option<PendingLiteralValue>,
 }
 
 pub struct PendingClassBlueprint {
     pub name: Option<Utf16String>,
-    pub source_text_offset: usize,
-    pub source_text_length: usize,
+    pub source_text_offset: u32,
+    pub source_text_length: u32,
     pub constructor_sfd_index: u32,
     pub has_super_class: bool,
     pub has_name: bool,
@@ -144,25 +221,30 @@ impl PendingClassBlueprint {
             + self
                 .elements
                 .iter()
-                .map(|element| string_size(&element.private_identifier) + string_size(&element.literal_value_string))
+                .map(|element| {
+                    let literal_size = element
+                        .literal_value
+                        .as_ref()
+                        .map_or(0, PendingLiteralValue::external_memory_size);
+                    string_size(&element.identifier) + literal_size
+                })
                 .sum::<usize>()
     }
 }
 
-/// How many inline cache and feedback slots of each kind the bytecode indexes into.
-#[derive(Clone, Copy)]
+/// The number of cache and feedback slots of each kind whose last slot can be shared (see [`UNCACHED_SITE`]).
+///
+/// [`UNCACHED_SITE`]: super::operand::UNCACHED_SITE
+#[derive(Clone, Copy, Default)]
 pub struct ExecutableCacheCounts {
-    pub property_lookup: u32,
-    pub global_variable: u32,
-    pub environment_coordinate: u32,
-    pub template_object: u32,
-    pub object_shape: u32,
-    pub object_property_iterator: u32,
-    pub environment_shape: u32,
-    pub arith_feedback: u32,
-    pub value_feedback: u32,
-    pub call_feedback: u32,
-    pub keyed_feedback: u32,
+    pub property_lookup: u16,
+    pub global_variable: u16,
+    pub environment_coordinate: u16,
+    pub object_shape: u16,
+    pub arith_feedback: u16,
+    pub value_feedback: u16,
+    pub call_feedback: u16,
+    pub keyed_feedback: u16,
 }
 
 /// Executable::LocalVariableMetadata
@@ -207,15 +289,18 @@ pub struct ExecutableData {
     pub number_of_registers: u32,
     pub number_of_arguments: u32,
     pub is_strict: bool,
-    cache_slot_counts: CacheSlotCounts,
-    /// The index of the length in the property key table, plus one.
-    length_identifier: Option<NonZeroU32>,
+    /// Whether the code only reads its rest parameter to spread it into calls (CallWithRestArguments), which pass on
+    /// the arguments of the frame, so that CreateRestParams creates no array.
+    pub rest_parameter_is_only_forwarded: bool,
+    /// Whether a derived constructor always returns the object it got from super() on normal completion.
+    pub returns_object_from_super: bool,
+    pub cache_counts: ExecutableCacheCounts,
     pub identifier_table: BlockSlice<ak::Utf16FlyString>,
     /// The names of the local variables, then the names of the arguments.
     pub variable_names: BlockSlice<ak::Utf16FlyString>,
     /// One for each of the local variables.
     pub local_variable_metadata: BlockSlice<LocalVariableMetadata>,
-    rare_data: Option<Box<RareExecutableData>>,
+    pub(super) rare_data: Option<Box<RareExecutableData>>,
     /// What linking reads, and nothing after it (see [`ExecutableData::release_link_inputs()`]).
     pub property_key_table: BlockSlice<ak::Utf16FlyString>,
     pub constants: BlockSlice<ConstantValue>,
@@ -232,56 +317,45 @@ pub struct ExecutableData {
 // NB: Every compiled function has these bytes.
 const _: () = assert!(size_of::<ExecutableData>() == 136);
 
+/// One string of a tagged template. It has no cooked value if it has an invalid escape.
+pub struct TemplateString {
+    pub cooked: Option<StringTableIndex>,
+    pub raw: StringTableIndex,
+}
+
+pub type TemplateStrings = Box<[TemplateString]>;
+
 /// The parts of code that few codes have.
 #[derive(Default)]
-struct RareExecutableData {
+pub(super) struct RareExecutableData {
     /// Sorted by start offset, and not overlapping.
-    exception_handlers: Box<[ExceptionHandler]>,
+    pub(super) exception_handlers: Box<[ExceptionHandler]>,
     /// Sorted by start offset. Where a class body makes the code strict, if the function is not.
-    strict_ranges: Box<[StrictRange]>,
-    string_table: Box<[ak::Utf16FlyString]>,
-    template_object_caches: u32,
-    object_property_iterator_caches: u32,
-    environment_shape_caches: u32,
+    pub(super) strict_ranges: Box<[StrictRange]>,
+    pub(super) string_table: Box<[ak::Utf16FlyString]>,
+    pub(super) binding_names: Box<[IdentifierTableIndex]>,
+    pub(super) template_strings: BlockSlice<TemplateStrings>,
+    pub(super) object_property_iterator_cache_count: u32,
+    pub(super) environment_layouts: BlockSlice<Option<Arc<EnvironmentLayout>>>,
 }
 
-/// The counts of the kinds of cache and feedback slots whose sites past the last slot index share it, so that each is
-/// at most 65536, kept in two bytes as `u16::MAX`. Code with exactly 65535 slots of a kind gets one more, which no
-/// site uses.
-#[derive(Clone, Copy)]
-struct CacheSlotCounts {
-    property_lookup: u16,
-    global_variable: u16,
-    environment_coordinate: u16,
-    object_shape: u16,
-    arith_feedback: u16,
-    value_feedback: u16,
-    call_feedback: u16,
-    keyed_feedback: u16,
-}
-
-impl CacheSlotCounts {
-    fn compact(count: u32) -> u16 {
-        assert!(
-            count <= u32::from(u16::MAX) + 1,
-            "sites past the last slot index share it"
-        );
-        u16::try_from(count).unwrap_or(u16::MAX)
-    }
-
-    fn expand(count: u16) -> u32 {
-        if count == u16::MAX {
-            u32::from(u16::MAX) + 1
-        } else {
-            u32::from(count)
-        }
+impl RareExecutableData {
+    pub(super) fn boxed_if_any(self) -> Option<Box<Self>> {
+        let is_empty = self.exception_handlers.is_empty()
+            && self.strict_ranges.is_empty()
+            && self.string_table.is_empty()
+            && self.binding_names.is_empty()
+            && self.template_strings.is_empty()
+            && self.object_property_iterator_cache_count == 0
+            && self.environment_layouts.is_empty();
+        (!is_empty).then(|| Box::new(self))
     }
 }
 
 fn constant_memory_size(constant: &ConstantValue) -> usize {
     match constant {
         ConstantValue::String(string) => utf16_string_memory_size(string),
-        ConstantValue::BigInt(literal) => size_of::<Box<str>>() + literal.len(),
+        ConstantValue::BigInt(bigint) => size_of::<BigInt>() + bigint.bits().div_ceil(8) as usize,
         _ => 0,
     }
 }
@@ -291,98 +365,22 @@ fn constant_memory_size(constant: &ConstantValue) -> usize {
 #[cfg(not(test))]
 unsafe impl crate::gc::lint_markers::HoldsNoCells for ExecutableData {}
 
+// SAFETY: It is a part of ExecutableData, which holds no cell.
+#[cfg(not(test))]
+unsafe impl crate::gc::lint_markers::HoldsNoCells for RareExecutableData {}
+
 impl ExecutableData {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        bytecode: BlockSlice<u8>,
-        source_map: BlockSlice<u8>,
-        exception_handlers: Box<[ExceptionHandler]>,
-        strict_ranges: Box<[StrictRange]>,
-        number_of_registers: u32,
-        number_of_arguments: u32,
-        is_strict: bool,
-        cache_counts: ExecutableCacheCounts,
-        identifier_table: BlockSlice<ak::Utf16FlyString>,
-        string_table: Box<[ak::Utf16FlyString]>,
-        variable_names: BlockSlice<ak::Utf16FlyString>,
-        local_variable_metadata: BlockSlice<LocalVariableMetadata>,
-        length_identifier: Option<PropertyKeyTableIndex>,
-        property_key_table: BlockSlice<ak::Utf16FlyString>,
-        constants: BlockSlice<ConstantValue>,
-        shared_function_data: BlockSlice<PendingSharedFunctionData>,
-        class_blueprints: BlockSlice<PendingClassBlueprint>,
-        position_source: Arc<crate::parser::SourcePositions>,
-        tables: SliceBlock,
-        link_tables: SliceBlock,
-    ) -> Self {
-        let rare_data = RareExecutableData {
-            exception_handlers,
-            strict_ranges,
-            string_table,
-            template_object_caches: cache_counts.template_object,
-            object_property_iterator_caches: cache_counts.object_property_iterator,
-            environment_shape_caches: cache_counts.environment_shape,
-        };
-        let has_rare_data = !rare_data.exception_handlers.is_empty()
-            || !rare_data.strict_ranges.is_empty()
-            || !rare_data.string_table.is_empty()
-            || rare_data.template_object_caches != 0
-            || rare_data.object_property_iterator_caches != 0
-            || rare_data.environment_shape_caches != 0;
-        Self {
-            bytecode,
-            source_map,
-            number_of_registers,
-            number_of_arguments,
-            is_strict,
-            cache_slot_counts: CacheSlotCounts {
-                property_lookup: CacheSlotCounts::compact(cache_counts.property_lookup),
-                global_variable: CacheSlotCounts::compact(cache_counts.global_variable),
-                environment_coordinate: CacheSlotCounts::compact(cache_counts.environment_coordinate),
-                object_shape: CacheSlotCounts::compact(cache_counts.object_shape),
-                arith_feedback: CacheSlotCounts::compact(cache_counts.arith_feedback),
-                value_feedback: CacheSlotCounts::compact(cache_counts.value_feedback),
-                call_feedback: CacheSlotCounts::compact(cache_counts.call_feedback),
-                keyed_feedback: CacheSlotCounts::compact(cache_counts.keyed_feedback),
-            },
-            length_identifier: length_identifier
-                .map(|index| NonZeroU32::new(index.0 + 1).expect("the index plus one is not zero")),
-            identifier_table,
-            variable_names,
-            local_variable_metadata,
-            rare_data: has_rare_data.then(|| Box::new(rare_data)),
-            property_key_table,
-            constants,
-            shared_function_data,
-            class_blueprints,
-            position_source,
-            tables,
-            link_tables,
-        }
+    /// The strings of each tagged template in the code.
+    pub fn template_strings(&self) -> &[TemplateStrings] {
+        self.rare_data
+            .as_deref()
+            .map_or(&[], |rare_data| &rare_data.template_strings)
     }
 
-    /// How many inline cache and feedback slots of each kind the bytecode indexes into.
-    pub fn cache_counts(&self) -> ExecutableCacheCounts {
-        let counts = &self.cache_slot_counts;
-        let rare_data = self.rare_data.as_deref();
-        ExecutableCacheCounts {
-            property_lookup: CacheSlotCounts::expand(counts.property_lookup),
-            global_variable: CacheSlotCounts::expand(counts.global_variable),
-            environment_coordinate: CacheSlotCounts::expand(counts.environment_coordinate),
-            template_object: rare_data.map_or(0, |rare_data| rare_data.template_object_caches),
-            object_shape: CacheSlotCounts::expand(counts.object_shape),
-            object_property_iterator: rare_data.map_or(0, |rare_data| rare_data.object_property_iterator_caches),
-            environment_shape: rare_data.map_or(0, |rare_data| rare_data.environment_shape_caches),
-            arith_feedback: CacheSlotCounts::expand(counts.arith_feedback),
-            value_feedback: CacheSlotCounts::expand(counts.value_feedback),
-            call_feedback: CacheSlotCounts::expand(counts.call_feedback),
-            keyed_feedback: CacheSlotCounts::expand(counts.keyed_feedback),
-        }
-    }
-
-    pub fn length_identifier(&self) -> Option<PropertyKeyTableIndex> {
-        self.length_identifier
-            .map(|index| PropertyKeyTableIndex(index.get() - 1))
+    pub fn object_property_iterator_cache_count(&self) -> u32 {
+        self.rare_data
+            .as_deref()
+            .map_or(0, |rare_data| rare_data.object_property_iterator_cache_count)
     }
 
     /// Sorted by start offset, and not overlapping.
@@ -399,10 +397,21 @@ impl ExecutableData {
             .map_or(&[], |rare_data| &rare_data.strict_ranges)
     }
 
+    pub fn environment_layouts(&self) -> &[Option<Arc<EnvironmentLayout>>] {
+        self.rare_data.as_deref().map_or(&[], |data| &data.environment_layouts)
+    }
+
     pub fn string_table(&self) -> &[ak::Utf16FlyString] {
         self.rare_data
             .as_deref()
             .map_or(&[], |rare_data| &rare_data.string_table)
+    }
+
+    /// For bytecode dumps, the names of the bindings addressed by coordinate or import index, in instruction order.
+    pub fn binding_names(&self) -> &[IdentifierTableIndex] {
+        self.rare_data
+            .as_deref()
+            .map_or(&[], |rare_data| &rare_data.binding_names)
     }
 
     /// The entries of the source map, with the lines and columns that they stand for, which get worked out when something
@@ -436,6 +445,20 @@ impl ExecutableData {
                     + size_of_val(&*rare_data.exception_handlers)
                     + size_of_val(&*rare_data.strict_ranges)
                     + size_of_val(&*rare_data.string_table)
+                    + size_of_val(&*rare_data.binding_names)
+                    + size_of_val(&*rare_data.template_strings)
+                    + rare_data
+                        .template_strings
+                        .iter()
+                        .map(|strings| size_of_val(&**strings))
+                        .sum::<usize>()
+                    + size_of_val(&*rare_data.environment_layouts)
+                    + rare_data
+                        .environment_layouts
+                        .iter()
+                        .flatten()
+                        .map(|layout| layout.memory_size())
+                        .sum::<usize>()
             })
             + size_of_val(&*self.source_map)
             + size_of_val(&*self.identifier_table)
@@ -463,6 +486,9 @@ impl ExecutableData {
         self.constants = BlockSlice::empty();
         self.shared_function_data = BlockSlice::empty();
         self.class_blueprints = BlockSlice::empty();
+        if let Some(data) = self.rare_data.as_mut() {
+            data.environment_layouts = BlockSlice::empty();
+        }
         self.link_tables = SliceBlock::empty();
     }
 }

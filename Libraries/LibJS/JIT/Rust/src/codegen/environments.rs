@@ -4,11 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The probes of global variable caches, like the interpreter's
-//! `GetGlobal` / `SetGlobal` handlers, the mutability test of bindings that
-//! `BranchCondition::BindingMutable` shares with them, and the bindings
-//! that environments of a shape get next, like its `CreateVariable`
-//! handler.
+//! Probes of global variable caches, like the interpreter's GetGlobal and SetGlobal handlers.
 
 use super::Codegen;
 use super::checked_i32;
@@ -23,176 +19,6 @@ use crate::ir::NodeId;
 use crate::ir::value;
 
 impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
-    /// Branches to `fail` unless binding `index` (a register) of the
-    /// declarative environment `environment` is mutable, like the
-    /// interpreter's `load_binding_flag`. Clobbers `temp` and the scratch
-    /// register.
-    pub(in crate::codegen) fn branch_unless_binding_mutable(
-        &mut self,
-        environment: Gpr,
-        index: Gpr,
-        temp: Gpr,
-        fail: Label,
-    ) {
-        let scratch = self.pinned.scratch;
-        let layout = self.runtime.layout;
-        let (rare_at_index, rare_at_offset, check) =
-            (self.masm.new_label(), self.masm.new_label(), self.masm.new_label());
-        let rare_flags = |codegen: &mut Self| {
-            codegen.emit_load_compressed_cell(
-                scratch,
-                &Address::new(environment, layout.declarative_environment_rare_data as i32),
-            );
-            codegen
-                .masm
-                .load64(scratch, &Address::new(scratch, layout.rare_data_binding_flags as i32));
-        };
-
-        self.emit_load_compressed_cell_or_branch(
-            scratch,
-            &Address::new(environment, layout.declarative_environment_shape as i32),
-            rare_at_index,
-        );
-        // Flags past the shape's are in the rare data, after the shape's.
-        self.masm.load32(
-            temp,
-            &Address::new(scratch, layout.environment_shape_binding_flags_size as i32),
-        );
-        self.masm.branch64(Condition::BelowOrEqual, temp, index, rare_at_offset);
-        self.masm.load64(
-            scratch,
-            &Address::new(scratch, layout.environment_shape_binding_flags as i32),
-        );
-        self.masm
-            .load8(scratch, &Address::indexed(scratch, index, Scale::One, 0));
-        self.masm.jump(check);
-
-        self.masm.bind(rare_at_offset);
-        self.masm.sub64(temp, index, temp);
-        rare_flags(self);
-        self.masm
-            .load8(scratch, &Address::indexed(scratch, temp, Scale::One, 0));
-        self.masm.jump(check);
-
-        self.masm.bind(rare_at_index);
-        rare_flags(self);
-        self.masm
-            .load8(scratch, &Address::indexed(scratch, index, Scale::One, 0));
-
-        self.masm.bind(check);
-        self.masm
-            .branch_test32(Condition::Zero, scratch, u32::from(layout.binding_flag_mutable), fail);
-    }
-
-    /// Branches to `fail` unless the binding the shape of the environment
-    /// `environment` has next is the binding `name` with `flags`, which
-    /// `emit_append_environment_binding()` can append (see
-    /// `BranchCondition::NextBindingOfShape`). Clobbers the temps of `node`
-    /// and the scratch register.
-    pub(in crate::codegen) fn emit_next_binding_of_shape_test(
-        &mut self,
-        node: NodeId,
-        environment: Gpr,
-        name: u64,
-        flags: u8,
-        fail: Label,
-    ) {
-        let scratch = self.pinned.scratch;
-        let layout = self.runtime.layout;
-        let (shape, index) = (self.temp(node, 0), self.temp(node, 1));
-
-        // Only declarative environments have shapes, and module environments
-        // find bindings their shapes do not have.
-        self.masm.load8(
-            scratch,
-            &Address::new(environment, layout.environment_declarative as i32),
-        );
-        self.masm.branch_test32(Condition::Zero, scratch, 0xFF, fail);
-        self.emit_load_class(scratch, environment);
-        self.masm.move_imm64(shape, layout.module_environment_class);
-        self.masm.branch64(Condition::Equal, scratch, shape, fail);
-
-        self.emit_load_compressed_cell_or_branch(
-            shape,
-            &Address::new(environment, layout.declarative_environment_shape as i32),
-            fail,
-        );
-        self.masm.load8(
-            scratch,
-            &Address::new(shape, layout.environment_shape_has_unique_binding_names as i32),
-        );
-        self.masm.branch_test32(Condition::Zero, scratch, 0xFF, fail);
-        self.masm.load32(
-            index,
-            &Address::new(environment, layout.declarative_environment_binding_values_size as i32),
-        );
-        self.masm.load32(
-            scratch,
-            &Address::new(shape, layout.environment_shape_binding_flags_size as i32),
-        );
-        self.masm.branch64(Condition::BelowOrEqual, scratch, index, fail);
-        self.masm.load64(
-            scratch,
-            &Address::new(shape, layout.environment_shape_binding_flags as i32),
-        );
-        self.masm
-            .load8(scratch, &Address::indexed(scratch, index, Scale::One, 0));
-        self.masm
-            .branch32_imm(Condition::NotEqual, scratch, i32::from(flags), fail);
-        self.masm.load64(
-            scratch,
-            &Address::new(shape, layout.environment_shape_binding_names as i32),
-        );
-        self.masm
-            .load64(scratch, &Address::indexed(scratch, index, Scale::Eight, 0));
-        self.masm.move_imm64(shape, name);
-        self.masm.branch64(Condition::NotEqual, scratch, shape, fail);
-
-        // Values that do not fit in their storage move first. Outside of the cell, they have their capacity in front of
-        // the first value, if there is any storage.
-        let have_capacity = self.masm.new_label();
-        self.masm.load8(
-            scratch,
-            &Address::new(
-                environment,
-                layout.declarative_environment_inline_binding_capacity as i32,
-            ),
-        );
-        self.masm
-            .branch_test32(Condition::NonZero, scratch, 0xFF, have_capacity);
-        self.masm.load64(
-            scratch,
-            &Address::new(environment, layout.declarative_environment_binding_values as i32),
-        );
-        self.masm.branch64_imm(Condition::Equal, scratch, 0, fail);
-        self.masm.load64(scratch, &Address::new(scratch, -8));
-        self.masm.bind(have_capacity);
-        self.masm.branch64(Condition::BelowOrEqual, scratch, index, fail);
-    }
-
-    /// An `AppendEnvironmentBinding` node of the declarative environment
-    /// `environment`: an uninitialized binding after the others.
-    pub(in crate::codegen) fn emit_append_environment_binding(&mut self, node: NodeId, environment: Gpr) {
-        let scratch = self.pinned.scratch;
-        let layout = self.runtime.layout;
-        let index = self.temp(node, 0);
-        self.masm.load32(
-            index,
-            &Address::new(environment, layout.declarative_environment_binding_values_size as i32),
-        );
-        self.masm.load64(
-            scratch,
-            &Address::new(environment, layout.declarative_environment_binding_values as i32),
-        );
-        self.masm
-            .store_imm64(&Address::indexed(scratch, index, Scale::Eight, 0), value::EMPTY);
-        self.masm.add64_imm(index, index, 1);
-        self.masm.store32(
-            &Address::new(environment, layout.declarative_environment_binding_values_size as i32),
-            index,
-        );
-    }
-
     /// The common start of GetGlobal and SetGlobal, with the realm and the
     /// executable in the inputs after `context`: loads the global variable
     /// cache, the realm's global declarative environment and its global
@@ -355,8 +181,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let slow = failure.0;
         let environment_binding = self.masm.new_label();
         let registers = self.emit_global_variable_prologue(node, 1, cache_index, environment_binding, slow)?;
-        let (cache, environment, object, temp) =
-            (registers.cache, registers.environment, registers.object, registers.temp);
+        let (cache, object) = (registers.cache, registers.object);
 
         let property = self.global_property_address(&registers);
         // NB: The address uses `temp` and the scratch register; `object` is free.
@@ -372,7 +197,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
 
         self.masm.bind(environment_binding);
         self.load_global_binding_index(&registers, slow);
-        self.branch_unless_binding_mutable(environment, temp, object, slow);
         let binding = self.global_binding_address(&registers);
         self.masm.load64(object, &binding);
         self.masm

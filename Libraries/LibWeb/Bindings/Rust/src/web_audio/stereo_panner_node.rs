@@ -20,7 +20,8 @@ use super::audio_param::{AudioParam, AutomationRate, FixedAutomationRate};
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
 
 // https://webaudio.github.io/web-audio-api/#stereopannernode
 #[derive(Trace)]
@@ -63,7 +64,7 @@ pub(crate) struct StereoPannerOptions {
 impl StereoPannerNode {
     // https://webaudio.github.io/web-audio-api/#dom-stereopannernode-stereopannernode
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         context: AnyBaseAudioContext,
         options: StereoPannerOptions,
     ) -> WebIdlResult<Ref<Self>> {
@@ -71,7 +72,7 @@ impl StereoPannerNode {
     }
 
     pub(crate) fn create(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         context: AnyBaseAudioContext,
         options: &StereoPannerOptions,
     ) -> WebIdlResult<Ref<Self>> {
@@ -112,12 +113,16 @@ impl StereoPannerNode {
         Ok(node)
     }
 
-    pub(crate) fn pan(&self, _: &mut CallContext) -> WebIdlResult<Ref<AudioParam>> {
+    pub(crate) fn pan(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AudioParam>> {
         Ok(self.pan)
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-audionode-channelcount
-    pub(crate) fn set_channel_count_override(&self, _: &mut CallContext, channel_count: u32) -> WebIdlResult<()> {
+    pub(crate) fn set_channel_count_override(
+        &self,
+        _: &BrandedCallContext<'_>,
+        channel_count: u32,
+    ) -> WebIdlResult<()> {
         // https://webaudio.github.io/web-audio-api/#audionode-channelcount-constraints
         // The channel count cannot be greater than two, and a NotSupportedError exception MUST be thrown for any attempt to change it to a value greater than two.
         if channel_count > 2 {
@@ -133,7 +138,7 @@ impl StereoPannerNode {
     // https://webaudio.github.io/web-audio-api/#dom-audionode-channelcountmode
     pub(crate) fn set_channel_count_mode_override(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         mode: ChannelCountMode,
     ) -> WebIdlResult<()> {
         // https://webaudio.github.io/web-audio-api/#audionode-channelcountmode-constraints

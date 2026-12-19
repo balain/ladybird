@@ -20,8 +20,7 @@ use std::sync::Arc;
 use ak::Utf16String;
 use libipc_rust::{Attachment, DecodeError, Decoder, EncodeError, Encoder};
 use libjs_rust::api::{
-    CellRoot, DeferGc, EmbedderCell, Gc, GcRefCell, GcWeak, MarkedVec, Object, Realm, Trace, Value, Vm,
-    is_host_instance_of,
+    CellRoot, DeferGc, EmbedderCell, Gc, GcRefCell, GcWeak, MarkedVec, Realm, Trace, Value, Vm, is_host_instance_of,
 };
 
 use crate::bindings::event_target::{CppEventTarget, GetTheParent, set_event_handler_attribute};
@@ -31,18 +30,22 @@ use crate::bindings::interface::{
 };
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::structured_data::{TransferDataReader, TransferDataWriter, Transferable};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::with_call_context;
+use crate::bindings::world::{self, BrandedCallContext, StoredValue};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::html::message_event::{MessageEvent, MessageEventInit};
 use crate::html::port_channel::{PeerState, PortChannelEnd};
 use crate::html::structured_serialize::transfer_data_holder::{
     RawAttachment, ReceivePayload, TransferPayload, append_attachments,
 };
 use crate::html::structured_serialize::transfer_record::{PortMessage, TransferRecord, TransferRecordRef};
-use crate::html::structured_serialize::{structured_deserialize_with_transfer, structured_serialize_with_transfer};
+use crate::html::structured_serialize::{
+    TransferListEntry, structured_deserialize_with_transfer, structured_serialize_with_transfer,
+};
 
 /// The dictionary StructuredSerializeOptions of HTML/MessagePort.idl, whose members the bindings convert.
 pub(crate) struct StructuredSerializeOptions<'vm> {
-    pub(crate) transfer: MarkedVec<'vm, Gc<Object>>,
+    pub(crate) transfer: MarkedVec<'vm, StoredValue>,
 }
 
 // https://html.spec.whatwg.org/multipage/web-messaging.html#message-ports
@@ -290,28 +293,28 @@ impl MessagePort {
         self.remote_port.get().is_some() || self.transport.borrow().is_some()
     }
 
-    fn transfer_list_contains(transfer: &[Gc<Object>], port: Ref<Self>) -> bool {
+    fn transfer_list_contains(transfer: &[impl TransferListEntry], port: Ref<Self>) -> bool {
         transfer
             .iter()
-            .any(|object| implementation_if_wrapper::<Self>(*object) == Some(port))
+            .any(|transferable| implementation_if_wrapper::<Self>(transferable.object()) == Some(port))
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#dom-messageport-postmessage
-    pub(crate) fn post_message(
+    pub(crate) fn post_message<'w>(
         this: &Ref<Self>,
-        cx: &mut CallContext,
-        message: Value,
-        transfer: MarkedVec<'_, Gc<Object>>,
+        cx: &mut BrandedCallContext<'w>,
+        message: world::Value<'w>,
+        transfer: MarkedVec<'_, StoredValue>,
     ) -> WebIdlResult<()> {
-        Self::post_message_steps(*this, cx, message, &transfer.values())
+        Self::post_message_steps(*this, cx, message.raw(), &transfer.values())
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#dom-messageport-postmessage
     pub(crate) fn post_message_steps(
         this: Ref<Self>,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         message: Value,
-        transfer: &[Gc<Object>],
+        transfer: &[impl TransferListEntry],
     ) -> WebIdlResult<()> {
         // 1. Let targetPort be the port with which this is entangled, if any; otherwise let it be null.
         let target_port = this.remote_port.get();
@@ -322,26 +325,26 @@ impl MessagePort {
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#dom-messageport-postmessage-options
-    pub(crate) fn post_message_with_options(
+    pub(crate) fn post_message_with_options<'w>(
         this: &Ref<Self>,
-        cx: &mut CallContext,
-        message: Value,
+        cx: &mut BrandedCallContext<'w>,
+        message: world::Value<'w>,
         options: StructuredSerializeOptions<'_>,
     ) -> WebIdlResult<()> {
         // 1. Let targetPort be the port with which this is entangled, if any; otherwise let it be null.
         let target_port = this.remote_port.get();
 
         // 2. Run the message port post message steps providing this, targetPort, message and options.
-        Self::message_port_post_message_steps(*this, cx, target_port, message, &options.transfer.values())
+        Self::message_port_post_message_steps(*this, cx, target_port, message.raw(), &options.transfer.values())
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#message-port-post-message-steps
     pub(crate) fn message_port_post_message_steps(
         this: Ref<Self>,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         target_port: Option<Ref<Self>>,
         message: Value,
-        transfer: &[Gc<Object>],
+        transfer: &[impl TransferListEntry],
     ) -> WebIdlResult<()> {
         let vm = cx.vm();
 
@@ -518,46 +521,46 @@ impl MessagePort {
 
         // 3. Let targetRealm be finalTargetPort's relevant realm.
         let target_realm = final_target_port.realm;
-        let cx = CallContext::new(vm, target_realm);
+        with_call_context(vm, target_realm, |cx| {
+            // 4. Let deserializeRecord be StructuredDeserializeWithTransfer(serializeWithTransferResult, targetRealm).
+            // NB: The execution context must not stay on the stack while the event is dispatched, so that a microtask
+            //     checkpoint can be performed after each listener.
+            let deserialize_record = with_temporary_execution_context(target_realm, || {
+                structured_deserialize_with_transfer(cx, serialize_with_transfer_result)
+            });
+            TransferRecord::discard(serialize_with_transfer_result);
+            let Ok(deserialize_record) = deserialize_record else {
+                // If this throws an exception, catch it, fire an event named messageerror at messageEventTarget, using MessageEvent, and then return.
+                let event = MessageEvent::create(
+                    vm,
+                    target_realm,
+                    &Utf16String::from_utf8("messageerror"),
+                    MessageEventInit::new(vm),
+                    None,
+                );
+                message_event_target.dispatch_event(event);
+                return;
+            };
 
-        // 4. Let deserializeRecord be StructuredDeserializeWithTransfer(serializeWithTransferResult, targetRealm).
-        // NB: The execution context must not stay on the stack while the event is dispatched, so that a microtask
-        //     checkpoint can be performed after each listener.
-        let deserialize_record = with_temporary_execution_context(target_realm, || {
-            structured_deserialize_with_transfer(&cx, serialize_with_transfer_result)
-        });
-        TransferRecord::discard(serialize_with_transfer_result);
-        let Ok(deserialize_record) = deserialize_record else {
-            // If this throws an exception, catch it, fire an event named messageerror at messageEventTarget, using MessageEvent, and then return.
-            let event = MessageEvent::create(
-                vm,
-                target_realm,
-                &Utf16String::from_utf8("messageerror"),
-                MessageEventInit::new(vm),
-                None,
-            );
-            message_event_target.dispatch_event(event.event());
-            return;
-        };
+            // 5. Let messageClone be deserializeRecord.[[Deserialized]].
+            let message_clone = deserialize_record.deserialized;
 
-        // 5. Let messageClone be deserializeRecord.[[Deserialized]].
-        let message_clone = deserialize_record.deserialized;
-
-        // 6. Let newPorts be a new frozen array consisting of all MessagePort objects in deserializeRecord.[[TransferredValues]], if any, maintaining their relative order.
-        // FIXME: Use a FrozenArray
-        let new_ports = MarkedVec::new(vm);
-        for value in deserialize_record.transferred_values.values().iter() {
-            if is_host_instance_of(value, Self::wrapper_class()) {
-                new_ports.push(implementation_of::<Self>(*value));
+            // 6. Let newPorts be a new frozen array consisting of all MessagePort objects in deserializeRecord.[[TransferredValues]], if any, maintaining their relative order.
+            // FIXME: Use a FrozenArray
+            let new_ports = MarkedVec::new(vm);
+            for value in deserialize_record.transferred_values.values().iter() {
+                if is_host_instance_of(value, Self::wrapper_class()) {
+                    new_ports.push(implementation_of::<Self>(*value));
+                }
             }
-        }
 
-        // 7. Fire an event named message at messageEventTarget, using MessageEvent, with the data attribute initialized to messageClone and the ports attribute initialized to newPorts.
-        let mut event_init = MessageEventInit::new(vm);
-        event_init.data = message_clone;
-        event_init.ports = new_ports;
-        let event = MessageEvent::create(vm, target_realm, &Utf16String::from_utf8("message"), event_init, None);
-        message_event_target.dispatch_event(event.event());
+            // 7. Fire an event named message at messageEventTarget, using MessageEvent, with the data attribute initialized to messageClone and the ports attribute initialized to newPorts.
+            let mut event_init = MessageEventInit::new(vm);
+            event_init.data = message_clone.into();
+            event_init.ports = new_ports;
+            let event = MessageEvent::create(vm, target_realm, &Utf16String::from_utf8("message"), event_init, None);
+            message_event_target.dispatch_event(event);
+        });
     }
 
     pub(crate) fn enable(this: Ref<Self>, vm: &Vm) {
@@ -574,14 +577,14 @@ impl MessagePort {
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#dom-messageport-start
-    pub(crate) fn start(this: &Ref<Self>, cx: &mut CallContext) -> WebIdlResult<()> {
+    pub(crate) fn start(this: &Ref<Self>, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // The start() method steps are to enable this's port message queue, if it is not already enabled.
         Self::enable(*this, cx.vm());
         Ok(())
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#dom-messageport-close
-    pub(crate) fn close(&self, _: &mut CallContext) -> WebIdlResult<()> {
+    pub(crate) fn close(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         self.close_steps();
         Ok(())
     }
@@ -660,9 +663,9 @@ impl MessagePort {
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#handler-messageeventtarget-onmessage
-    pub(crate) fn set_onmessage(this: &Ref<Self>, cx: &mut CallContext, value: Value) {
+    pub(crate) fn set_onmessage<'w>(this: &Ref<Self>, cx: &mut BrandedCallContext<'w>, value: world::Value<'w>) {
         let port: &Self = this;
-        set_event_handler_attribute(port, "message", value);
+        set_event_handler_attribute(cx.vm(), port, "message", value.raw());
 
         // https://html.spec.whatwg.org/multipage/web-messaging.html#message-ports:handler-messageeventtarget-onmessage
         // The first time a MessagePort object's onmessage IDL attribute is set, the port's port message queue must be enabled,
@@ -679,7 +682,7 @@ impl Transferable for MessagePort {
     // https://html.spec.whatwg.org/multipage/web-messaging.html#message-ports:transfer-steps
     fn transfer_steps(
         this: &Ref<Self>,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         data_holder: &mut TransferDataWriter,
     ) -> WebIdlResult<()> {
         let this = *this;
@@ -754,7 +757,10 @@ impl Transferable for MessagePort {
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#message-ports:transfer-receiving-steps
-    fn transfer_receiving_steps(cx: &mut CallContext, data_holder: &mut TransferDataReader) -> WebIdlResult<Ref<Self>> {
+    fn transfer_receiving_steps(
+        cx: &BrandedCallContext<'_>,
+        data_holder: &mut TransferDataReader,
+    ) -> WebIdlResult<Ref<Self>> {
         let vm = cx.vm();
         let value = Self::create(vm, cx.realm());
 

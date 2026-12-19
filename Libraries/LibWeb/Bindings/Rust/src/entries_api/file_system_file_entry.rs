@@ -6,13 +6,15 @@
 
 //! https://wicg.github.io/entries-api/#api-fileentry
 
-use libjs_rust::api::{Gc, Realm, Trace, Value, Vm};
+use ak::Utf16String;
+use libjs_rust::api::{Gc, Realm, Trace, Vm};
 
 use super::file_system_entry::{EntryType, FileSystemEntry};
+use crate::bindings::WebIdlResult;
 use crate::bindings::callback::CallbackFunction;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, wrap};
+use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
 use crate::bindings::promise::{TaskSource, queue_a_task};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::file_api::blob::{Blob, BlobPropertyBag, EndingType};
 use crate::file_api::file::{File, FilePropertyBag};
 
@@ -36,14 +38,19 @@ impl Inherits<FileSystemEntry> for FileSystemFileEntry {
 
 impl FileSystemFileEntry {
     pub(crate) fn create(vm: &Vm, realm: Gc<Realm>, file: Ref<File>) -> Ref<Self> {
-        let entry = FileSystemEntry::new(realm, EntryType::File, file.name_string().clone());
+        let name = file.name_string().clone();
+        // NB: Every file entry is a member of its drag data store's root directory, whose name is empty, so its full
+        //     path is "/" followed by its name.
+        let separator = Utf16String::from_utf8("/");
+        let full_path = Utf16String::from_units_concatenation([separator.as_units(), name.as_units()]);
+        let entry = FileSystemEntry::new(realm, EntryType::File, name, full_path);
         allocate(vm, |_| Self { entry, file })
     }
 
     // https://wicg.github.io/entries-api/#dom-filesystemfileentry-file
     pub(crate) fn file(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         success_callback: CallbackFunction,
         _error_callback: Option<CallbackFunction>,
     ) -> WebIdlResult<()> {
@@ -72,8 +79,7 @@ impl FileSystemFileEntry {
                 };
                 let new_file = File::create(blob.raw_bytes().to_vec(), file.name_string().clone(), &options);
                 let new_file = allocate(vm, |_| new_file);
-                let new_file = wrap(&CallContext::new(vm, success_callback.callback_realm()), new_file);
-                success_callback.invoke_and_report(vm, &[Value::from_object(new_file)]);
+                success_callback.invoke_and_report(vm, (), (new_file,));
             },
         );
         Ok(())

@@ -8,7 +8,6 @@
 
 #include <AK/Atomic.h>
 #include <AK/Error.h>
-#include <AK/Platform.h>
 #include <AK/SeqLock.h>
 #include <AK/Span.h>
 #include <AK/Time.h>
@@ -27,12 +26,21 @@ struct PlaybackStreamConsumptionAnchor {
     bool playing { false };
 };
 static_assert(IsTriviallyCopyable<PlaybackStreamConsumptionAnchor>);
+static_assert(sizeof(PlaybackStreamConsumptionAnchor) == 24);
+static_assert(alignof(PlaybackStreamConsumptionAnchor) == 8);
+static_assert(offsetof(PlaybackStreamConsumptionAnchor, frames_consumed) == 0);
+static_assert(offsetof(PlaybackStreamConsumptionAnchor, played_at_ns) == 8);
+static_assert(offsetof(PlaybackStreamConsumptionAnchor, playing) == 16);
+static_assert(sizeof(SeqLock<PlaybackStreamConsumptionAnchor>) == 32);
 
 // The capture time of a frame that the frames after it follow on from, until the next anchor.
 struct CaptureTimeAnchor {
     u64 frame_index { 0 };
     i64 captured_at_ns { 0 };
 };
+static_assert(sizeof(CaptureTimeAnchor) == 16);
+static_assert(offsetof(CaptureTimeAnchor, frame_index) == 0);
+static_assert(offsetof(CaptureTimeAnchor, captured_at_ns) == 8);
 
 // The anchors of the frames still in the ring, oldest first. Each times the frames up to the next one.
 struct CaptureTimeAnchors {
@@ -41,6 +49,11 @@ struct CaptureTimeAnchors {
     u8 count { 0 };
 };
 static_assert(IsTriviallyCopyable<CaptureTimeAnchors>);
+static_assert(sizeof(CaptureTimeAnchors) == 136);
+static_assert(alignof(CaptureTimeAnchors) == 8);
+static_assert(offsetof(CaptureTimeAnchors, anchors) == 0);
+static_assert(offsetof(CaptureTimeAnchors, count) == 128);
+static_assert(sizeof(SeqLock<CaptureTimeAnchors>) == 144);
 
 // A single-producer, single-consumer ring of interleaved float frames in shared memory, with the consumption anchor.
 class AUDIO_API SharedAudioFrameRing final : public AudioFrameRingBase {
@@ -55,7 +68,6 @@ public:
         , m_buffer(other.m_buffer)
         , m_shared_header(other.m_shared_header)
         , m_sample_rate(other.m_sample_rate)
-        , m_last_estimated_frames_played(other.m_last_estimated_frames_played.load(AK::MemoryOrder::memory_order_relaxed))
     {
     }
     SharedAudioFrameRing(SharedAudioFrameRing&& other)
@@ -63,7 +75,6 @@ public:
         , m_buffer(move(other.m_buffer))
         , m_shared_header(exchange(other.m_shared_header, nullptr))
         , m_sample_rate(other.m_sample_rate)
-        , m_last_estimated_frames_played(other.m_last_estimated_frames_played.load(AK::MemoryOrder::memory_order_relaxed))
     {
     }
     SharedAudioFrameRing& operator=(SharedAudioFrameRing const& other)
@@ -74,7 +85,6 @@ public:
         m_buffer = other.m_buffer;
         m_shared_header = other.m_shared_header;
         m_sample_rate = other.m_sample_rate;
-        m_last_estimated_frames_played.store(other.m_last_estimated_frames_played.load(AK::MemoryOrder::memory_order_relaxed), AK::MemoryOrder::memory_order_relaxed);
         return *this;
     }
     SharedAudioFrameRing& operator=(SharedAudioFrameRing&& other)
@@ -85,7 +95,6 @@ public:
         m_buffer = move(other.m_buffer);
         m_shared_header = exchange(other.m_shared_header, nullptr);
         m_sample_rate = other.m_sample_rate;
-        m_last_estimated_frames_played.store(other.m_last_estimated_frames_played.load(AK::MemoryOrder::memory_order_relaxed), AK::MemoryOrder::memory_order_relaxed);
         return *this;
     }
 
@@ -94,8 +103,7 @@ public:
 
     // Producer only.
     u64 frames_written() const { return m_header->tail.load(AK::MemoryOrder::memory_order_relaxed); }
-    // Monotonic and never past what was written; extrapolates from the anchor while the consumer was playing. Any thread.
-    u64 estimate_frames_played(i64 monotonic_ns) const;
+    Optional<PlaybackStreamConsumptionAnchor> consumption_anchor() const { return m_shared_header->consumption.read(); }
     // Like try_push(), for frames whose first was captured at the given time.
     size_t try_push_captured(ReadonlySpan<float> interleaved_samples, MonotonicTime captured_at);
 
@@ -119,10 +127,16 @@ private:
     struct Header {
         AudioFrameRingHeader ring;
         u32 sample_rate { 0 };
-        AK_CACHE_ALIGNED SeqLock<PlaybackStreamConsumptionAnchor> consumption;
-        AK_CACHE_ALIGNED SeqLock<CaptureTimeAnchors> capture_time;
+        alignas(AUDIO_FRAME_RING_ALIGNMENT) SeqLock<PlaybackStreamConsumptionAnchor> consumption;
+        alignas(AUDIO_FRAME_RING_ALIGNMENT) SeqLock<CaptureTimeAnchors> capture_time;
     };
-    static constexpr size_t SAMPLES_OFFSET = (sizeof(Header) + AK_SYSTEM_CACHE_ALIGNMENT_SIZE - 1) & ~(AK_SYSTEM_CACHE_ALIGNMENT_SIZE - 1);
+    static constexpr size_t SAMPLES_OFFSET = align_up_to(sizeof(Header), AUDIO_FRAME_RING_ALIGNMENT);
+
+    static_assert(offsetof(Header, ring) == 0);
+    static_assert(offsetof(Header, sample_rate) == 3 * AUDIO_FRAME_RING_ALIGNMENT);
+    static_assert(offsetof(Header, consumption) == 4 * AUDIO_FRAME_RING_ALIGNMENT);
+    static_assert(offsetof(Header, capture_time) == 5 * AUDIO_FRAME_RING_ALIGNMENT);
+    static_assert(SAMPLES_OFFSET == 5 * AUDIO_FRAME_RING_ALIGNMENT + align_up_to(sizeof(SeqLock<CaptureTimeAnchors>), AUDIO_FRAME_RING_ALIGNMENT));
 
     static size_t buffer_size_for(u64 frame_capacity, u32 channel_count);
 
@@ -131,7 +145,6 @@ private:
     Core::AnonymousBuffer m_buffer;
     Header* m_shared_header { nullptr };
     u32 m_sample_rate { 0 };
-    mutable Atomic<u64> m_last_estimated_frames_played { 0 };
 };
 
 }

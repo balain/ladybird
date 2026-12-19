@@ -5,8 +5,8 @@
  */
 
 //! The entry points of the recorder that are written by hand: the GL functions that GLFunctions.json marks as
-//! custom, because their arguments do not serialize the way their signature suggests, and the commands that are no
-//! GL functions.
+//! custom, because their arguments do not serialize the way their signature suggests, and the built-in commands that
+//! carry a frame.
 
 use std::rc::Rc;
 
@@ -53,32 +53,6 @@ impl<T: Transport> Proxy<T> {
         count
     }
 
-    pub(crate) fn set_size(&self, width: i32, height: i32) {
-        self.record(&commands::SetDrawingBufferSize { width, height });
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "the arguments of the GL function")]
-    pub(crate) fn read_pixels_into_pixel_pack_buffer(
-        &self,
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-        format: u32,
-        r#type: u32,
-        offset: i64,
-    ) {
-        self.record(&commands::ReadPixelsIntoPixelPackBuffer {
-            x,
-            y,
-            width,
-            height,
-            format,
-            r#type,
-            offset,
-        });
-    }
-
     #[expect(
         clippy::too_many_arguments,
         reason = "the arguments of the GL function, and the frame"
@@ -96,6 +70,7 @@ impl<T: Transport> Proxy<T> {
         if self.is_lost() {
             return;
         }
+        let sends_at_once = T::frame_shows_live_content(&frame);
         let bitmap_index = self.append_pending_frame(frame);
         self.record(&commands::TexImage2DFromBitmap {
             target,
@@ -111,6 +86,9 @@ impl<T: Transport> Proxy<T> {
             premultiply_alpha: upload.premultiply_alpha,
             ..commands::TexImage2DFromBitmap::ZEROED
         });
+        if sends_at_once {
+            self.flush_commands_or_defer();
+        }
     }
 
     #[expect(
@@ -131,6 +109,7 @@ impl<T: Transport> Proxy<T> {
         if self.is_lost() {
             return;
         }
+        let sends_at_once = T::frame_shows_live_content(&frame);
         let bitmap_index = self.append_pending_frame(frame);
         self.record(&commands::TexSubImage2DFromBitmap {
             target,
@@ -147,6 +126,9 @@ impl<T: Transport> Proxy<T> {
             premultiply_alpha: upload.premultiply_alpha,
             ..commands::TexSubImage2DFromBitmap::ZEROED
         });
+        if sends_at_once {
+            self.flush_commands_or_defer();
+        }
     }
 
     #[expect(
@@ -167,6 +149,7 @@ impl<T: Transport> Proxy<T> {
         if self.is_lost() {
             return;
         }
+        let sends_at_once = T::frame_shows_live_content(&frame);
         let bitmap_index = self.append_pending_frame(frame);
         self.record(&commands::TexImage3DFromBitmap {
             target,
@@ -183,6 +166,9 @@ impl<T: Transport> Proxy<T> {
             premultiply_alpha: upload.premultiply_alpha,
             ..commands::TexImage3DFromBitmap::ZEROED
         });
+        if sends_at_once {
+            self.flush_commands_or_defer();
+        }
     }
 
     #[expect(
@@ -205,6 +191,7 @@ impl<T: Transport> Proxy<T> {
         if self.is_lost() {
             return;
         }
+        let sends_at_once = T::frame_shows_live_content(&frame);
         let bitmap_index = self.append_pending_frame(frame);
         self.record(&commands::TexSubImage3DFromBitmap {
             target,
@@ -223,6 +210,9 @@ impl<T: Transport> Proxy<T> {
             premultiply_alpha: upload.premultiply_alpha,
             ..commands::TexSubImage3DFromBitmap::ZEROED
         });
+        if sends_at_once {
+            self.flush_commands_or_defer();
+        }
     }
 
     /// The source is all of `source`, whatever it contains.

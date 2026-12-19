@@ -6,6 +6,7 @@
  */
 
 #include <AK/Utf16StringBuilder.h>
+#include <LibGC/RootHashTable.h>
 #include <LibGC/RootVector.h>
 #include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
@@ -13,26 +14,21 @@
 #include <LibWeb/CSS/Invalidation/ElementStateInvalidator.h>
 #include <LibWeb/CSS/Invalidation/FormControlInvalidator.h>
 #include <LibWeb/CSS/PseudoClass.h>
-#include <LibWeb/CSS/SelectorMatching.h>
-#include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
 #include <LibWeb/CSS/Zoom.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/DOM/EditingHostManager.h>
 #include <LibWeb/DOM/ElementRareData.h>
 #include <LibWeb/DOM/Event.h>
-#include <LibWeb/DOM/LiveNodeList.h>
+#include <LibWeb/DOM/NodeList.h>
 #include <LibWeb/DOM/Position.h>
 #include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/ShadowRoot.h>
+#include <LibWeb/DOM/SubtreeInsertionScope.h>
 #include <LibWeb/HTML/BrowsingContext.h>
-#include <LibWeb/HTML/CustomElements/CustomElementDefinition.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
-#include <LibWeb/HTML/ElementInternals.h>
-#include <LibWeb/HTML/EventHandler.h>
 #include <LibWeb/HTML/HTMLAnchorElement.h>
-#include <LibWeb/HTML/HTMLBRElement.h>
 #include <LibWeb/HTML/HTMLBaseElement.h>
 #include <LibWeb/HTML/HTMLBodyElement.h>
+#include <LibWeb/HTML/HTMLDetailsElement.h>
 #include <LibWeb/HTML/HTMLDialogElement.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/HTMLFrameSetElement.h>
@@ -55,13 +51,12 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
-#include <LibWeb/Layout/Box.h>
-#include <LibWeb/Layout/TextNode.h>
+#include <LibWeb/Layout/Node.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/PaintFacts.h>
 #include <LibWeb/Selection/Selection.h>
+#include <LibWeb/StyleEngineRustFFI.h>
 #include <LibWeb/UIEvents/EventNames.h>
 #include <LibWeb/UIEvents/MouseEvent.h>
 #include <LibWeb/WebIDL/DOMException.h>
@@ -71,32 +66,30 @@
 
 namespace Web::HTML {
 
-struct HTMLElement::RareData final
-    : DOM::Element::RareData
-    , FormAssociatedElement::RareData {
+struct HTMLElement::RareData final : DOM::Element::RareData {
     AK_ALLOC_WITH_KMALLOC;
 
     virtual void visit_edges(Cell::Visitor&) override;
 
     GC::Ptr<DOM::NodeList> labels;
 
-    // https://html.spec.whatwg.org/multipage/custom-elements.html#attached-internals
-    GC::Ptr<ElementInternals> attached_internals;
-
     // https://html.spec.whatwg.org/multipage/custom-elements.html#internal-content-attribute-map
-    OrderedHashMap<Utf16FlyString, Utf16String> internal_content_attribute_map;
+    // NB: Only elements whose internals set an ARIA attribute have one, so it is a block of its own.
+    OwnPtr<OrderedHashMap<Utf16FlyString, Utf16String>> internal_content_attribute_map;
 };
 
 void HTMLElement::RareData::visit_edges(Cell::Visitor& visitor)
 {
     DOM::Element::RareData::visit_edges(visitor);
-    FormAssociatedElement::RareData::visit_edges(visitor);
     visitor.visit(labels);
-    visitor.visit(attached_internals);
 }
 
 OwnPtr<DOM::Node::RareData> HTMLElement::create_rare_data() const
 {
+    // NB: Many elements have rare data only for their class list or pseudo-elements, so it fits a 128-byte allocation.
+#if ARCH(X86_64)
+    static_assert(sizeof(RareData) <= 128);
+#endif
     return make<RareData>();
 }
 
@@ -115,19 +108,12 @@ HTMLElement::RareData const* HTMLElement::html_element_rare_data() const
     return static_cast<RareData const*>(rare_data());
 }
 
-FormAssociatedElement::RareData* HTMLElement::form_associated_rare_data()
+// https://w3c.github.io/webdriver/#dfn-clear-algorithm
+// NB: libweb_rust runs the clear algorithm of a class that has one in Rust, or else the reset algorithm, which the
+//     class defines in either language, see Rust/src/html/form_controls.rs.
+void HTMLElement::clear_algorithm()
 {
-    return html_element_rare_data();
-}
-
-FormAssociatedElement::RareData const* HTMLElement::form_associated_rare_data() const
-{
-    return html_element_rare_data();
-}
-
-FormAssociatedElement::RareData& HTMLElement::ensure_form_associated_rare_data()
-{
-    return ensure_html_element_rare_data();
+    DOM::RustFFI::rust_html_run_clear_algorithm(this);
 }
 
 HTMLElement::HTMLElement(DOM::VtableProbe probe)
@@ -140,14 +126,8 @@ HTMLElement::HTMLElement(DOM::RustMadePrefix prefix)
 {
     // NB: libweb_rust reads an HTML element as the HTMLElementPrefix it starts with.
     static_assert(sizeof(HTMLElement) == sizeof(DOM::RustFFI::HTMLElementPrefix));
-    static_assert(offsetof(HTMLElement, m_content_editable_state) == offsetof(DOM::RustFFI::HTMLElementPrefix, content_editable_state));
-    static_assert(offsetof(HTMLElement, m_click_in_progress) == offsetof(DOM::RustFFI::HTMLElementPrefix, click_in_progress));
-    static_assert(offsetof(HTMLElement, m_popover_visibility_state) == offsetof(DOM::RustFFI::HTMLElementPrefix, popover_visibility_state));
-    static_assert(offsetof(HTMLElement, m_popover_showing_or_hiding) == offsetof(DOM::RustFFI::HTMLElementPrefix, popover_showing_or_hiding));
-
-    // NB: The fields libweb_rust reads start after all of the base class, where every C++ ABI places them, and not in
-    //     its tail padding, where only the Itanium ABI could.
-    static_assert(offsetof(HTMLElement, m_content_editable_state) >= sizeof(DOM::Element));
+    // NB: An HTML element keeps its state in DOM::Element::m_html_element_state, and has no fields of its own.
+    static_assert(sizeof(HTMLElement) == sizeof(DOM::Element));
 }
 
 HTMLElement::~HTMLElement() = default;
@@ -160,10 +140,19 @@ bool HTMLElement::is_focusable() const
     // https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute:the-button-element
     // https://html.spec.whatwg.org/multipage/semantics-other.html#concept-element-disabled
     if (is_html_button_element()) {
-        return associated_shadow_host_pseudo_element() != CSS::PseudoElement::WebkitSearchCancelButton
-            && !DOM::RustFFI::rust_html_is_disabled_form_control(this)
+        // NB: The buttons an input's own shadow tree holds, such as its spin buttons and its search clear button,
+        //     work the input from the pointer alone, and focus stays with the input.
+        if (auto shadow_root = containing_shadow_root(); shadow_root && shadow_root->is_user_agent_internal() && is<HTMLInputElement>(shadow_root->host()))
+            return false;
+        return !DOM::RustFFI::rust_html_is_disabled_form_control(this)
             && meets_focusable_area_rendering_requirements();
     }
+
+    // https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute:the-select-element
+    // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
+    // https://html.spec.whatwg.org/multipage/semantics-other.html#concept-element-disabled
+    if (is<HTMLSelectElement>(*this))
+        return enabled() && meets_focusable_area_rendering_requirements();
 
     // NB: Whether dialog elements are generally focusable is up to the user agent, see the dialog focusing steps. They
     //     are focusable areas wherever they meet the rendering requirements.
@@ -181,9 +170,7 @@ bool HTMLElement::is_focusable() const
         // not inert.
         // NB: Area elements are never rendered themselves, so the rendering and inertness requirements apply to an
         //     associated image element instead.
-        return HTMLImageElement::first_associated_with_area(*this, [](HTMLImageElement& image_element) {
-            return image_element.meets_focusable_area_rendering_requirements() && !image_element.is_inert();
-        }) != nullptr;
+        return DOM::RustFFI::rust_html_area_has_rendered_associated_image(this);
     }
 
     // https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute:the-a-element
@@ -200,14 +187,51 @@ bool HTMLElement::is_focusable() const
         && meets_focusable_area_rendering_requirements();
 }
 
-// https://html.spec.whatwg.org/multipage/dom.html#set-the-inner-text-steps
-// NB: libweb_rust runs the steps, see Rust/src/html/inner_text.rs.
-void HTMLElement::set_inner_text(Utf16View const& text)
+static bool is_table_row_box(Layout::Node const& node)
 {
-    if (text.has_latin1_storage())
-        DOM::RustFFI::rust_html_set_the_inner_text_steps(this, text.latin1_span().data(), nullptr, text.length_in_code_units());
-    else
-        DOM::RustFFI::rust_html_set_the_inner_text_steps(this, nullptr, reinterpret_cast<u16 const*>(text.utf16_span().data()), text.length_in_code_units());
+    auto const* box = as_if<Layout::NodeWithStyle>(node);
+    return box && box->display().is_table_row();
+}
+
+static bool is_table_row_group_box(Layout::Node const& node)
+{
+    auto const* box = as_if<Layout::NodeWithStyle>(node);
+    if (!box || !box->display().is_internal())
+        return false;
+    return first_is_one_of(box->display().internal(), CSS::DisplayInternal::TableRowGroup, CSS::DisplayInternal::TableHeaderGroup, CSS::DisplayInternal::TableFooterGroup);
+}
+
+static bool is_followed_by_table_cell_box(Layout::Node const& cell)
+{
+    for (auto const* sibling = cell.next_sibling(); sibling; sibling = sibling->next_sibling()) {
+        auto const* box = as_if<Layout::NodeWithStyle>(*sibling);
+        // AD-HOC: The cells that complete a row shorter than its table hold no content, so they do not count, matching
+        //         other engines.
+        if (box && box->display().is_table_cell() && !(Layout::RustFFI::layout_row_flags(box->document_host(), Layout::Node::slot_id(box)) & static_cast<u32>(Layout::RustFFI::NodeFlag::IsMissingTableCell)))
+            return true;
+    }
+    return false;
+}
+
+static bool is_followed_by_table_row_box(Layout::Node const& row)
+{
+    auto has_later_row = [](Layout::Node const& node) {
+        for (auto const* sibling = node.next_sibling(); sibling; sibling = sibling->next_sibling()) {
+            if (is_table_row_box(*sibling))
+                return true;
+            if (is_table_row_group_box(*sibling)) {
+                for (auto const* child = sibling->first_child(); child; child = child->next_sibling()) {
+                    if (is_table_row_box(*child))
+                        return true;
+                }
+            }
+        }
+        return false;
+    };
+    if (has_later_row(row))
+        return true;
+    auto const* parent = row.parent();
+    return parent && is_table_row_group_box(*parent) && has_later_row(*parent);
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#rendered-text-collection-steps
@@ -230,11 +254,11 @@ void HTMLElement::rust_rendered_text_box(void const* read, DOM::Node* node, DOM:
     };
     set_flag(DOM::RustFFI::RENDERED_TEXT_BOX_VISIBLE, style_node.visibility() == CSS::Visibility::Visible);
     set_flag(DOM::RustFFI::RENDERED_TEXT_BOX_CONTENT_VISIBILITY_HIDDEN, style_node.content_visibility() == CSS::ContentVisibility::Hidden);
-    set_flag(DOM::RustFFI::RENDERED_TEXT_BOX_ATOMIC_INLINE, layout_node->is_atomic_inline());
-    if (auto const* layout_text_node = as_if<Layout::TextNode>(layout_node)) {
+    set_flag(DOM::RustFFI::RENDERED_TEXT_BOX_ATOMIC_INLINE, Layout::RustFFI::layout_row_is_atomic_inline(layout_node->document_host(), Layout::Node::slot_id(layout_node)));
+    if (layout_node->is_text_node()) {
         rendered_box->flags |= DOM::RustFFI::RENDERED_TEXT_BOX_TEXT;
         if (style_node.visibility() == CSS::Visibility::Visible && style_node.content_visibility() != CSS::ContentVisibility::Hidden) {
-            rendered_box->text = layout_text_node->rendered_text_for_dom().into_raw();
+            rendered_box->text = Layout::RustFFI::layout_script_rendered_text(layout_node->document_host(), Layout::Node::slot_id(layout_node));
             rendered_box->white_space_collapse = to_underlying(CSS::white_space_collapse_from_inherited_bits(style_node.inherited_set_values().bits));
         }
         return;
@@ -242,6 +266,8 @@ void HTMLElement::rust_rendered_text_box(void const* read, DOM::Node* node, DOM:
     auto display = style_node.display();
     set_flag(DOM::RustFFI::RENDERED_TEXT_BOX_TABLE_CELL, display.is_table_cell());
     set_flag(DOM::RustFFI::RENDERED_TEXT_BOX_TABLE_ROW, display.is_table_row());
+    set_flag(DOM::RustFFI::RENDERED_TEXT_BOX_NOT_LAST_TABLE_CELL, display.is_table_cell() && is_followed_by_table_cell_box(*layout_node));
+    set_flag(DOM::RustFFI::RENDERED_TEXT_BOX_NOT_LAST_TABLE_ROW, display.is_table_row() && is_followed_by_table_row_box(*layout_node));
     set_flag(DOM::RustFFI::RENDERED_TEXT_BOX_BLOCK_LEVEL_OR_TABLE_CAPTION, display.is_block_outside() || display.is_table_caption());
 }
 
@@ -328,17 +354,6 @@ GC::Ptr<DOM::Element> HTMLElement::scroll_parent() const
     return nullptr;
 }
 
-// https://drafts.csswg.org/cssom-view-1/#dom-htmlelement-offsetparent
-// NB: libweb_rust runs the steps, see Rust/src/html/offset_parent.rs.
-GC::Ptr<DOM::Element> HTMLElement::offset_parent() const
-{
-    // NOTE: We have to ensure that the layout is up-to-date before querying the layout tree.
-    Layout::ForcedReadScope read { document() };
-    const_cast<DOM::Document&>(document()).update_layout_if_needed_for_node(*this, DOM::UpdateLayoutReason::HTMLElementOffsetParent);
-    Layout::BegunRead const* begun_read = read;
-    return static_cast<DOM::Element*>(const_cast<DOM::Node*>(DOM::RustFFI::rust_html_offset_parent(this, begun_read)));
-}
-
 bool HTMLElement::rust_offset_parent_step(void const* read, DOM::Node* node, DOM::RustFFI::OffsetParentStep step)
 {
     auto const& element = as<DOM::Element>(*node);
@@ -361,155 +376,11 @@ bool HTMLElement::rust_offset_parent_step(void const* read, DOM::Node* node, DOM
         return style->position() == CSS::Positioning::Static;
     }
     case DOM::RustFFI::OffsetParentStep::EstablishesAFixedPositioningContainingBlock:
-        return layout_node && layout_node->establishes_a_fixed_positioning_containing_block();
+        return layout_node && Layout::RustFFI::layout_row_establishes_a_fixed_positioning_containing_block(layout_node->document_host(), Layout::Node::slot_id(layout_node));
     case DOM::RustFFI::OffsetParentStep::IsPositionedOrEstablishesAnAbsolutePositioningContainingBlock:
-        return layout_node && (layout_node->is_positioned() || layout_node->establishes_an_absolute_positioning_containing_block());
+        return layout_node && (layout_node->is_positioned() || Layout::RustFFI::layout_row_establishes_an_absolute_positioning_containing_block(layout_node->document_host(), Layout::Node::slot_id(layout_node)));
     }
     VERIFY_NOT_REACHED();
-}
-
-// NB: Sticky positioning moves a box by an offset that depends on the scroll position and is resolved after layout, so
-//     it is added to the box's position separately.
-static CSSPixelPoint sticky_offset_of(Layout::Node const& layout_node)
-{
-    if (!Painting::has_sticky_positioned_inclusive_ancestor(layout_node))
-        return {};
-    return Painting::accumulated_sticky_offset(layout_node);
-}
-
-// https://www.w3.org/TR/cssom-view-1/#dom-htmlelement-offsettop
-int HTMLElement::offset_top() const
-{
-    // 1. If the element is the HTML body element or does not have any associated CSS layout box
-    //    return zero and terminate this algorithm.
-    if (is<HTML::HTMLBodyElement>(*this))
-        return 0;
-
-    // NOTE: Ensure that layout is up-to-date before looking at metrics.
-    Layout::ForcedReadScope read { document() };
-    const_cast<DOM::Document&>(document()).update_layout_if_needed_for_node(*this, DOM::UpdateLayoutReason::HTMLElementOffsetTop);
-
-    auto const* layout_node = principal_layout_node(read);
-    if (!layout_node || !Painting::has_committed_box(*layout_node))
-        return 0;
-
-    // INTEROP: The result is rounded to the nearest integer rather than truncated, as browsers do.
-    CSSPixels top_border_edge_of_element = Painting::absolute_border_box_rect(*layout_node).y() + sticky_offset_of(*layout_node).y();
-
-    // 2. If the offsetParent of the element is null
-    //    return the y-coordinate of the top border edge of the first CSS layout box associated with the element,
-    //    relative to the initial containing block origin,
-    //    ignoring any transforms that apply to the element and its ancestors, and terminate this algorithm.
-    auto offset_parent = this->offset_parent();
-    auto const* offset_parent_layout_node = offset_parent ? offset_parent->layout_node(read) : nullptr;
-    if (!offset_parent_layout_node || !Painting::has_committed_box(*offset_parent_layout_node)) {
-        return round(CSS::unscaled(top_border_edge_of_element, CSS::effective_zoom(*layout_node))).to_int();
-    }
-
-    // 3. Return the result of subtracting the y-coordinate of the top padding edge
-    //    of the first box associated with the offsetParent of the element
-    //    from the y-coordinate of the top border edge of the first box associated with the element,
-    //    relative to the initial containing block origin,
-    //    ignoring any transforms that apply to the element and its ancestors.
-
-    // NOTE: We give special treatment to the body element to match other browsers.
-    //       Spec bug: https://github.com/w3c/csswg-drafts/issues/10549
-
-    CSSPixels top_padding_edge_of_offset_parent;
-    if (offset_parent->is_html_body_element() && !Painting::is_positioned(*offset_parent_layout_node)) {
-        top_padding_edge_of_offset_parent = 0;
-    } else {
-        top_padding_edge_of_offset_parent = Painting::absolute_padding_box_rect(*offset_parent_layout_node).y() + sticky_offset_of(*offset_parent_layout_node).y();
-    }
-    return round(CSS::unscaled(top_border_edge_of_element - top_padding_edge_of_offset_parent, CSS::effective_zoom(*layout_node))).to_int();
-}
-
-// https://www.w3.org/TR/cssom-view-1/#dom-htmlelement-offsetleft
-int HTMLElement::offset_left() const
-{
-    // 1. If the element is the HTML body element or does not have any associated CSS layout box return zero and terminate this algorithm.
-    if (is<HTML::HTMLBodyElement>(*this))
-        return 0;
-
-    // NOTE: Ensure that layout is up-to-date before looking at metrics.
-    Layout::ForcedReadScope read { document() };
-    const_cast<DOM::Document&>(document()).update_layout_if_needed_for_node(*this, DOM::UpdateLayoutReason::HTMLElementOffsetLeft);
-
-    auto const* layout_node = principal_layout_node(read);
-    if (!layout_node || !Painting::has_committed_box(*layout_node))
-        return 0;
-
-    // INTEROP: The result is rounded to the nearest integer rather than truncated, as browsers do.
-    CSSPixels left_border_edge_of_element = Painting::absolute_border_box_rect(*layout_node).x() + sticky_offset_of(*layout_node).x();
-
-    // 2. If the offsetParent of the element is null
-    //    return the x-coordinate of the left border edge of the first CSS layout box associated with the element,
-    //    relative to the initial containing block origin,
-    //    ignoring any transforms that apply to the element and its ancestors, and terminate this algorithm.
-    auto offset_parent = this->offset_parent();
-    auto const* offset_parent_layout_node = offset_parent ? offset_parent->layout_node(read) : nullptr;
-    if (!offset_parent_layout_node || !Painting::has_committed_box(*offset_parent_layout_node)) {
-        return round(CSS::unscaled(left_border_edge_of_element, CSS::effective_zoom(*layout_node))).to_int();
-    }
-
-    // 3. Return the result of subtracting the x-coordinate of the left padding edge
-    //    of the first CSS layout box associated with the offsetParent of the element
-    //    from the x-coordinate of the left border edge of the first CSS layout box associated with the element,
-    //    relative to the initial containing block origin,
-    //    ignoring any transforms that apply to the element and its ancestors.
-
-    // NOTE: We give special treatment to the body element to match other browsers.
-    //       Spec bug: https://github.com/w3c/csswg-drafts/issues/10549
-
-    CSSPixels left_padding_edge_of_offset_parent;
-    if (offset_parent->is_html_body_element() && !Painting::is_positioned(*offset_parent_layout_node)) {
-        left_padding_edge_of_offset_parent = 0;
-    } else {
-        left_padding_edge_of_offset_parent = Painting::absolute_padding_box_rect(*offset_parent_layout_node).x() + sticky_offset_of(*offset_parent_layout_node).x();
-    }
-    return round(CSS::unscaled(left_border_edge_of_element - left_padding_edge_of_offset_parent, CSS::effective_zoom(*layout_node))).to_int();
-}
-
-// https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetwidth
-int HTMLElement::offset_width() const
-{
-    // NOTE: Ensure that layout is up-to-date before looking at metrics.
-    Layout::ForcedReadScope read { document() };
-    auto const* layout_node = const_cast<DOM::Document&>(document()).box_whose_committed_size_answers_read(*this, DOM::UpdateLayoutReason::HTMLElementOffsetWidth, read);
-    if (!layout_node)
-        layout_node = principal_layout_node(read);
-
-    // 1. If the element does not have any associated box return zero and terminate this algorithm.
-    if (!layout_node || !Painting::has_committed_box(*layout_node))
-        return 0;
-
-    // 2. Return the unscaled width of the axis-aligned bounding box of the border boxes of all fragments generated by
-    //    the element’s principal box, ignoring any transforms that apply to the element and its ancestors.
-    //
-    //    If the element’s principal box is an inline-level box which was "split" by a block-level descendant, also
-    //    include fragments generated by the block-level descendants, unless they are zero width or height.
-    return round(CSS::unscaled(Painting::border_box_rect_of_fragments(*layout_node).width(), CSS::effective_zoom(*layout_node))).to_int();
-}
-
-// https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetheight
-int HTMLElement::offset_height() const
-{
-    // NOTE: Ensure that layout is up-to-date before looking at metrics.
-    Layout::ForcedReadScope read { document() };
-    auto const* layout_node = const_cast<DOM::Document&>(document()).box_whose_committed_size_answers_read(*this, DOM::UpdateLayoutReason::HTMLElementOffsetHeight, read);
-    if (!layout_node)
-        layout_node = principal_layout_node(read);
-
-    // 1. If the element does not have any associated box return zero and terminate this algorithm.
-    if (!layout_node || !Painting::has_committed_box(*layout_node))
-        return 0;
-
-    // 2. Return the unscaled height of the axis-aligned bounding box of the border boxes of all fragments generated by
-    //    the element’s principal box, ignoring any transforms that apply to the element and its ancestors.
-    //
-    //    If the element’s principal box is an inline-level box which was "split" by a block-level descendant, also
-    //    include fragments generated by the block-level descendants, unless they are zero width or height.
-    return round(CSS::unscaled(Painting::border_box_rect_of_fragments(*layout_node).height(), CSS::effective_zoom(*layout_node))).to_int();
 }
 
 void HTMLElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
@@ -520,10 +391,12 @@ void HTMLElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16St
 
         void visit_edges(GC::Cell::Visitor& visitor) { visitor.visit(element); }
     };
-    GC::RootVector<PreviousReadWriteState> previous_read_write_states;
+    // OPTIMIZATION: Only a change of contenteditable needs the states, so no other change pays for the rooted vector.
+    Optional<GC::RootVector<PreviousReadWriteState>> previous_read_write_states;
     if (name == HTML::AttributeNames::contenteditable && old_value != value) {
+        previous_read_write_states.emplace();
         for_each_in_inclusive_subtree_of_type<DOM::Element>([&](DOM::Element& element) {
-            previous_read_write_states.append({ element, SelectorMatching::element_matches_state(element, CSS::PseudoClass::ReadWrite) });
+            previous_read_write_states->append({ element, CSS::StyleEngineFFI::style_engine_element_matches_state(&element, CSS::StyleEngineFFI::FfiStateFact::ReadWrite) });
             return TraversalDecision::Continue;
         });
     }
@@ -532,29 +405,26 @@ void HTMLElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16St
     HTMLOrSVGOrMathMLElement::attribute_changed(name, old_value, value, namespace_);
 
     if (name == HTML::AttributeNames::contenteditable) {
-        m_content_editable_state = static_cast<ContentEditableState>(DOM::RustFFI::rust_html_content_editable_state(value.has_value() ? value->raw_identity() : 0));
-        set_element_core_flag(DOM::RustFFI::ELEMENT_HAS_CONTENT_EDITABLE_STATE, m_content_editable_state != ContentEditableState::Inherit);
+        auto state = DOM::RustFFI::rust_html_content_editable_state(value.has_value() ? value->raw_identity() : 0);
+        m_html_element_state = (m_html_element_state & ~DOM::RustFFI::HTML_ELEMENT_STATE_CONTENT_EDITABLE_MASK) | state;
+        set_element_core_flag(DOM::RustFFI::ELEMENT_HAS_CONTENT_EDITABLE_STATE, content_editable_state() != ContentEditableState::Inherit);
         recompute_editable_subtree_flags_and_repaint();
-        for (auto const& state : previous_read_write_states)
-            CSS::Invalidation::invalidate_style_after_read_write_state_change(*state.element, state.value);
+        if (previous_read_write_states.has_value()) {
+            for (auto const& state : *previous_read_write_states)
+                CSS::StyleEngineFFI::style_engine_record_element_state_moved(state.element.ptr(), CSS::StyleEngineFFI::FfiStateFact::ReadWrite, state.value);
+        }
     } else if (name == HTML::AttributeNames::inert) {
-        // https://html.spec.whatwg.org/multipage/interaction.html#the-inert-attribute
-        // The inert attribute is a boolean attribute that indicates, by its presence, that the element and all its flat tree descendants which don't otherwise escape inertness
-        // (such as modal dialogs) are to be made inert by the user agent.
-        auto is_inert = value.has_value();
-        set_subtree_inertness(is_inert);
+        // NB: libweb_rust updates the inertness, see Rust/src/html/inertness.rs.
+        DOM::RustFFI::rust_html_update_inertness(this, DOM::RustFFI::InertnessUpdate::InertAttributeChanged);
+    } else if (name == HTML::AttributeNames::inputmode) {
+        // NB: The input mode of the focused area is part of the input method state, which asks the UI for a keyboard.
+        if (document().focused_area().ptr() == this)
+            document().page().client().page_did_change_input_method_context();
     }
 
     // 1. If namespace is not null, or localName is not the name of an event handler content attribute on element, then return.
-    if (!namespace_.has_value() && name.view().starts_with(u"on"sv)) {
-#undef __ENUMERATE
-#define __ENUMERATE(attribute_name, event_name)               \
-    if (name == HTML::AttributeNames::attribute_name) {       \
-        element_event_handler_attribute_changed(name, value); \
-    }
-        ENUMERATE_GLOBAL_EVENT_HANDLERS(__ENUMERATE)
-#undef __ENUMERATE
-    }
+    if (!namespace_.has_value() && name.view().starts_with(u"on"sv))
+        element_event_handler_attribute_changed(name, value);
 
     [&]() {
         // https://html.spec.whatwg.org/multipage/popover.html#the-popover-attribute:concept-element-attributes-change-ext
@@ -573,7 +443,7 @@ void HTMLElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16St
         //    and oldValue and value are in different states,
         //    then run the hide popover algorithm given element, true, true, false, true, and null.
         // NB: libweb_rust compares the states and hides the popover, see Rust/src/html/popover.rs.
-        if (m_popover_visibility_state == PopoverVisibilityState::Showing)
+        if (popover_visibility_state() == PopoverVisibilityState::Showing)
             DOM::RustFFI::rust_html_popover_attribute_changed(this, old_value.has_value() ? old_value->raw_identity() : 0, value.has_value() ? value->raw_identity() : 0);
     }();
 
@@ -585,61 +455,34 @@ void HTMLElement::disabled_state_may_have_changed()
     if (auto* input = as_if<HTMLInputElement>(*this))
         Painting::push_form_control_paint_facts(*input);
     set_needs_repaint();
+    // NB: A disabled control is barred from constraint validation.
+    if (is_form_associated_element())
+        CSS::Invalidation::invalidate_style_after_validity_change(*this);
 }
 
-// https://html.spec.whatwg.org/multipage/interaction.html#inert-subtrees
-// NB: Inertness reaches into shadow trees, so this looks past a shadow root to its host.
-static bool nearest_html_element_is_inert(DOM::Node const* node)
+// https://html.spec.whatwg.org/multipage/interactive-elements.html#blocked-by-a-modal-dialog
+// NB: A document is blocked by the topmost modal dialog in its top layer.
+HTMLElement const* HTMLElement::blocking_modal_dialog(DOM::Document const& document)
 {
-    for (; node; node = node->parent_or_shadow_host_node()) {
-        if (auto const* html_element = as_if<HTMLElement>(*node))
-            return html_element->is_inert();
+    auto elements = document.top_layer_elements();
+    for (size_t i = elements.size(); i > 0; --i) {
+        if (auto const* dialog = as_if<HTMLDialogElement>(elements[i - 1].ptr()); dialog && dialog_is_modal(*dialog))
+            return dialog;
     }
-    return false;
+    return nullptr;
 }
 
-void HTMLElement::set_subtree_inertness(bool is_inert)
+void HTMLElement::rust_inertness_step(DOM::Node* node, DOM::RustFFI::InertnessStep step)
 {
-    // NB: An inert element behaves as if it were not editable, which :read-write and :read-only tell.
-    struct PreviousReadWriteState {
-        GC::Ptr<DOM::Element> element;
-        bool value;
-
-        void visit_edges(GC::Cell::Visitor& visitor) { visitor.visit(element); }
-    };
-    GC::RootVector<PreviousReadWriteState> previous_read_write_states;
-    for_each_shadow_including_inclusive_descendant([&](DOM::Node& node) {
-        if (auto* element = as_if<DOM::Element>(node))
-            previous_read_write_states.append({ *element, SelectorMatching::element_matches_state(*element, CSS::PseudoClass::ReadWrite) });
-        return TraversalDecision::Continue;
-    });
-
-    auto repaint_if_inertness_reaches_painted_output = [](DOM::Node& node) {
-        node.publish_dom_paint_facts();
-    };
-    auto update_inertness = [&](HTMLElement& element) {
-        if (element.is_inert() == is_inert)
-            return;
-        element.set_inert(is_inert);
-        repaint_if_inertness_reaches_painted_output(element);
-    };
-
-    update_inertness(*this);
-    for_each_shadow_including_descendant([&](DOM::Node& node) {
-        auto* html_element = as_if<HTMLElement>(node);
-        if (!html_element) {
-            repaint_if_inertness_reaches_painted_output(node);
-            return TraversalDecision::Continue;
-        }
-        if (html_element->has_attribute(HTML::AttributeNames::inert))
-            return TraversalDecision::SkipChildrenAndContinue;
-        // FIXME: Exclude elements that should escape inertness.
-        update_inertness(*html_element);
-        return TraversalDecision::Continue;
-    });
-    for (auto const& state : previous_read_write_states)
-        CSS::Invalidation::invalidate_style_after_read_write_state_change(*state.element, state.value);
-    document().page().keyboard_scroll_editability_changed(document());
+    switch (step) {
+    case DOM::RustFFI::InertnessStep::PublishDomPaintFacts:
+        node->publish_dom_paint_facts();
+        return;
+    case DOM::RustFFI::InertnessStep::KeyboardScrollEditabilityChanged:
+        node->document().page().keyboard_scroll_editability_changed(as<DOM::Document>(*node));
+        return;
+    }
+    VERIFY_NOT_REACHED();
 }
 
 WebIDL::ExceptionOr<void> HTMLElement::cloned(Web::DOM::Node& copy, bool clone_children) const
@@ -651,15 +494,25 @@ WebIDL::ExceptionOr<void> HTMLElement::cloned(Web::DOM::Node& copy, bool clone_c
 
 void HTMLElement::inserted()
 {
+    // NB: libweb_rust leaves out the call for some elements where these steps have nothing to do for them, as
+    //     connecting_element_insertion_steps_do_nothing() in Rust/src/dom/steps.rs works out, which a change to these
+    //     steps must keep in step.
     Base::inserted();
     HTMLOrSVGOrMathMLElement::inserted();
 
-    if (nearest_html_element_is_inert(parent_or_shadow_host_node()) && !has_attribute(HTML::AttributeNames::inert))
-        set_subtree_inertness(true);
+    DOM::RustFFI::rust_html_update_inertness(this, DOM::RustFFI::InertnessUpdate::InsertedOrMoved);
 
     if (is_form_associated_element()) {
         // NB: libweb_rust runs the insertion steps of a form-associated element, see Rust/src/html/form_owner.rs.
-        DOM::RustFFI::rust_html_form_associated_element_was_inserted(this);
+        //     While the insertion steps of a subtree run, the nearest form element at or above its parent is worked
+        //     out once, for every control in the subtree.
+        DOM::Node* subtree_insertion_parent = nullptr;
+        DOM::Element* nearest_inclusive_form_ancestor_of_parent = nullptr;
+        if (auto* subtree_insertion_scope = document().subtree_insertion_scope()) {
+            subtree_insertion_parent = &subtree_insertion_scope->parent();
+            nearest_inclusive_form_ancestor_of_parent = subtree_insertion_scope->nearest_inclusive_form_ancestor_of_parent();
+        }
+        DOM::RustFFI::rust_html_form_associated_element_was_inserted(this, subtree_insertion_parent, nearest_inclusive_form_ancestor_of_parent);
 
         // The control brought its constraints into a form and whatever fieldsets are above it, and
         // `:invalid` on either of those is a statement about the controls under it.
@@ -683,7 +536,7 @@ bool HTMLElement::fire_a_synthetic_pointer_event(Utf16FlyString const& type, DOM
     options.meta_key = modifiers & UIEvents::Mod_Super;
     if (auto browsing_context = target.document().browsing_context())
         options.view = browsing_context->window_proxy();
-    auto event = UIEvents::create_pointer_event(type, options, 0, 0, 0, 0, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(target)));
+    auto event = UIEvents::create_pointer_event(type, options, 0, 0, 0, 0, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(target)));
 
     // 3. Initialize event's bubbles and cancelable attributes to true.
     event->set_bubbles(true);
@@ -721,10 +574,7 @@ GC::Ptr<DOM::NodeList> HTMLElement::labels()
 
     auto& labels = ensure_html_element_rare_data().labels;
     if (!labels) {
-        auto filter = GC::create_function(heap(), GC::captures(*this), [](HTMLElement const& element, DOM::Node const& node) {
-            return is<HTMLLabelElement>(node) && DOM::RustFFI::rust_html_label_control(&node) == &element;
-        });
-        labels = DOM::LiveNodeList::create(root(), DOM::LiveNodeList::Scope::Descendants, filter, DOM::LiveNodeList::Kind::Labels);
+        labels = DOM::NodeList::create_live(*this, DOM::RustFFI::CollectionScope::Descendants, DOM::RustFFI::CollectionFilter::LabelsOfElement);
     }
 
     return labels;
@@ -772,6 +622,11 @@ bool HTMLElement::input_element_is_devolvable_widget() const
     case TypeAttributeState::LocalDateAndTime:
     case TypeAttributeState::Number:
         return true;
+    // https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-file-upload-control
+    // NB: Only the button of a file upload control uses button layout, so the control itself is not a devolvable
+    //     widget.
+    case TypeAttributeState::FileUpload:
+        return false;
     default:
         // https://html.spec.whatwg.org/multipage/rendering.html#button-layout
         // When an element uses button layout, it is a devolvable widget [...]
@@ -779,17 +634,34 @@ bool HTMLElement::input_element_is_devolvable_widget() const
     }
 }
 
-OrderedHashMap<Utf16FlyString, Utf16String>& HTMLElement::internal_content_attribute_map()
-{
-    return ensure_html_element_rare_data().internal_content_attribute_map;
-}
-
 Optional<Utf16String> HTMLElement::internal_content_attribute(Utf16FlyString const& name) const
 {
     auto const* rare_data = html_element_rare_data();
-    if (!rare_data)
+    if (!rare_data || !rare_data->internal_content_attribute_map)
         return {};
-    return rare_data->internal_content_attribute_map.get(name).copy();
+    return rare_data->internal_content_attribute_map->get(name).copy();
+}
+
+void HTMLElement::set_internal_content_attribute(Utf16FlyString const& name, Optional<Utf16String> value)
+{
+    auto& internal_content_attribute_map = ensure_html_element_rare_data().internal_content_attribute_map;
+    if (value.has_value()) {
+        if (!internal_content_attribute_map)
+            internal_content_attribute_map = make<OrderedHashMap<Utf16FlyString, Utf16String>>();
+        internal_content_attribute_map->set(name, value.release_value());
+    } else if (internal_content_attribute_map) {
+        internal_content_attribute_map->remove(name);
+    }
+
+    // AD-HOC: A change to the internal content attribute map changes the default ARIA semantics of the element, so ask
+    //         the client to rebuild the accessibility tree, as a DOM mutation does in the mutation_side_effects hook of
+    //         DOM/Node.cpp.
+    auto& page = document().page();
+    if (page.accessibility_interested()) {
+        // Default ARIA semantics can change the element's role, and so its descendants' roles, as its role attribute can.
+        document().invalidate_cached_accessibility_data(*this, ARIA::AttributeNames::role);
+        page.client().page_did_change_accessibility_tree();
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#wai-aria
@@ -812,19 +684,41 @@ Optional<Utf16String> HTMLElement::default_aria_state_or_property_value(Utf16Fly
     //       result of running it.
     // NB: The associated elements are given by default_aria_state_or_property_elements(). They are also stored with an
     //     empty string value in the internal content attribute map, so we return no value for them here.
-    if (auto const* rare_data = html_element_rare_data(); rare_data && rare_data->attached_internals) {
 #define __ENUMERATE_ARIA_ATTRIBUTE(attribute, referencing_attribute)      \
     if (state_or_property == ARIA::AttributeNames::referencing_attribute) \
         return {};
-        ENUMERATE_ARIA_ELEMENT_REFERENCING_ATTRIBUTES
-        ENUMERATE_ARIA_ELEMENT_LIST_REFERENCING_ATTRIBUTES
+    ENUMERATE_ARIA_ELEMENT_REFERENCING_ATTRIBUTES
+    ENUMERATE_ARIA_ELEMENT_LIST_REFERENCING_ATTRIBUTES
 #undef __ENUMERATE_ARIA_ATTRIBUTE
-    }
 
     // 2. If element's internal content attribute map[stateOrProperty] exists, then return it.
     // 3. Return the default value for stateOrProperty.
     // NB: The caller falls back to the default value when we return no value.
     return internal_content_attribute(state_or_property);
+}
+
+extern "C" {
+// Defined in Bindings/Rust/src/html/element_internals.rs.
+DOM::Element* web_html_element_internals_attr_associated_element(void* internals, FlatPtr content_attribute);
+bool web_html_element_internals_attr_associated_elements(void* internals, FlatPtr content_attribute, GC::RootVector<GC::Ref<DOM::Element>>& elements, void (*append)(GC::RootVector<GC::Ref<DOM::Element>>&, DOM::Element&));
+
+// Called by Bindings/Rust/src/html/element_internals.rs.
+FlatPtr web_html_element_internal_content_attribute(HTMLElement const*, FlatPtr name);
+void web_html_element_set_internal_content_attribute(HTMLElement*, FlatPtr name, FlatPtr value);
+
+FlatPtr web_html_element_internal_content_attribute(HTMLElement const* element, FlatPtr name)
+{
+    auto value = element->internal_content_attribute(Utf16FlyString::from_raw(name));
+    return value.has_value() ? value.release_value().into_raw() : 0;
+}
+
+void web_html_element_set_internal_content_attribute(HTMLElement* element, FlatPtr name, FlatPtr value)
+{
+    Optional<Utf16String> new_value;
+    if (value)
+        new_value = Utf16String::adopt_raw(value);
+    element->set_internal_content_attribute(Utf16FlyString::from_raw(name), move(new_value));
+}
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#wai-aria
@@ -836,28 +730,31 @@ Optional<GC::RootVector<GC::Ref<DOM::Element>>> HTMLElement::default_aria_state_
         return {};
 
     // 1. If element's attached internals is non-null:
-    auto const* rare_data = html_element_rare_data();
-    if (!rare_data || !rare_data->attached_internals)
+    auto* internals = DOM::RustFFI::rust_html_attached_internals(this);
+    if (!internals)
         return {};
-    auto const& internals = *rare_data->attached_internals;
 
     //    1. If element's attached internals's get the stateOrProperty-associated element exists, then return the
     //       result of running it.
-#define __ENUMERATE_ARIA_ATTRIBUTE(attribute, referencing_attribute)                                                 \
-    if (state_or_property == ARIA::AttributeNames::referencing_attribute) {                                          \
-        GC::RootVector<GC::Ref<DOM::Element>> elements;                                                              \
-        if (auto element = internals.get_the_attribute_associated_element(state_or_property, internals.attribute())) \
-            elements.append(*element);                                                                               \
-        return elements;                                                                                             \
+    GC::RootVector<GC::Ref<DOM::Element>> elements;
+#define __ENUMERATE_ARIA_ATTRIBUTE(attribute, referencing_attribute)                                                         \
+    if (state_or_property == ARIA::AttributeNames::referencing_attribute) {                                                  \
+        if (auto* element = web_html_element_internals_attr_associated_element(internals, state_or_property.raw_identity())) \
+            elements.append(*element);                                                                                       \
+        return elements;                                                                                                     \
     }
     ENUMERATE_ARIA_ELEMENT_REFERENCING_ATTRIBUTES
 #undef __ENUMERATE_ARIA_ATTRIBUTE
 
     //    2. If element's attached internals's get the stateOrProperty-associated elements exists, then return the
     //       result of running it.
-#define __ENUMERATE_ARIA_ATTRIBUTE(attribute, referencing_attribute)      \
-    if (state_or_property == ARIA::AttributeNames::referencing_attribute) \
-        return internals.get_the_attribute_associated_elements(state_or_property, internals.attribute());
+    auto append_element = [](GC::RootVector<GC::Ref<DOM::Element>>& elements, DOM::Element& element) { elements.append(element); };
+#define __ENUMERATE_ARIA_ATTRIBUTE(attribute, referencing_attribute)                                                                     \
+    if (state_or_property == ARIA::AttributeNames::referencing_attribute) {                                                              \
+        if (!web_html_element_internals_attr_associated_elements(internals, state_or_property.raw_identity(), elements, append_element)) \
+            return {};                                                                                                                   \
+        return elements;                                                                                                                 \
+    }
     ENUMERATE_ARIA_ELEMENT_LIST_REFERENCING_ATTRIBUTES
 #undef __ENUMERATE_ARIA_ATTRIBUTE
 
@@ -875,14 +772,6 @@ static u8 raw_aria_role(Optional<ARIA::Role> role)
 }
 
 // NB: libweb_rust works out the default ARIA role, see Rust/src/html/aria_role.rs.
-Optional<ARIA::Role> HTMLElement::default_role() const
-{
-    auto role = DOM::RustFFI::AriaRole::alert;
-    if (!DOM::RustFFI::rust_html_element_default_role(this, &role))
-        return {};
-    return static_cast<ARIA::Role>(role);
-}
-
 u8 HTMLElement::rust_aria_step(DOM::Node* node, DOM::RustFFI::AriaStep step)
 {
     auto const& element = as<DOM::Element>(*node);
@@ -904,8 +793,6 @@ u8 HTMLElement::rust_aria_step(DOM::Node* node, DOM::RustFFI::AriaStep step)
         return element.hyperlink_href().is_empty();
     case DOM::RustFFI::AriaStep::RoleFromRoleAttribute:
         return raw_aria_role(element.role_from_role_attribute_value());
-    case DOM::RustFFI::AriaStep::DefaultRole:
-        return raw_aria_role(element.default_role());
     case DOM::RustFFI::AriaStep::AccessibleNameWithoutRoleIsEmpty:
         return element.accessible_name(element.document(), DOM::ShouldComputeRole::No).value().is_empty();
     case DOM::RustFFI::AriaStep::IsFocusable:
@@ -916,42 +803,6 @@ u8 HTMLElement::rust_aria_step(DOM::Node* node, DOM::RustFFI::AriaStep step)
     VERIFY_NOT_REACHED();
 }
 
-// https://html.spec.whatwg.org/multipage/custom-elements.html#dom-attachinternals
-WebIDL::ExceptionOr<GC::Ref<ElementInternals>> HTMLElement::attach_internals()
-{
-    // 1. If this's is value is not null, then throw a "NotSupportedError" DOMException.
-    if (is_value().has_value())
-        return WebIDL::NotSupportedError::create("ElementInternals cannot be attached to a customized built-in element"_utf16);
-
-    // 2. Let definition be the result of looking up a custom element definition given this's custom element registry,
-    //    this's namespace, this's local name, and null.
-    auto definition = look_up_a_custom_element_definition(custom_element_registry(), namespace_uri(), local_name(), {});
-
-    // 3. If definition is null, then throw an "NotSupportedError" DOMException.
-    if (!definition)
-        return WebIDL::NotSupportedError::create("ElementInternals cannot be attached to an element that is not a custom element"_utf16);
-
-    // 4. If definition's disable internals is true, then throw a "NotSupportedError" DOMException.
-    if (definition->disable_internals())
-        return WebIDL::NotSupportedError::create("ElementInternals are disabled for this custom element"_utf16);
-
-    // 5. If this's attached internals is non-null, then throw an "NotSupportedError" DOMException.
-    if (auto* rare_data = html_element_rare_data(); rare_data && rare_data->attached_internals)
-        return WebIDL::NotSupportedError::create("ElementInternals already attached"_utf16);
-
-    // 6. If this's custom element state is not "precustomized" or "custom", then throw a "NotSupportedError" DOMException.
-    if (!first_is_one_of(custom_element_state(), DOM::CustomElementState::Precustomized, DOM::CustomElementState::Custom))
-        return WebIDL::NotSupportedError::create("Custom element is in an invalid state to attach ElementInternals"_utf16);
-
-    // 7. Set this's attached internals to a new ElementInternals instance whose target element is this.
-    auto internals = ElementInternals::create(*this);
-
-    ensure_html_element_rare_data().attached_internals = internals;
-
-    // 8. Return this's attached internals.
-    return { internals };
-}
-
 void HTMLElement::did_receive_focus()
 {
     // NB: The images that use the image map of a focused area element paint its focus outline.
@@ -960,45 +811,10 @@ void HTMLElement::did_receive_focus()
         return;
     }
 
-    if (!first_is_one_of(m_content_editable_state, ContentEditableState::True, ContentEditableState::PlaintextOnly))
-        return;
+    if (auto* select = as_if<HTMLSelectElement>(*this))
+        forget_select_type_ahead(*select);
 
-    auto editing_host = document().editing_host_manager();
-    editing_host->set_active_contenteditable_element(this);
-
-    // Don't update the selection if we're already part of the active range.
-    if (auto range = document().get_selection()->range()) {
-        if (is_inclusive_ancestor_of(range->start_container()) || is_inclusive_ancestor_of(range->end_container()))
-            return;
-    }
-
-    // AD-HOC: Place the cursor at the first valid caret position inside the editing host, matching other browsers:
-    //         the start of the first non-whitespace text node, or before the first <br> when there is no text. This
-    //         matters for editor frameworks (e.g. Draft.js) that only reconcile DOM mutations occurring inside their
-    //         rendered leaf elements.
-    DOM::Text* first_text = nullptr;
-    for_each_in_inclusive_subtree_of_type<DOM::Text>([&](auto& node) {
-        if (node.data().is_ascii_whitespace())
-            return TraversalDecision::Continue;
-        first_text = &node;
-        return TraversalDecision::Break;
-    });
-    if (first_text) {
-        editing_host->set_selection_anchor(*first_text, 0);
-        return;
-    }
-
-    HTMLBRElement* first_br = nullptr;
-    for_each_in_inclusive_subtree_of_type<HTMLBRElement>([&](auto& node) {
-        first_br = &node;
-        return TraversalDecision::Break;
-    });
-    if (first_br && first_br->parent()) {
-        editing_host->set_selection_anchor(*first_br->parent(), first_br->index());
-        return;
-    }
-
-    editing_host->set_selection_anchor(*this, 0);
+    DOM::RustFFI::rust_html_editing_host_focus_changed(this, true);
 }
 
 void HTMLElement::did_lose_focus()
@@ -1008,10 +824,7 @@ void HTMLElement::did_lose_focus()
         return;
     }
 
-    if (!first_is_one_of(m_content_editable_state, ContentEditableState::True, ContentEditableState::PlaintextOnly))
-        return;
-
-    document().editing_host_manager()->set_active_contenteditable_element(nullptr);
+    DOM::RustFFI::rust_html_editing_host_focus_changed(this, false);
 }
 
 // https://html.spec.whatwg.org/multipage/infrastructure.html#dom-trees:concept-node-remove-ext
@@ -1030,7 +843,10 @@ void HTMLElement::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor
     //    no longer in the same tree, then reset the form owner of removedNode.
     // FIXME: Follow the spec here.
     if (is_form_associated_element()) {
-        DOM::RustFFI::rust_html_form_associated_element_was_removed(this);
+        // A form owner lives in the element's rare data. Only a form-associated
+        // custom element also needs to update its disabled state here.
+        if (rare_data() || is_form_associated_custom_element())
+            DOM::RustFFI::rust_html_form_associated_element_was_removed(this);
 
         // The control took its constraints out of the form and fieldsets it was under, and they
         // answer for `:valid`/`:invalid` on behalf of what is left.
@@ -1046,9 +862,9 @@ void HTMLElement::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor
     if (popover_visibility_state() == PopoverVisibilityState::Showing)
         DOM::RustFFI::rust_html_popover_removing_steps(this);
 
-    // AD-HOC: Update inertness
-    if (nearest_html_element_is_inert(old_ancestor) && !has_attribute(HTML::AttributeNames::inert))
-        set_subtree_inertness(false);
+    // A removal can take away inherited inertness only from an inert element.
+    if (is_inert())
+        DOM::RustFFI::rust_html_update_inertness(this, DOM::RustFFI::InertnessUpdate::Removed);
 }
 
 // https://html.spec.whatwg.org/multipage/infrastructure.html#dom-trees:concept-node-move-ext
@@ -1064,30 +880,23 @@ void HTMLElement::moved_from(IsSubtreeRoot is_subtree_root, GC::Ptr<DOM::Node> o
     // 2. If movedNode is a form-associated element with a non-null form owner and movedNode and its form owner are no
     //    longer in the same tree, then reset the form owner of movedNode.
     // FIXME: Follow the spec here.
-    if (is_form_associated_element())
+    if (is_form_associated_element()) {
         DOM::RustFFI::rust_html_form_associated_element_was_moved(this);
 
-    // AD-HOC: Update inertness
-    if (!has_attribute(HTML::AttributeNames::inert)) {
-        bool parent_is_inert = nearest_html_element_is_inert(parent_or_shadow_host_node());
-        if (is_inert() != parent_is_inert)
-            set_subtree_inertness(parent_is_inert);
+        // NB: A move can take the control out of a datalist or into one, which bars it from constraint validation, and
+        //     its constraints move between forms and fieldsets like on a removal and an insertion.
+        if (old_ancestor && document().has_form_or_fieldset_element())
+            CSS::Invalidation::invalidate_style_after_form_control_left(*old_ancestor);
+        CSS::Invalidation::invalidate_style_after_validity_change(*this);
     }
-}
 
-bool HTMLElement::draggable() const
-{
-    return DOM::RustFFI::rust_html_draggable(this);
+    // AD-HOC: Update inertness
+    DOM::RustFFI::rust_html_update_inertness(this, DOM::RustFFI::InertnessUpdate::InsertedOrMoved);
 }
 
 bool HTMLElement::spellcheck() const
 {
     return DOM::RustFFI::rust_html_spellcheck(this);
-}
-
-bool HTMLElement::writing_suggestions_are_false() const
-{
-    return DOM::RustFFI::rust_html_writing_suggestions_are_false(this);
 }
 
 HTMLElement::AutocorrectionState HTMLElement::used_autocorrection_state() const
@@ -1121,8 +930,8 @@ static GC::Ref<CSS::CSSStyleProperties> slider_track_style_without_native_appear
     if (!style) {
         style = CSS::CSSStyleProperties::create({}, {});
         style->set_declarations_from_text(R"~~~(
-                height: 100%;
-                margin-top: 0;
+                block-size: 100%;
+                margin-block-start: 0;
                 border-radius: 0;
                 background-color: gray;
             )~~~"sv);
@@ -1132,11 +941,37 @@ static GC::Ref<CSS::CSSStyleProperties> slider_track_style_without_native_appear
 
 void HTMLElement::computed_properties_changed()
 {
+    // NB: libweb_rust keeps the shadow tree of a select element, whose chevron icon is hidden where its appearance is
+    //     none, see Rust/src/html/select_rendering.rs.
+    if (auto* select = as_if<HTMLSelectElement>(*this)) {
+        if (!select_core(*select).chevron_icon_element)
+            return;
+        auto style = computed_style();
+        VERIFY(style);
+        bool hide_chevron_icon = style->appearance() == CSS::Appearance::None;
+        if (hide_chevron_icon != static_cast<bool>(select_core(*select).flags & DOM::RustFFI::SELECT_CHEVRON_ICON_HIDDEN))
+            DOM::RustFFI::rust_html_select_appearance_changed(this, hide_chevron_icon);
+        return;
+    }
+
     // NB: libweb_rust keeps the shadow trees of progress and meter elements, see Rust/src/html/gauges.rs.
     if (!is<HTMLMeterElement>(*this) && !is<HTMLProgressElement>(*this))
         return;
     if (auto* slider_track = DOM::RustFFI::rust_html_slider_track(this))
         update_slider_track_style(static_cast<DOM::Element&>(*slider_track));
+}
+
+// NB: A details element gets the default summary of its internal shadow tree as it is prepared for style computation,
+//     if it needs it then, see Rust/src/html/details.rs.
+bool HTMLElement::needs_preparation_for_style_computation() const
+{
+    return is<HTMLDetailsElement>(*this);
+}
+
+void HTMLElement::prepare_for_style_computation()
+{
+    if (is<HTMLDetailsElement>(*this))
+        DOM::RustFFI::rust_html_details_create_default_summary_if_needed(this);
 }
 
 void HTMLElement::update_slider_track_style(DOM::Element& slider_track) const
@@ -1149,17 +984,6 @@ void HTMLElement::update_slider_track_style(DOM::Element& slider_track) const
         slider_track.set_inline_style(nullptr);
     else
         set_own_inline_style(slider_track, slider_track_style_without_native_appearance());
-}
-
-GC::Ptr<DOM::EventTarget> HTMLElement::global_event_handlers_to_event_target(Utf16FlyString const& event_name)
-{
-    // NB: The event handlers of the Window-reflecting body element event handler set on a body or frameset element,
-    //     the one that document.body returns, are those of the window of its node document.
-    // AD-HOC: This is the window of the node document even where that document is not active, which determining the
-    //         target of an event handler has no target for.
-    if ((is<HTMLBodyElement>(*this) || is<HTMLFrameSetElement>(*this)) && DOM::is_window_reflecting_body_element_event_handler(event_name))
-        return document().window();
-    return *this;
 }
 
 void assign_slottables_if_needed(HTMLSlotElement const& slot)

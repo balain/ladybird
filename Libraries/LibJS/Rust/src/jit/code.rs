@@ -9,7 +9,7 @@
 use core::cell::{Cell, OnceCell, RefCell};
 use core::ffi::c_void;
 use core::ops::ControlFlow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use ak::Zone;
 use libgc_api::Trace;
@@ -29,6 +29,7 @@ use crate::gc::gc_ref_cell::ref_cell_for_trace;
 use crate::gc::sweep::Sweep;
 use crate::gc::visitor::Visitor;
 use crate::interpreter::vm::Vm;
+use crate::jit_hints::{RefusalReason, keeps_shape_exit};
 use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::execution_context::ExecutionContext;
 use crate::layout::function_object::EcmascriptFunctionObject;
@@ -260,35 +261,33 @@ fn entry_at(memory: &ExecutableMemory, offset: u32) -> JitEntry {
 }
 
 impl JitCode {
-    /// Code in `memory` with its entry point at `entry_offset`, and with `tables`, which have `layout`.
+    /// Code in `memory` with its entry point at the start, and with `tables`, which have `layout`.
     pub fn new(
         memory: ExecutableMemory,
-        entry_offset: u32,
         tables: DataMemory,
         layout: Layout,
         embedded_cells: Vec<Gc<CellHeader>>,
-        snapshot_executables: Vec<SnapshotExecutable>,
+        mut snapshot_executables: Vec<SnapshotExecutable>,
         defer_gc: &DeferGc<'_>,
     ) -> Self {
-        let entry = entry_at(&memory, entry_offset);
+        let entry = entry_at(&memory, 0);
         let addresses: Vec<u64> = embedded_cells.iter().map(|cell| cell.as_ptr() as u64).collect();
-        let (embedded_cells, function_cells) = split_function_cells(embedded_cells, defer_gc);
-        let index = |index: usize| u32::try_from(index).expect("code embeds fewer than 4 G cells");
-        let mut slots = HashMap::with_capacity(embedded_cells.len() + function_cells.len());
-        for (position, cell) in embedded_cells.iter().enumerate() {
-            slots
-                .entry(cell.as_ptr() as u64)
-                .or_insert(CellSlot::Embedded(index(position)));
-        }
-        for (position, &(_, cell)) in function_cells.iter().enumerate() {
-            slots
-                .entry(cell.as_ptr() as u64)
-                .or_insert(CellSlot::Function(index(position)));
+        let mut slots = addresses.iter().map(|&address| (address, None)).collect();
+        let (embedded_cells, function_cells) = split_function_cells(embedded_cells, &mut slots, defer_gc);
+        // NB: Inlining a particular function embeds it. For calls guarded by shared
+        //     code, exits recover the actual closure from the frame. Drop samples
+        //     that no call needs so the snapshot does not retain their environments.
+        for snapshot in &mut snapshot_executables {
+            if let Some(InlinedFunction::Ecmascript(function)) = snapshot.function
+                && !slots.contains_key(&(function.as_ptr() as u64))
+            {
+                snapshot.function = None;
+            }
         }
         let relocated_cells = addresses
             .into_iter()
             .map(|address| {
-                let slot = *slots.get(&address).expect("the code keeps every cell it embeds");
+                let slot = slots[&address].expect("the code keeps every cell it embeds");
                 RelocatedCell {
                     held: Cell::new(address),
                     slot,
@@ -621,9 +620,11 @@ type FunctionCells = Vec<(Gc<CellHeader>, Gc<CellHeader>)>;
 /// `JitCode::function_cells`), returning the other embedded cells and those cells, with their functions.
 fn split_function_cells(
     mut embedded_cells: Vec<Gc<CellHeader>>,
+    slots: &mut HashMap<u64, Option<CellSlot>>,
     _defer_gc: &DeferGc<'_>,
 ) -> (Vec<Gc<CellHeader>>, FunctionCells) {
-    let embedded: HashSet<usize> = embedded_cells.iter().map(|cell| cell.as_ptr().addr()).collect();
+    // The relocation table initially names exactly the embedded cells, with no slots assigned.
+    // Finish testing membership before adding environments that the code does not embed directly.
     let mut function_cells = Vec::new();
     for function in embedded_cells
         .iter()
@@ -639,13 +640,30 @@ fn split_function_cells(
         ]
         .into_iter()
         .flatten()
-        .filter(|cell| embedded.contains(&cell.as_ptr().addr()));
+        .filter(|cell| slots.contains_key(&(cell.as_ptr() as u64)));
         for cell in environment.into_iter().chain(embedded_code) {
             function_cells.push((function.upcast(), cell));
         }
     }
-    let function_owned: HashSet<usize> = function_cells.iter().map(|&(_, cell)| cell.as_ptr().addr()).collect();
-    embedded_cells.retain(|cell| !function_owned.contains(&cell.as_ptr().addr()));
+    let index = |index: usize| u32::try_from(index).expect("code embeds fewer than 4 G cells");
+    for (position, &(_, cell)) in function_cells.iter().enumerate() {
+        slots
+            .entry(cell.as_ptr() as u64)
+            .or_default()
+            .get_or_insert(CellSlot::Function(index(position)));
+    }
+    let mut retained = 0;
+    embedded_cells.retain(|cell| {
+        let slot = slots
+            .get_mut(&(cell.as_ptr() as u64))
+            .expect("every embedded cell has an entry");
+        if matches!(slot, Some(CellSlot::Function(_))) {
+            return false;
+        }
+        slot.get_or_insert(CellSlot::Embedded(index(retained)));
+        retained += 1;
+        true
+    });
     (embedded_cells, function_cells)
 }
 
@@ -745,15 +763,22 @@ impl UncountedDiscard {
     }
 }
 
+/// How many shapes a property check already failed with here and in earlier runs of the script.
+/// A hint leaves `failed_size` unset until the first installation, regardless of `hinted_size`.
+struct ShapeExit {
+    pc: u32,
+    failed_size: Option<u8>,
+    hinted_size: u8,
+}
+
 /// The JIT state of an executable that the interpreter and JIT code do not read: they read the fields of its head.
 #[derive(Default)]
 pub struct ExecutableJitState {
     /// Places where JIT code exited. Recompiles never repeat a speculation of the same kind at the same pc, but for
     /// shapes of a property lookup cache that learned more of them since (see `jit_exit_sites_for_recompile()`).
     exit_sites: RefCell<Vec<(u32, ExitKind)>>,
-    /// For the pcs of `exit_sites` where JIT code exited with `ExitKind::BadShape` at an instruction whose property
-    /// lookup cache it speculated on: the size the cache had when the last code that exited there was compiled.
-    shape_exit_cache_sizes: RefCell<Vec<(u32, u8)>>,
+    /// The property lookup caches that failed a shape check at a site in `exit_sites`.
+    shape_exit_cache_sizes: RefCell<Vec<ShapeExit>>,
     /// Places in builtins written in JavaScript where the executable's JIT code exited while running them inlined,
     /// by the builtin's executable. Builtins are inlined into all their callers, so these are kept per caller: what
     /// failed in one caller says nothing about the others.
@@ -771,9 +796,13 @@ pub struct ExecutableJitState {
     /// Why the discarded code is discarded, if for a reason that says nothing about the code, which does not count as
     /// a discard.
     uncounted_discard: Cell<Option<UncountedDiscard>>,
-    /// The loads and stores of bindings of the environments of the executable's closure (see `jit::snapshot`). The
-    /// bytecode never changes, so snapshots find them once.
-    pub(crate) captured_binding_accesses: OnceCell<CapturedBindingAccesses>,
+    /// The bytecode never changes, so snapshots find the loads of captured bindings once.
+    pub(crate) captured_binding_loads: OnceCell<Box<[(EnvironmentCoordinate, u32)]>>,
+    /// The same, for the imports of a module.
+    pub(crate) import_loads: OnceCell<ImportLoads>,
+    /// How the executable finds the hint of its function and what it learns for it, unless the "no-hints" option is given (see
+    /// `jit::hints`).
+    pub(crate) hint: OnceCell<Box<super::hints::ExecutableHint>>,
 }
 
 // SAFETY: The executables of the builtins are the only cells the state keeps.
@@ -789,14 +818,13 @@ unsafe impl Trace for ExecutableJitState {
     }
 }
 
-/// The loads and stores of bindings of the environments of an executable's closure, which are none if its code may
-/// change its lexical environment.
+/// The imports that an executable reads, each once.
 #[derive(Default)]
-pub(crate) struct CapturedBindingAccesses {
-    /// The coordinate and pc of each load of a binding.
-    pub loads: Box<[(EnvironmentCoordinate, u32)]>,
-    /// The coordinate of each store to a binding of a lexical environment.
-    pub stores: Box<[EnvironmentCoordinate]>,
+pub(crate) struct ImportLoads {
+    /// The import indices that its GetImport instructions read.
+    pub(crate) imports: Vec<u32>,
+    /// The import index and the property key index of the GetById instructions that read a property of an import.
+    pub(crate) members: Vec<(u32, u32)>,
 }
 
 /// After this many exits, JIT code is discarded so that the executable can be recompiled with what the exits taught
@@ -870,7 +898,7 @@ impl Executable {
         let slot = table.allocate(core::ptr::from_ref(&self.head) as u64);
         self.head.jit_entry_slot.set(slot);
         if slot == NO_JIT_ENTRY_SLOT {
-            super::tier_up::refuse_jit_compile(vm, self);
+            super::tier_up::refuse_jit_compile(vm, self, RefusalReason::NoEntrySlot);
         }
     }
 
@@ -924,10 +952,9 @@ impl Executable {
         self.jit_state().exit_sites.borrow().clone()
     }
 
-    /// The sites where JIT code exited that recompiles do not speculate at again (see `jit_exit_sites()`). A bad shape
-    /// at an instruction whose property lookup cache grew since the code that exited there was compiled is left out:
-    /// the interpreter added the shapes the code did not know to the cache, so recompiles speculate on them all. Each
-    /// such exit needs a larger cache, so this ends once the cache is megamorphic.
+    /// Recompiles skip speculations that already failed. A shape check can try again once its property
+    /// lookup cache has grown past both the local failure and any failure remembered from another run
+    /// (see `jit_hints::keeps_shape_exit()`).
     pub fn jit_exit_sites_for_recompile(&self) -> Vec<(u32, ExitKind)> {
         let sizes = self.jit_state().shape_exit_cache_sizes.borrow();
         self.jit_exit_sites()
@@ -936,11 +963,12 @@ impl Executable {
                 if kind != ExitKind::BadShape {
                     return true;
                 }
-                let Some(&(_, size)) = sizes.iter().find(|(site, _)| *site == pc) else {
+                let Some(exit) = sizes.iter().find(|exit| exit.pc == pc) else {
                     return true;
                 };
-                self.speculated_property_lookup_cache(pc)
-                    .is_none_or(|cache| speculated_cache_size(cache) <= size)
+                self.speculated_property_lookup_cache(pc).is_none_or(|cache| {
+                    keeps_shape_exit(exit.failed_size, exit.hinted_size, speculated_cache_size(cache))
+                })
             })
             .collect()
     }
@@ -952,27 +980,51 @@ impl Executable {
         self.property_lookup_caches().get(index as usize)
     }
 
-    /// Notes that JIT code compiled when the property lookup caches of the executable had `cache_sizes` exited with
-    /// `ExitKind::BadShape` at `pc`. Returns whether that code speculated on more shapes there than the code that
-    /// exited there before, so that a recompile learns from the exit.
-    pub fn note_jit_shape_exit(&self, pc: u32, cache_sizes: &[u8]) -> bool {
-        let Some(size) = speculated_property_lookup_cache_index(self.bytecode(), pc)
-            .and_then(|index| cache_sizes.get(index as usize).copied())
-        else {
-            return false;
-        };
+    /// Notes that a hint gave the executable the exit site `(pc, ExitKind::BadShape)` (see `jit::hints`). The first
+    /// code of the executable leaves the speculation there out, whatever the property lookup cache at `pc` learned
+    /// before it was compiled, and its install takes the size the cache had then as the size of a failed speculation
+    /// (see `measure_hinted_shape_exits()`), so that later code waits for the cache to grow past both sizes.
+    pub fn note_hinted_shape_exit(&self, pc: u32, hinted_size: u8) {
         let mut sizes = self.jit_state().shape_exit_cache_sizes.borrow_mut();
-        match sizes.iter_mut().find(|(site, _)| *site == pc) {
-            Some((_, recorded)) if *recorded >= size => false,
-            Some((_, recorded)) => {
-                *recorded = size;
-                true
-            }
-            None => {
-                sizes.push((pc, size));
-                true
+        if !sizes.iter().any(|exit| exit.pc == pc) {
+            sizes.push(ShapeExit {
+                pc,
+                failed_size: None,
+                hinted_size,
+            });
+        }
+    }
+
+    /// Gives each bad shape exit site from a hint that has no size yet the size of its property lookup cache in
+    /// `cache_sizes`, the sizes the caches had when the code that is being installed was compiled.
+    fn measure_hinted_shape_exits(&self, cache_sizes: &[u8]) {
+        for exit in self.jit_state().shape_exit_cache_sizes.borrow_mut().iter_mut() {
+            if exit.failed_size.is_none() {
+                exit.failed_size = speculated_property_lookup_cache_index(self.bytecode(), exit.pc)
+                    .and_then(|index| cache_sizes.get(index as usize).copied());
             }
         }
+    }
+
+    /// Notes that JIT code compiled when the property lookup caches of the executable had `cache_sizes` exited with
+    /// `ExitKind::BadShape` at `pc`. Returns the size to remember if the check tried more shapes this time.
+    pub fn note_jit_shape_exit(&self, pc: u32, cache_sizes: &[u8]) -> Option<u8> {
+        let index = speculated_property_lookup_cache_index(self.bytecode(), pc)?;
+        let size = *cache_sizes.get(index as usize)?;
+        let mut sizes = self.jit_state().shape_exit_cache_sizes.borrow_mut();
+        if let Some(exit) = sizes.iter_mut().find(|exit| exit.pc == pc) {
+            if exit.failed_size.is_some_and(|recorded| recorded >= size) {
+                return None;
+            }
+            exit.failed_size = Some(size);
+        } else {
+            sizes.push(ShapeExit {
+                pc,
+                failed_size: Some(size),
+                hinted_size: 0,
+            });
+        }
+        Some(size)
     }
 
     pub fn jit_exit_site_count(&self) -> usize {
@@ -980,13 +1032,19 @@ impl Executable {
     }
 
     /// Records a site where JIT code exited, and returns its index among the sites.
-    pub fn add_jit_exit_site(&self, site: (u32, ExitKind)) -> usize {
+    pub fn add_jit_exit_site(&self, site: (u32, ExitKind), failed_size: Option<u8>) -> usize {
         let mut sites = self.jit_state().exit_sites.borrow_mut();
-        if let Some(index) = sites.iter().position(|recorded| *recorded == site) {
-            return index;
-        }
-        sites.push(site);
-        sites.len() - 1
+        let index = match sites.iter().position(|recorded| *recorded == site) {
+            Some(index) if failed_size.is_none() => return index,
+            Some(index) => index,
+            None => {
+                sites.push(site);
+                sites.len() - 1
+            }
+        };
+        drop(sites);
+        super::hints::note_exit_site(self, site, failed_size);
+        index
     }
 
     /// The sites where JIT code exited in inlined builtins (see `add_jit_builtin_exit_site()`), each mapped by `map`,
@@ -1029,6 +1087,7 @@ impl Executable {
         let (table, slot) = self
             .jit_entry_table_slot(vm)
             .expect("only executables with a JIT entry slot are compiled");
+        self.measure_hinted_shape_exits(&code.snapshot_executable(0).property_cache_sizes);
         table.set_entry(slot, Some(code.entry() as *const c_void));
         table.attach_code(slot, code, defer_gc);
         self.set_jit_compile_state(CompileState::Installed);
@@ -1155,13 +1214,15 @@ impl Executable {
         vm.jit.count_coverage("discard");
         let discard_count = state.discard_count.get() + 1;
         state.discard_count.set(discard_count);
+        let learned_exit_site = state.learned_exit_site.replace(false);
+        super::hints::note_discard(vm, self, learned_exit_site);
         if vm.jit.options.log_exits {
             ak::warnln!(
                 "JIT discard: {}, discard {discard_count}",
                 super::describe_executable(self)
             );
         }
-        if state.learned_exit_site.replace(false) {
+        if learned_exit_site {
             state.fruitless_discard_count.set(0);
         } else {
             state
@@ -1172,7 +1233,12 @@ impl Executable {
             || state.fruitless_discard_count.get() >= MAX_FRUITLESS_DISCARD_COUNT
             || state.refused_once_detached.get()
         {
-            super::tier_up::refuse_jit_compile(vm, self);
+            let reason = if state.refused_once_detached.get() {
+                RefusalReason::RefusedWhileDiscarding
+            } else {
+                RefusalReason::DiscardLimit
+            };
+            super::tier_up::refuse_jit_compile(vm, self, reason);
             return;
         }
         self.set_jit_compile_state(CompileState::None);

@@ -121,9 +121,8 @@ impl Rgba {
         }
     }
 
-    /// Port of Gfx::Color::from_hsv(). The input ranges are the ones the C++ code VERIFYs.
-    /// Gfx::hsv_to_srgb() computes in f64 but stores through f32 components, and the result
-    /// rounds without clamping (the input ranges keep every product inside 0..=255).
+    /// Preserve the original conversion's rounding by computing in f64 and storing
+    /// the components as f32. The input ranges keep each product inside 0..=255.
     pub(crate) fn from_hsv(hue: f64, saturation: f64, value: f64) -> Self {
         debug_assert!((0.0..360.0).contains(&hue));
         debug_assert!((0.0..=1.0).contains(&saturation));
@@ -331,7 +330,7 @@ pub(crate) fn format_to_8bit_compatible(value: u8) -> ([u8; 3], usize) {
     ([nth_digit(rounded_to_one_digit, 3), 0, 0], 1)
 }
 
-/// Mirrors Web::CSS::ChannelDescriptor; is_hue stands in for ChannelKind::Hue.
+/// How a channel of a color function resolves and serializes.
 pub(crate) struct ChannelDescriptor {
     pub is_hue: bool,
     pub percent_reference: f32,
@@ -339,7 +338,7 @@ pub(crate) struct ChannelDescriptor {
     pub serialize_clamp_max: Option<f64>,
 }
 
-/// Mirrors Web::CSS::SerializationBehavior.
+/// How a color function serializes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SerializationBehavior {
     /// rgb(), hsl(): commas or slash chosen via ColorSyntax; serializes via the sRGB shortcut.
@@ -352,7 +351,7 @@ pub(crate) enum SerializationBehavior {
     ColorFunction,
 }
 
-/// Mirrors Web::CSS::ColorFunctionDescriptor.
+/// The name, serialization and channels of a color function.
 pub(crate) struct ColorFunctionDescriptor {
     pub name: &'static str,
     pub behavior: SerializationBehavior,
@@ -575,7 +574,7 @@ fn highlight(_dark: bool) -> Rgba {
 }
 
 fn highlight_text(dark: bool) -> Rgba {
-    if dark { rgb(20, 20, 20) } else { rgb(255, 255, 255) }
+    canvas_text(dark)
 }
 
 fn link_text(dark: bool) -> Rgba {
@@ -594,16 +593,15 @@ fn selected_item(_dark: bool) -> Rgba {
     rgb(61, 174, 233)
 }
 
-fn selected_item_text(dark: bool) -> Rgba {
-    if dark { rgb(20, 20, 20) } else { rgb(255, 255, 255) }
+fn selected_item_text(_dark: bool) -> Rgba {
+    rgb(20, 20, 20)
 }
 
 fn visited_text(dark: bool) -> Rgba {
     if dark { rgb(156, 113, 212) } else { rgb(85, 26, 139) }
 }
 
-/// The system-color half of KeywordStyleValue::to_color(): the keyword fan-out is transcribed
-/// from KeywordStyleValue.cpp, including the two ad-hoc LibWeb derivations. Non-system-color
+/// The color of a system color keyword, including the two ad-hoc LibWeb derivations. Non-system-color
 /// keywords (currentcolor included) return None.
 // https://www.w3.org/TR/css-color-4/#css-system-colors
 // https://www.w3.org/TR/css-color-4/#deprecated-system-colors
@@ -680,7 +678,7 @@ pub(crate) struct ColorResolutionInput<'a> {
 }
 
 impl ColorResolutionInput<'_> {
-    fn dark(&self) -> bool {
+    pub(crate) fn dark(&self) -> bool {
         self.scheme == Some(PREFERRED_COLOR_SCHEME_DARK)
     }
 }
@@ -738,6 +736,7 @@ impl<'a> ColorResolutionInput<'a> {
 /// The computed style a color resolves against, as the host names it: the element's or layout node's
 /// InheritedUIValues and InheritedTextValues group payloads, either of which may be null.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct FfiColorResolutionStyle {
     pub inherited_ui_values: *const core::ffi::c_void,
     pub inherited_text_values: *const core::ffi::c_void,
@@ -783,6 +782,17 @@ pub(crate) fn resolve_hue(style_value: &StyleValueData, input: &ColorResolutionI
 
         js_modulo(number, 360.0)
     };
+    // NB: Calculations clamp an infinite result to the range of a float, so a calculated hue at either end of that
+    //     range was infinite.
+    let normalized_calculation = |number: f64| {
+        if number >= f64::from(f32::MAX) {
+            normalized(f64::INFINITY)
+        } else if number <= f64::from(f32::MIN) {
+            normalized(f64::NEG_INFINITY)
+        } else {
+            normalized(number)
+        }
+    };
 
     match style_value {
         StyleValueData::Number { value } => Some(normalized(*value)),
@@ -804,11 +814,11 @@ pub(crate) fn resolve_hue(style_value: &StyleValueData, input: &ColorResolutionI
             let numeric_type = resolved_type.to_calc();
             if numeric_type.matches_number(resolve_as) {
                 return resolve_calculated_number_with_channels(style_value, input.channels, input.length)
-                    .map(normalized);
+                    .map(normalized_calculation);
             }
             if numeric_type.matches_dimension(BASE_TYPE_ANGLE, resolve_as) {
                 return resolve_calculated_angle_with_channels(style_value, input.channels, input.length)
-                    .map(normalized);
+                    .map(normalized_calculation);
             }
             Some(0.0)
         }
@@ -2571,40 +2581,6 @@ pub unsafe extern "C" fn rust_style_value_to_color(
         None => FfiResolvedColorValue {
             resolved: false,
             rgba: [0; 4],
-        },
-    }
-}
-
-#[repr(C)]
-pub struct FfiResolvedColorComponents {
-    pub resolved: bool,
-    pub components: [f32; 4],
-}
-
-/// Resolves a parsed style value to a used color against a style, converted to the color space of
-/// `target_color_type` (a ColorStyleValue::ColorType), or declines. Unlike rust_style_value_to_color(), the
-/// components keep their full precision and range, with missing components as 0.
-///
-/// # Safety
-/// `style` must be null or point at a style whose group payloads outlive the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_value_to_color_components(
-    value: &StyleValueData,
-    style: *const FfiColorResolutionStyle,
-    target_color_type: u8,
-) -> FfiResolvedColorComponents {
-    // SAFETY: Guaranteed by the caller.
-    let resolution_input = unsafe { ColorResolutionInput::for_ffi_style(style) };
-    let components = resolve_color_for_interpolation(value, &resolution_input)
-        .and_then(|resolved| color_conversion::convert(resolved.color_type, target_color_type, resolved.components));
-    match components {
-        Some(components) => FfiResolvedColorComponents {
-            resolved: true,
-            components,
-        },
-        None => FfiResolvedColorComponents {
-            resolved: false,
-            components: [0.0; 4],
         },
     }
 }

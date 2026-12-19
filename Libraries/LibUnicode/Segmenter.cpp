@@ -37,6 +37,8 @@ public:
         return make<AsciiGraphemeSegmenter>(m_length);
     }
 
+    virtual size_t memory_size() const override { return 0; }
+
     virtual void set_segmented_text(String text) override
     {
         m_length = text.byte_count();
@@ -396,6 +398,8 @@ public:
         return make<AsciiLineSegmenter>();
     }
 
+    virtual size_t memory_size() const override { return m_is_boundary.capacity() * sizeof(bool); }
+
     virtual void set_segmented_text(String text) override
     {
         apply(text.bytes());
@@ -493,11 +497,30 @@ private:
     size_t m_current { 0 };
 };
 
+// What ICU allocates for a break iterator of each granularity that has segmented some text, and for a clone of one.
+// TestICUMemory checks these against ICU's allocations.
+static constexpr size_t icu_memory_size_of_break_iterator(SegmenterGranularity segmenter_granularity)
+{
+    switch (segmenter_granularity) {
+    case SegmenterGranularity::Grapheme:
+        return 4 * KiB;
+    case SegmenterGranularity::Line:
+        return 13 * KiB;
+    case SegmenterGranularity::Sentence:
+        return 4 * KiB + 512;
+    case SegmenterGranularity::Word:
+        return 6 * KiB + 512;
+    }
+    VERIFY_NOT_REACHED();
+}
+static constexpr size_t cloned_break_iterator_icu_memory_size = 1 * KiB + 512;
+
 class SegmenterImpl : public Segmenter {
 public:
-    SegmenterImpl(NonnullOwnPtr<icu::BreakIterator> segmenter, SegmenterGranularity segmenter_granularity)
+    SegmenterImpl(NonnullOwnPtr<icu::BreakIterator> segmenter, SegmenterGranularity segmenter_granularity, size_t icu_memory_size)
         : Segmenter(segmenter_granularity)
         , m_segmenter(move(segmenter))
+        , m_icu_memory_size(icu_memory_size)
     {
     }
 
@@ -505,7 +528,16 @@ public:
 
     virtual NonnullOwnPtr<Segmenter> clone() const override
     {
-        return make<SegmenterImpl>(adopt_own(*m_segmenter->clone()), m_segmenter_granularity);
+        return make<SegmenterImpl>(adopt_own(*m_segmenter->clone()), m_segmenter_granularity, cloned_break_iterator_icu_memory_size);
+    }
+
+    virtual size_t memory_size() const override
+    {
+        return m_icu_memory_size
+            + m_segmented_text.visit(
+                [](Empty) -> size_t { return 0; },
+                [](String const& text) -> size_t { return text.byte_count(); },
+                [](icu::UnicodeString const& text) -> size_t { return static_cast<size_t>(text.getCapacity()) * sizeof(UChar); });
     }
 
     virtual void set_segmented_text(String text) override
@@ -516,7 +548,7 @@ public:
         auto view = m_segmented_text.get<String>().bytes_as_string_view();
 
         UText utext = UTEXT_INITIALIZER;
-        utext_openUTF8(&utext, view.characters_without_null_termination(), static_cast<i64>(view.length()), &status);
+        utext_openUTF8(&utext, view.characters_without_null_termination(), icu_length(view.length()), &status);
         verify_icu_success(status);
 
         m_segmenter->setText(&utext, status);
@@ -533,10 +565,7 @@ public:
         }
 
         // NB: Latin-1 that is not ASCII is segmented as UTF-16, so that the boundaries are code unit offsets.
-        if (text.has_latin1_storage())
-            m_segmented_text = icu_string(text);
-        else
-            m_segmented_text = icu::UnicodeString { text.utf16_span().data(), static_cast<i32>(text.length_in_code_units()) };
+        m_segmented_text = icu_string_copy(text);
         m_segmenter->setText(m_segmented_text.get<icu::UnicodeString>());
     }
 
@@ -562,14 +591,24 @@ public:
 
     virtual Optional<size_t> next_boundary(size_t boundary, Inclusive inclusive) override
     {
-        auto icu_boundary = align_boundary(boundary);
-
+        // ICU's isBoundary() moves the iterator to the first boundary at or
+        // after the offset, including when the offset isn't a boundary itself.
         if (inclusive == Inclusive::Yes) {
-            if (static_cast<bool>(m_segmenter->isBoundary(icu_boundary)))
-                return static_cast<size_t>(icu_boundary);
+            m_segmenter->isBoundary(align_boundary(boundary));
+            return static_cast<size_t>(m_segmenter->current());
         }
 
-        if (auto index = m_segmenter->following(icu_boundary); index != icu::BreakIterator::DONE)
+        // A caller walking the text in order starts at the boundary we just returned.
+        // ICU is already in place and the offset is at the start of a code point.
+        auto current = m_segmenter->current();
+        if (current >= 0 && static_cast<size_t>(current) == boundary) {
+            if (auto index = m_segmenter->next(); index != icu::BreakIterator::DONE)
+                return static_cast<size_t>(index);
+            // After preceding(0), ICU can be at offset zero but still return DONE from
+            // next(). Seek explicitly in that case as well as for an arbitrary offset.
+        }
+
+        if (auto index = m_segmenter->following(align_boundary(boundary)); index != icu::BreakIterator::DONE)
             return static_cast<size_t>(index);
 
         return {};
@@ -612,21 +651,20 @@ public:
 private:
     i32 align_boundary(size_t boundary)
     {
-        auto icu_boundary = static_cast<i32>(boundary);
-
         return m_segmented_text.visit(
             [&](String const& text) {
                 if (boundary >= text.byte_count())
-                    return static_cast<i32>(text.byte_count());
+                    return icu_length(text.byte_count());
 
+                auto icu_boundary = icu_length(boundary);
                 U8_SET_CP_START(text.bytes().data(), 0, icu_boundary);
                 return icu_boundary;
             },
             [&](icu::UnicodeString const& text) {
-                if (icu_boundary >= text.length())
+                if (boundary >= static_cast<size_t>(text.length()))
                     return text.length();
 
-                return text.getChar32Start(icu_boundary);
+                return text.getChar32Start(icu_length(boundary));
             },
             [](Empty) -> i32 { VERIFY_NOT_REACHED(); });
     }
@@ -648,6 +686,7 @@ private:
 
     NonnullOwnPtr<icu::BreakIterator> m_segmenter;
     Variant<Empty, String, icu::UnicodeString> m_segmented_text;
+    size_t m_icu_memory_size { 0 };
 };
 
 NonnullOwnPtr<Segmenter> Segmenter::create(SegmenterGranularity segmenter_granularity)
@@ -677,7 +716,7 @@ NonnullOwnPtr<Segmenter> Segmenter::create(Utf16View locale, SegmenterGranularit
 
     verify_icu_success(status);
 
-    return make<SegmenterImpl>(segmenter.release_nonnull(), segmenter_granularity);
+    return make<SegmenterImpl>(segmenter.release_nonnull(), segmenter_granularity, icu_memory_size_of_break_iterator(segmenter_granularity));
 }
 
 NonnullOwnPtr<Segmenter> Segmenter::create_for_ascii_grapheme(size_t length)
@@ -698,16 +737,37 @@ OwnPtr<Segmenter> Segmenter::try_create_for_ascii_line(Utf16View const& text)
     return segmenter;
 }
 
-bool Segmenter::should_continue_beyond_word(Utf16View const& word)
+// INTEROP: Like in other browsers, deleting backward deletes one code point at a time from a grapheme cluster that is
+//          typed that way, such as a letter with combining marks or a syllable of an Indic script. An emoji is deleted
+//          as a whole. UAX #29 gives this as an example of where grapheme clusters are not the unit of editing.
+// https://www.unicode.org/reports/tr29/#Grapheme_Cluster_Boundaries
+size_t Segmenter::backward_deletion_offset(Utf16View const& grapheme_cluster)
 {
-    bool has_base = false;
-    for (auto code_point : word) {
-        if (code_point_has_punctuation_general_category(code_point) || code_point_has_symbol_general_category(code_point) || code_point_has_separator_general_category(code_point))
-            has_base = true;
-        else if (!code_point_extends_grapheme_cluster(code_point))
-            return false;
+    static constexpr u32 COMBINING_ENCLOSING_KEYCAP = 0x20E3;
+
+    if (grapheme_cluster.is_empty())
+        return 0;
+
+    // CR LF is a single line break, and the only grapheme cluster that is made of control characters.
+    // https://www.unicode.org/reports/tr29/#GB3
+    if (grapheme_cluster == u"\r\n"sv)
+        return 0;
+
+    for (auto code_point : grapheme_cluster) {
+        if (code_point == COMBINING_ENCLOSING_KEYCAP
+            || code_point_has_extended_pictographic_property(code_point)
+            || code_point_has_regional_indicator_property(code_point))
+            return 0;
     }
-    return has_base;
+
+    auto offset = grapheme_cluster.length_in_code_units();
+    auto code_point = grapheme_cluster.previous_code_point_at(offset);
+
+    // A variation selector is not visible itself, but selects a variant of the code point before it.
+    if (offset > 0 && code_point_has_variation_selector_property(code_point))
+        (void)grapheme_cluster.previous_code_point_at(offset);
+
+    return offset;
 }
 
 }
@@ -733,6 +793,8 @@ void* unicode_layout_line_segmenter_create(u16 const*, size_t, UnicodeLayoutLine
 void unicode_layout_word_boundaries(u16 const*, size_t, size_t, size_t*, size_t*);
 i64 unicode_layout_segmenter_next_boundary(void*, size_t, bool);
 void unicode_layout_segmenter_destroy(void*);
+
+size_t unicode_backward_deletion_offset(u16 const*, size_t);
 }
 
 static Unicode::Segmenter& unicode_layout_segmenter_prototype(Unicode::SegmenterGranularity granularity, UnicodeLayoutLineBreakMode line_break_mode = UnicodeLayoutLineBreakMode::Strict)
@@ -835,4 +897,9 @@ extern "C" void unicode_layout_segmenter_destroy(void* handle)
 {
     VERIFY(handle);
     delete static_cast<UnicodeLayoutSegmenterHandle*>(handle);
+}
+
+extern "C" size_t unicode_backward_deletion_offset(u16 const* grapheme_cluster, size_t length)
+{
+    return Unicode::Segmenter::backward_deletion_offset(Utf16View { reinterpret_cast<char16_t const*>(grapheme_cluster), length });
 }

@@ -50,7 +50,6 @@ const RESET: &str = "\x1b[0m";
 const DIM: &str = "\x1b[2m";
 const GREEN: &str = "\x1b[32m";
 const YELLOW: &str = "\x1b[33m";
-const CYAN: &str = "\x1b[36m";
 const MAGENTA: &str = "\x1b[35m";
 const WHITE_BOLD: &str = "\x1b[1;37m";
 
@@ -175,20 +174,6 @@ fn color_label(state: &DumpState, label: &str) -> String {
     format!("{DIM}{label}{RESET}")
 }
 
-fn color_local(state: &DumpState, kind: &str, index: u32) -> String {
-    if !state.use_color {
-        return format!("[{kind}:{index}]");
-    }
-    format!("{CYAN}[{kind}:{index}]{RESET}")
-}
-
-fn color_global(state: &DumpState) -> String {
-    if !state.use_color {
-        return "[global]".to_string();
-    }
-    format!("{YELLOW}[global]{RESET}")
-}
-
 fn color_flag(state: &DumpState, flag: &str) -> String {
     if !state.use_color {
         return format!("[{flag}]");
@@ -306,13 +291,8 @@ fn dump_statement(statement: &Statement, state: &DumpState) {
             let s = scope;
             // The parser wraps for-loops in a Block for scope. The dump does
             // not show it, so skip the wrapper and dump the child directly.
-            if s.children.len() == 1
-                && matches!(
-                    s.children.at(0).kind(),
-                    StatementKind::For(_) | StatementKind::ForInOf(_)
-                )
-            {
-                dump_statement(&s.children.at(0), state);
+            if s.len() == 1 && matches!(s.at(0).kind(), StatementKind::For(_) | StatementKind::ForInOf(_)) {
+                dump_statement(&s.at(0), state);
                 return;
             }
             dump_scope_node("BlockStatement", s, &statement.range(), state);
@@ -324,7 +304,6 @@ fn dump_statement(statement: &Statement, state: &DumpState) {
         }
 
         StatementKind::Program(data) => {
-            let scope = &data.scope;
             let mut desc = color_node_name(state, "Program");
             let type_str = if data.program_type == ProgramType::Module {
                 "module"
@@ -340,9 +319,8 @@ fn dump_statement(statement: &Statement, state: &DumpState) {
             }
             desc.push_str(&format_position(state, &statement.range()));
             print_node(state, &desc);
-            let children = &scope.children;
-            for (i, child) in children.iter().enumerate() {
-                dump_statement(&child, &child_state(state, i == children.len() - 1));
+            for (i, child) in data.scope.iter().enumerate() {
+                dump_statement(&child, &child_state(state, i == data.scope.len() - 1));
             }
         }
 
@@ -497,7 +475,10 @@ fn dump_statement(statement: &Statement, state: &DumpState) {
         }
 
         StatementKind::FunctionDeclaration(data) => {
-            let function_data = state.tree.function(data.function_id);
+            let function_data = FunctionData {
+                name: data.name,
+                ..state.tree.function(data.function_id)
+            };
             dump_function(&function_data, "FunctionDeclaration", &statement.range(), state);
         }
 
@@ -578,10 +559,6 @@ fn dump_statement(statement: &Statement, state: &DumpState) {
                     dump_statement(statement, inner_state);
                 }
             }
-        }
-
-        StatementKind::ClassFieldInitializer(_) => {
-            // This should not be dumped as it is never part of an actual AST.
         }
     }
 }
@@ -908,25 +885,6 @@ fn dump_identifier_id(ident: &Identifier, state: &DumpState) {
 fn dump_identifier(ident: &Identifier, range: &SourceRange, state: &DumpState) {
     let mut desc = color_node_name(state, "Identifier");
     desc.push_str(&format!(" {}", color_string_utf16(state, ident.text())));
-    if ident.is_local() {
-        let kind = if ident.local_type == Some(LocalType::Argument) {
-            "argument"
-        } else {
-            "variable"
-        };
-        desc.push_str(&format!(" {}", color_local(state, kind, ident.local_index)));
-    } else if ident.is_global {
-        desc.push_str(&format!(" {}", color_global(state)));
-    }
-    if let Some(declaration_kind) = ident.declaration_kind {
-        desc.push_str(&format!(
-            " {}",
-            color_op(state, declaration_kind_to_string(declaration_kind))
-        ));
-    }
-    if ident.is_inside_scope_with_eval {
-        desc.push_str(&format!(" {}", color_flag(state, "in-eval-scope")));
-    }
     desc.push_str(&format_position(state, range));
     print_node(state, &desc);
 }
@@ -937,8 +895,8 @@ fn dump_identifier(ident: &Identifier, range: &SourceRange, state: &DumpState) {
 
 fn dump_scope_node(class_name: &str, scope: &Scope, range: &SourceRange, state: &DumpState) {
     dump_node!(state, class_name, range);
-    for (i, child) in scope.children.iter().enumerate() {
-        dump_statement(&child, &child_state(state, i == scope.children.len() - 1));
+    for (i, child) in scope.iter().enumerate() {
+        dump_statement(&child, &child_state(state, i == scope.len() - 1));
     }
 }
 
@@ -1343,10 +1301,8 @@ fn dump_switch_case(case: &SwitchCase, state: &DumpState, root_state: &DumpState
     }
     print_node(&child_state(state, true), &color_label(root_state, "consequent"));
     let consequent_state = child_state(&child_state(state, true), true);
-    let scope = &case.scope;
-    let children = &scope.children;
-    for (i, child) in children.iter().enumerate() {
-        dump_statement(&child, &child_state(&consequent_state, i == children.len() - 1));
+    for (i, child) in case.scope.iter().enumerate() {
+        dump_statement(&child, &child_state(&consequent_state, i == case.scope.len() - 1));
     }
 }
 

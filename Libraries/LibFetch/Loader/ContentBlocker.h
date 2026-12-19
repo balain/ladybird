@@ -46,9 +46,17 @@ public:
     bool has_rules() const { return m_engine.load(AK::MemoryOrder::memory_order_relaxed) != nullptr; }
     bool has_cosmetic_rules() const { return m_has_cosmetic_rules.load(AK::MemoryOrder::memory_order_relaxed); }
 
+    struct Result {
+        bool blocked { false };
+        Optional<URL::URL> rewritten_url;
+        Optional<URL::URL> redirect;
+    };
+
+    ByteString csp_directives(URL::URL const&, URL::URL const& source_url, ResourceType, StringView method) const;
+    Result check_request(URL::URL const&, URL::URL const& source_url, ResourceType, StringView method) const;
     bool is_filtered(URL::URL const&) const;
-    bool is_filtered(URL::URL const&, URL::URL const& source_url, ResourceType) const;
-    bool is_filtered(URL::URL const&, URL::URL const& source_url, Optional<Fetch::Infrastructure::Request::Destination> const&, Optional<Fetch::Infrastructure::Request::InitiatorType> const&, Fetch::Infrastructure::Request::Mode) const;
+    bool is_filtered(URL::URL const&, URL::URL const& source_url, ResourceType, StringView method = {}) const;
+    bool is_filtered(URL::URL const&, URL::URL const& source_url, Optional<Fetch::Infrastructure::Request::Destination> const&, Optional<Fetch::Infrastructure::Request::InitiatorType> const&, Fetch::Infrastructure::Request::Mode, StringView method = {}) const;
     ErrorOr<void> set_patterns(ReadonlySpan<String>);
     ErrorOr<void> set_rules_from_bytes(ReadonlyBytes);
 
@@ -58,6 +66,8 @@ public:
 
     static ResourceType resource_type_from_fetch_metadata(Optional<Fetch::Infrastructure::Request::Destination> const&, Optional<Fetch::Infrastructure::Request::InitiatorType> const&, Fetch::Infrastructure::Request::Mode);
     static URL::URL source_url_for_matching(URL::URL const&);
+    // The type of a request as the webRequest API of extensions names it.
+    static StringView web_request_type_from_fetch_metadata(Optional<Fetch::Infrastructure::Request::Destination> const&, Optional<Fetch::Infrastructure::Request::InitiatorType> const&, Fetch::Infrastructure::Request::Mode);
 
 private:
     ContentBlocker();

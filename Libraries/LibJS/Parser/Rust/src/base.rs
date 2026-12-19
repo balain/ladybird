@@ -22,6 +22,9 @@ use super::columns::*;
 use super::intern::Interner;
 use super::intern::NameTables;
 use super::token::*;
+use super::tree::CapturedName;
+use super::tree::DeclarationKind;
+use super::tree::Name;
 use super::unit::Unit;
 use ak::Zone;
 use ak::ZoneMap;
@@ -88,8 +91,6 @@ pub(crate) struct DeclRow {
     /// The innermost scope a `var` of this name was written in, on the row in the function. Scopes are numbered in
     /// opening order, so that an open scope contains such a `var` exactly when this is at or above its id.
     last_var_scope: u32,
-    /// The row in the tree that this binding got.
-    out_binding: u32,
     /// Where this binding is in the summary of its function, or NONE, or what is known of one that comes up early.
     summary_slot: u32,
 }
@@ -109,15 +110,10 @@ pub mod decl {
     pub const PARAMETER: u32 = 1 << 4;
     pub const FUNCTION_NAME: u32 = 1 << 5;
     pub const ANNEX_B: u32 = 1 << 6;
-    pub const CAPTURED: u32 = 1 << 7;
     /// The inner binding of a class's own name.
     pub const CLASS_NAME: u32 = 1 << 8;
-    /// A function in a block whose name Annex B.3.3 also makes a `var`.
-    pub const HOISTED: u32 = 1 << 9;
     /// A name bound by a catch parameter pattern, which no `var` may redeclare.
     pub const CATCH_PATTERN: u32 = 1 << 10;
-    /// A `var` of a function body that a parameter expression refers to the name of.
-    pub const REFERENCED_IN_PARAMETERS: u32 = 1 << 11;
     pub const DECLARED_LET: u32 = 1 << 12;
     pub const DECLARED_CONST: u32 = 1 << 13;
     pub const DECLARED_VAR: u32 = 1 << 14;
@@ -125,8 +121,19 @@ pub mod decl {
     pub const HOISTABLE: u32 = 1 << 15;
     /// The name of a function that Annex B.3.3 makes a `var` here.
     pub const ANNEX_B_NAME: u32 = 1 << 16;
-    /// Something in a `with` uses the name, so that the name may mean a property of the object.
-    pub const USED_IN_WITH: u32 = 1 << 17;
+
+    /// How a binding with `flags` was declared, if it was by a `var`, a `let` or a `const`.
+    pub fn kind(flags: u32) -> Option<super::DeclarationKind> {
+        if flags & DECLARED_VAR != 0 {
+            Some(super::DeclarationKind::Var)
+        } else if flags & DECLARED_LET != 0 {
+            Some(super::DeclarationKind::Let)
+        } else if flags & DECLARED_CONST != 0 {
+            Some(super::DeclarationKind::Const)
+        } else {
+            None
+        }
+    }
 }
 
 pub mod scope_flag {
@@ -143,10 +150,6 @@ pub mod scope_flag {
     pub const CLASS_FIELD: u16 = 1 << 9;
     pub const CATCH_BODY: u16 = 1 << 10;
 }
-
-/// Bits of a scope's row in the tree, above its scope flags.
-pub const SCOPE_ROW_EVAL_IN_FUNCTION: u32 = 1 << 16;
-pub const SCOPE_ROW_POISONED: u32 = 1 << 17;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Scope {
@@ -176,8 +179,6 @@ pub(crate) struct Scope {
 #[derive(Clone, Copy)]
 pub(crate) struct Hoist {
     pub name: u32,
-    /// Its declaration, whose binding row in the tree says what to mark.
-    pub declaration: u32,
     pub own_scope: u32,
 }
 
@@ -324,8 +325,6 @@ pub struct Parser<'a, 'k, U: Unit> {
     /// The mark of the block being parsed, for the functions it declares, and the function that it declared last.
     pub(crate) block_mark: u32,
     pub(crate) last_function_of_block: u32,
-    /// Whether the list of arguments that was parsed last is evaluated into an array for a sweep.
-    pub(crate) arguments_in_array: bool,
     /// How many arguments a sweep can keep as separate operands before putting them into an array.
     pub inline_argument_limit: usize,
     /// Whether anything uses what scopes declare and what code refers to, which a sweep with a summary does not.
@@ -396,7 +395,6 @@ pub struct Parser<'a, 'k, U: Unit> {
 
     pub has_top_level_await: bool,
     pub first_token_start: u32,
-    pub(crate) last_pseudo_function_row: u32,
     pub(crate) class_start: u32,
     pub(crate) if_start: u32,
     pub(crate) retain_next_function: bool,
@@ -411,6 +409,10 @@ pub struct Parser<'a, 'k, U: Unit> {
     pub(crate) label_indices: ZoneMap<'a, u32, u32>,
     /// The undeclared names that something in a `with` uses, which are not simply globals.
     pub global_names_used_in_with: ZoneVec<'a, u32>,
+    /// What the top level declares and a function captures.
+    pub captured_names_of_program: ZoneVec<'a, CapturedName>,
+    /// The names of the functions in blocks that the program has a `var` binding for as well.
+    pub annexb_function_names: ZoneVec<'a, Name>,
     pub(crate) hoists: ZoneVec<'a, Hoist>,
     /// The captures in the order they got resolved, as (index row, name).
     pub(crate) pending_captures: ZoneVec<'a, (u32, u32)>,
@@ -471,6 +473,10 @@ pub struct OutOfStack;
 pub fn stack_limit_for_budget(bytes: usize) -> usize {
     ak::stack::limit_for_budget(bytes)
 }
+
+const NULLISH: u8 = tag::BINARY_BASE;
+const LOGICAL_AND: u8 = tag::BINARY_BASE + (T::LogAnd as u8 - T::Nullish as u8);
+const LOGICAL_OR: u8 = tag::BINARY_BASE + (T::LogOr as u8 - T::Nullish as u8);
 
 impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
     /// A parser for the first parse of `source`, with its work data in `zone`. `initial_names` are the tables of an
@@ -595,7 +601,6 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             pseudo_function_flags: 0,
             block_mark: NONE,
             last_function_of_block: 0,
-            arguments_in_array: false,
             inline_argument_limit: 0,
             tracks_scopes: true,
             validate_regex,
@@ -648,7 +653,6 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             stamp: 0,
             has_top_level_await: false,
             first_token_start: 0,
-            last_pseudo_function_row: NONE,
             class_start: 0,
             if_start: 0,
             retain_next_function: false,
@@ -659,6 +663,8 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             free_names_scratch: ZoneVec::new_in(zone),
             label_indices: ZoneMap::new_in(zone),
             global_names_used_in_with: ZoneVec::new_in(zone),
+            captured_names_of_program: ZoneVec::new_in(zone),
+            annexb_function_names: ZoneVec::new_in(zone),
             hoists: ZoneVec::new_in(zone),
             pending_captures: ZoneVec::new_in(zone),
             pending_summaries: ZoneVec::new_in(zone),
@@ -701,15 +707,15 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         }
         let list = self.finish_list(mark);
         if self.is_reparsing() {
-            let scope_row = self.close_scope();
-            return self.ast.push(tag::PROGRAM, 0, list, scope_row);
+            self.close_scope();
+            return self.ast.push(tag::PROGRAM, 0, list, 0);
         }
         if self.module {
             self.check_exported_locals();
         }
         self.check_unresolved_private_names();
         self.index.program_has_direct_eval = self.scopes.last().unwrap().eval_in_function;
-        let scope_row = self.close_scope();
+        self.close_scope();
         for row in &self.uses {
             if row.name != USE_DEAD && row.func & USE_IN_WITH != 0 {
                 self.global_names_used_in_with.push(row.name);
@@ -717,7 +723,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         }
         self.group_captures();
         self.group_summaries();
-        self.ast.push(tag::PROGRAM, 0, list, scope_row)
+        self.ast.push(tag::PROGRAM, 0, list, 0)
     }
 
     /// Goes through the top level once more with marks for a sweep, past all functions, after a parse that went well.
@@ -1151,6 +1157,61 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         self.ast.push(mark, self.prev_start, a, 0);
     }
 
+    #[inline(always)]
+    pub(crate) fn note_result_use(&mut self, node: u32, result_use: u32) {
+        let is_noted = matches!(
+            self.ast.tag[node as usize],
+            tag::PAREN
+                | tag::SEQUENCE
+                | tag::CONDITIONAL
+                | tag::PREFIX_UPDATE
+                | tag::POSTFIX_UPDATE
+                | NULLISH
+                | LOGICAL_AND
+                | LOGICAL_OR
+        );
+        if self.marks && is_noted {
+            self.note_result_use_of(node, result_use);
+        }
+    }
+
+    fn note_result_use_of(&mut self, node: u32, result_use: u32) {
+        let row = node as usize;
+        let is_test = matches!(result_use, result_use::TEST | result_use::IF_TEST);
+        match self.ast.tag[row] {
+            tag::PAREN => self.note_result_use(self.ast.a[row], result_use),
+            tag::SEQUENCE => {
+                let last = *self.list(self.ast.a[row]).last().expect("a sequence has expressions");
+                self.note_result_use(last, result_use);
+            }
+            LOGICAL_AND | LOGICAL_OR if is_test => self.note_result_use_of_logical(row, result_use),
+            _ if is_test => {}
+            LOGICAL_AND | LOGICAL_OR | NULLISH => {
+                self.note_result_use_of_logical(row, result_use);
+                self.note_result_use(self.ast.b[row], result_use);
+            }
+            tag::CONDITIONAL => {
+                let mark = self.ast.a[row] as usize + 1;
+                debug_assert!(self.ast.tag[mark] == tag::MARK_CONDITIONAL_TEST);
+                self.ast.b[mark] = result_use;
+                let arms = self.ast.b[row] as usize;
+                self.note_result_use(self.ast.extra[arms], result_use);
+                self.note_result_use(self.ast.extra[arms + 1], result_use);
+            }
+            tag::PREFIX_UPDATE | tag::POSTFIX_UPDATE => self.ast.b[row] |= result_use << result_use::SHIFT,
+            _ => {}
+        }
+    }
+
+    fn note_result_use_of_logical(&mut self, mut row: usize, result_use: u32) {
+        let operator = self.ast.tag[row];
+        while self.ast.tag[row] == operator {
+            row = self.ast.a[row] as usize;
+            debug_assert!(self.ast.tag[row + 1] == tag::MARK_LOGICAL);
+            self.ast.b[row + 1] = result_use;
+        }
+    }
+
     /// Marks the reference at the row `node` in place with `mark`, one of those from `MARK_CALLEE` to `MARK_KEY`, if it
     /// is a reference that the mark is for. Returns whether it was.
     #[inline(always)]
@@ -1384,10 +1445,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             let mut is_parameter = flags & decl::PARAMETER != 0;
             if scope.flags & scope_flag::BODY_OF_PARAMETERS != 0 {
                 let outer = self.find_declaration(hoist.name, self.scopes[top - 1].id);
-                if outer != NONE && self.decls[outer as usize].flags & decl::PARAMETER != 0 {
-                    is_parameter = true;
-                    self.decls[outer as usize].flags |= decl::ANNEX_B;
-                }
+                is_parameter |= outer != NONE && self.decls[outer as usize].flags & decl::PARAMETER != 0;
             }
             if row == NONE {
                 if !is_parameter {
@@ -1399,25 +1457,17 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
                 // NB: The name of a function expression is bound outside of the function, which gets a `var` of its own.
                 self.decls[row as usize].flags |= decl::ANNEX_B;
                 self.decls[row as usize].summary_slot = SUMMARY_SLOT_EARLY;
-            } else {
-                self.decls[row as usize].flags |= decl::ANNEX_B;
-                if !is_parameter {
-                    // NB: Evaluating the function stores into the binding, which may come before its declaration.
-                    self.make_binding_early(row, top);
+            } else if !is_parameter {
+                // NB: Evaluating the function stores into the binding, which may come before its declaration.
+                self.make_binding_early(row, top);
+            }
+            if !is_parameter {
+                let row = self.find_declaration(hoist.name, scope.id);
+                let flags = &mut self.decls[row as usize].flags;
+                if scope.flags & scope_flag::TOP != 0 && *flags & decl::ANNEX_B_NAME == 0 {
+                    self.annexb_function_names.push(Name(hoist.name));
                 }
-            }
-            let row = self.find_declaration(hoist.name, scope.id);
-            if is_parameter {
-                continue;
-            }
-            self.decls[row as usize].flags |= decl::ANNEX_B_NAME;
-            let binding = if hoist.declaration == NONE {
-                NONE
-            } else {
-                self.decls[hoist.declaration as usize].out_binding
-            };
-            if binding != NONE {
-                self.ast.binding_flags[binding as usize] |= decl::HOISTED;
+                *flags |= decl::ANNEX_B_NAME;
             }
         }
         self.hoists.truncate(kept);
@@ -1442,41 +1492,27 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         self.decls[d as usize].summary_slot = SUMMARY_SLOT_EARLY;
     }
 
-    /// Resolves the bindings of the innermost scope against the uses in its subtree, and returns its row in the tree.
-    pub(crate) fn close_scope(&mut self) -> u32 {
+    /// Resolves the bindings of the innermost scope against the uses in its subtree.
+    pub(crate) fn close_scope(&mut self) {
         if !self.tracks_scopes {
             self.scopes.pop();
             if let Some(parent) = self.scopes.last() {
                 self.cur_scope = parent.id;
                 self.cur_func = parent.func;
             }
-            return NONE;
+            return;
         }
         let top = self.scopes.len() - 1;
         let current = self.scopes[top];
         self.process_hoists(current, top);
         let scope = self.scopes.pop().unwrap();
-        let mut row = NONE;
-        let keep = self.retain;
-        if keep && (scope.decl_head != NONE || scope.eval_in_function || scope.has_eval) {
-            row = self.ast.scope_flags.len() as u32;
-            self.ast.scope_first_binding.push(self.ast.binding_name.len() as u32);
-            let mut flags = scope.flags as u32;
-            if scope.eval_in_function {
-                flags |= SCOPE_ROW_EVAL_IN_FUNCTION;
-            }
-            if scope.has_eval {
-                flags |= SCOPE_ROW_POISONED;
-            }
-            self.ast.scope_flags.push(flags);
-        }
         let parent_id = self.scopes.last().map_or(NONE, |parent| parent.id);
         let mut d = scope.decl_head;
         while d != NONE {
             // SAFETY: Declaration links stay within the table.
             let declaration = unsafe { *self.decls.get_unchecked(d as usize) };
             let name = declaration.name;
-            let mut flags = declaration.flags;
+            let flags = declaration.flags;
             let state = self.names[name as usize];
             // A function expression's own name resolves through the environment, so its uses stay free.
             let name_only = flags & !(decl::FUNCTION_NAME) == 0;
@@ -1520,30 +1556,22 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
                     && new_scope >= parent_id
                     && flags & decl::VAR != 0
                 {
-                    flags |= decl::REFERENCED_IN_PARAMETERS;
                     self.record_uses_as_captures(name, head, parent_id, scope.func);
                 }
                 let state = &mut self.names[name as usize];
                 state.use_head = head;
                 state.use_scope = new_scope;
-                if captured {
-                    flags |= decl::CAPTURED;
-                }
-                if used_in_with {
-                    flags |= decl::USED_IN_WITH;
+                if captured && scope.flags & scope_flag::TOP != 0 {
+                    self.captured_names_of_program.push(CapturedName {
+                        name: Name(name),
+                        kind: decl::kind(flags),
+                        used_in_with,
+                    });
                 }
                 let summary_slot = self.decls[d as usize].summary_slot;
                 self.note_closed_binding(summary_slot, name, captured || used_in_with, scope);
             }
             self.names[name as usize].decl_head = declaration.next_same_name;
-            if keep {
-                // A function directly in a switch stays out of this: it gets its binding through the case it is in.
-                if scope.flags & scope_flag::SWITCH == 0 {
-                    self.decls[d as usize].out_binding = self.ast.binding_name.len() as u32;
-                }
-                self.ast.binding_name.push(name);
-                self.ast.binding_flags.push(flags);
-            }
             d = declaration.next_in_scope;
         }
         if scope.flags & scope_flag::WITH != 0 {
@@ -1569,7 +1597,6 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             self.cur_scope = parent.id;
             self.cur_func = parent.func;
         }
-        row
     }
 
     /// Whether `node` is the identifier `arguments`.
@@ -1735,7 +1762,6 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             next_same_name: next,
             next_in_scope: self.scopes[scope_index].decl_head,
             last_var_scope: 0,
-            out_binding: NONE,
             summary_slot: NONE,
         });
         self.scopes[scope_index].decl_head = d;
@@ -1906,12 +1932,9 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
     pub(crate) fn queue_annex_b_hoist(&mut self, name: u32) {
         let scope = self.scopes.last().unwrap();
         if scope.flags & scope_flag::VAR_SCOPE == 0 {
-            let own_scope = scope.id;
-            let declaration = self.find_declaration(name, own_scope);
             self.hoists.push(Hoist {
                 name,
-                declaration,
-                own_scope,
+                own_scope: scope.id,
             });
         }
     }
@@ -2079,16 +2102,9 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         self.scopes.last_mut().unwrap().has_eval = eval_in_parameters;
     }
 
-    /// Closes the scopes of a function that scopes are tracked for, and works out what they say about it: its flags, and
-    /// the rows of its scope and of the scope of its body.
-    fn close_scopes_of_function(
-        &mut self,
-        state: &FunctionState,
-        name: u32,
-        is_expression_body: bool,
-    ) -> (u32, u32, u32) {
+    /// Closes the scopes of a function that scopes are tracked for, and works out its flags from them.
+    fn close_scopes_of_function(&mut self, state: &FunctionState, name: u32, is_expression_body: bool) -> u32 {
         let mut flags = state.flags;
-        let mut body_scope_row = NONE;
         let mut name_is_alone_in_its_scopes = true;
         if state.has_body_scope {
             let body_scope = self.scopes.last().unwrap();
@@ -2108,7 +2124,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
                 self.process_hoists(current, top);
                 name_is_alone_in_its_scopes = self.find_declaration(name, current.id) == NONE;
             }
-            body_scope_row = self.close_scope();
+            self.close_scope();
         }
         let scope = *self.scopes.last().unwrap();
         if scope.arguments_access {
@@ -2123,7 +2139,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         } else {
             NONE
         };
-        let scope_row = self.close_scope();
+        self.close_scope();
         if self.strict {
             flags |= function_flag::STRICT;
         }
@@ -2142,13 +2158,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             flags |= function_flag::NAME_UNUSED;
         }
         if state.flags & function_flag::ARROW == 0 {
-            let (used, captured) = self.resolve_implicit(N_DOT_THIS, scope.id, scope.func);
-            if used {
-                flags |= function_flag::USES_THIS;
-            }
-            if captured {
-                flags |= function_flag::CAPTURES_THIS;
-            }
+            self.resolve_implicit(N_DOT_THIS, scope.id, scope.func);
             let (used, captured) = self.resolve_implicit(N_ARGUMENTS, scope.id, scope.func);
             if used {
                 flags |= function_flag::USES_ARGUMENTS;
@@ -2185,7 +2195,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         if self.may_write_parameters {
             flags |= function_flag::MAY_WRITE_PARAMETERS;
         }
-        (flags, scope_row, body_scope_row)
+        flags
     }
 
     /// Closes the function: resolves its scopes, collapses its free names, fills in its index row unless it has one
@@ -2205,14 +2215,14 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
     ) -> u32 {
         let retained = self.retain;
         let is_arrow = state.flags & function_flag::ARROW != 0;
-        let (mut flags, scope_row, body_scope_row) = if self.tracks_scopes {
+        let mut flags = if self.tracks_scopes {
             self.close_scopes_of_function(&state, name, is_expression_body)
         } else {
             if state.has_body_scope {
                 self.close_scope();
             }
             self.close_scope();
-            (state.flags, NONE, NONE)
+            state.flags
         };
         self.summary_ordinal = state.summary_ordinal;
         if !self.is_reparsing() {
@@ -2257,9 +2267,6 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             self.ast.extra.extend_from_slice(&[
                 parameters,
                 body,
-                name,
-                scope_row,
-                body_scope_row,
                 state.body_start,
                 is_expression_body as u32,
                 state.first_body_row,

@@ -13,12 +13,10 @@ use libjs_rust::api::{Gc, Realm, Trace, Visitor, Vm};
 use libweb_rust::web_animations::{TimelineDescription, TimelineRecordRef};
 
 use super::animation_timeline::{AnimationTimeline, did_create_timeline, finalize_timeline};
+use crate::bindings::WebIdlResult;
+use crate::bindings::global_object::realm_window_associated_document;
 use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, cell_into_abi};
-use crate::bindings::{CallContext, WebIdlResult};
-
-unsafe extern "C" {
-    fn web_css_realm_document(realm: *mut c_void) -> *mut c_void;
-}
+use crate::bindings::world::BrandedCallContext;
 
 /// The dictionary DocumentTimelineOptions of Animations/DocumentTimeline.idl.
 pub(crate) struct DocumentTimelineOptions {
@@ -27,9 +25,7 @@ pub(crate) struct DocumentTimelineOptions {
 
 /// The host's `DOM::Document` associated with the Window that is the global object of the realm.
 pub(crate) fn document_of_realm(realm: Gc<Realm>) -> NonNull<c_void> {
-    // SAFETY: The realm is live.
-    NonNull::new(unsafe { web_css_realm_document(realm.as_ptr().cast()) })
-        .expect("the realm of a Window has an associated document")
+    NonNull::new(realm_window_associated_document(realm)).expect("the realm of a Window has an associated document")
 }
 
 // https://drafts.csswg.org/web-animations-1/#the-documenttimeline-interface
@@ -77,7 +73,7 @@ impl DocumentTimeline {
     }
 
     // https://drafts.csswg.org/web-animations-1/#dom-documenttimeline-documenttimeline
-    pub(crate) fn construct(cx: &mut CallContext, options: DocumentTimelineOptions) -> WebIdlResult<Ref<Self>> {
+    pub(crate) fn construct(cx: &BrandedCallContext<'_>, options: DocumentTimelineOptions) -> WebIdlResult<Ref<Self>> {
         // Creates a new DocumentTimeline. The Document with which the timeline is associated is the Document associated
         // with the Window that is the current global object.
         let document = document_of_realm(cx.realm());

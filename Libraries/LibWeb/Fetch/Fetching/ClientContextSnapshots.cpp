@@ -15,6 +15,7 @@
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/MixedContent/SettingsObject.h>
+#include <LibWeb/ServiceWorker/ServiceWorkerGlobalScope.h>
 
 namespace Web::Fetch::Fetching {
 
@@ -62,36 +63,11 @@ Infrastructure::Request::ClientType request_client(HTML::FetchClient const& fetc
 }
 
 // https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
-// NB: The steps of the "client" case that read environment, for a client another process hosts.
-static Optional<URL::URL> referrer_source_of_client(HTML::SerializedEnvironmentSettingsObject const& settings)
-{
-    // 2. If environment’s global object is a Window object, then
-    if (auto const* window = settings.global.get_pointer<HTML::SerializedWindow>()) {
-        // 1. Let document be the associated Document of environment’s global object.
-        auto const& document = window->associated_document;
-
-        // 2. If document’s origin is an opaque origin, return no referrer.
-        // NB: document's origin is environment's origin.
-        if (settings.origin.is_opaque())
-            return {};
-
-        // FIXME: 3. While document is an iframe srcdoc document, let document be document’s browsing context’s
-        //           browsing context container’s node document.
-
-        // 4. Let referrerSource be document’s URL.
-        return document.url;
-    }
-
-    // 3. Otherwise, let referrerSource be environment’s creation URL.
-    return settings.environment.creation_url;
-}
-
-// https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
 // NB: The steps of the "client" case that read environment, which is non-null.
 static Optional<URL::URL> referrer_source_of_client(HTML::EnvironmentSettingsObject& environment)
 {
     // 2. If environment’s global object is a Window object, then
-    if (auto const* window = HTML::window_from_global_object(environment.global_object())) {
+    if (auto const* window = as_if<HTML::Window>(environment.global_object_impl())) {
         // 1. Let document be the associated Document of environment’s global object.
         auto const& document = window->associated_document();
 
@@ -117,7 +93,7 @@ static bool is_one_of_the_pages_of_the_browser(DOM::Document const& document)
 
 bool is_part_of_the_browser(HTML::EnvironmentSettingsObject const& client)
 {
-    if (auto const* window = HTML::window_from_global_object(client.global_object()))
+    if (auto const* window = as_if<HTML::Window>(client.global_object_impl()))
         return is_one_of_the_pages_of_the_browser(window->associated_document());
     if (auto const* worker_settings = as_if<HTML::WorkerEnvironmentSettingsObject>(client))
         return worker_settings->outside_settings_is_part_of_the_browser();
@@ -128,16 +104,16 @@ NonnullRefPtr<Infrastructure::ClientContextSnapshot const> snapshot_client_conte
 {
     using Context = Infrastructure::ClientContext;
 
-    auto& global = client.global_object();
-    auto const* window = HTML::window_from_global_object(global);
+    auto& global = client.global_object_impl();
+    auto const* window = as_if<HTML::Window>(global);
     auto global_kind = Context::GlobalKind::Other;
     if (window)
         global_kind = Context::GlobalKind::Window;
-    else if (Bindings::worker_global_scope_from_global_object(global))
+    else if (is<HTML::WorkerGlobalScope>(global))
         global_kind = Context::GlobalKind::Worker;
     auto navigable = window ? window->navigable() : nullptr;
     auto document = client.responsible_document();
-    auto const* worker = Bindings::worker_global_scope_from_global_object(global);
+    auto const* worker = as_if<HTML::WorkerGlobalScope>(global);
     auto site_for_cookies = URL::Origin::create_opaque();
     if (document)
         site_for_cookies = document->site_for_cookies();
@@ -152,6 +128,7 @@ NonnullRefPtr<Infrastructure::ClientContextSnapshot const> snapshot_client_conte
         .is_window_of_a_top_level_navigable = navigable && navigable->is_top_level_traversable() ? Context::IsWindowOfATopLevelNavigable::Yes : Context::IsWindowOfATopLevelNavigable::No,
         .is_window_of_a_decoded_svg_image = window && window->associated_document().is_decoded_svg() ? Context::IsWindowOfADecodedSVGImage::Yes : Context::IsWindowOfADecodedSVGImage::No,
         .is_part_of_the_browser = is_part_of_the_browser(client) ? Context::IsPartOfTheBrowser::Yes : Context::IsPartOfTheBrowser::No,
+        .is_service_worker = worker && is<ServiceWorker::ServiceWorkerGlobalScope>(*worker) ? Context::IsServiceWorker::Yes : Context::IsServiceWorker::No,
         .has_cross_site_ancestor = client.has_cross_site_ancestor() ? Infrastructure::HasCrossSiteAncestor::Yes : Infrastructure::HasCrossSiteAncestor::No,
         .cross_origin_isolated_capability = client.cross_origin_isolated_capability(),
         .is_secure_context = HTML::is_secure_context(client) ? Context::IsSecureContext::Yes : Context::IsSecureContext::No,
@@ -160,42 +137,12 @@ NonnullRefPtr<Infrastructure::ClientContextSnapshot const> snapshot_client_conte
         .time_origin = client.time_origin(),
         .navigable_id = navigable ? navigable->id() : Optional<HTML::CrossProcessId> {},
         .top_level_traversable_id = navigable ? navigable->top_level_traversable()->id() : Optional<HTML::CrossProcessId> {},
+        .document_id = window ? window->associated_document().optional_id() : Optional<HTML::CrossProcessId> {},
+        .id = client.id,
+        .active_service_worker = client.active_service_worker.map([](auto const& service_worker) { return service_worker.id; }),
         .referrer_source = referrer_source_of_client(client),
         .content_blocker_source_url = document ? document->fallback_base_url() : client.api_base_url(),
         .keepalive_quota_accountant = client.keepalive_quota_accountant(),
-    });
-}
-
-NonnullRefPtr<Infrastructure::ClientContextSnapshot const> snapshot_client_context(HTML::RemoteEnvironmentSettings const& client)
-{
-    using Context = Infrastructure::ClientContext;
-
-    auto const& settings = client.settings;
-    auto const* window = settings.global.get_pointer<HTML::SerializedWindow>();
-    auto relevant_settings_object_is_secure_context = window
-        ? window->associated_document.relevant_settings_object_is_secure_context
-        : settings.global.get<HTML::SerializedWorkerGlobalScope>().relevant_settings_object_is_secure_context;
-
-    // NB: A client another process hosts is never treated as loading with the cache mode of its navigation.
-    return make_ref_counted<Infrastructure::ClientContextSnapshot>(Context {
-        .origin = settings.origin,
-        .site_for_cookies = window ? window->associated_document.site_for_cookies : settings.global.get<HTML::SerializedWorkerGlobalScope>().site_for_cookies,
-        .environment = settings.environment,
-        .global_kind = window ? Context::GlobalKind::Window : Context::GlobalKind::Worker,
-        .is_window_of_a_top_level_navigable = window && window->navigable_is_top_level ? Context::IsWindowOfATopLevelNavigable::Yes : Context::IsWindowOfATopLevelNavigable::No,
-        // NB: Only its own process fetches for the document of a decoded SVG image.
-        .is_window_of_a_decoded_svg_image = Context::IsWindowOfADecodedSVGImage::No,
-        .is_part_of_the_browser = settings.is_part_of_the_browser ? Context::IsPartOfTheBrowser::Yes : Context::IsPartOfTheBrowser::No,
-        .has_cross_site_ancestor = settings.has_cross_site_ancestor ? Infrastructure::HasCrossSiteAncestor::Yes : Infrastructure::HasCrossSiteAncestor::No,
-        .cross_origin_isolated_capability = settings.cross_origin_isolated_capability,
-        .is_secure_context = relevant_settings_object_is_secure_context ? Context::IsSecureContext::Yes : Context::IsSecureContext::No,
-        .prohibits_mixed_security_contexts = settings.prohibits_mixed_security_contexts,
-        .time_origin = settings.time_origin,
-        .navigable_id = {},
-        .top_level_traversable_id = {},
-        .referrer_source = referrer_source_of_client(settings),
-        .content_blocker_source_url = window ? window->associated_document.url : settings.api_base_url,
-        .keepalive_quota_accountant = Infrastructure::KeepaliveQuotaAccountant::create(),
     });
 }
 
@@ -239,6 +186,7 @@ NonnullRefPtr<Infrastructure::ReservedClientContextSnapshot const> snapshot_rese
     using Context = Infrastructure::ReservedClientContext;
 
     return make_ref_counted<Infrastructure::ReservedClientContextSnapshot>(Context {
+        .id = reserved_client.id,
         .environment = reserved_client.serialized_environment(),
         .is_secure_context = HTML::is_secure_context(reserved_client) ? Context::IsSecureContext::Yes : Context::IsSecureContext::No,
         .kind = reserved_client_kind(reserved_client),

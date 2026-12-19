@@ -1,0 +1,50 @@
+this page: undefined [loadTimes,csi,app]
+typeof browser: object, typeof chrome: object, same: false
+runtime.id: basic@extensions.tests.ladybird.org
+runtime.getURL(): moz-extension://c0ffee00-0000-4000-8000-000000000001/war/page.html
+runtime.getURL("war/page.html"): moz-extension://c0ffee00-0000-4000-8000-000000000001/war/page.html
+runtime.getURL(""): moz-extension://c0ffee00-0000-4000-8000-000000000001/
+runtime.getURL("https://example.com/x"): moz-extension://c0ffee00-0000-4000-8000-000000000001/https://example.com/x
+runtime.getURL("//example.com/x"): moz-extension://c0ffee00-0000-4000-8000-000000000001//example.com/x
+runtime.getURL("../../x"): moz-extension://c0ffee00-0000-4000-8000-000000000001/x
+runtime.getURL("a?b#c"): moz-extension://c0ffee00-0000-4000-8000-000000000001/a?b#c
+runtime.getURL(undefined): TypeError
+runtime.getURL(1): TypeError
+runtime.getManifest().name: Basic test extension
+runtime.getManifest() is a copy: true
+i18n.getMessage("greeting"): Hello, extension!
+i18n.getMessage("price"): $5
+i18n.getMessage("@@extension_id"): c0ffee00-0000-4000-8000-000000000001
+i18n.getMessage("missing"): ""
+i18n.getAcceptLanguages(): true, a copy: true
+i18n.getPreferredSystemLanguages(): ["en-US"], runtime.getVersion(): 1.0
+chrome.i18n.getAcceptLanguages(callback): true
+runtime.getPlatformInfo(): string string
+runtime.getPlatformInfo(1): Too many arguments
+callback return: undefined
+callback: true, lastError: undefined
+failed callback: 0, lastError: Invalid tab ID: 999999999
+after callback: undefined
+invalid query: TypeError: Incorrect argument types for tabs.query.
+invalid query: TypeError: Type error for parameter queryInfo (Unexpected property "unknown") for tabs.query.
+invalid query: TypeError: Type error for parameter queryInfo (Unexpected properties: a, z) for tabs.query.
+invalid query: TypeError: Type error for parameter queryInfo (Unexpected property "openerTabId") for tabs.query.
+invalid query: TypeError: Incorrect argument types for tabs.query.
+visible tabs: true, hidden tabs: 0
+unexpected callback: TypeError
+unexpected callback: TypeError
+runtime.nothing: undefined
+runtime.getBrowserInfo(): Ladybird, Ladybird, version: true
+chrome.runtime.getBrowserInfo: function
+chrome callback: string, lastError: undefined
+chrome callback of a failed call: lastError: Too many arguments
+about:blank frame: string
+web page: undefined [loadTimes,csi,app]
+webRequest addListener({}, undefined): TypeError
+webRequest addListener({"urls":"<all_urls>"}, undefined): TypeError
+webRequest addListener({"urls":["<all_urls>"]}, blocking): TypeError
+webRequest hasListener() before the Hub refuses: true
+webRequest hasListener() after the Hub refuses: false
+background page sees a color scheme change: true
+without built-ins: Hello, $1 $$! $5
+without built-ins: chrome callback: string

@@ -27,6 +27,44 @@ test("for-of and destructuring step through packed and holey arrays", () => {
     expect(jit.exitCount(collect)).toBe(0);
 });
 
+test("destructuring stays done when a default initializer grows the array", () => {
+    function unpack() {
+        const array = [];
+        const [first = array.push(1, 2), , third] = array;
+        return [first, third];
+    }
+    compileIteration(unpack);
+    expect(unpack()).toEqual([2, undefined]);
+});
+
+test("an elision reads an array element even when its value is discarded", () => {
+    function skipFirst(iterable) {
+        const [, second] = iterable;
+        return second;
+    }
+
+    compileIteration(skipFirst, [1, 2]);
+    const array = [, 2];
+    let reads = 0;
+    let fromArray, fromIterator;
+    Object.defineProperty(Array.prototype, 0, {
+        configurable: true,
+        get() {
+            ++reads;
+            return 1;
+        },
+    });
+    try {
+        fromArray = skipFirst(array);
+        fromIterator = skipFirst(array.values());
+    } finally {
+        delete Array.prototype[0];
+    }
+    expect(fromArray).toBe(2);
+    expect(fromIterator).toBe(2);
+    expect(reads).toBe(2);
+});
+
 test("holes read the prototype chain", () => {
     compileIteration(collect, [1, 2, 3]);
     Array.prototype[1] = "from prototype";
@@ -152,4 +190,33 @@ test("array-likes iterate up to their length property", () => {
         return arguments;
     })(1, 2, 3);
     expect(collect(argumentsWithLength)).toEqual([1]);
+});
+
+test("a guarded element load still checks for holes and inherited elements after warmup", () => {
+    function lookup(array, index) {
+        if (index in array) return array[index];
+        return "absent";
+    }
+    compileIteration(lookup, [1, 2, 3], 1);
+    expect(lookup([1, undefined], 1)).toBeUndefined();
+    expect(lookup([1], 1)).toBe("absent");
+    expect(lookup([1, , 3], 1)).toBe("absent");
+    const array = [1, , 3];
+    Object.setPrototypeOf(array, { 1: "inherited" });
+    expect(lookup(array, 1)).toBe("inherited");
+
+    const log = [];
+    const proxy = new Proxy([1, 2], {
+        has(target, key) {
+            log.push("has " + key);
+            return key === "1";
+        },
+        get(target, key) {
+            log.push("get " + key);
+            return target[key];
+        },
+    });
+    expect(lookup(proxy, 0)).toBe("absent");
+    expect(lookup(proxy, 1)).toBe(2);
+    expect(log).toEqual(["has 0", "has 1", "get 1"]);
 });

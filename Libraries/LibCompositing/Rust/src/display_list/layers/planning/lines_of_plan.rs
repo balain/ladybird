@@ -6,37 +6,40 @@
 
 //! The lines the dump and the overlay of layers tell of a plan, and the layers the dump names for each record.
 
-use super::stack_building::for_each_layer_records_go_into;
-use super::{AnimatedNode, PlacedEffect, PlannedLayers, WhyEffectIsComposited};
-use crate::display_list::commands::EffectNodeIndex;
+use super::{AnimatedNode, PlannedLayers, WhyEffectIsComposited};
 use crate::display_list::layers::{
-    CompositedEffect, LayerContent, LayerIndex, NodeNamesFromIndices, VisualContextNodeNamer,
-    WindowServerPresentationOfMedia, media_name, wire,
+    EffectGroup, LayerContent, LayerIndex, NodeNamesFromIndices, VisualContextNodeNamer,
+    WindowServerPresentationOfMedia, media_name,
 };
 use crate::display_list::reach::Reach;
-use crate::display_list::storage::ListPosition;
 use libgfx_rust::{CornerRadii, IntRect};
-use std::collections::HashMap;
+
+// The most note lines a plan holds, and the most bytes a line holds. A plan holds only the first lines, each cut to that
+// length, to bound the overlay description the compositor keeps.
+pub(super) const MAXIMUM_NOTE_LINE_COUNT_OF_PLAN: usize = 1 << 10;
+pub(super) const MAXIMUM_NOTE_LINE_LENGTH_OF_PLAN: usize = 1 << 10;
+
+/// The note lines a plan holds of `lines`: as many of the first lines as a plan holds, each cut at a character boundary
+/// to the length a plan holds.
+pub(super) fn note_lines_a_plan_holds(lines: impl Iterator<Item = String>) -> Vec<String> {
+    lines
+        .take(MAXIMUM_NOTE_LINE_COUNT_OF_PLAN)
+        .map(|mut line| {
+            line.truncate(line.floor_char_boundary(MAXIMUM_NOTE_LINE_LENGTH_OF_PLAN));
+            line
+        })
+        .collect()
+}
 
 impl PlannedLayers {
     // Each effect the stack composites, with why it is composited and what it reads of what is composited below it, as
     // where it is placed tells.
     pub(super) fn composited_effects_with_why_and_backdrop_read_reach(
         &self,
-    ) -> impl Iterator<Item = (&CompositedEffect, WhyEffectIsComposited, Reach<IntRect>)> + '_ {
-        let placed_effect_by_effect: HashMap<EffectNodeIndex, &PlacedEffect> = self
-            .placement
-            .placed_effects
-            .iter()
-            .map(|placed_effect| (placed_effect.effect, placed_effect))
-            .collect();
-        self.stack.composited_effects.iter().filter_map(move |composited| {
-            let placed_effect = placed_effect_by_effect.get(&composited.effect)?;
-            // A placed effect whose layer content decides whether it is composited is composited only for this.
-            let why = placed_effect
-                .why_composited_regardless_of_layer_content
-                .unwrap_or(WhyEffectIsComposited::ItReadsWhatItsOwnLayerDoesNotHold);
-            Some((composited, why, placed_effect.backdrop_read_reach))
+    ) -> impl Iterator<Item = (EffectGroup<'_>, WhyEffectIsComposited, Reach<IntRect>)> + '_ {
+        self.stack.groups().map(|group| {
+            let (why, read) = self.placement.composited_effects_by_group_index[group.group_index.0].unwrap();
+            (group, why, read)
         })
     }
 
@@ -50,11 +53,11 @@ impl PlannedLayers {
         let stack = &self.stack;
         self.composited_effects_with_why_and_backdrop_read_reach()
             .map(move |(composited, why, backdrop_read_reach)| {
-                let node_index = composited.placement_node_index;
+                let node_index = composited.group_index;
                 let who_composites_it = match presentation.placements_of_effects.of_node(node_index) {
                     Some(Ok(_)) => String::from(", can be composited by the window server"),
                     Some(Err(why_window_server_cannot_composite))
-                        if presentation.effect_of_node_is_precomposited(stack, node_index) =>
+                        if presentation.effect_of_node_is_precomposited(node_index) =>
                     {
                         format!(
                             ", precomposited into a surface the window server can show: \
@@ -66,9 +69,6 @@ impl PlannedLayers {
                     }
                     None => String::new(),
                 };
-                let parent_node_index = stack.nodes[node_index.0]
-                    .parent_index
-                    .expect("a composited node is inside another");
                 let backdrop_read_text = match backdrop_read_reach {
                     Reach::Nothing => String::new(),
                     Reach::Within(rect) => format!(" reads=[{},{} {}x{}]", rect.x, rect.y, rect.width, rect.height),
@@ -77,7 +77,8 @@ impl PlannedLayers {
                 format!(
                     "composited {} space={}{backdrop_read_text}: {}{who_composites_it}",
                     node_namer.name_of_effect_node(composited.effect),
-                    stack.name_of_node(parent_node_index, node_namer),
+                    stack.name_of_space(composited.placement.raster_space_index, node_namer)
+                        + &stack.names_of_effects(composited.parent, node_namer),
                     why
                 )
             })
@@ -89,15 +90,11 @@ impl PlannedLayers {
         &'a self,
         node_namer: &'a dyn VisualContextNodeNamer,
     ) -> impl Iterator<Item = String> + 'a {
-        let composited_effects = &self.stack.composited_effects;
+        let groups = &self.stack;
         self.placement
             .backdrop_readers_in_paint_order
             .iter()
-            .filter(|reader| {
-                composited_effects
-                    .iter()
-                    .all(|composited| composited.effect != **reader)
-            })
+            .filter(|reader| groups.groups().all(|composited| composited.effect != **reader))
             .map(|effect| {
                 format!(
                     "{} is not composited: it reads only its own layer",
@@ -114,7 +111,7 @@ impl PlannedLayers {
             .map(|(content, why_no_layer)| format!("no layer for {}: {why_no_layer}", media_name(*content)))
     }
 
-    /// The lines the overlay of layers shows of the stack past its layers, which WebContent sends with the plan: those
+    /// The lines the overlay of layers shows of the stack past its layers: those
     /// of the effects the compositor composites, of the live content without layers, and of the effects that read only
     /// their own layer, with nodes named by their indices, as many and as long as a plan holds.
     /// A stack of one layer that replays the whole list has none.
@@ -123,7 +120,7 @@ impl PlannedLayers {
             return Vec::new();
         }
         let presentation_of_no_frame = WindowServerPresentationOfMedia::default();
-        wire::note_lines_a_plan_holds(
+        note_lines_a_plan_holds(
             self.lines_of_composited_effects(&NodeNamesFromIndices, &presentation_of_no_frame)
                 .chain(self.lines_of_media_without_layers())
                 .chain(self.lines_of_effects_reading_only_own_layer(&NodeNamesFromIndices)),
@@ -175,21 +172,19 @@ impl PlannedLayers {
             )];
         }
         let mut lines = Vec::new();
-        for (index, layer) in stack.layers.iter().enumerate() {
+        for (index, layer) in stack.layers().enumerate() {
             let layer_index = LayerIndex(index);
-            if layer_index < stack.base_layer || (layer_index != stack.base_layer && !layer.may_hold_content) {
-                continue;
-            }
-            let node = &stack.nodes[layer.placement_node_index.0];
+            let node = &layer.placement;
             let mut line = format!(
                 "{}{}",
                 stack.name_of_layer(layer_index, node_namer),
                 records_suffix_of(layer_index)
             );
-            for clip in &node.composite_clips {
+            for clip in node.composite_clips.iter() {
                 let clip_rect = clip.rect;
                 line.push_str(&format!(
-                    " composited within [{},{} {}x{}]{} of {}",
+                    " composited within {}[{},{} {}x{}]{} of {}",
+                    if clip.path.is_some() { "a path in " } else { "" },
                     clip_rect.x,
                     clip_rect.y,
                     clip_rect.width,
@@ -198,7 +193,7 @@ impl PlannedLayers {
                     stack.name_of_space(clip.raster_space_index, node_namer)
                 ));
             }
-            if matches!(layer.content, LayerContent::Media { .. }) {
+            if matches!(layer.content, LayerContent::Media(_)) {
                 match presentation.placements.of_layer(layer_index) {
                     Some(Ok(placement)) if presentation.layer_is_shown_by_window_server(layer_index) => {
                         line.push_str(&format!(" can be shown by the window server: {placement}"));
@@ -225,50 +220,6 @@ impl PlannedLayers {
                 .map(|line| (None, line)),
         );
         lines
-    }
-
-    /// The layers that the record at `position` can be drawn into, in the tiles it reaches.
-    pub fn layers_of_record(&self, position: ListPosition) -> Vec<LayerIndex> {
-        let stack = &self.stack;
-        if stack.replays_whole_list() {
-            return vec![LayerIndex(0)];
-        }
-        for (index, layer) in stack.layers.iter().enumerate() {
-            let (LayerContent::Media { record_span } | LayerContent::OwnSurface { record_span }) = &layer.content
-            else {
-                continue;
-            };
-            if record_span.contains(position) {
-                return vec![LayerIndex(index)];
-            }
-        }
-        let Some(stretch) = self
-            .placement
-            .record_stretches
-            .iter()
-            .find(|stretch| stretch.record_span.contains(position))
-        else {
-            return Vec::new();
-        };
-        let Some(band_index) = stack
-            .bands
-            .iter()
-            .position(|band| band.record_spans.iter().any(|span| span.contains(position)))
-        else {
-            return Vec::new();
-        };
-        let band = &stack.bands[band_index];
-        let mut layers = Vec::new();
-        for_each_layer_records_go_into(
-            &band.cuts,
-            band.layer_below_all_cuts,
-            stretch.record_span.begin,
-            stretch.reach,
-            |layer, _| layers.push(layer),
-        );
-        layers.sort_unstable();
-        layers.dedup();
-        layers
     }
 }
 

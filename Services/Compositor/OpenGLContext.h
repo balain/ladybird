@@ -8,6 +8,7 @@
 
 #include <AK/NonnullOwnPtr.h>
 #include <AK/NonnullRefPtr.h>
+#include <AK/Optional.h>
 #include <AK/OwnPtr.h>
 #include <AK/RefPtr.h>
 #include <AK/StringView.h>
@@ -15,6 +16,7 @@
 #include <Compositor/PaintingSurface.h>
 #include <Compositor/PresentableSurface.h>
 #include <LibCompositing/WebGL/Types.h>
+#include <LibGfx/DrmRenderNode.h>
 #include <LibGfx/Forward.h>
 #include <LibGfx/Size.h>
 
@@ -26,6 +28,14 @@ class SkImage;
 
 namespace Compositor {
 
+enum class WebGLDisplayPolicy {
+    AllowDmaBuf,
+    UseCPUSurfaces,
+    Reject,
+};
+
+WebGLDisplayPolicy webgl_display_policy(Optional<Gfx::DrmRenderNode> intended, Optional<Gfx::DrmRenderNode> reported);
+
 class OpenGLContext {
 public:
     AK_ALLOC_WITH_KMALLOC;
@@ -36,8 +46,11 @@ public:
         bool depth;
         bool stencil;
         bool antialias;
+        // Whether the colors in the drawing buffer are multiplied by their alpha (WebGLContextAttributes.premultipliedAlpha).
+        bool premultiplied_alpha;
     };
 
+    static void set_presentation_render_node(Gfx::DrmRenderNode);
     static OwnPtr<OpenGLContext> create(RefPtr<Gfx::SkiaBackendContext>, WebGLVersion, DrawingBufferOptions);
     static void const* address_of_function(char const* name);
 
@@ -65,6 +78,10 @@ public:
 
     u32 default_framebuffer() const;
     u32 default_renderbuffer() const;
+    // The framebuffer that a multisampled default framebuffer is resolved into, or 0 without multisampling.
+    u32 resolve_framebuffer() const;
+    // Resolves a multisampled default framebuffer into the resolve framebuffer.
+    void resolve_drawing_buffer();
 
     bool supports_pixel_buffer_objects() const;
     bool supports_pack_subimage_parameters() const;
@@ -84,10 +101,14 @@ private:
 
     void free_surface_resources();
     void free_color_buffer(ColorBuffer&);
+    void wait_for_copy_out_of_upload_color_buffer();
     bool allocate_color_buffer(ColorBuffer&);
     size_t next_color_buffer_index_after(size_t presented_index) const;
     bool allocate_shared_color_buffer(ColorBuffer&, Gfx::IntSize, Gfx::PaintingSurface::Origin);
     void attach_color_buffer_to_default_framebuffer(ColorBuffer const&);
+    u32 color_framebuffer() const;
+    int drawing_buffer_sample_count() const;
+    void renderbuffer_storage(u32 internal_format, int samples);
     u32 color_buffer_texture_target() const;
     bool supports_copy_texture();
     bool is_webgl2_or_has_enabled_extension(StringView) const;
@@ -104,6 +125,7 @@ private:
     void create_texture_from_egl_image(ColorBuffer&);
 #endif
 #ifdef ENABLE_WEBGL
+    static OwnPtr<OpenGLContext> create_on_display(RefPtr<Gfx::SkiaBackendContext> const&, WebGLVersion, DrawingBufferOptions, void* native_display, Optional<Gfx::DrmRenderNode>);
     void allocate_cpu_painting_surface(ColorBuffer&);
     void copy_default_framebuffer_to_cpu_painting_surface();
 #endif

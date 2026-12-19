@@ -10,9 +10,9 @@
 //! there is no local free cell, unless one of them is empty (then the
 //! result is the other one). Concatenations short enough to become short
 //! flat strings (whose ASCII bytes are in their storage word) find them in
-//! the VM's cache of fly strings if both strings are short. Everything else
-//! results in the empty value, for the slow path, which also fills that
-//! cache. A concatenation that is the key of a property access looks for the
+//! the VM's cache of fly strings if both strings are short. Cache misses
+//! use the same runtime call as rope allocation to make the string.
+//! A concatenation that is the key of a property access looks for the
 //! string that it made before in the VM's cache of such concatenations
 //! first.
 
@@ -44,14 +44,14 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let (slow, done) = (self.masm.new_label(), self.masm.new_label());
         let mut resume = None;
         if self.runtime.rope_allocation.allocator != 0 && self.rope_template_fits() {
-            let no_free_cell = if self.runtime.rope_allocation.slow_path != 0 {
+            let allocate = if self.runtime.rope_allocation.slow_path != 0 {
                 let (entry, resume_label) = self.defer_allocation(node, AllocationCall::Rope);
                 resume = Some(resume_label);
                 entry
             } else {
                 slow
             };
-            self.emit_concatenation_of_strings(node, [lhs, rhs], temps, key, no_free_cell, slow, done)?;
+            self.emit_concatenation_of_strings(node, [lhs, rhs], temps, key, allocate, slow, done)?;
         }
         self.masm.bind(slow);
         self.masm.move_imm64(output, value::EMPTY);
@@ -140,8 +140,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// The concatenation of the strings `lhs` and `rhs` into the node's
     /// output, continuing at `done`, with the temps `cell`, `other` and
     /// `length`, as the key of a property access if `key`. Branches to
-    /// `no_free_cell` where the rope string's cell cannot be allocated
-    /// inline.
+    /// `allocate` where the result cannot be obtained inline.
     #[allow(clippy::too_many_arguments)]
     fn emit_concatenation_of_strings(
         &mut self,
@@ -149,11 +148,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         [lhs, rhs]: [Gpr; 2],
         [cell, other, length]: [Gpr; 3],
         key: bool,
-        no_free_cell: Label,
+        allocate: Label,
         slow: Label,
         done: Label,
     ) -> Result<(), CompileFailure> {
-        let scratch = self.pinned.scratch;
         let output = self.output(node);
         let rope = self.runtime.rope_allocation;
         let string_length = |string: Gpr| Address::new(string, rope.length_offset as i32);
@@ -186,13 +184,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         if key {
             self.emit_key_concatenation_cache_lookup(node, [lhs, rhs], [cell, other], done);
         }
-        self.masm.add64_imm(scratch, length, 1);
-        self.masm.shr64_imm(scratch, scratch, 32);
-        self.masm.branch_test64(Condition::NonZero, scratch, u64::MAX, slow);
+        self.masm
+            .branch64_imm(Condition::Above, length, i64::from(rope.max_length), slow);
 
         // The cell, per the allocation contract.
-        self.emit_check_heap_threshold(rope.cell_size, cell, other, no_free_cell);
-        self.emit_pop_free_list(rope.allocator, cell, other, no_free_cell);
+        self.emit_check_heap_threshold(rope.cell_size, cell, other, allocate);
+        self.emit_pop_free_list(rope.allocator, cell, other, allocate);
         self.emit_count_allocation(rope.cell_size, rope.cell_size, other, false);
 
         let mut fields = self.spare_fields.take();
@@ -213,7 +210,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.jump(done);
 
         self.masm.bind(short);
-        self.emit_short_string_concatenation(node, [lhs, rhs], [cell, other, length], slow, done);
+        self.emit_short_string_concatenation(node, [lhs, rhs], [cell, other, length], allocate, done);
         Ok(())
     }
 
@@ -303,17 +300,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.shl64(other, other, amount);
         self.masm.or64(word, word, other);
 
-        // Its slot in the cache, at the MurmurHash3 64-bit finalizer of it.
-        self.masm.move64(other, word);
-        for multiplier in [0xff51_afd7_ed55_8ccd_u64, 0xc4ce_b9fe_1a85_ec53] {
-            self.masm.shr64_imm(amount, other, 33);
-            self.masm.xor64(other, other, amount);
-            self.masm.move_imm64(amount, multiplier);
-            self.masm.mul64(other, other, amount);
-        }
-        self.masm.shr64_imm(amount, other, 33);
-        self.masm.xor64(other, other, amount);
-        self.masm.and32_imm(other, other, layout.fly_string_cache_mask);
+        // See PrimitiveString::fly_string_cache_slot().
+        self.masm.move_imm64(other, layout.fly_string_hash_multiplier);
+        self.masm.mul64(other, word, other);
+        self.masm.shr64_imm(other, other, layout.fly_string_hash_shift);
         self.masm.move_imm64(amount, layout.fly_string_cache);
         self.masm
             .load64(other, &Address::indexed(amount, other, Scale::Eight, 0));

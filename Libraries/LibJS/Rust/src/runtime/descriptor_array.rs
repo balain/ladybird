@@ -41,8 +41,8 @@ impl Entry {
 }
 
 /// The properties of the shapes along a chain of transitions, which share one array. A shape sees the entries whose
-/// enum index is below its property count. Entries are sorted by key representation, and the enum indices keep
-/// insertion order.
+/// enum index is below its property count. Keep small arrays in insertion order. Only arrays large enough for
+/// binary search sort their entries by key and need a separate index to recover insertion order.
 #[repr(C)]
 pub struct DescriptorArray {
     header: CellHeader,
@@ -64,12 +64,26 @@ unsafe impl Trace for DescriptorArray {
 
 pub const MAX_DESCRIPTOR_COUNT: u32 = u16::MAX as u32 + 1;
 
+const LINEAR_SEARCH_LIMIT: usize = 16;
+
+fn build_index(entries: &mut [Entry]) -> Vec<u32> {
+    if entries.len() <= LINEAR_SEARCH_LIMIT {
+        return Vec::new();
+    }
+    entries.sort_unstable_by_key(|entry| entry.property_key.raw_bits());
+    let mut indices = vec![0; entries.len()];
+    for (index, entry) in entries.iter().enumerate() {
+        indices[usize::from(entry.enum_index)] = index as u32;
+    }
+    indices
+}
+
 fn find(entries: &[Entry], property_key: &PropertyKey, descriptor_count: u32) -> Option<usize> {
     let target = property_key.raw_bits();
-    if entries.len() <= 16 {
-        return entries.iter().position(|entry| {
-            entry.property_key.raw_bits() == target && u32::from(entry.enum_index) < descriptor_count
-        });
+    if entries.len() <= LINEAR_SEARCH_LIMIT {
+        return entries[..descriptor_count as usize]
+            .iter()
+            .position(|entry| entry.property_key.raw_bits() == target);
     }
 
     let index = entries
@@ -91,30 +105,36 @@ fn set_entry(
     enum_index: u32,
 ) {
     assert!(enum_index < MAX_DESCRIPTOR_COUNT);
-    if let Some(existing_index) = find(entries, property_key, enum_index + 1) {
+    assert_eq!(enum_index as usize, entries.len());
+    if let Some(existing_index) = find(entries, property_key, enum_index) {
         let entry = &mut entries[existing_index];
         entry.offset = metadata.offset;
         entry.attributes = u16::from(metadata.attributes.bits());
         return;
     }
 
+    let entry = Entry {
+        property_key: property_key.clone(),
+        offset: metadata.offset,
+        attributes: u16::from(metadata.attributes.bits()),
+        enum_index: enum_index as u16,
+    };
+    if entries.len() <= LINEAR_SEARCH_LIMIT {
+        entries.push(entry);
+        if entries.len() > LINEAR_SEARCH_LIMIT {
+            *entry_indices_by_enum_index = build_index(entries);
+        }
+        return;
+    }
+
     let insertion_index = find_insertion_index(entries, property_key);
-    let insertion_index_u32 = u32::try_from(insertion_index).expect("the insertion index fits in u32");
-    assert!(enum_index as usize == entry_indices_by_enum_index.len());
+    let insertion_index_u32 = insertion_index as u32;
     for entry_index in entry_indices_by_enum_index.iter_mut() {
         if *entry_index >= insertion_index_u32 {
             *entry_index += 1;
         }
     }
-    entries.insert(
-        insertion_index,
-        Entry {
-            property_key: property_key.clone(),
-            offset: metadata.offset,
-            attributes: u16::from(metadata.attributes.bits()),
-            enum_index: enum_index as u16,
-        },
-    );
+    entries.insert(insertion_index, entry);
     entry_indices_by_enum_index.push(insertion_index_u32);
 }
 
@@ -134,24 +154,45 @@ impl DescriptorArray {
 
     /// The first `descriptor_count` properties of `other`, in its insertion order.
     pub fn create_copy(vm: &Vm, other: &DescriptorArray, descriptor_count: u32) -> Gc<DescriptorArray> {
-        assert!(descriptor_count <= MAX_DESCRIPTOR_COUNT);
-        vm.heap().allocate(|defer_gc| {
-            let mut entries = Vec::with_capacity(descriptor_count as usize);
-            let mut entry_indices_by_enum_index = Vec::with_capacity(descriptor_count as usize);
+        Self::create_from_properties(vm, descriptor_count, |add| {
             other.for_each_in_insertion_order(
                 |property_key, metadata| {
-                    let enum_index = entries.len() as u32;
-                    set_entry(
-                        &mut entries,
-                        &mut entry_indices_by_enum_index,
-                        property_key,
-                        metadata,
-                        enum_index,
-                    );
+                    add(property_key, metadata);
                     ControlFlow::Continue(())
                 },
                 descriptor_count,
             );
+        })
+    }
+
+    /// An array of the properties that `for_each_property` calls its argument with, in insertion order, which are at
+    /// most `capacity` properties with distinct keys.
+    ///
+    /// OPTIMIZATION: The entries are sorted once, rather than each put where it belongs among those before it, which
+    /// takes time quadratic in the property count.
+    pub fn create_from_properties(
+        vm: &Vm,
+        capacity: u32,
+        for_each_property: impl FnOnce(&mut dyn FnMut(&PropertyKey, PropertyMetadata)),
+    ) -> Gc<DescriptorArray> {
+        assert!(capacity <= MAX_DESCRIPTOR_COUNT);
+        vm.heap().allocate(|defer_gc| {
+            let mut entries = Vec::with_capacity(capacity as usize);
+            for_each_property(&mut |property_key, metadata| {
+                assert!(entries.len() < MAX_DESCRIPTOR_COUNT as usize);
+                entries.push(Entry {
+                    property_key: property_key.clone(),
+                    offset: metadata.offset,
+                    attributes: u16::from(metadata.attributes.bits()),
+                    enum_index: entries.len() as u16,
+                });
+            });
+            let entry_indices_by_enum_index = build_index(&mut entries);
+            debug_assert!(entries.iter().enumerate().all(|(i, entry)| find(
+                &entries,
+                &entry.property_key,
+                entries.len() as u32
+            ) == Some(i)));
             Self::from_parts(defer_gc, entries, entry_indices_by_enum_index)
         })
     }
@@ -166,17 +207,22 @@ impl DescriptorArray {
         Some(entries[index].metadata())
     }
 
-    /// The key and the attributes of the property with the given enum index.
-    pub fn property_at_enum_index(&self, enum_index: u32) -> (PropertyKey, PropertyAttributes) {
+    fn entry_index(&self, len: usize, enum_index: u32) -> usize {
+        if len <= LINEAR_SEARCH_LIMIT {
+            enum_index as usize
+        } else {
+            self.entry_indices_by_enum_index.borrow()[enum_index as usize] as usize
+        }
+    }
+
+    /// The key and the metadata of the property with the given enum index.
+    pub fn property_at_enum_index(&self, enum_index: u32) -> (PropertyKey, PropertyMetadata) {
         let entries = self.entries.borrow();
-        let entry = &entries[self.entry_indices_by_enum_index.borrow()[enum_index as usize] as usize];
-        (entry.property_key.clone(), entry.metadata().attributes)
+        let entry = &entries[self.entry_index(entries.len(), enum_index)];
+        (entry.property_key.clone(), entry.metadata())
     }
 
     /// Whether the property with the given enum index has the key and the attributes.
-    ///
-    /// OPTIMIZATION: Adding a property that some object of the shape already got comes through here, so it takes no
-    /// borrows of the cells.
     #[inline(always)]
     pub fn has_property_at_enum_index(
         &self,
@@ -184,11 +230,9 @@ impl DescriptorArray {
         property_key: &PropertyKey,
         attributes: PropertyAttributes,
     ) -> bool {
-        // SAFETY: The borrows that change the entries and the indices end within the methods of this array, which run
-        // no other code that could get here.
-        let (entries, entry_indices) =
-            unsafe { (&*self.entries.as_ptr(), &*self.entry_indices_by_enum_index.as_ptr()) };
-        let entry = &entries[entry_indices[enum_index as usize] as usize];
+        // SAFETY: The mutable borrows end within methods of this array that cannot reenter here.
+        let entries = unsafe { &*self.entries.as_ptr() };
+        let entry = &entries[self.entry_index(entries.len(), enum_index)];
         entry.property_key == *property_key && entry.metadata().attributes == attributes
     }
 
@@ -222,11 +266,15 @@ impl DescriptorArray {
         let removed_offset = entries[index].offset;
         let removed_enum_index = entries[index].enum_index;
         entries.remove(index);
-        entry_indices_by_enum_index.remove(usize::from(removed_enum_index));
-        let index = index as u32;
-        for entry_index in entry_indices_by_enum_index.iter_mut() {
-            if *entry_index > index {
-                *entry_index -= 1;
+        if entries.len() == LINEAR_SEARCH_LIMIT {
+            entries.sort_unstable_by_key(|entry| entry.enum_index);
+            entry_indices_by_enum_index.clear();
+        } else if entries.len() > LINEAR_SEARCH_LIMIT {
+            entry_indices_by_enum_index.remove(usize::from(removed_enum_index));
+            for entry_index in entry_indices_by_enum_index.iter_mut() {
+                if *entry_index > index as u32 {
+                    *entry_index -= 1;
+                }
             }
         }
 
@@ -251,6 +299,14 @@ impl DescriptorArray {
         descriptor_count: u32,
     ) {
         let entries = self.entries.borrow();
+        if entries.len() <= LINEAR_SEARCH_LIMIT {
+            for entry in &entries[..descriptor_count as usize] {
+                if callback(&entry.property_key, entry.metadata()).is_break() {
+                    return;
+                }
+            }
+            return;
+        }
         let entry_indices_by_enum_index = self.entry_indices_by_enum_index.borrow();
         assert!(descriptor_count as usize <= entry_indices_by_enum_index.len());
         for enum_index in 0..descriptor_count {

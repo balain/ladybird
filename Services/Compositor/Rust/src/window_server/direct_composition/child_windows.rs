@@ -13,9 +13,10 @@ use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_OWNDC, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG, RegisterClassExW,
-    SendMessageW, TranslateMessage, WM_APP, WM_CLOSE, WM_ERASEBKGND, WNDCLASSEXW, WS_CHILDWINDOW, WS_DISABLED,
-    WS_EX_NOPARENTNOTIFY, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HTTRANSPARENT, MSG,
+    RegisterClassExW, SendMessageW, TranslateMessage, WM_APP, WM_CLOSE, WM_ERASEBKGND, WM_NCHITTEST, WNDCLASSEXW,
+    WS_CHILDWINDOW, WS_DISABLED, WS_EX_LAYERED, WS_EX_NOPARENTNOTIFY, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -56,7 +57,6 @@ fn run(sender: &std::sync::mpsc::Sender<Option<usize>>) {
         };
         let child_window_class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_OWNDC,
             lpfnWndProc: Some(child_window_procedure),
             hInstance: instance.into(),
             lpszClassName: CHILD_WINDOW_CLASS_NAME,
@@ -100,10 +100,10 @@ extern "system" fn parking_window_procedure(window: HWND, message: u32, w_param:
         match message {
             CREATE_CHILD_WINDOW_MESSAGE => {
                 let child_window = CreateWindowExW(
-                    WS_EX_NOPARENTNOTIFY | WS_EX_NOREDIRECTIONBITMAP,
+                    WS_EX_NOPARENTNOTIFY | WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT,
                     CHILD_WINDOW_CLASS_NAME,
                     w!(""),
-                    WS_CHILDWINDOW | WS_DISABLED | WS_VISIBLE,
+                    WS_CHILDWINDOW | WS_DISABLED,
                     0,
                     0,
                     1,
@@ -138,6 +138,7 @@ extern "system" fn child_window_procedure(window: HWND, message: u32, w_param: W
     match message {
         WM_CLOSE => LRESULT(0),
         WM_ERASEBKGND => LRESULT(1),
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         // SAFETY: The window procedure runs on the thread of the window, with the arguments of its message.
         _ => unsafe { DefWindowProcW(window, message, w_param, l_param) },
     }

@@ -103,6 +103,20 @@ impl LayoutNodeArena {
         (plain && shows_old_record).then_some(RowInstall::Box(slot))
     }
 
+    /// Whether `install_published_style_in_kept_box` would leave the box `slot` of `element` with the style record it
+    /// already holds.
+    pub(crate) fn kept_box_holds_published_style(&self, element: StyleNodeID, slot: NodeSlotId) -> bool {
+        let Some((record, _)) = self.element_box_style_record(Some(element)) else {
+            return false;
+        };
+        let index = slot.slot_index() as usize;
+        self.style_records[index] == record
+            || matches!(
+                self.style_record_pins[index],
+                ArenaStylePin::Derived | ArenaStylePin::Sampled
+            )
+    }
+
     /// Installs the record the element `element` published in its box `slot`, which the layout tree build keeps while it
     /// plans the box's child list or pseudo-elements again, as the build stamps the record of a box it builds. A style
     /// change that asks the build for the element's pseudo-elements leaves the record of the element's own box to it.
@@ -139,6 +153,48 @@ impl LayoutNodeArena {
         }
         crate::layout::tree_update_marks::repaint(self, slot, true);
         true
+    }
+
+    /// Installs `record`, whose payloads `payloads` holds, in the other rows built for the DOM node of `bound_row`,
+    /// where the host installed it in place of `previous_record`: The content of an SVG resource is built under every
+    /// element that references it, but the host installs a record only in the row it holds.
+    pub(crate) fn install_host_style_in_rows_sharing_dom_node_with(
+        &mut self,
+        host_calls: crate::layout::tree_mutation::HostCalls<'_>,
+        bound_row: NodeSlotId,
+        previous_record: u64,
+        record: u64,
+        payloads: Option<crate::layout::node_data::LayoutStyleRef>,
+    ) {
+        if previous_record == record {
+            return;
+        }
+        let rows: SmallVec<[NodeSlotId; 4]> = self.rows_sharing_dom_node_with(bound_row).skip(1).collect();
+        for row in rows {
+            let index = row.slot_index() as usize;
+            if self.style_records[index] == record
+                || matches!(
+                    self.style_record_pins[index],
+                    ArenaStylePin::Derived | ArenaStylePin::Sampled
+                )
+            {
+                continue;
+            }
+            let keeps_layout_inputs = self.style_move_keeps_layout_inputs(row, self.data(row).style.get(), payloads);
+            self.stamp_published_style(row, record);
+            self.notify_shell_of_style_change(host_calls, row, false);
+            if !keeps_layout_inputs {
+                self.invalidate_fragments_and_intrinsic_sizes_of_self_and_ancestors(row);
+                self.set_needs_layout_update(row, true);
+            }
+            if crate::painting::paint_read::GeometryRead::paintable_row_is_populated(self, row) {
+                self.note_visual_context_box_dirty(
+                    row,
+                    crate::painting::visual_context::dirty::VisualContextBoxDirtyKind::StyleStructuralChange,
+                );
+            }
+            crate::layout::tree_update_marks::repaint(self, row, true);
+        }
     }
 
     /// Installs the style records `rows`, a style update's, in the boxes of their elements and pseudo-elements,

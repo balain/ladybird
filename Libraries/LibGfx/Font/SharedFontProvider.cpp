@@ -176,35 +176,40 @@ RefPtr<Typeface> SharedFontProvider::get_typeface_by_id(u64 generation, u64 face
     return load_brokered_font(m_callbacks.open_font(generation, face_id));
 }
 
-RefPtr<Gfx::Font> SharedFontProvider::get_font_for_code_point(u32 code_point, float point_size, u16 weight, u16 width, u8 slope, bool prefer_color_emoji)
+RefPtr<Gfx::Font> SharedFontProvider::get_font_for_code_point(u32 code_point, StringView base_family, float point_size, u16 weight, u16 width, u8 slope, bool prefer_color_emoji)
 {
     MutexLocker locker(m_mutex);
     if (!m_callbacks.match_font_for_code_point)
         return nullptr;
 
-    CodePointCacheKey key { code_point, weight, width, slope, prefer_color_emoji };
+    CodePointCacheKey key { code_point, MUST(String::from_utf8(base_family)), weight, width, slope, prefer_color_emoji };
     if (auto cached_typeface = m_code_point_cache.get(key); cached_typeface.has_value()) {
         if (!cached_typeface.value())
             return nullptr;
         return cached_typeface.value()->font(point_size, {});
     }
 
-    auto typeface = load_brokered_font(m_callbacks.match_font_for_code_point(code_point, weight, width, slope, prefer_color_emoji));
+    auto typeface = load_brokered_font(m_callbacks.match_font_for_code_point(code_point, key.base_family, weight, width, slope, prefer_color_emoji));
     m_code_point_cache.set(key, typeface);
     if (!typeface)
         return nullptr;
     return typeface->font(point_size, {});
 }
 
-Optional<Utf16FlyString> SharedFontProvider::resolve_generic_family(StringView family_name, u16 weight, u8 slope)
+Optional<Utf16FlyString> SharedFontProvider::resolve_family(StringView family_name, u16 weight, u8 slope)
 {
     MutexLocker locker(m_mutex);
-    if (!m_callbacks.resolve_generic_family)
+    if (!m_callbacks.resolve_family)
         return {};
     auto family = String::from_utf8(family_name);
     if (family.is_error())
         return {};
-    return m_callbacks.resolve_generic_family(family.release_value(), weight, slope);
+    auto cache_key = MUST(String::formatted("{}:{}:{}", family.value(), weight, slope));
+    if (auto cached = m_resolved_family_cache.get(cache_key); cached.has_value())
+        return *cached;
+    auto resolved = m_callbacks.resolve_family(family.release_value(), weight, slope);
+    m_resolved_family_cache.set(move(cache_key), resolved);
+    return resolved;
 }
 
 RefPtr<Typeface> SharedFontProvider::load_catalog_face(FontCatalogFace const& face)

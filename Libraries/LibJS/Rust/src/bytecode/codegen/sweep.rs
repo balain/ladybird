@@ -11,30 +11,35 @@
 //! What does not happen in the order of its rows has a mark at its start that says where it ends. That goes to `constructs`,
 //! which walks it by what it is and comes back here for the pieces of code in it.
 
-use libjs_abi::FunctionNamePrefix;
-
 use crate::ast::AssignmentOp;
 use crate::ast::BinaryOp;
+use crate::ast::BinaryOrLogical;
 use crate::ast::DeclarationKind;
+use crate::ast::LogicalOp;
 use crate::ast::Name;
 use crate::ast::SyntaxTree;
 use crate::ast::UnaryOp;
+use crate::ast::UpdateOp;
 use crate::bytecode::instruction::typed as op;
+use crate::bytecode::operand::DisposableResourceKind;
 use crate::bytecode::operand::IdentifierTableIndex;
 use crate::bytecode::operand::Operand;
 use crate::bytecode::source_map::SourceOffset;
+use crate::parser::literals::parse_bigint_literal;
 use libjs_parser::base::OutOfStack;
 use libjs_parser::columns::NONE;
 use libjs_parser::columns::function_flag;
+use libjs_parser::columns::result_use;
 use libjs_parser::columns::tag;
 use libjs_parser::token::N_ARGUMENTS;
-use libjs_parser::token::N_PROTO;
 
 use super::context::Generator;
 use super::nodes::*;
+use super::scope::Identifier;
+use super::stream::ResultUse;
+use super::stream::Target;
 use super::stream::TargetBinding;
 use super::stream::ValKind;
-use crate::bytecode::constant_fold::ascii_code_units_to_string;
 
 /// The operator of an assignment that also computes something.
 pub(super) fn binary_operator_of_assignment(operator: AssignmentOp) -> Option<BinaryOp> {
@@ -65,23 +70,22 @@ pub(super) fn next_tag(tags: &[u8], row: usize) -> u8 {
     tags[next]
 }
 
+#[inline(always)]
+fn property_of_row(row_tag: u8, b: u32) -> Property {
+    Property::of_row(row_tag, b).expect("this row refers to a property")
+}
+
 /// Generates the body of `function`.
 pub(super) fn sweep_function_body(generator: &mut Generator<'_>, function: NodeId) -> Result<(), OutOfStack> {
     let tree = generator.tree;
     let function_tree = tree.node_a(function);
-    let first_row = tree.extra_at(function_tree + 7) as usize;
-    let is_expression_body = tree.extra_at(function_tree + 6) != 0;
+    let first_row = tree.extra_at(function_tree + 4) as usize;
+    let is_expression_body = tree.extra_at(function_tree + 3) != 0;
     let last_row = function.0 as usize;
     if generator.is_in_generator_function() {
         // NB: The code of a generator starts when something asks for its first value.
-        let start = generator.new_label();
-        generator.reference_label(start);
         let undefined = generator.context.constants.add_undefined();
-        generator.put(op::Yield {
-            continuation_label: Some(start),
-            value: undefined,
-        });
-        generator.bind_label(start);
+        generator.suspend(op::Yield { value: undefined });
     }
     generator.sweep_rows(first_row, last_row)?;
     generator.end_disposal();
@@ -100,6 +104,19 @@ pub(super) fn sweep_program(generator: &mut Generator<'_>, program: NodeId) -> R
 }
 
 impl Generator<'_> {
+    /// The operand and the index of the rest parameter, if a reference to `name` reads it from its argument slot at
+    /// this point of the code.
+    fn rest_parameter_named(&mut self, name: Name) -> Option<(Operand, u32)> {
+        let rest_index = self.context.stream.rest_parameter?;
+        if name.0 == N_ARGUMENTS {
+            return None;
+        }
+        let Identifier::Local { slot, .. } = self.identifier_of(name) else {
+            return None;
+        };
+        (slot == Operand::argument(rest_index)).then_some((slot, rest_index))
+    }
+
     /// Goes through the rows from `first_row` up to `end_row`, which are all of some piece of code.
     pub(super) fn sweep_rows(&mut self, first_row: usize, end_row: usize) -> Result<(), OutOfStack> {
         let tree = self.tree;
@@ -108,7 +125,6 @@ impl Generator<'_> {
         let a_column = tree.ast.a;
         let b_column = tree.ast.b;
         let mut declaration_kind = DeclarationKind::Var;
-        let mut declared_ident = None;
         let mut declared_resource = None;
 
         let mut row = first_row;
@@ -136,11 +152,10 @@ impl Generator<'_> {
                 tag::IDENT_CALLEE => {
                     let ident = self.identifier_of(Name(a));
                     if self.builtin_abstract_operations_enabled
-                        && ident.is_global
-                        && ident.declaration_kind.is_none()
-                        && self.is_builtin_operation(ident.name)
+                        && let Identifier::Global(name) = ident
+                        && self.is_builtin_operation(name)
                     {
-                        self.callee_of_builtin_operation(ident.name);
+                        self.callee_of_builtin_operation(name);
                     } else {
                         self.callee_of_identifier(ident, SourceOffset(b));
                     }
@@ -151,21 +166,19 @@ impl Generator<'_> {
                 }
                 tag::IDENT_READ_TARGET => {
                     let ident = self.identifier_of(Name(a));
-                    self.target_of_identifier(ident, TargetBinding::Known);
-                    self.read_target(Some(ident));
+                    self.read_target_of_identifier(ident);
                 }
                 tag::IDENT_DECLARATION => {
                     declaration_kind = declaration_kind_of_mark(b);
                     declared_resource = resource_of_mark(b);
-                    if let Some(is_async) = declared_resource {
-                        self.begin_disposal(is_async);
+                    if let Some(hint) = declared_resource {
+                        self.begin_disposal(hint);
                     }
                     let ident = self.declare_binding(Name(a), declaration_kind);
                     // NB: A `var` without an initializer does nothing, not even resolve its name.
                     if declaration_kind != DeclarationKind::Var || tags[row + 1] != tag::DECLARATOR {
-                        self.target_of_declaration(ident);
+                        self.target_of_declaration(ident, declaration_kind);
                     }
-                    declared_ident = Some(ident);
                 }
                 tag::IDENT_TYPEOF => {
                     let ident = self.identifier_of(Name(a));
@@ -176,23 +189,35 @@ impl Generator<'_> {
                     self.value_of_delete_identifier(ident);
                 }
                 tag::IDENT_KEY | tag::STR_KEY | tag::NUM_KEY => {}
-                tag::MEMBER => self.value_of_member(Name(b)),
-                tag::MEMBER_CALLEE => self.callee_of_member(Name(b)),
-                tag::MEMBER_TARGET | tag::MEMBER_DELETE => self.target_of_member(Name(b)),
-                tag::MEMBER_READ_TARGET => {
-                    self.target_of_member(Name(b));
-                    self.read_target(None);
+                tag::MEMBER | tag::OPT_MEMBER => self.value_of_member(Name(b)),
+                tag::INDEX | tag::OPT_INDEX => self.value_of_index(),
+                tag::SUPER_MEMBER | tag::SUPER_INDEX | tag::PRIVATE_MEMBER | tag::OPT_PRIVATE_MEMBER => {
+                    self.value_of_property(property_of_row(row_tag, b));
                 }
-                tag::INDEX => self.value_of_index(),
-                tag::INDEX_CALLEE => self.callee_of_index(),
-                tag::INDEX_TARGET | tag::INDEX_DELETE => self.target_of_index(),
-                tag::INDEX_READ_TARGET => {
-                    self.target_of_index();
-                    self.read_target(None);
-                }
+                tag::MEMBER_CALLEE
+                | tag::OPT_MEMBER_CALLEE
+                | tag::INDEX_CALLEE
+                | tag::OPT_INDEX_CALLEE
+                | tag::SUPER_MEMBER_CALLEE
+                | tag::SUPER_INDEX_CALLEE
+                | tag::PRIVATE_MEMBER_CALLEE => self.callee_of_property(property_of_row(row_tag, b)),
+                tag::MEMBER_TARGET
+                | tag::MEMBER_DELETE
+                | tag::INDEX_TARGET
+                | tag::INDEX_DELETE
+                | tag::SUPER_MEMBER_TARGET
+                | tag::SUPER_MEMBER_DELETE
+                | tag::SUPER_INDEX_TARGET
+                | tag::SUPER_INDEX_DELETE
+                | tag::PRIVATE_MEMBER_TARGET => self.target_of_property(property_of_row(row_tag, b)),
+                tag::MEMBER_READ_TARGET
+                | tag::INDEX_READ_TARGET
+                | tag::SUPER_MEMBER_READ_TARGET
+                | tag::SUPER_INDEX_READ_TARGET
+                | tag::PRIVATE_MEMBER_READ_TARGET => self.read_target_of_property(property_of_row(row_tag, b)),
                 tag::NUM => self.value_of_number(tree.number_value(node)),
                 tag::STR => {
-                    let operand = match tree.string_literal_text(node) {
+                    let operand = match tree.string_literal_text(node.0) {
                         StringLiteralText::Source(text) => self.add_constant_string_view(text),
                         StringLiteralText::Processed(value) => self.context.constants.add_string(value),
                     };
@@ -215,8 +240,8 @@ impl Generator<'_> {
                     self.value_of_constant(operand);
                 }
                 tag::REGEX => {
-                    let pattern = tree.source_range_units(positions[row] + 1, a);
-                    let flags = tree.source_range_units(a + 1, b);
+                    let pattern = tree.source_units(positions[row] + 1, a);
+                    let flags = tree.source_units(a + 1, b);
                     let source_index = self.intern_string_text(pattern);
                     let flags_index = self.intern_string_text(flags);
                     self.value_of_regular_expression(source_index, flags_index);
@@ -230,78 +255,61 @@ impl Generator<'_> {
                 tag::CALL_DIRECT_EVAL_ARRAY => self.direct_eval_with_array(),
                 tag::NEW_ARRAY => self.construct_with_array(),
                 tag::ARRAY_SPREAD => {}
-                tag::MARK_ARRAY_START => self.array_begin(a as usize),
+                tag::MARK_ARRAY_START => {
+                    // `f(...rest)` passes on the arguments of the frame without an array of them, where it can.
+                    if a == 0
+                        && row + 3 < end_row
+                        && tags[row + 1] == tag::IDENT
+                        && tags[row + 2] == tag::SPREAD
+                        && tags[row + 3] == tag::CALL_ARRAY
+                        && let Some((rest, rest_index)) = self.rest_parameter_named(Name(a_column[row + 1]))
+                    {
+                        self.current_source_offset = SourceOffset(positions[row + 3]);
+                        self.call_with_rest_arguments(rest, rest_index);
+                        row += 4;
+                        continue;
+                    }
+                    self.array_begin(a as usize);
+                }
                 tag::SPREAD => self.append_element(true),
                 tag::MARK_APPEND => self.append_element(false),
                 tag::OBJECT_SPREAD => self.object_spread(),
                 tag::MARK_OPTIONAL => self.optional_link(a != 0),
                 tag::CHAIN => {
-                    if self.top_value_kind() == ValKind::Callee {
-                        self.chain_end_of_callee();
-                    } else {
-                        let is_delete = self.is_top_value_target();
-                        if is_delete {
-                            self.delete_target();
-                        }
-                        self.chain_end(is_delete);
+                    let is_delete = self.is_top_value_target();
+                    if is_delete {
+                        self.delete_target();
                     }
+                    self.chain_end(is_delete);
                 }
-                tag::PRIVATE_NAME => self.value_of_constant(Operand::invalid()),
+                // NB: The `in` row reads the private name from its left operand.
+                tag::PRIVATE_NAME => {}
                 tag::SUPER => self.value_of_super_this(),
                 tag::SUPER_CALLEE => self.value_of_super_constructor(),
-                tag::SUPER_CALL => {
-                    let arguments = tree.node_list(b);
-                    if arguments.len() <= super::inline_argument_limit(self.builtin_abstract_operations_enabled)
-                        && !arguments.iter().any(|argument| tree.node_tag(argument) == tag::SPREAD)
-                    {
-                        self.super_call_with_operands(arguments.len());
-                    } else {
-                        self.super_call();
-                    }
-                }
-                tag::SUPER_MEMBER => self.value_of_super_property(Some(Name(b)), false),
-                tag::SUPER_MEMBER_CALLEE => self.value_of_super_property(Some(Name(b)), true),
-                tag::SUPER_MEMBER_TARGET | tag::SUPER_MEMBER_DELETE => self.target_of_super_property(Some(Name(b))),
-                tag::SUPER_MEMBER_READ_TARGET => {
-                    self.target_of_super_property(Some(Name(b)));
-                    self.read_target(None);
-                }
-                tag::SUPER_INDEX => self.value_of_super_property(None, false),
-                tag::SUPER_INDEX_CALLEE => self.value_of_super_property(None, true),
-                tag::SUPER_INDEX_TARGET | tag::SUPER_INDEX_DELETE => self.target_of_super_property(None),
-                tag::SUPER_INDEX_READ_TARGET => {
-                    self.target_of_super_property(None);
-                    self.read_target(None);
-                }
-                tag::PRIVATE_MEMBER | tag::OPT_PRIVATE_MEMBER => self.value_of_private_member(Name(b)),
-                tag::PRIVATE_MEMBER_CALLEE => self.callee_of_private_member(Name(b)),
-                tag::PRIVATE_MEMBER_TARGET => self.target_of_private_member(Name(b)),
-                tag::PRIVATE_MEMBER_READ_TARGET => {
-                    self.target_of_private_member(Name(b));
-                    self.read_target(None);
-                }
+                tag::SUPER_CALL => self.super_call_with_operands(tree.node_list(b).len()),
+                tag::SUPER_CALL_ARRAY => self.super_call(),
                 tag::NEW_TARGET => self.value_of_new_target(),
                 tag::IMPORT_META => self.value_of_import_meta(),
                 tag::IMPORT_CALL => self.import_call(b != 0),
                 tag::DEBUGGER => self.put(op::Debugger {}),
                 tag::BIGINT => {
-                    let literal = tree.source_range_units(positions[row], a);
-                    let digits = crate::ast::bigint_literal_digits(literal);
-                    self.value_of_bigint(ascii_code_units_to_string(digits).expect("the digits of a BigInt are ASCII"));
+                    let value = parse_bigint_literal(tree.source_units(positions[row], a));
+                    let operand = self.context.constants.add_bigint(value);
+                    self.value_of_constant(operand);
                 }
                 tag::TAGGED_TEMPLATE => {
                     let elements = tree.node_list(tree.node_a(NodeId(b))).len();
-                    self.call(elements / 2 + 1);
+                    if tree.node_b(NodeId(b)) != 0 {
+                        self.call_with_array();
+                    } else {
+                        self.call(elements / 2 + 1);
+                    }
                 }
                 tag::MARK_LOGICAL_ASSIGNMENT => {
                     self.logical_assignment_after_read(logical_operator_of_assignment(a as u8));
                 }
-                tag::OPT_MEMBER => self.value_of_member(Name(b)),
-                tag::OPT_MEMBER_CALLEE => self.callee_of_member(Name(b)),
-                tag::OPT_INDEX => self.value_of_index(),
-                tag::OPT_INDEX_CALLEE => self.callee_of_index(),
                 tag::UNARY => {
-                    let operator = tree.unary_operator(node);
+                    let operator = UnaryOp::from_token(b);
                     match operator {
                         UnaryOp::Typeof if tree.node_tag(tree.skip_parens(NodeId(a))) == tag::IDENT_TYPEOF => {}
                         UnaryOp::Delete => match tree.node_tag(tree.skip_parens(NodeId(a))) {
@@ -311,96 +319,50 @@ impl Generator<'_> {
                                     tree.node_tag(NodeId(tree.node_a(tree.skip_parens(NodeId(a))))),
                                     tag::MEMBER_DELETE | tag::INDEX_DELETE
                                 ) => {}
-                            _ if self.top_value_kind() == ValKind::Value => self.delete_value(),
+                            _ if !self.is_top_value_target() => self.delete_value(),
                             _ => self.delete_target(),
                         },
                         _ => self.unary(operator),
                     }
                 }
                 tag::PREFIX_UPDATE | tag::POSTFIX_UPDATE => {
-                    if self.top_value_kind() == ValKind::InvalidTarget {
+                    if matches!(self.top_value_kind(), ValKind::Target(Target::Invalid(_))) {
                         self.result_of_invalid_target();
                         row += 1;
                         continue;
                     }
-                    let value_is_used = (next_tag(tags, row) != tag::EXPR_STMT || self.tracks_completion())
-                        && !self.is_unused_value_row(row);
-                    self.update(tree.update_operator(node), row_tag == tag::PREFIX_UPDATE, value_is_used);
+                    let operator = UpdateOp::from_token(b & ((1 << result_use::SHIFT) - 1));
+                    let value_is_used = self.result_use(b >> result_use::SHIFT) == ResultUse::Value;
+                    self.update(operator, row_tag == tag::PREFIX_UPDATE, value_is_used);
                 }
-                tag::CONDITIONAL => self.conditional_end(),
-                tag::MARK_CONDITIONAL_TEST => self.conditional_after_test(),
+                tag::CONDITIONAL => self.end_branch_expression(),
+                tag::MARK_CONDITIONAL_TEST => self.conditional_after_test(self.result_use(b)),
                 tag::MARK_CONDITIONAL_ELSE => self.conditional_after_consequent(),
-                tag::MARK_LOGICAL => self.logical_after_left(logical_operator_of_mark(a)),
-                tag::SEQUENCE => self.sequence(tree.node_list(a).len()),
+                tag::MARK_LOGICAL => {
+                    let result_use = self.result_use(b);
+                    self.logical_after_left(logical_operator_of_mark(a), result_use);
+                }
+                tag::MARK_DISCARD => self.discard_value(),
+                tag::SEQUENCE => {}
                 tag::ARRAY => self.array(tree.node_list(a).len()),
-                tag::MARK_OBJECT => self.object_begin(a != 0),
-                tag::OBJECT => self.object_end(),
-                tag::PROPERTY | tag::SHORTHAND => {
-                    let key = if row_tag == tag::SHORTHAND {
-                        self.intern_property_key(Name(a))
-                    } else {
-                        let key = NodeId(a);
-                        if is_proto_key(tree, key) {
-                            self.object_prototype_property();
-                            row += 1;
-                            continue;
-                        }
-                        match tree.node_tag(key) {
-                            tag::IDENT_KEY => self.intern_property_key(Name(tree.node_a(key))),
-                            tag::STR_KEY => {
-                                let text = tree.string_literal_text(key);
-                                self.intern_property_key_text(text.view())
-                            }
-                            tag::NUM_KEY => {
-                                self.object_number_property(tree.number_value(key), libjs_abi::PutKind::Own);
-                                row += 1;
-                                continue;
-                            }
-                            _ => {
-                                self.sweep_computed_property(b);
-                                row += 1;
-                                continue;
-                            }
-                        }
-                    };
+                tag::MARK_OBJECT => self.object_begin(a),
+                tag::OBJECT => {}
+                tag::SHORTHAND => {
+                    let key = self.intern_property_key(Name(a));
                     self.object_property(key);
                 }
-                tag::COMPUTED_PROPERTY => self.sweep_computed_property(b),
-                tag::METHOD | tag::GETTER | tag::SETTER => {
-                    let key = NodeId(a);
-                    let kind = put_kind_of_method(row_tag);
-                    let property_key = match tree.node_tag(key) {
-                        tag::IDENT_KEY => self.intern_property_key(Name(tree.node_a(key))),
-                        tag::STR_KEY => {
-                            let text = tree.string_literal_text(key);
-                            self.intern_property_key_text(text.view())
-                        }
-                        tag::NUM_KEY => {
-                            self.object_number_property(tree.number_value(key), kind);
-                            row += 1;
-                            continue;
-                        }
-                        _ => {
-                            self.object_computed_method(kind, function_name_prefix_of_method(row_tag));
-                            row += 1;
-                            continue;
-                        }
-                    };
-                    self.object_put_by_id(property_key, kind);
+                tag::PROPERTY | tag::METHOD | tag::GETTER | tag::SETTER => {
+                    self.sweep_object_property(row_tag, NodeId(a), b);
                 }
+                tag::COMPUTED_PROPERTY => self.sweep_computed_property(b),
                 tag::COMPUTED_METHOD | tag::COMPUTED_GETTER | tag::COMPUTED_SETTER => {
-                    let (kind, prefix) = match row_tag {
-                        tag::COMPUTED_GETTER => (libjs_abi::PutKind::Getter, FunctionNamePrefix::Get),
-                        tag::COMPUTED_SETTER => (libjs_abi::PutKind::Setter, FunctionNamePrefix::Set),
-                        _ => (libjs_abi::PutKind::Own, FunctionNamePrefix::None),
-                    };
-                    self.object_computed_method(kind, prefix);
+                    self.object_computed_property(put_kind_of_property(row_tag), true);
                 }
                 tag::MARK_COMPUTED_KEY => self.object_computed_key(),
                 tag::FUNCTION => {
                     if tags[row + 1] == tag::FUNCTION_DECL {
                         if self.context.scope.is_in_block() {
-                            self.function_declaration_in_block(Name(b_column[row + 1]));
+                            self.function_declaration_in_block(Name(b_column[row + 1]), tree.function_kind(node.0));
                         } else {
                             self.function_declaration(Name(b_column[row + 1]), b);
                         }
@@ -412,10 +374,7 @@ impl Generator<'_> {
                 }
                 tag::FUNCTION_DECL => {}
                 tag::EXPR_STMT => self.end_of_expression_statement(),
-                tag::DECLARATOR => {
-                    let ident = declared_ident.take().expect("a declarator comes after its name");
-                    self.declare(ident, b != 0, declaration_kind, declared_resource);
-                }
+                tag::DECLARATOR => self.declare(b != 0, declaration_kind, declared_resource),
                 tag::VAR | tag::LET | tag::CONST | tag::USING | tag::AWAIT_USING | tag::EMPTY => {}
                 tag::MARK_IF_TEST => {
                     self.reset_completion();
@@ -480,15 +439,26 @@ impl Generator<'_> {
                     }
                 }
                 other if (tag::BINARY_BASE..tag::MARK_CALLEE).contains(&other) => {
-                    match crate::ast::SyntaxTree::binary_operator(other) {
+                    match BinaryOrLogical::from_tag(other) {
                         BinaryOrLogical::Binary(BinaryOp::In) if tree.node_tag(NodeId(a)) == tag::PRIVATE_NAME => {
                             self.private_name_in(Name(tree.node_a(NodeId(a))));
                         }
                         BinaryOrLogical::Binary(operator) => self.binary(operator),
-                        BinaryOrLogical::Logical(_) => self.logical_end(),
+                        // The same operator or a test that comes next takes over the branches.
+                        BinaryOrLogical::Logical(operator)
+                            if self.is_tested_branch_expression()
+                                || row + 1 < end_row
+                                    && tags[row + 1] == tag::MARK_LOGICAL
+                                    && a_column[row + 1] == u32::from(other) =>
+                        {
+                            self.share_branches(operator);
+                        }
+                        BinaryOrLogical::Logical(_) => self.end_branch_expression(),
                     }
                 }
-                other if (tag::ASSIGN_BASE..tag::BINARY_BASE).contains(&other) => self.sweep_assignment(other),
+                other if (tag::ASSIGN_BASE..tag::BINARY_BASE).contains(&other) => {
+                    self.sweep_assignment(AssignmentOp::from_tag(other));
+                }
                 other => unreachable!("no sweep comes across a row with the tag {other}"),
             }
             row += 1;
@@ -496,8 +466,7 @@ impl Generator<'_> {
         Ok(())
     }
 
-    fn sweep_assignment(&mut self, row_tag: u8) {
-        let operator = crate::ast::SyntaxTree::assignment_operator(row_tag);
+    fn sweep_assignment(&mut self, operator: AssignmentOp) {
         if matches!(
             operator,
             AssignmentOp::AndAssignment | AssignmentOp::OrAssignment | AssignmentOp::NullishAssignment
@@ -511,7 +480,7 @@ impl Generator<'_> {
             return;
         }
         if operator == AssignmentOp::Assignment {
-            self.assign_to_binding();
+            self.assign();
             return;
         }
         let operator = binary_operator_of_assignment(operator).expect("the logical ones are handled above");
@@ -526,29 +495,54 @@ impl Generator<'_> {
         if matches!(
             method_tag,
             tag::COMPUTED_METHOD | tag::COMPUTED_GETTER | tag::COMPUTED_SETTER
-        ) {
+        ) || tree.node_tag(key) == tag::BIGINT
+        {
             let object = self.object_below(1);
             self.value_of_function_with_text_name(function_row, None, Some(object));
             return;
         }
-        if tree.node_tag(key) == tag::BIGINT {
-            let object = self.object_below(1);
-            self.value_of_function_with_text_name(function_row, None, Some(object));
-            return;
-        }
-        let text = tree.pattern_key_text(key);
+        let text = tree.fixed_key_text(key.0);
         let name = match method_tag {
             tag::GETTER | tag::SETTER => {
                 let mut prefixed = crate::utf16::Utf16StringBuilder::new();
                 prefixed.append_ascii(if method_tag == tag::GETTER { "get " } else { "set " });
                 prefixed.append(text.view());
                 let prefixed = prefixed.to_utf16_string();
-                self.intern_identifier_text(crate::utf16::Utf16View::of_string(&prefixed))
+                self.context
+                    .names
+                    .fly_string_of_any_text(crate::utf16::Utf16View::of_string(&prefixed))
             }
-            _ => self.intern_identifier_text(text.view()),
+            _ => self.context.names.fly_string_of_any_text(text.view()),
         };
         let object = self.object_below(0);
         self.value_of_function_with_text_name(function_row, Some(name), Some(object));
+    }
+
+    fn sweep_object_property(&mut self, property_tag: u8, key: NodeId, value: u32) {
+        let tree = self.tree;
+        let is_data_property = property_tag == tag::PROPERTY;
+        if is_data_property && tree.is_proto_key(key.0) {
+            self.object_prototype_property();
+            return;
+        }
+
+        let kind = put_kind_of_property(property_tag);
+        let property_key = match tree.node_tag(key) {
+            tag::IDENT_KEY => self.intern_property_key(Name(tree.node_a(key))),
+            tag::STR_KEY => {
+                let text = tree.string_literal_text(key.0);
+                self.intern_property_key_text(text.view())
+            }
+            tag::NUM_KEY => return self.object_number_property(tree.number_value(key), kind),
+            _ if is_data_property => return self.sweep_computed_property(value),
+            _ => return self.object_computed_property(kind, true),
+        };
+
+        if is_data_property {
+            self.object_property(property_key);
+        } else {
+            self.object_put_by_id(property_key, kind);
+        }
     }
 
     /// `key: value` with a key that only has a value once it gets evaluated, and with both on top of the stack.
@@ -560,7 +554,7 @@ impl Generator<'_> {
             // NB: A class has its name before its static elements run, which `NewClass` sees to.
             _ => false,
         };
-        self.object_computed_property(is_anonymous_definition);
+        self.object_computed_property(libjs_abi::PutKind::Own, is_anonymous_definition);
     }
 
     fn sweep_function_expression(&mut self, node: NodeId, row: usize) {
@@ -579,6 +573,7 @@ impl Generator<'_> {
             None
         } else {
             self.name_of_anonymous_definition(row, row + 1)
+                .map(|name| self.context.names.identifier_fly_string(tree, name))
         };
         self.value_of_function_with_text_name(function_row, name, None);
     }
@@ -605,15 +600,14 @@ impl Generator<'_> {
             {
                 Some(self.intern_identifier(Name(tree.node_a(NodeId(mark_row as u32 - 1)))))
             }
-            tag::IDENT_KEY if next == tag::PROPERTY && is_proto_key(tree, mark_node) => None,
+            tag::IDENT_KEY | tag::STR_KEY if next == tag::PROPERTY && tree.is_proto_key(mark_node.0) => None,
             tag::IDENT_TARGET | tag::IDENT_DECLARATION | tag::IDENT_KEY
                 if next == tag::DECLARATOR || next == tag::ASSIGN_BASE || next == tag::PROPERTY =>
             {
                 Some(self.intern_identifier(Name(tree.node_a(mark_node))))
             }
-            tag::STR_KEY if next == tag::PROPERTY && is_proto_key(tree, mark_node) => None,
             tag::STR_KEY | tag::NUM_KEY if next == tag::PROPERTY => {
-                let text = tree.pattern_key_text(mark_node);
+                let text = tree.fixed_key_text(mark_node.0);
                 Some(self.intern_identifier_text(text.view()))
             }
             _ => None,
@@ -633,15 +627,6 @@ fn is_called_right_away(tree: &SyntaxTree<'_>, row: usize) -> bool {
             let name = tree.name_text(Name(tree.ast.b[next]));
             name == utf16!("call") || name == utf16!("apply")
         }
-        _ => false,
-    }
-}
-
-/// Whether `key` of a property is what makes a property set the prototype.
-fn is_proto_key(tree: &SyntaxTree<'_>, key: NodeId) -> bool {
-    match tree.node_tag(key) {
-        tag::IDENT_KEY => tree.node_a(key) == N_PROTO,
-        tag::STR_KEY => tree.string_literal_text(key).view() == crate::utf16::Utf16View::Ascii(b"__proto__"),
         _ => false,
     }
 }
@@ -688,29 +673,21 @@ pub(super) fn is_anonymous_function_definition(tree: &SyntaxTree<'_>, expression
 }
 
 /// The operator of a logical assignment, by the token that it is.
-fn logical_operator_of_assignment(token: u8) -> crate::ast::LogicalOp {
+fn logical_operator_of_assignment(token: u8) -> LogicalOp {
     use libjs_parser::token::T;
     if token == T::LogAndAssign as u8 {
-        crate::ast::LogicalOp::And
+        LogicalOp::And
     } else if token == T::LogOrAssign as u8 {
-        crate::ast::LogicalOp::Or
+        LogicalOp::Or
     } else {
-        crate::ast::LogicalOp::NullishCoalescing
+        LogicalOp::NullishCoalescing
     }
 }
 
-fn function_name_prefix_of_method(method_tag: u8) -> FunctionNamePrefix {
-    match method_tag {
-        tag::GETTER => FunctionNamePrefix::Get,
-        tag::SETTER => FunctionNamePrefix::Set,
-        _ => FunctionNamePrefix::None,
-    }
-}
-
-fn put_kind_of_method(method_tag: u8) -> libjs_abi::PutKind {
-    match method_tag {
-        tag::GETTER => libjs_abi::PutKind::Getter,
-        tag::SETTER => libjs_abi::PutKind::Setter,
+fn put_kind_of_property(property_tag: u8) -> libjs_abi::PutKind {
+    match property_tag {
+        tag::GETTER | tag::COMPUTED_GETTER => libjs_abi::PutKind::Getter,
+        tag::SETTER | tag::COMPUTED_SETTER => libjs_abi::PutKind::Setter,
         _ => libjs_abi::PutKind::Own,
     }
 }
@@ -723,17 +700,17 @@ pub(super) fn declaration_kind_of_mark(kind: u32) -> DeclarationKind {
     }
 }
 
-/// Whether what a declaration of the kind of a mark declares is a resource, and if so whether it goes asynchronously.
-pub(super) fn resource_of_mark(kind: u32) -> Option<bool> {
+/// The disposal hint of a resource declaration, if this mark declares one.
+pub(super) fn resource_of_mark(kind: u32) -> Option<DisposableResourceKind> {
     match kind as u8 {
-        tag::USING => Some(false),
-        tag::AWAIT_USING => Some(true),
+        tag::USING => Some(DisposableResourceKind::SyncDispose),
+        tag::AWAIT_USING => Some(DisposableResourceKind::AsyncDispose),
         _ => None,
     }
 }
 
-fn logical_operator_of_mark(operator_tag: u32) -> crate::ast::LogicalOp {
-    match crate::ast::SyntaxTree::binary_operator(operator_tag as u8) {
+fn logical_operator_of_mark(operator_tag: u32) -> LogicalOp {
+    match BinaryOrLogical::from_tag(operator_tag as u8) {
         BinaryOrLogical::Logical(operator) => operator,
         BinaryOrLogical::Binary(_) => unreachable!("the parser marks logical operators"),
     }

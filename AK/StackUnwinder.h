@@ -6,62 +6,84 @@
 
 #pragma once
 
-#include <AK/Concepts.h>
-#include <AK/Error.h>
 #include <AK/Types.h>
 
 namespace AK {
 
-struct StackFrame {
-    FlatPtr return_address;
-    FlatPtr previous_frame_pointer;
-};
-
-// This function only returns errors if on_stack_frame returns an error.
-// It doesn't return an error on failed memory reads, since the last frame record sometimes contains invalid addresses when using frame pointer-based unwinding.
-void unwind_stack_from_frame_pointer(FlatPtr frame_pointer, CallableAs<Optional<FlatPtr>, FlatPtr> auto read_memory, CallableAs<IterationDecision, StackFrame> auto on_stack_frame)
+#if defined(AK_OS_MACOS) && ARCH(AARCH64)
+inline FlatPtr strip_pointer_authentication(FlatPtr address)
 {
-    // aarch64/x86_64 frame record layout:
-    // fp/rbp+8: return address
-    // fp/rbp+0: previous base/frame pointer
-
-    // riscv64 frame record layout:
-    // fp-8: return address
-    // fp-16: previous frame pointer
-
-#if ARCH(AARCH64) || ARCH(X86_64)
-    static constexpr ptrdiff_t FRAME_POINTER_RETURN_ADDRESS_OFFSET = 8;
-    static constexpr ptrdiff_t FRAME_POINTER_PREVIOUS_FRAME_POINTER_OFFSET = 0;
-#elif ARCH(RISCV64)
-    static constexpr ptrdiff_t FRAME_POINTER_RETURN_ADDRESS_OFFSET = -8;
-    static constexpr ptrdiff_t FRAME_POINTER_PREVIOUS_FRAME_POINTER_OFFSET = -16;
-#else
-    return;
+    register FlatPtr link_register asm("x30") = address;
+    asm("xpaclri" : "+r"(link_register));
+    return link_register;
+}
 #endif
 
-    FlatPtr current_frame_pointer = frame_pointer;
+// A frame record, in the order that the platform's code keeps one. Rust walkers fill this in, so update the layout
+// assertions in AK/Rust/src/stack.rs when changing it.
+struct StackFrame {
+    FlatPtr previous_frame_pointer;
+    FlatPtr return_address;
+};
 
-    while (current_frame_pointer != 0) {
-        StackFrame stack_frame;
+static_assert(sizeof(StackFrame) == 2 * sizeof(FlatPtr));
+static_assert(alignof(StackFrame) == alignof(FlatPtr));
+static_assert(offsetof(StackFrame, previous_frame_pointer) == 0);
+static_assert(offsetof(StackFrame, return_address) == sizeof(FlatPtr));
 
-        auto maybe_return_address = read_memory(current_frame_pointer + FRAME_POINTER_RETURN_ADDRESS_OFFSET);
-        if (!maybe_return_address.has_value())
-            return;
-        stack_frame.return_address = maybe_return_address.value();
+// Reads the two words at `address` into `words`, and returns false where it cannot. `context` is the reader's own.
+using StackWordsReader = bool (*)(void* context, FlatPtr address, FlatPtr* words);
 
-        if (stack_frame.return_address == 0)
-            return;
+// Finds the caller of a frame whose code keeps the frame record somewhere else than the platform's code does, as code
+// that is generated at run time may. Returns false for a frame of code it does not know. It may run in the signal
+// handler of a crashed process, with any program counter and frame pointer, so it neither allocates nor takes a lock,
+// and it reads memory only with `read_words`.
+using StackFrameWalker = bool (*)(FlatPtr program_counter, FlatPtr frame_pointer, StackWordsReader read_words, void* reader_context, StackFrame* caller);
 
-        auto maybe_previous_frame_pointer = read_memory(current_frame_pointer + FRAME_POINTER_PREVIOUS_FRAME_POINTER_OFFSET);
-        if (!maybe_previous_frame_pointer.has_value())
-            return;
-        stack_frame.previous_frame_pointer = maybe_previous_frame_pointer.value();
-
-        if (on_stack_frame(stack_frame) == IterationDecision::Break)
-            return;
-
-        current_frame_pointer = maybe_previous_frame_pointer.value();
+// A walk up a stack, from a frame to the frame that called it. It may run in the signal handler of a crashed process,
+// so it only reads memory, and only with its reader.
+class StackFrameWalk {
+public:
+    StackFrameWalk(FlatPtr program_counter, FlatPtr frame_pointer, StackWordsReader read_words, void* reader_context)
+        : m_program_counter(program_counter)
+        , m_frame_pointer(frame_pointer)
+        , m_read_words(read_words)
+        , m_reader_context(reader_context)
+    {
     }
-}
+
+    // Where the frame runs: where it stopped, for the frame that the walk starts at, and in its call for a caller.
+    FlatPtr program_counter() const { return m_program_counter; }
+    FlatPtr frame_pointer() const { return m_frame_pointer; }
+
+    // Whether a stack frame walker knew the frame that the walk last left.
+    bool left_frame_of_walker() const { return m_left_frame_of_walker; }
+
+    // Whether the walk last moved to a caller on another stack, which may be at any address.
+    bool moved_to_another_stack() const { return m_moved_to_another_stack; }
+
+    // Moves to the caller of the frame. The outermost caller has no frame pointer. Returns false where the caller
+    // cannot be told.
+    bool move_to_caller();
+
+private:
+    bool ask_walkers_for_caller(StackFrame& caller) const;
+    bool read_frame_record(StackFrame& caller) const;
+
+    FlatPtr m_program_counter { 0 };
+    FlatPtr m_frame_pointer { 0 };
+    StackWordsReader m_read_words { nullptr };
+    void* m_reader_context { nullptr };
+    bool m_left_frame_of_walker { false };
+    bool m_moved_to_another_stack { false };
+    bool m_shares_frame_pointer_with_callee { false };
+};
 
 }
+
+// Adding a walker a second time does nothing.
+extern "C" void ladybird_add_stack_frame_walker(AK::StackFrameWalker);
+
+// Marks the frames that are in a call that returns to `return_address` as frames whose frame record leads to a caller on
+// another stack, which may be at any address. Adding an address a second time does nothing.
+extern "C" void ladybird_add_stack_crossing(FlatPtr return_address);

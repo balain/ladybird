@@ -4,8 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::RustFfiTokenizerHandle;
-use crate::code_units::RustFfiHtmlUtf16View;
 use crate::known_names::attribute_name;
 use crate::known_names::tag_name;
 use crate::token::Attribute;
@@ -18,20 +16,19 @@ use crate::tokenizer::HtmlTokenizer;
 use crate::tokenizer::State;
 use ak::Utf16View;
 use std::borrow::Cow;
-use std::ffi::c_void;
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RustFfiPreloadScannerAction {
+pub enum PreloadScannerAction {
     Base = 0,
     Fetch = 1,
     ModulePreload = 2,
     ModuleScript = 3,
+    Preconnect = 4,
+    DnsPrefetch = 5,
 }
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RustFfiPreloadScannerDestination {
+pub enum PreloadScannerDestination {
     None = 0,
     Font = 1,
     Image = 2,
@@ -47,44 +44,42 @@ pub enum RustFfiPreloadScannerDestination {
     Text = 12,
 }
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RustFfiPreloadScannerCorsSetting {
+pub enum PreloadScannerCorsSetting {
     NoCors = 0,
     Anonymous = 1,
     UseCredentials = 2,
 }
 
-#[repr(C)]
-pub struct RustFfiPreloadScannerEntry {
-    pub action: RustFfiPreloadScannerAction,
-    pub url: RustFfiHtmlUtf16View,
-    pub destination: RustFfiPreloadScannerDestination,
-    pub cors_setting: RustFfiPreloadScannerCorsSetting,
-    pub nonce: RustFfiHtmlUtf16View,
-    pub integrity: RustFfiHtmlUtf16View,
-    pub integrity_present: bool,
-    pub referrer_policy: RustFfiHtmlUtf16View,
-    pub fetch_priority: RustFfiHtmlUtf16View,
-    pub media: RustFfiHtmlUtf16View,
+pub struct PreloadScannerEntry<'a> {
+    pub action: PreloadScannerAction,
+    pub url: Utf16View<'a>,
+    pub destination: PreloadScannerDestination,
+    pub cors_setting: PreloadScannerCorsSetting,
+    pub nonce: Utf16View<'a>,
+    pub integrity: Option<Utf16View<'a>>,
+    pub referrer_policy: Utf16View<'a>,
+    pub fetch_priority: Utf16View<'a>,
+    pub media: Utf16View<'a>,
 }
 
 /// A preload scanner that keeps its place in the parser's input from one run to the next, so that a speculative HTML
 /// parser started while another script blocks the parser goes on from where the last one stopped, rather than scanning
 /// the same input again.
-pub struct RustFfiPreloadScanner {
+pub struct PreloadScanner {
     tokenizer: HtmlTokenizer,
     template_depth: u64,
     foreign_depth: u64,
     scripting_enabled: bool,
 }
 
-impl RustFfiPreloadScanner {
-    fn new(scripting_enabled: bool) -> Self {
+impl PreloadScanner {
+    /// A preload scanner for a speculative HTML parser of a parser whose scripting is enabled if `scripting_enabled`.
+    pub fn new(scripting_enabled: bool) -> Self {
         let mut tokenizer = HtmlTokenizer::new(Vec::<u8>::new());
         // More input can arrive, so the scanner waits at the end of what it has for the rest of a token.
         tokenizer.set_input_stream_closed(false);
-        RustFfiPreloadScanner {
+        PreloadScanner {
             tokenizer,
             template_depth: 0,
             foreign_depth: 0,
@@ -100,7 +95,24 @@ impl RustFfiPreloadScanner {
         self.tokenizer.append_input(code_units);
     }
 
-    fn scan(&mut self, callback: &mut impl FnMut(&RustFfiPreloadScannerEntry) -> bool) {
+    /// Hands the scanner the input of the parser whose tokenizer is `tokenizer` that it hasn't seen yet. Returns false if
+    /// the scanner had to start over at the parser's current position, because the parser got past where it stopped,
+    /// input was inserted before there, or the caller asked for it with `start_over`.
+    pub fn append_parser_input(&mut self, tokenizer: &mut HtmlTokenizer, start_over: bool) -> bool {
+        if start_over {
+            tokenizer.forget_speculative_scan_end();
+        }
+        let (input, continues) = tokenizer.input_for_speculative_scan();
+        if !continues {
+            self.reset();
+        }
+        self.append_input(input);
+        continues
+    }
+
+    /// Scans the input the scanner has for resources the speculative HTML parser can fetch, stopping at the end of it or
+    /// once `callback` returns false.
+    pub fn scan(&mut self, callback: &mut impl FnMut(&PreloadScannerEntry<'_>) -> bool) {
         while let Some(token) = self.tokenizer.next_token(false, false) {
             let should_continue = match token.token_type {
                 TokenType::StartTag => {
@@ -133,66 +145,8 @@ impl RustFfiPreloadScanner {
     }
 }
 
-/// Create a preload scanner for a speculative HTML parser.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_preload_scanner_create(scripting_enabled: bool) -> *mut RustFfiPreloadScanner {
-    Box::into_raw(Box::new(RustFfiPreloadScanner::new(scripting_enabled)))
-}
-
-/// Destroy a preload scanner.
-///
-/// # Safety
-/// `scanner` must come from `rust_html_preload_scanner_create`, and must not be used afterwards.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_preload_scanner_destroy(scanner: *mut RustFfiPreloadScanner) {
-    if !scanner.is_null() {
-        // SAFETY: The caller passes a scanner from rust_html_preload_scanner_create.
-        drop(unsafe { Box::from_raw(scanner) });
-    }
-}
-
-/// Hand the scanner the input of the parser that it hasn't seen yet. Returns false if the scanner had to start over at
-/// the parser's current position, because the parser got past where it stopped, input was inserted before there, or
-/// the caller asked for it with `start_over`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_preload_scanner_append_parser_input(
-    scanner: Option<&mut RustFfiPreloadScanner>,
-    tokenizer: Option<&mut RustFfiTokenizerHandle>,
-    start_over: bool,
-) -> bool {
-    let (Some(scanner), Some(tokenizer)) = (scanner, tokenizer) else {
-        return false;
-    };
-    if start_over {
-        tokenizer.tokenizer.forget_speculative_scan_end();
-    }
-    let (input, continues) = tokenizer.tokenizer.input_for_speculative_scan();
-    if !continues {
-        scanner.reset();
-    }
-    scanner.append_input(input);
-    continues
-}
-
-/// Scan the input the scanner has for resources the speculative HTML parser can fetch, stopping at the end of it or
-/// once `callback` returns false.
-///
-/// # Safety
-/// `callback` must not retain pointers from the provided entry beyond the callback invocation.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_preload_scanner_scan(
-    scanner: Option<&mut RustFfiPreloadScanner>,
-    ctx: *mut c_void,
-    callback: unsafe extern "C" fn(ctx: *mut c_void, entry: *const RustFfiPreloadScannerEntry) -> bool,
-) {
-    let Some(scanner) = scanner else {
-        return;
-    };
-    scanner.scan(&mut |entry| unsafe { callback(ctx, &raw const *entry) });
-}
-
 #[cfg(test)]
-pub(crate) fn scan(input: &[u8], scripting_enabled: bool, callback: impl FnMut(&RustFfiPreloadScannerEntry) -> bool) {
+pub(crate) fn scan(input: &[u8], scripting_enabled: bool, callback: impl FnMut(&PreloadScannerEntry<'_>) -> bool) {
     // SAFETY: The tests pass valid UTF-8.
     let code_units: Vec<u16> = unsafe { std::str::from_utf8_unchecked(input) }.encode_utf16().collect();
     scan_utf16(&code_units, scripting_enabled, callback);
@@ -202,9 +156,9 @@ pub(crate) fn scan(input: &[u8], scripting_enabled: bool, callback: impl FnMut(&
 pub(crate) fn scan_utf16(
     input: &[u16],
     scripting_enabled: bool,
-    mut callback: impl FnMut(&RustFfiPreloadScannerEntry) -> bool,
+    mut callback: impl FnMut(&PreloadScannerEntry<'_>) -> bool,
 ) {
-    let mut scanner = RustFfiPreloadScanner::new(scripting_enabled);
+    let mut scanner = PreloadScanner::new(scripting_enabled);
     scanner.append_input(Utf16View::Utf16(input));
     scanner.tokenizer.set_input_stream_closed(true);
     scanner.scan(&mut callback);
@@ -214,7 +168,7 @@ fn process_start_tag(
     token: &Token,
     template_depth: &mut u64,
     foreign_depth: &mut u64,
-    callback: &mut impl FnMut(&RustFfiPreloadScannerEntry) -> bool,
+    callback: &mut impl FnMut(&PreloadScannerEntry<'_>) -> bool,
 ) -> bool {
     let tag_name = token.tag_name();
 
@@ -281,7 +235,7 @@ pub(crate) fn tokenizer_state_after_start_tag(tag_name: &HtmlName, scripting_ena
     }
 }
 
-fn process_base(attributes: &[Attribute], callback: &mut impl FnMut(&RustFfiPreloadScannerEntry) -> bool) -> bool {
+fn process_base(attributes: &[Attribute], callback: &mut impl FnMut(&PreloadScannerEntry<'_>) -> bool) -> bool {
     let Some(href) = attribute_value(attributes, attribute_name!("href")) else {
         return true;
     };
@@ -291,15 +245,15 @@ fn process_base(attributes: &[Attribute], callback: &mut impl FnMut(&RustFfiPrel
 
     emit_entry(
         callback,
-        RustFfiPreloadScannerAction::Base,
+        PreloadScannerAction::Base,
         href,
-        RustFfiPreloadScannerDestination::None,
-        RustFfiPreloadScannerCorsSetting::NoCors,
+        PreloadScannerDestination::None,
+        PreloadScannerCorsSetting::NoCors,
         None,
     )
 }
 
-fn process_script(attributes: &[Attribute], callback: &mut impl FnMut(&RustFfiPreloadScannerEntry) -> bool) -> bool {
+fn process_script(attributes: &[Attribute], callback: &mut impl FnMut(&PreloadScannerEntry<'_>) -> bool) -> bool {
     let Some(src) = attribute_value(attributes, attribute_name!("src")) else {
         return true;
     };
@@ -310,8 +264,8 @@ fn process_script(attributes: &[Attribute], callback: &mut impl FnMut(&RustFfiPr
         // 'If el has a nomodule content attribute and its type is "classic", then return.' — so the script never runs,
         // and preparing it doesn't fetch src.
         Some(ScriptType::Classic) if attribute_value(attributes, attribute_name!("nomodule")).is_some() => return true,
-        Some(ScriptType::Classic) => RustFfiPreloadScannerAction::Fetch,
-        Some(ScriptType::Module) => RustFfiPreloadScannerAction::ModuleScript,
+        Some(ScriptType::Classic) => PreloadScannerAction::Fetch,
+        Some(ScriptType::Module) => PreloadScannerAction::ModuleScript,
         // An import map or speculation-rules script with a src attribute only fires an error event, and a script whose
         // type is null never runs — none of them fetch src.
         Some(ScriptType::ImportMap) | Some(ScriptType::SpeculationRules) | None => return true,
@@ -320,7 +274,7 @@ fn process_script(attributes: &[Attribute], callback: &mut impl FnMut(&RustFfiPr
         callback,
         action,
         src,
-        RustFfiPreloadScannerDestination::Script,
+        PreloadScannerDestination::Script,
         cors_setting_from_attribute(attributes),
         Some(attributes),
     )
@@ -414,7 +368,7 @@ fn script_type_from_attributes(attributes: &[Attribute]) -> Option<ScriptType> {
     None
 }
 
-fn process_link(attributes: &[Attribute], callback: &mut impl FnMut(&RustFfiPreloadScannerEntry) -> bool) -> bool {
+fn process_link(attributes: &[Attribute], callback: &mut impl FnMut(&PreloadScannerEntry<'_>) -> bool) -> bool {
     let Some(href) = attribute_value(attributes, attribute_name!("href")) else {
         return true;
     };
@@ -427,23 +381,41 @@ fn process_link(attributes: &[Attribute], callback: &mut impl FnMut(&RustFfiPrel
     };
     let rel = keyword_bytes(rel);
 
-    let (action, destination) = if rel_contains_keyword(&rel, b"stylesheet") {
-        (
-            RustFfiPreloadScannerAction::Fetch,
-            RustFfiPreloadScannerDestination::Style,
+    // NB: A preconnect also resolves the origin's name, so a link with both keywords needs only the preconnect.
+    let connection_action = if rel_contains_keyword(&rel, b"preconnect") {
+        Some(PreloadScannerAction::Preconnect)
+    } else if rel_contains_keyword(&rel, b"dns-prefetch") {
+        Some(PreloadScannerAction::DnsPrefetch)
+    } else {
+        None
+    };
+    if let Some(action) = connection_action
+        && !emit_entry(
+            callback,
+            action,
+            href,
+            PreloadScannerDestination::None,
+            cors_setting_from_attribute(attributes),
+            Some(attributes),
         )
+    {
+        return false;
+    }
+
+    let (action, destination) = if rel_contains_keyword(&rel, b"stylesheet") {
+        (PreloadScannerAction::Fetch, PreloadScannerDestination::Style)
     } else if rel_contains_keyword(&rel, b"modulepreload") {
         let Some(destination) = translate_modulepreload_destination(attribute_value(attributes, attribute_name!("as")))
         else {
             return true;
         };
-        (RustFfiPreloadScannerAction::ModulePreload, destination)
+        (PreloadScannerAction::ModulePreload, destination)
     } else if rel_contains_keyword(&rel, b"preload") {
         let Some(destination) = translate_preload_destination(attribute_value(attributes, attribute_name!("as")))
         else {
             return true;
         };
-        (RustFfiPreloadScannerAction::Fetch, destination)
+        (PreloadScannerAction::Fetch, destination)
     } else {
         return true;
     };
@@ -458,7 +430,7 @@ fn process_link(attributes: &[Attribute], callback: &mut impl FnMut(&RustFfiPrel
     )
 }
 
-fn process_img(attributes: &[Attribute], callback: &mut impl FnMut(&RustFfiPreloadScannerEntry) -> bool) -> bool {
+fn process_img(attributes: &[Attribute], callback: &mut impl FnMut(&PreloadScannerEntry<'_>) -> bool) -> bool {
     let Some(src) = attribute_value(attributes, attribute_name!("src")) else {
         return true;
     };
@@ -468,32 +440,31 @@ fn process_img(attributes: &[Attribute], callback: &mut impl FnMut(&RustFfiPrelo
 
     emit_entry(
         callback,
-        RustFfiPreloadScannerAction::Fetch,
+        PreloadScannerAction::Fetch,
         src,
-        RustFfiPreloadScannerDestination::Image,
+        PreloadScannerDestination::Image,
         cors_setting_from_attribute(attributes),
         Some(attributes),
     )
 }
 
 fn emit_entry(
-    callback: &mut impl FnMut(&RustFfiPreloadScannerEntry) -> bool,
-    action: RustFfiPreloadScannerAction,
+    callback: &mut impl FnMut(&PreloadScannerEntry<'_>) -> bool,
+    action: PreloadScannerAction,
     url: Utf16View<'_>,
-    destination: RustFfiPreloadScannerDestination,
-    cors_setting: RustFfiPreloadScannerCorsSetting,
+    destination: PreloadScannerDestination,
+    cors_setting: PreloadScannerCorsSetting,
     attributes: Option<&[Attribute]>,
 ) -> bool {
     let attribute = |name| attribute_value(attributes.unwrap_or_default(), name);
-    let attribute_or_empty = |name| attribute(name).unwrap_or(Utf16View::Latin1(&[])).into();
-    let entry = RustFfiPreloadScannerEntry {
+    let attribute_or_empty = |name| attribute(name).unwrap_or(Utf16View::Latin1(&[]));
+    let entry = PreloadScannerEntry {
         action,
-        url: url.into(),
+        url,
         destination,
         cors_setting,
         nonce: attribute_or_empty(attribute_name!("nonce")),
-        integrity: attribute_or_empty(attribute_name!("integrity")),
-        integrity_present: attribute(attribute_name!("integrity")).is_some(),
+        integrity: attribute(attribute_name!("integrity")),
         referrer_policy: attribute_or_empty(attribute_name!("referrerpolicy")),
         fetch_priority: attribute_or_empty(attribute_name!("fetchpriority")),
         media: attribute_or_empty(attribute_name!("media")),
@@ -527,52 +498,52 @@ fn rel_contains_keyword(rel: &[u8], keyword: &[u8]) -> bool {
         .any(|token| token.eq_ignore_ascii_case(keyword))
 }
 
-fn translate_preload_destination(destination: Option<Utf16View<'_>>) -> Option<RustFfiPreloadScannerDestination> {
+fn translate_preload_destination(destination: Option<Utf16View<'_>>) -> Option<PreloadScannerDestination> {
     Some(match &*keyword_bytes(destination?) {
-        b"fetch" => RustFfiPreloadScannerDestination::None,
-        b"font" => RustFfiPreloadScannerDestination::Font,
-        b"image" => RustFfiPreloadScannerDestination::Image,
-        b"script" => RustFfiPreloadScannerDestination::Script,
-        b"style" => RustFfiPreloadScannerDestination::Style,
-        b"track" => RustFfiPreloadScannerDestination::Track,
+        b"fetch" => PreloadScannerDestination::None,
+        b"font" => PreloadScannerDestination::Font,
+        b"image" => PreloadScannerDestination::Image,
+        b"script" => PreloadScannerDestination::Script,
+        b"style" => PreloadScannerDestination::Style,
+        b"track" => PreloadScannerDestination::Track,
         _ => return None,
     })
 }
 
-fn translate_modulepreload_destination(destination: Option<Utf16View<'_>>) -> Option<RustFfiPreloadScannerDestination> {
+fn translate_modulepreload_destination(destination: Option<Utf16View<'_>>) -> Option<PreloadScannerDestination> {
     let Some(destination) = destination else {
-        return Some(RustFfiPreloadScannerDestination::Script);
+        return Some(PreloadScannerDestination::Script);
     };
 
     let destination = &*keyword_bytes(destination);
 
     // A module preload destination is "json", "style", "text", or a script-like destination.
     if destination.eq_ignore_ascii_case(b"audioworklet") {
-        return Some(RustFfiPreloadScannerDestination::AudioWorklet);
+        return Some(PreloadScannerDestination::AudioWorklet);
     }
     if destination.eq_ignore_ascii_case(b"json") {
-        return Some(RustFfiPreloadScannerDestination::JSON);
+        return Some(PreloadScannerDestination::JSON);
     }
     if destination.eq_ignore_ascii_case(b"paintworklet") {
-        return Some(RustFfiPreloadScannerDestination::PaintWorklet);
+        return Some(PreloadScannerDestination::PaintWorklet);
     }
     if destination.eq_ignore_ascii_case(b"script") {
-        return Some(RustFfiPreloadScannerDestination::Script);
+        return Some(PreloadScannerDestination::Script);
     }
     if destination.eq_ignore_ascii_case(b"serviceworker") {
-        return Some(RustFfiPreloadScannerDestination::ServiceWorker);
+        return Some(PreloadScannerDestination::ServiceWorker);
     }
     if destination.eq_ignore_ascii_case(b"sharedworker") {
-        return Some(RustFfiPreloadScannerDestination::SharedWorker);
+        return Some(PreloadScannerDestination::SharedWorker);
     }
     if destination.eq_ignore_ascii_case(b"style") {
-        return Some(RustFfiPreloadScannerDestination::Style);
+        return Some(PreloadScannerDestination::Style);
     }
     if destination.eq_ignore_ascii_case(b"text") {
-        return Some(RustFfiPreloadScannerDestination::Text);
+        return Some(PreloadScannerDestination::Text);
     }
     if destination.eq_ignore_ascii_case(b"worker") {
-        return Some(RustFfiPreloadScannerDestination::Worker);
+        return Some(PreloadScannerDestination::Worker);
     }
 
     const NON_MODULE_DESTINATIONS: [&[u8]; 15] = [
@@ -600,18 +571,18 @@ fn translate_modulepreload_destination(destination: Option<Utf16View<'_>>) -> Op
     }
 
     // NB: Invalid and empty values put the enumerated as attribute in no state, so step 2 uses "script".
-    Some(RustFfiPreloadScannerDestination::Script)
+    Some(PreloadScannerDestination::Script)
 }
 
-fn cors_setting_from_attribute(attributes: &[Attribute]) -> RustFfiPreloadScannerCorsSetting {
+fn cors_setting_from_attribute(attributes: &[Attribute]) -> PreloadScannerCorsSetting {
     let Some(crossorigin) = attribute_value(attributes, attribute_name!("crossorigin")) else {
-        return RustFfiPreloadScannerCorsSetting::NoCors;
+        return PreloadScannerCorsSetting::NoCors;
     };
 
     if crossorigin.eq_ignore_ascii_case("use-credentials") {
-        RustFfiPreloadScannerCorsSetting::UseCredentials
+        PreloadScannerCorsSetting::UseCredentials
     } else {
-        RustFfiPreloadScannerCorsSetting::Anonymous
+        PreloadScannerCorsSetting::Anonymous
     }
 }
 
@@ -621,10 +592,14 @@ mod tests {
 
     #[derive(Debug, Eq, PartialEq)]
     struct ScannedEntry {
-        action: RustFfiPreloadScannerAction,
+        action: PreloadScannerAction,
         url: String,
-        destination: RustFfiPreloadScannerDestination,
-        cors_setting: RustFfiPreloadScannerCorsSetting,
+        destination: PreloadScannerDestination,
+        cors_setting: PreloadScannerCorsSetting,
+    }
+
+    fn text(view: Utf16View<'_>) -> String {
+        String::from_utf16(&view.to_utf16()).unwrap()
     }
 
     fn collect(input: &str) -> Vec<ScannedEntry> {
@@ -636,7 +611,7 @@ mod tests {
         scan(input.as_bytes(), scripting_enabled, |entry| {
             entries.push(ScannedEntry {
                 action: entry.action,
-                url: entry.url.to_test_string(),
+                url: text(entry.url),
                 destination: entry.destination,
                 cors_setting: entry.cors_setting,
             });
@@ -651,7 +626,7 @@ mod tests {
         scan_utf16(&input, true, |entry| {
             entries.push(ScannedEntry {
                 action: entry.action,
-                url: entry.url.to_test_string(),
+                url: text(entry.url),
                 destination: entry.destination,
                 cors_setting: entry.cors_setting,
             });
@@ -668,16 +643,16 @@ mod tests {
             entries,
             vec![
                 ScannedEntry {
-                    action: RustFfiPreloadScannerAction::Base,
+                    action: PreloadScannerAction::Base,
                     url: "/base/😀".to_string(),
-                    destination: RustFfiPreloadScannerDestination::None,
-                    cors_setting: RustFfiPreloadScannerCorsSetting::NoCors,
+                    destination: PreloadScannerDestination::None,
+                    cors_setting: PreloadScannerCorsSetting::NoCors,
                 },
                 ScannedEntry {
-                    action: RustFfiPreloadScannerAction::Fetch,
+                    action: PreloadScannerAction::Fetch,
                     url: "./photo.png".to_string(),
-                    destination: RustFfiPreloadScannerDestination::Image,
-                    cors_setting: RustFfiPreloadScannerCorsSetting::NoCors,
+                    destination: PreloadScannerDestination::Image,
+                    cors_setting: PreloadScannerCorsSetting::NoCors,
                 },
             ]
         );
@@ -701,34 +676,34 @@ mod tests {
             entries,
             vec![
                 ScannedEntry {
-                    action: RustFfiPreloadScannerAction::Base,
+                    action: PreloadScannerAction::Base,
                     url: "./base/".to_string(),
-                    destination: RustFfiPreloadScannerDestination::None,
-                    cors_setting: RustFfiPreloadScannerCorsSetting::NoCors,
+                    destination: PreloadScannerDestination::None,
+                    cors_setting: PreloadScannerCorsSetting::NoCors,
                 },
                 ScannedEntry {
-                    action: RustFfiPreloadScannerAction::Fetch,
+                    action: PreloadScannerAction::Fetch,
                     url: "./style.css".to_string(),
-                    destination: RustFfiPreloadScannerDestination::Style,
-                    cors_setting: RustFfiPreloadScannerCorsSetting::NoCors,
+                    destination: PreloadScannerDestination::Style,
+                    cors_setting: PreloadScannerCorsSetting::NoCors,
                 },
                 ScannedEntry {
-                    action: RustFfiPreloadScannerAction::Fetch,
+                    action: PreloadScannerAction::Fetch,
                     url: "./image.png".to_string(),
-                    destination: RustFfiPreloadScannerDestination::Image,
-                    cors_setting: RustFfiPreloadScannerCorsSetting::NoCors,
+                    destination: PreloadScannerDestination::Image,
+                    cors_setting: PreloadScannerCorsSetting::NoCors,
                 },
                 ScannedEntry {
-                    action: RustFfiPreloadScannerAction::Fetch,
+                    action: PreloadScannerAction::Fetch,
                     url: "./photo.png".to_string(),
-                    destination: RustFfiPreloadScannerDestination::Image,
-                    cors_setting: RustFfiPreloadScannerCorsSetting::NoCors,
+                    destination: PreloadScannerDestination::Image,
+                    cors_setting: PreloadScannerCorsSetting::NoCors,
                 },
                 ScannedEntry {
-                    action: RustFfiPreloadScannerAction::Fetch,
+                    action: PreloadScannerAction::Fetch,
                     url: "./script.js".to_string(),
-                    destination: RustFfiPreloadScannerDestination::Script,
-                    cors_setting: RustFfiPreloadScannerCorsSetting::NoCors,
+                    destination: PreloadScannerDestination::Script,
+                    cors_setting: PreloadScannerCorsSetting::NoCors,
                 },
             ]
         );
@@ -753,35 +728,90 @@ mod tests {
             entries,
             vec![
                 ScannedEntry {
-                    action: RustFfiPreloadScannerAction::ModulePreload,
+                    action: PreloadScannerAction::ModulePreload,
                     url: "./module".to_string(),
-                    destination: RustFfiPreloadScannerDestination::Script,
-                    cors_setting: RustFfiPreloadScannerCorsSetting::NoCors,
+                    destination: PreloadScannerDestination::Script,
+                    cors_setting: PreloadScannerCorsSetting::NoCors,
                 },
                 ScannedEntry {
-                    action: RustFfiPreloadScannerAction::ModulePreload,
+                    action: PreloadScannerAction::ModulePreload,
                     url: "./data".to_string(),
-                    destination: RustFfiPreloadScannerDestination::JSON,
-                    cors_setting: RustFfiPreloadScannerCorsSetting::UseCredentials,
+                    destination: PreloadScannerDestination::JSON,
+                    cors_setting: PreloadScannerCorsSetting::UseCredentials,
                 },
                 ScannedEntry {
-                    action: RustFfiPreloadScannerAction::ModulePreload,
+                    action: PreloadScannerAction::ModulePreload,
                     url: "./invalid-default".to_string(),
-                    destination: RustFfiPreloadScannerDestination::Script,
-                    cors_setting: RustFfiPreloadScannerCorsSetting::NoCors,
+                    destination: PreloadScannerDestination::Script,
+                    cors_setting: PreloadScannerCorsSetting::NoCors,
                 },
                 ScannedEntry {
-                    action: RustFfiPreloadScannerAction::Fetch,
+                    action: PreloadScannerAction::Fetch,
                     url: "./style".to_string(),
-                    destination: RustFfiPreloadScannerDestination::Style,
-                    cors_setting: RustFfiPreloadScannerCorsSetting::NoCors,
+                    destination: PreloadScannerDestination::Style,
+                    cors_setting: PreloadScannerCorsSetting::NoCors,
                 },
                 ScannedEntry {
-                    action: RustFfiPreloadScannerAction::Fetch,
+                    action: PreloadScannerAction::Fetch,
                     url: "./font".to_string(),
-                    destination: RustFfiPreloadScannerDestination::Font,
-                    cors_setting: RustFfiPreloadScannerCorsSetting::NoCors,
+                    destination: PreloadScannerDestination::Font,
+                    cors_setting: PreloadScannerCorsSetting::NoCors,
                 },
+            ]
+        );
+    }
+
+    #[test]
+    fn finds_connections_to_warm_up() {
+        let entries = collect(
+            r#"
+                <link rel="preconnect" href="https://a.example">
+                <link rel="DNS-Prefetch" href="//b.example">
+                <link rel="dns-prefetch preconnect" crossorigin href="https://c.example">
+                <link rel="preconnect stylesheet" href="https://d.example/style.css">
+                <link rel="preconnect" href="">
+            "#,
+        );
+        let entry = |action, url: &str, destination, cors_setting| ScannedEntry {
+            action,
+            url: url.to_string(),
+            destination,
+            cors_setting,
+        };
+
+        assert_eq!(
+            entries,
+            vec![
+                entry(
+                    PreloadScannerAction::Preconnect,
+                    "https://a.example",
+                    PreloadScannerDestination::None,
+                    PreloadScannerCorsSetting::NoCors,
+                ),
+                entry(
+                    PreloadScannerAction::DnsPrefetch,
+                    "//b.example",
+                    PreloadScannerDestination::None,
+                    PreloadScannerCorsSetting::NoCors,
+                ),
+                entry(
+                    PreloadScannerAction::Preconnect,
+                    "https://c.example",
+                    PreloadScannerDestination::None,
+                    PreloadScannerCorsSetting::Anonymous,
+                ),
+                entry(
+                    PreloadScannerAction::Preconnect,
+                    "https://d.example/style.css",
+                    PreloadScannerDestination::None,
+                    PreloadScannerCorsSetting::NoCors,
+                ),
+                entry(
+                    PreloadScannerAction::Fetch,
+                    "https://d.example/style.css",
+                    PreloadScannerDestination::Style,
+                    PreloadScannerCorsSetting::NoCors,
+                ),
             ]
         );
     }
@@ -801,11 +831,11 @@ mod tests {
         assert_eq!(
             entries.iter().map(|entry| entry.cors_setting).collect::<Vec<_>>(),
             vec![
-                RustFfiPreloadScannerCorsSetting::NoCors,
-                RustFfiPreloadScannerCorsSetting::Anonymous,
-                RustFfiPreloadScannerCorsSetting::Anonymous,
-                RustFfiPreloadScannerCorsSetting::UseCredentials,
-                RustFfiPreloadScannerCorsSetting::UseCredentials,
+                PreloadScannerCorsSetting::NoCors,
+                PreloadScannerCorsSetting::Anonymous,
+                PreloadScannerCorsSetting::Anonymous,
+                PreloadScannerCorsSetting::UseCredentials,
+                PreloadScannerCorsSetting::UseCredentials,
             ]
         );
     }
@@ -901,12 +931,11 @@ mod tests {
             true,
             |entry| {
                 options = Some((
-                    entry.nonce.to_test_string(),
-                    entry.integrity.to_test_string(),
-                    entry.integrity_present,
-                    entry.referrer_policy.to_test_string(),
-                    entry.fetch_priority.to_test_string(),
-                    entry.media.to_test_string(),
+                    text(entry.nonce),
+                    entry.integrity.map(text),
+                    text(entry.referrer_policy),
+                    text(entry.fetch_priority),
+                    text(entry.media),
                 ));
                 true
             },
@@ -916,8 +945,7 @@ mod tests {
             options,
             Some((
                 "abc".to_string(),
-                "sha256-xyz".to_string(),
-                true,
+                Some("sha256-xyz".to_string()),
                 "origin".to_string(),
                 "high".to_string(),
                 "screen".to_string(),
@@ -948,56 +976,56 @@ mod tests {
         let script = |action, url: &str, cors_setting| ScannedEntry {
             action,
             url: url.to_string(),
-            destination: RustFfiPreloadScannerDestination::Script,
+            destination: PreloadScannerDestination::Script,
             cors_setting,
         };
         assert_eq!(
             entries,
             vec![
                 script(
-                    RustFfiPreloadScannerAction::Fetch,
+                    PreloadScannerAction::Fetch,
                     "./classic.js",
-                    RustFfiPreloadScannerCorsSetting::NoCors
+                    PreloadScannerCorsSetting::NoCors
                 ),
                 script(
-                    RustFfiPreloadScannerAction::Fetch,
+                    PreloadScannerAction::Fetch,
                     "./empty-type.js",
-                    RustFfiPreloadScannerCorsSetting::NoCors
+                    PreloadScannerCorsSetting::NoCors
                 ),
                 script(
-                    RustFfiPreloadScannerAction::Fetch,
+                    PreloadScannerAction::Fetch,
                     "./javascript-mime-type.js",
-                    RustFfiPreloadScannerCorsSetting::NoCors
+                    PreloadScannerCorsSetting::NoCors
                 ),
                 script(
-                    RustFfiPreloadScannerAction::Fetch,
+                    PreloadScannerAction::Fetch,
                     "./language.js",
-                    RustFfiPreloadScannerCorsSetting::NoCors
+                    PreloadScannerCorsSetting::NoCors
                 ),
                 script(
-                    RustFfiPreloadScannerAction::ModuleScript,
+                    PreloadScannerAction::ModuleScript,
                     "./module.js",
-                    RustFfiPreloadScannerCorsSetting::NoCors
+                    PreloadScannerCorsSetting::NoCors
                 ),
                 script(
-                    RustFfiPreloadScannerAction::ModuleScript,
+                    PreloadScannerAction::ModuleScript,
                     "./module-uppercase.js",
-                    RustFfiPreloadScannerCorsSetting::NoCors
+                    PreloadScannerCorsSetting::NoCors
                 ),
                 script(
-                    RustFfiPreloadScannerAction::ModuleScript,
+                    PreloadScannerAction::ModuleScript,
                     "./module-anonymous.js",
-                    RustFfiPreloadScannerCorsSetting::Anonymous
+                    PreloadScannerCorsSetting::Anonymous
                 ),
                 script(
-                    RustFfiPreloadScannerAction::ModuleScript,
+                    PreloadScannerAction::ModuleScript,
                     "./module-credentialed.js",
-                    RustFfiPreloadScannerCorsSetting::UseCredentials
+                    PreloadScannerCorsSetting::UseCredentials
                 ),
                 script(
-                    RustFfiPreloadScannerAction::ModuleScript,
+                    PreloadScannerAction::ModuleScript,
                     "./module-nomodule.js",
-                    RustFfiPreloadScannerCorsSetting::NoCors
+                    PreloadScannerCorsSetting::NoCors
                 ),
             ]
         );
@@ -1007,10 +1035,10 @@ mod tests {
         input.encode_utf16().collect()
     }
 
-    fn scan_urls(scanner: &mut RustFfiPreloadScanner) -> Vec<String> {
+    fn scan_urls(scanner: &mut PreloadScanner) -> Vec<String> {
         let mut urls = Vec::new();
         scanner.scan(&mut |entry| {
-            urls.push(entry.url.to_test_string());
+            urls.push(text(entry.url));
             true
         });
         urls
@@ -1018,7 +1046,7 @@ mod tests {
 
     #[test]
     fn goes_on_from_where_it_stopped() {
-        let mut scanner = RustFfiPreloadScanner::new(true);
+        let mut scanner = PreloadScanner::new(true);
 
         // The input runs out inside a tag, and then inside the text of a script.
         scanner.append_input(Utf16View::Utf16(&code_units(r#"<img src="./a.png"><img sr"#)));

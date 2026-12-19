@@ -9,13 +9,15 @@
 use super::CompositorCore;
 use crate::backing_stores::{StorePublication, StoreResizeOutcome};
 use crate::context_state::ContextState;
-use crate::host::{PendingFrame, PresentScheduling};
+use crate::host::{PendingFrame, PresentScheduling, WebContentClientId};
+use crate::layer_plan::StackPreparationTask;
 use crate::presenting::pacing::PacedTickRequest;
-use crate::presenting::{ContextPresenting, NestedContexts, PresentingEnvironment};
+use crate::presenting::{ContextPresenting, LayerPlanRequest, NestedContexts, PresentingEnvironment};
 use crate::raster_host::{FrameHandOff, RasterHost};
 use crate::remote_layers::{RemoteLayer, ResizeNotice};
 use crate::surfaces::painting_surface::PaintingSurface;
 use crate::window_server::{Frame, FrameSublayer};
+use ak::time::MonotonicTime;
 use libcompositing_rust::display_list::commands::CompositorContextId;
 use libcompositing_rust::display_list::replay::{CompositedContexts, NoCompositedContexts, ResolvedCompositedContext};
 use libcompositing_rust::ipc_types::{
@@ -24,7 +26,6 @@ use libcompositing_rust::ipc_types::{
     compositor_web_content_client,
 };
 use libcompositing_rust::scrolling::wheel_gesture_identity::TouchpadGestureEnd;
-use libcompositing_rust::time::MonotonicTime;
 use libgfx_rust::{FloatMatrix4x4, FloatRect, IntPoint, IntRect, IntSize};
 use std::cell::RefCell;
 use std::io::Write;
@@ -65,20 +66,7 @@ pub struct PresentationCapabilities {
     // Whether a press on a scrollbar track beside the thumb jumps there rather than paging toward it.
     pub scrollbar_track_press_jumps: bool,
     pub scrollbars_always_shown: bool,
-    // LUID of the GPU adapter the presentation can present shared GPU textures on, if any.
-    pub gpu_presentation_adapter_luid: Option<u64>,
-    // Whether the presentation found it cannot present the shared GPU images it was given.
-    pub cannot_present_gpu_images: bool,
-}
-
-/// The GPU the compositor renders with, as presenting shared stores depends on it.
-#[derive(Clone, Copy, Debug, Default)]
-#[repr(C)]
-pub struct GpuBackend {
-    pub has_gpu: bool,
-    // Whether a presentation opens shared GPU stores only on the adapter they were made on.
-    pub shared_stores_need_the_same_adapter: bool,
-    pub adapter_luid: u64,
+    pub reduces_motion: bool,
 }
 
 // The frames of the contexts nested in a context, which its replay draws, painted at once where they are behind.
@@ -134,12 +122,13 @@ impl CompositorCore {
             remote_layer: self
                 .remote_layers
                 .borrow()
-                .layer_showing(context_id)
-                .map(RemoteLayer::showing_layer),
+                .layer_of(context_id)
+                .map(RemoteLayer::layer_of_context),
             raster: &self.raster,
+            raster_caches_of_contexts: &self.raster_caches_of_contexts,
             host: &self.host,
             now,
-            has_gpu: self.gpu.has_gpu,
+            has_gpu: self.has_gpu,
             window_server_may_show_high_dynamic_range: self.window_server_may_show_high_dynamic_range.get(),
             nested_contexts,
         }
@@ -313,7 +302,9 @@ impl CompositorCore {
             self.schedule_animation_frames_if_needed(context_id, now);
             return;
         }
-        if !self.context_is_effectively_visible_inner(context_id) {
+        if !self.context_is_effectively_visible_inner(context_id)
+            || presenting.borrow().is_waiting_for_stack_preparation()
+        {
             return;
         }
         let mut presenting = presenting.borrow_mut();
@@ -350,6 +341,35 @@ impl CompositorCore {
         self.schedule_pending_present_frame(context_id, now);
     }
 
+    pub fn stack_preparation_completed(
+        &self,
+        client: WebContentClientId,
+        context_id: CompositorContextId,
+        now: MonotonicTime,
+    ) {
+        let _entered = self.enter();
+        if !self
+            .context_if_present(context_id)
+            .is_some_and(|context| context.borrow().is_owned_by(client))
+        {
+            return;
+        }
+        let Some(presenting) = self.presenting_of(context_id) else {
+            return;
+        };
+        if !presenting.borrow_mut().queue_frame_for_ready_stack_preparation()
+            || !self.context_is_effectively_visible_inner(context_id)
+        {
+            return;
+        }
+        self.add_backing_store_for_pending_frame_if_needed(context_id);
+        let pending_frame = presenting.borrow_mut().take_pending_present_frame_if_unblocked();
+        if let Some(pending_frame) = pending_frame {
+            self.present_frame(context_id, pending_frame, now);
+        }
+        self.finish_entry(now);
+    }
+
     pub(super) fn try_present_frame_during_resize(&self, context_id: CompositorContextId, now: MonotonicTime) -> bool {
         let Some(presenting) = self.presenting_of(context_id) else {
             return false;
@@ -375,6 +395,34 @@ impl CompositorCore {
         true
     }
 
+    /// Presents the frame that a remote layer awaits from the context it started to show without waiting for a display
+    /// tick, so that the layer shows the frame of another tab no longer than it takes to present this one.
+    pub(super) fn present_frame_awaited_by_remote_layer_at_once(
+        &self,
+        context_id: CompositorContextId,
+        now: MonotonicTime,
+    ) {
+        let remote_layer_awaits_frame = self
+            .remote_layers
+            .borrow()
+            .layer_showing(context_id)
+            .is_some_and(|remote_layer| !remote_layer.shows_frame_of_shown_context());
+        if !remote_layer_awaits_frame || !self.context_is_effectively_visible_inner(context_id) {
+            return;
+        }
+        let Some(presenting) = self.presenting_of(context_id) else {
+            return;
+        };
+        self.add_backing_store_for_pending_frame_if_needed(context_id);
+        let pending_frame = presenting.borrow_mut().take_pending_present_frame_if_unblocked();
+        let Some(pending_frame) = pending_frame else {
+            return;
+        };
+        self.present_frame(context_id, pending_frame, now);
+        // The display tick does more than present frames, such as updating the video sinks that are painted.
+        self.request_vsync_for(context_id);
+    }
+
     pub(super) fn resolve_composited_context(
         &self,
         parent_context_id: CompositorContextId,
@@ -391,10 +439,23 @@ impl CompositorCore {
         // A context nested in itself, through others, is already being painted.
         let mut child_presenting = self.presenting_of(child_context_id)?.try_borrow_mut().ok()?;
         child_presenting.update_composited_raster_transform(destination_rect, canvas_matrix, visible_device_rect);
+        child_state
+            .try_borrow_mut()
+            .ok()?
+            .report_raster_scale_of_embedding(child_presenting.raster_scale());
         if child_presenting.needs_rasterization() {
             let (display_list, frame_inputs) = {
                 let mut child_state = child_state.try_borrow_mut().ok()?;
-                (child_state.display_list(), child_state.frame_inputs(now))
+                let layer_plan = child_state.with_layer_plan_viewport(
+                    child_presenting.layer_plan_viewport(),
+                    |scene, viewport, offsets| {
+                        child_presenting.layer_plan_for_frame(scene, viewport, offsets, LayerPlanRequest::PaintByParent)
+                    },
+                );
+                (
+                    child_state.display_list(),
+                    child_state.frame_inputs(now, layer_plan, child_presenting.viewport_to_frame()),
+                )
             };
             let nested_contexts = ContextsNestedIn {
                 core: self,
@@ -405,6 +466,33 @@ impl CompositorCore {
             child_presenting.paint_frame_drawn_by_parent(&environment, display_list.as_ref(), frame_inputs);
         }
         child_presenting.composited_surface()
+    }
+
+    pub(super) fn request_layer_plan(&self, context_id: CompositorContextId) {
+        let (Some(context), Some(presenting)) = (self.context_if_present(context_id), self.presenting_of(context_id))
+        else {
+            return;
+        };
+        let mut presenting = presenting.borrow_mut();
+        let mut context = context.borrow_mut();
+        if !presenting.presents_to_client && context.parent_context_id().is_none() {
+            return;
+        }
+        let client = context.web_content_client_id();
+        context.with_layer_plan_viewport(presenting.layer_plan_viewport(), |scene, viewport, offsets| {
+            presenting.request_layer_plan(scene, viewport, offsets, &|task| {
+                self.submit_stack_work(client, context_id, task);
+            });
+        });
+    }
+
+    fn submit_stack_work(&self, client: WebContentClientId, context: CompositorContextId, task: StackPreparationTask) {
+        let host = self.client_work_queue_host.clone();
+        self.client_work_queues.submit_detached(client, move || {
+            if task() {
+                host.stack_preparation_completed(client, context);
+            }
+        });
     }
 
     pub(super) fn present_frame(
@@ -419,12 +507,26 @@ impl CompositorCore {
         let Some(presenting) = self.presenting_of(context_id) else {
             return;
         };
-        let (display_list, frame_inputs, bound_presentation) = {
+        let mut presenting = presenting.borrow_mut();
+        let (display_list, frame_inputs, bound_presentation, client) = {
             let mut context = context.borrow_mut();
+            let client = context.web_content_client_id();
+            let layer_plan =
+                context.with_layer_plan_viewport(presenting.layer_plan_viewport(), |scene, viewport, offsets| {
+                    presenting.layer_plan_for_frame(
+                        scene,
+                        viewport,
+                        offsets,
+                        LayerPlanRequest::Present(&|task| {
+                            self.submit_stack_work(client, context_id, task);
+                        }),
+                    )
+                });
             (
                 context.display_list(),
-                context.frame_inputs(now),
+                context.frame_inputs(now, layer_plan, presenting.viewport_to_frame()),
                 context.bound_presentation(),
+                client,
             )
         };
         let nested_contexts = ContextsNestedIn {
@@ -433,8 +535,16 @@ impl CompositorCore {
             now,
         };
         let environment = self.environment(context_id, now, &nested_contexts);
-        let mut presenting = presenting.borrow_mut();
-        let prepared_frame = presenting.prepare_frame(&environment, pending_frame, display_list.as_ref(), frame_inputs);
+        let held_previous_list = display_list
+            .as_ref()
+            .is_some_and(|list| presenting.previous_display_list(list).is_some());
+        let prepared_frame = presenting.prepare_frame(
+            &environment,
+            pending_frame,
+            display_list.as_ref(),
+            frame_inputs,
+            &|task| self.submit_stack_work(client, context_id, task),
+        );
         if let Some(presentation_id) = bound_presentation
             && let Some(layers) = presenting.take_description_of_layers_to_publish(now)
         {
@@ -454,7 +564,15 @@ impl CompositorCore {
         if layer_overlay_needs_frames_until.is_some() {
             self.host.request_display_ticks(context_id);
         }
+        let switched_lists = held_previous_list
+            && display_list
+                .as_ref()
+                .is_some_and(|list| presenting.previous_display_list(list).is_none());
         let Some(prepared_frame) = prepared_frame else {
+            drop(presenting);
+            if switched_lists {
+                self.keep_only_drawn_resources_inner(context_id, true);
+            }
             return;
         };
 
@@ -486,10 +604,13 @@ impl CompositorCore {
         // the next refresh. A client that reads frames from CPU memory does not wait for that work, so it gets each frame
         // once it is done.
         let hands_off_early = presenting.presents_to_client
-            && self.gpu.has_gpu
+            && self.has_gpu
             && !presenting.presents_from_cpu_memory
             && self.frame_hand_off(context_id) == FrameHandOff::OnceGpuWorkIsScheduled;
         drop(presenting);
+        if switched_lists {
+            self.keep_only_drawn_resources_inner(context_id, true);
+        }
         if hands_off_early {
             self.raster.hand_off_once_gpu_work_is_scheduled(token);
         }
@@ -608,29 +729,50 @@ impl CompositorCore {
             .layer_showing(context_id)
             .map(|remote_layer| {
                 (
-                    remote_layer.showing_layer(),
+                    remote_layer.layer_of_context(),
                     remote_layer.presentation(),
                     remote_layer.fit_within(),
+                    remote_layer.shows_frame_of_shown_context(),
                 )
             });
-        let Some((remote_layer, presentation, fit_within)) = shown_in else {
-            self.stop_showing_context_in_remote_layer(context_id, now);
+        let Some((remote_layer, presentation, fit_within, layer_shows_frame_of_context)) = shown_in else {
+            // The layer that the context belongs to shows another one. The context keeps what it rendered, and presents
+            // it once the layer shows it.
+            if self.remote_layers.borrow().layer_of(context_id).is_none() {
+                self.context_left_remote_layer(context_id, now);
+            }
             return;
         };
         let presenting = self.presenting_of(context_id);
         let laid_out_by_page = presenting
             .as_ref()
             .is_some_and(|presenting| presenting.borrow().size_laid_out_by_page == viewport_size);
-        let store = if delivery.keeps_shown_store {
-            None
-        } else {
-            let store = presenting.as_ref().and_then(|presenting| {
+        let latest_rendered_store = || {
+            presenting.as_ref().and_then(|presenting| {
                 presenting
                     .borrow()
                     .window_server_surface_of_latest_rendered_store()
                     .cloned()
-            });
-            Some(store.expect("a frame shown in a remote layer was rendered into a store the window server shows"))
+            })
+        };
+        let store = if !delivery.keeps_shown_store {
+            Some(
+                latest_rendered_store()
+                    .expect("a frame shown in a remote layer was rendered into a store the window server shows"),
+            )
+        } else if layer_shows_frame_of_context || delivery.shows_no_store {
+            None
+        } else if let Some(store) = latest_rendered_store() {
+            // The store that the layer shows is of the context it showed before, so the frame brings the one it left as
+            // it was.
+            Some(store)
+        } else {
+            // No store holds what the frame left as it was, so the frame is painted again into a new one.
+            if let Some(presenting) = presenting {
+                presenting.borrow_mut().invalidate_backing_stores();
+            }
+            self.resize_backing_stores_if_needed(context_id, now);
+            return;
         };
         let frame = Frame {
             store: store.map(|store| store.lease()),
@@ -645,8 +787,10 @@ impl CompositorCore {
                 std::io::stderr(),
                 "Compositor: A remote layer failed to show a frame, which its presentation shows again"
             );
-            self.remote_layers.borrow_mut().stop_showing_context(context_id);
-            self.stop_showing_context_in_remote_layer(context_id, now);
+            self.remote_layers
+                .borrow_mut()
+                .remove_context_from_its_layer(context_id);
+            self.context_left_remote_layer(context_id, now);
             return;
         }
         let held = self
@@ -679,8 +823,8 @@ impl CompositorCore {
     }
 
     pub(super) fn frame_hand_off(&self, context_id: CompositorContextId) -> FrameHandOff {
-        match self.remote_layers.borrow().layer_showing(context_id) {
-            Some(remote_layer) => remote_layer.showing_layer().window_server.frame_hand_off(),
+        match self.remote_layers.borrow().layer_of(context_id) {
+            Some(remote_layer) => remote_layer.layer_of_context().window_server.frame_hand_off(),
             None => RasterHost::frame_hand_off_through_presentation(),
         }
     }
@@ -704,22 +848,25 @@ impl CompositorCore {
         }
     }
 
-    pub(super) fn stop_showing_context_in_remote_layer(&self, context_id: CompositorContextId, now: MonotonicTime) {
+    /// The presentation of the context shows its frames from now on, from stores it shares with it.
+    pub(super) fn context_left_remote_layer(&self, context_id: CompositorContextId, now: MonotonicTime) {
         let Some(presenting) = self.presenting_of(context_id) else {
             return;
         };
-        presenting.borrow_mut().shown_in_remote_layer = false;
+        presenting.borrow_mut().belongs_to_remote_layer = false;
         self.stop_delivering_in_flight_frames_to_their_viewer(context_id);
         presenting.borrow_mut().invalidate_backing_stores();
         self.resize_backing_stores_if_needed(context_id, now);
         self.schedule_pending_present_frame_if_unblocked(context_id, now);
     }
 
-    pub(super) fn start_showing_context_in_remote_layer(&self, context_id: CompositorContextId, now: MonotonicTime) {
+    /// The context renders its frames for the window server of the layer from now on, whether the layer shows it or
+    /// another of its contexts.
+    pub(super) fn context_joined_remote_layer(&self, context_id: CompositorContextId, now: MonotonicTime) {
         let Some(presenting) = self.presenting_of(context_id) else {
             return;
         };
-        presenting.borrow_mut().shown_in_remote_layer = true;
+        presenting.borrow_mut().belongs_to_remote_layer = true;
         self.stop_delivering_in_flight_frames_to_their_viewer(context_id);
         // The presentation no longer shows the stores it was given, so none of them is waiting to be released by it.
         if let Some(presenting) = self.presenting_of(context_id) {
@@ -728,26 +875,6 @@ impl CompositorCore {
         presenting.borrow_mut().invalidate_backing_stores();
         self.resize_backing_stores_if_needed(context_id, now);
         self.schedule_pending_present_frame_if_unblocked(context_id, now);
-    }
-
-    pub(super) fn gpu_sharing_allowed(&self, context_id: CompositorContextId) -> bool {
-        if self
-            .presenting_of(context_id)
-            .is_some_and(|presenting| presenting.borrow().presents_from_cpu_memory)
-        {
-            return false;
-        }
-        let capabilities = self
-            .context_if_present(context_id)
-            .and_then(|context| context.borrow().bound_presentation())
-            .and_then(|presentation| self.presentations.borrow().get(&presentation).copied());
-        if self.gpu.shared_stores_need_the_same_adapter {
-            // Shared GPU textures can only be opened by the presentation if it presents on the same adapter.
-            return capabilities.is_some_and(|capabilities| {
-                self.gpu.has_gpu && capabilities.gpu_presentation_adapter_luid == Some(self.gpu.adapter_luid)
-            });
-        }
-        !capabilities.is_some_and(|capabilities| capabilities.cannot_present_gpu_images)
     }
 
     pub(super) fn resize_backing_stores_if_needed(
@@ -763,15 +890,21 @@ impl CompositorCore {
         if presenting.borrow().stores_are_retired_while_hidden() {
             return StoreResizeOutcome::Unchanged;
         }
-        let bound_presentation = context.borrow().bound_presentation();
-        let publication = if presenting.borrow().shown_in_remote_layer {
+        let (bound_presentation, display_list) = {
+            let context = context.borrow();
+            (context.bound_presentation(), context.display_list())
+        };
+        let held_previous_list = display_list
+            .as_ref()
+            .is_some_and(|list| presenting.borrow().previous_display_list(list).is_some());
+        let publication = if presenting.borrow().belongs_to_remote_layer {
             StorePublication::ShownInRemoteLayer
         } else if bound_presentation.is_some() {
             StorePublication::Published
         } else {
             StorePublication::Unpublished
         };
-        let gpu_sharing_allowed = self.gpu_sharing_allowed(context_id);
+        let gpu_sharing_allowed = !presenting.borrow().presents_from_cpu_memory;
         let environment = self.environment(context_id, now, &NoCompositedContexts);
         let outcome = presenting.borrow_mut().resize_backing_stores_if_needed(
             &environment,
@@ -779,12 +912,17 @@ impl CompositorCore {
             gpu_sharing_allowed,
             bound_presentation.map(|presentation| presentation.0),
         );
+        if outcome != StoreResizeOutcome::Unchanged && held_previous_list {
+            self.keep_only_drawn_resources_inner(context_id, true);
+        }
         match outcome {
             StoreResizeOutcome::Unchanged | StoreResizeOutcome::ReallocatedOffscreen => {}
             StoreResizeOutcome::ReallocatedForViewer => self.present_current_frame(context_id, now),
             StoreResizeOutcome::Failed => {
-                self.remote_layers.borrow_mut().stop_showing_context(context_id);
-                self.stop_showing_context_in_remote_layer(context_id, now);
+                self.remote_layers
+                    .borrow_mut()
+                    .remove_context_from_its_layer(context_id);
+                self.context_left_remote_layer(context_id, now);
             }
         }
         outcome
@@ -800,7 +938,7 @@ impl CompositorCore {
             (context.bound_presentation(), context.display_list())
         };
         let mut presenting = presenting.borrow_mut();
-        if bound_presentation.is_none() && !presenting.shown_in_remote_layer {
+        if bound_presentation.is_none() && !presenting.belongs_to_remote_layer {
             return;
         }
         if !presenting.wants_backing_store_for_pending_frame(display_list.as_ref()) {
@@ -856,6 +994,70 @@ impl CompositorCore {
         }
     }
 
+    pub(super) fn retire_every_backing_store_of_hidden_context(&self, context_id: CompositorContextId) {
+        let (Some(context), Some(presenting)) = (self.context_if_present(context_id), self.presenting_of(context_id))
+        else {
+            return;
+        };
+        if context.borrow().visibility() == ContextVisibility::Visible {
+            return;
+        }
+        let bound_presentation = context.borrow().bound_presentation();
+        let mut presenting = presenting.borrow_mut();
+        if !presenting.presents_to_client {
+            return;
+        }
+        // The stores are allocated anew once the context is shown, as stores retired while it was hidden are.
+        presenting.start_retiring_stores_while_hidden();
+        let publishing_presentation = bound_presentation
+            .filter(|_| presenting.store_publication() == StorePublication::Published)
+            .map(|presentation| presentation.0);
+        if !presenting.retire_every_store_of_hidden_context(&self.raster, context_id, publishing_presentation) {
+            presenting.retry_hidden_last_store_retirement(context_id, &self.host);
+        }
+    }
+
+    /// Drops the tiles of a hidden context and of the contexts nested in it, and the textures of the images they draw.
+    /// Their frames make both again once the context is shown.
+    pub(super) fn drop_tiles_and_images_of_hidden_context(&self, context_id: CompositorContextId) {
+        let (Some(context), Some(presenting)) = (self.context_if_present(context_id), self.presenting_of(context_id))
+        else {
+            return;
+        };
+        if context.borrow().visibility() == ContextVisibility::Visible || !presenting.borrow().presents_to_client {
+            return;
+        }
+        // A remote layer that shows the context shows its layers from the surfaces of the tiles, with no store that
+        // holds the frame, so the tiles stay for as long as the layer shows them. A layer that shows another of its
+        // contexts holds nothing of this one. Once it shows this one again, it keeps the frame of the other until this
+        // one has rastered its tiles anew.
+        let window_server_shows_tiles = presenting.borrow().window_server_shows_layers_of_latest_frame()
+            && self.remote_layers.borrow().layer_showing(context_id).is_some();
+        for (id, hidden_context) in &self.contexts {
+            if *id != context_id && !self.is_nested_in(context_id, hidden_context) {
+                continue;
+            }
+            self.raster.forget_images_of_image_frames(*id);
+            if !window_server_shows_tiles && let Some(presenting) = self.presenting_of(*id) {
+                presenting.borrow_mut().drop_tiles_while_hidden();
+            }
+        }
+        // Skia keeps the surfaces of the tiles for the surfaces made next, and only lets go of them after a flush.
+        self.raster.purge_unused_gpu_resources_once_idle();
+    }
+
+    /// A hidden context kept its tiles for as long as the layer showed them, so it drops them once it has stayed hidden
+    /// for as long again as a context is before it drops its tiles.
+    pub(super) fn remote_layer_stopped_showing_context(&self, context_id: CompositorContextId) {
+        let (Some(context), Some(presenting)) = (self.context_if_present(context_id), self.presenting_of(context_id))
+        else {
+            return;
+        };
+        if context.borrow().visibility() == ContextVisibility::Hidden {
+            presenting.borrow().schedule_hidden_tile_drop(context_id, &self.host);
+        }
+    }
+
     /// Gives a context that is shown again the stores it retired while it was hidden, before it presents.
     pub(super) fn restore_backing_stores_retired_while_hidden(
         &self,
@@ -907,6 +1109,7 @@ impl CompositorCore {
                 scroll_capabilities.scrolls_elastically = capabilities.scrolls_elastically;
                 scroll_capabilities.scrollbar_track_press_jumps = capabilities.scrollbar_track_press_jumps;
                 scroll_capabilities.scrollbars_always_shown |= capabilities.scrollbars_always_shown;
+                scroll_capabilities.user_scrolls_jump = capabilities.reduces_motion;
                 scroll_capabilities.touchpad_gesture_end = if capabilities.synthesizes_scroll_momentum {
                     TouchpadGestureEnd::AfterIdleDelay
                 } else {
@@ -963,7 +1166,9 @@ impl CompositorCore {
             self.schedule_animation_frames_if_needed(id, now);
             let wants_ticks = self.presenting_of(id).is_some_and(|presenting| {
                 let presenting = presenting.borrow();
-                presenting.rendering_opportunity_request.is_requested() || presenting.clock_tick_request.is_requested()
+                presenting.rendering_opportunity_request.is_requested()
+                    || presenting.clock_tick_request.is_requested()
+                    || presenting.worker_display_tick_request.is_requested()
             });
             if wants_ticks && self.context_is_effectively_visible_inner(id) {
                 self.request_vsync_for(id);
@@ -983,6 +1188,7 @@ impl CompositorCore {
         if let Some(frame_rect) = frame_rect {
             self.schedule_present_frame_in_full(root_context_id, frame_rect, now);
         }
+        self.present_frame_awaited_by_remote_layer_at_once(root_context_id, now);
     }
 
     pub(super) fn set_parent_context_inner(
@@ -1116,6 +1322,37 @@ impl CompositorCore {
         self.raster.request_vsync(display_id, display_refresh_rate);
     }
 
+    // Answers whether the context can have a display tick. A request that comes just after a tick takes that tick.
+    pub fn request_worker_display_tick(&self, context_id: CompositorContextId, now: MonotonicTime) -> bool {
+        let _entered = self.enter();
+
+        let (Some(context), Some(presenting)) = (self.context_if_present(context_id), self.presenting_of(context_id))
+        else {
+            return false;
+        };
+        let (display_id, refresh_rate) = self.display_of(context_id);
+        if !presenting
+            .borrow_mut()
+            .worker_display_tick_request
+            .request(refresh_rate)
+            || !self.context_is_effectively_visible_inner(context_id)
+        {
+            return true;
+        }
+        if let Some(frame_time) = self.raster.most_recent_tick_time(display_id, now, refresh_rate)
+            && presenting
+                .borrow_mut()
+                .worker_display_tick_request
+                .deliver_if_due(frame_time, refresh_rate)
+                .is_some()
+        {
+            context.borrow().post_worker_display_tick();
+            return true;
+        }
+        self.raster.request_vsync(display_id, refresh_rate);
+        true
+    }
+
     // Delivers the rendering opportunity a context requested now rather than at the next display tick: a viewport
     // change that arrived while an animation's opportunity was outstanding starts its update at once.
     pub fn hurry_rendering_opportunity(&self, context_id: CompositorContextId, now: MonotonicTime) {
@@ -1203,6 +1440,9 @@ impl CompositorCore {
                     RenderingOpportunityFrameTime::DisplayTick,
                 );
             }
+            if deliver_requested_tick(&mut presenting.borrow_mut().worker_display_tick_request).is_some() {
+                context.borrow().post_worker_display_tick();
+            }
 
             let present_is_scheduled_on_tick_display = {
                 let presenting = presenting.borrow();
@@ -1270,7 +1510,9 @@ impl CompositorCore {
         let Some(display_list) = context.borrow().display_list() else {
             return false;
         };
-        let screenshot_inputs = context.borrow_mut().frame_inputs_for_screenshot(now);
+        let target_size = target.size();
+        let rect_shown = IntRect::new(origin.x, origin.y, target_size.width, target_size.height);
+        let screenshot_inputs = context.borrow_mut().frame_inputs_for_screenshot(now, rect_shown);
         let nested_contexts = ContextsNestedIn {
             core: self,
             parent_context_id: context_id,

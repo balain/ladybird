@@ -1,0 +1,20 @@
+main eval(): EvalError
+main new Function(): EvalError
+main setTimeout() of a string: returned 0
+main new WebAssembly.Module(): CompileError
+main WebAssembly.compile(): rejected with CompileError
+main WebAssembly.instantiate(): rejected with CompileError
+main WebAssembly.compileStreaming(): rejected with CompileError
+main WebAssembly.instantiateStreaming(): rejected with CompileError
+extension eval(): returned 2
+extension new Function(): returned 2
+extension setTimeout() of a string: returned number
+extension string timer ran: true
+extension new WebAssembly.Module(): returned object
+extension WebAssembly.compile(): resolved to object
+extension WebAssembly.instantiate(): resolved to object
+extension WebAssembly.compileStreaming(): resolved to object
+extension WebAssembly.instantiateStreaming(): resolved to object
+inline script that the extension inserted ran: false
+inline event handler that the extension set ran: false
+main string timer ran: false

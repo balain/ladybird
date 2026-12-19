@@ -57,6 +57,7 @@ struct Web::KeyEvent {
     Vector<Web::TextEditingCommand> editing_commands;
     bool native_editing_binding_resolved;
     Web::UIEvents::KeyCode physical_key;
+    Web::UIEvents::KeyCode unmodified_key;
 }
 
 [ExistingCpp]
@@ -106,6 +107,8 @@ struct Web::MouseEvent {
     Optional<Web::ScrollbarDraggedByCompositor> scrollbar_dragged_by_compositor;
     Web::PointerInputData pointer_data;
     Optional<Web::WheelGestureMark> wheel_gesture_mark;
+    Optional<Gfx::FloatPoint> locked_pointer_movement;
+    bool ends_middle_button_scroll;
 }
 
 [ExistingCpp]

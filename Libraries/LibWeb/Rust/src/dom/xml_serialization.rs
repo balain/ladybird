@@ -15,28 +15,23 @@ use ak::Utf16StringUnits;
 
 use super::attributes::HTML_NAMESPACE;
 use super::attributes::synchronize_attribute;
-use super::node::NodeCell;
 use super::node_core::NodeType;
 use super::node_ref::NodeRef;
 use super::qualified_name::XML_NAMESPACE;
 use super::qualified_name::XMLNS_NAMESPACE;
-use super::strings::code_units;
 use super::strings::equals_ignoring_ascii_case;
 use super::strings::units_contain_ascii;
 use super::strings::units_contain_ascii_string;
 use super::strings::units_equal;
 use super::strings::units_equal_ascii;
+use super::strings::{code_units, push_units};
 use crate::html::template::template_contents;
 use crate::stage::MainThread;
 
-crate::stage::main_thread_ffi_entries!(without_host);
-
-/// Why the XML serialization of a node throws. Each but the last is an "InvalidStateError" DOMException.
-#[repr(u8)]
+/// Why the XML serialization of a node throws. Each but NotANodeOrAttribute, a TypeError, is an "InvalidStateError"
+/// DOMException.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum XmlSerializationException {
-    /// The serialization threw nothing.
-    None,
     /// A TypeError: the node is neither a node nor an Attr object.
     NotANodeOrAttribute,
     /// The local name of an element contains a colon.
@@ -164,17 +159,6 @@ fn is(name: &Name, ascii: &str) -> bool {
         .is_some_and(|name| units_equal_ascii(name.as_units(), ascii))
 }
 
-/// Appends the code units `units` to `markup`.
-#[inline(always)]
-fn append(markup: &mut Vec<u16>, units: Utf16StringUnits<'_>) {
-    match units {
-        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => {
-            markup.extend(units.iter().map(|&unit| u16::from(unit)));
-        }
-        Utf16StringUnits::Utf16(units) => markup.extend_from_slice(units),
-    }
-}
-
 /// Appends the ASCII string `ascii` to `markup`.
 #[inline(always)]
 fn append_ascii(markup: &mut Vec<u16>, ascii: &str) {
@@ -209,10 +193,7 @@ fn xml_serialization(
     let mut prefix_map = NamespacePrefixMap::default();
 
     // 3. Add the XML namespace with prefix value "xml" to prefix map.
-    prefix_map.add(
-        Some(Utf16FlyString::from_utf8("xml")),
-        Some(Utf16FlyString::from_utf8(XML_NAMESPACE)),
-    );
+    prefix_map.add(Some(ak::fly_string!("xml")), Some(crate::namespace::XML.clone()));
 
     // 4. Let prefix index be a generated namespace prefix index with value 1. The generated namespace prefix index is
     //    used to generate a new unique prefix value when no suitable existing namespace prefix is available to
@@ -234,7 +215,7 @@ fn xml_serialization(
 
 /// An unprefixed "xmlns" attribute in no namespace, as made by setAttribute("xmlns", ...).
 fn is_null_namespace_xmlns_attribute(namespace: &Name, prefix: &Name, local_name: &Utf16FlyString) -> bool {
-    namespace.is_none() && prefix.is_none() && units_equal_ascii(local_name.as_units(), "xmlns")
+    namespace.is_none() && prefix.is_none() && local_name.raw_identity() == ak::fly_string_raw!("xmlns")
 }
 
 /// https://w3c.github.io/DOM-Parsing/#dfn-recording-the-namespace-information
@@ -264,7 +245,7 @@ fn record_namespace_information(
         //          https://github.com/w3c/DOM-Parsing/issues/47
         if attribute_namespace.is_none()
             && attribute_prefix.is_none()
-            && units_equal_ascii(name.local_name().units(), "xmlns")
+            && name.local_name().raw_identity() == ak::fly_string_raw!("xmlns")
         {
             default_namespace_attribute_value = Some(attribute.value().to_fly_string());
             continue;
@@ -403,7 +384,7 @@ fn serialization_of_the_id(markup: &mut Vec<u16>, id: Utf16StringUnits<'_>) {
 
     // 2. Return the concatenation of q, id, and q.
     markup.push(q);
-    append(markup, id);
+    push_units(markup, id);
     markup.push(q);
 }
 
@@ -651,7 +632,7 @@ impl Serializer<'_, '_> {
                     append_ascii(self.markup, " xmlns:");
 
                     // 3. The value of candidate prefix;
-                    append(self.markup, prefix.as_units());
+                    push_units(self.markup, prefix.as_units());
 
                     // 4. "="" (U+003D EQUALS SIGN, U+0022 QUOTATION MARK);
                     append_ascii(self.markup, "=\"");
@@ -671,7 +652,7 @@ impl Serializer<'_, '_> {
             // 7. If candidate prefix is not null, then append to result the concatenation of candidate prefix with ":"
             //    (U+003A COLON).
             if let Some(candidate_prefix) = &candidate_prefix {
-                append(self.markup, candidate_prefix.as_units());
+                push_units(self.markup, candidate_prefix.as_units());
                 append_ascii(self.markup, ":");
             }
 
@@ -686,14 +667,14 @@ impl Serializer<'_, '_> {
 
                 // FIXME: Check attribute's local name against the XML Name production.
 
-                if units_equal_ascii(local_name.as_units(), "xmlns") && attribute_namespace.is_none() {
+                if local_name.raw_identity() == ak::fly_string_raw!("xmlns") && attribute_namespace.is_none() {
                     return Err(XmlSerializationException::XmlnsAttributeWithoutNamespace);
                 }
             }
 
             // 9. Append the following strings to result, in the order listed:
             // 1. The value of attr's localName;
-            append(self.markup, local_name.as_units());
+            push_units(self.markup, local_name.as_units());
 
             // 2. "="" (U+003D EQUALS SIGN, U+0022 QUOTATION MARK);
             append_ascii(self.markup, "=\"");
@@ -701,7 +682,7 @@ impl Serializer<'_, '_> {
             // 3. The result of serializing an attribute value given attr's value attribute and the require well-formed
             //    flag as input;
             synchronize_attribute(self.main_thread, element, || {
-                attribute_namespace.is_none() && units_equal_ascii(local_name.as_units(), "style")
+                attribute_namespace.is_none() && local_name.raw_identity() == ak::fly_string_raw!("style")
             });
             let core = element.element_core().expect("only an element has attributes");
             serialize_an_attribute_value(self.markup, core.attributes()[index - 1].value().units());
@@ -788,7 +769,7 @@ impl Serializer<'_, '_> {
             }
 
             // 3. Otherwise, append to qualified name the value of node's localName.
-            append(self.markup, local_name.as_units());
+            push_units(self.markup, local_name.as_units());
 
             // 4. Append the value of qualified name to markup.
             qualified_name_end = self.markup.len();
@@ -820,9 +801,9 @@ impl Serializer<'_, '_> {
             if let Some(candidate_prefix) = &candidate_prefix {
                 // 1. Append to qualified name the concatenation of candidate prefix, ":" (U+003A COLON), and node's
                 //    localName.
-                append(self.markup, candidate_prefix.as_units());
+                push_units(self.markup, candidate_prefix.as_units());
                 append_ascii(self.markup, ":");
-                append(self.markup, local_name.as_units());
+                push_units(self.markup, local_name.as_units());
 
                 // 2. If the local default namespace is not null (there exists a locally-defined default namespace
                 //    declaration attribute) and its value is not the XML namespace, then let inherited ns get the value
@@ -857,9 +838,9 @@ impl Serializer<'_, '_> {
 
                 // 3. Append to qualified name the concatenation of prefix, ":" (U+003A COLON), and node's localName.
                 let prefix = prefix.expect("the prefix is not null");
-                append(self.markup, prefix.as_units());
+                push_units(self.markup, prefix.as_units());
                 append_ascii(self.markup, ":");
-                append(self.markup, local_name.as_units());
+                push_units(self.markup, local_name.as_units());
 
                 // 4. Append the value of qualified name to markup.
                 qualified_name_end = self.markup.len();
@@ -870,7 +851,7 @@ impl Serializer<'_, '_> {
                 append_ascii(self.markup, " xmlns:");
 
                 // 3. The value of prefix;
-                append(self.markup, prefix.as_units());
+                push_units(self.markup, prefix.as_units());
 
                 // 4. "="" (U+003D EQUALS SIGN, U+0022 QUOTATION MARK);
                 append_ascii(self.markup, "=\"");
@@ -899,7 +880,7 @@ impl Serializer<'_, '_> {
                 start_tag_declared_default_namespace = true;
 
                 // 2. Append to qualified name the value of node's localName.
-                append(self.markup, local_name.as_units());
+                push_units(self.markup, local_name.as_units());
 
                 // 3. Let the value of inherited ns be ns.
                 inherited_ns = ns.clone();
@@ -924,7 +905,7 @@ impl Serializer<'_, '_> {
             //    markup.
             else {
                 debug_assert!(local_default_namespace.is_some() && local_default_namespace == ns);
-                append(self.markup, local_name.as_units());
+                push_units(self.markup, local_name.as_units());
                 inherited_ns = ns.clone();
                 qualified_name_end = self.markup.len();
             }
@@ -974,7 +955,7 @@ impl Serializer<'_, '_> {
 
         // 18. If ns is the HTML namespace, and the node's localName matches the string "template", then this is a
         //     template element.
-        if is_html && units_equal_ascii(local_name.as_units(), "template") {
+        if is_html && local_name.raw_identity() == ak::fly_string_raw!("template") {
             // Append to markup the result of XML serializing a DocumentFragment node given the template element's
             // template contents (a DocumentFragment), providing inherited ns, map, prefix index, and the require
             // well-formed flag.
@@ -1025,9 +1006,7 @@ impl Serializer<'_, '_> {
         // If the require well-formed flag is set (its value is true), and this node has no documentElement (the
         // documentElement attribute's value is null), then throw an exception; the serialization of this node would
         // not be a well-formed document.
-        if self.require_well_formed
-            && !core::iter::successors(document.first_child(), |child| child.next_sibling()).any(NodeRef::is_element)
-        {
+        if self.require_well_formed && !document.children().any(NodeRef::is_element) {
             return Err(XmlSerializationException::DocumentWithoutDocumentElement);
         }
 
@@ -1061,7 +1040,7 @@ impl Serializer<'_, '_> {
 
         // Otherwise, return the concatenation of "<!--", node's data, and "-->".
         append_ascii(self.markup, "<!--");
-        append(self.markup, data);
+        push_units(self.markup, data);
         append_ascii(self.markup, "-->");
         Ok(())
     }
@@ -1137,7 +1116,7 @@ impl Serializer<'_, '_> {
 
         // 6. Append the value of the node's name attribute to markup. For a node belonging to an HTML document, the
         //    value will be all lowercase.
-        append(self.markup, core.name().units());
+        push_units(self.markup, core.name().units());
 
         // 7. If the node's publicId is not the empty string then append the following, in the order listed, to markup:
         if !public_id.is_empty() {
@@ -1210,13 +1189,13 @@ impl Serializer<'_, '_> {
         append_ascii(self.markup, "<?");
 
         // 2. The value of node's target;
-        append(self.markup, target);
+        push_units(self.markup, target);
 
         // 3. " " (U+0020 SPACE);
         append_ascii(self.markup, " ");
 
         // 4. The value of node's data;
-        append(self.markup, data);
+        push_units(self.markup, data);
 
         // 5. "?>" (U+003F QUESTION MARK, U+003E GREATER-THAN SIGN).
         append_ascii(self.markup, "?>");
@@ -1236,7 +1215,7 @@ impl Serializer<'_, '_> {
 
         // 1. Let markup be the concatenation of "<![CDATA[", node's data, and "]]>".
         append_ascii(self.markup, "<![CDATA[");
-        append(self.markup, data);
+        push_units(self.markup, data);
         append_ascii(self.markup, "]]>");
 
         // 2. Return markup.
@@ -1244,43 +1223,39 @@ impl Serializer<'_, '_> {
     }
 }
 
-/// The XML serialization of `node` given `require_well_formed`, or with `children_only`, the concatenation of the XML
-/// serializations of each of its children, which the fragment serializing algorithm steps produce for innerHTML.
-/// Returns the raw word of the markup, owned, or 0 where it threw, which `exception` then names. Runs no script.
+/// The XML serialization of `node` given `require_well_formed`, or with `children_only`, that of each of its children,
+/// concatenated, as the fragment serializing algorithm steps take it.
 /// https://w3c.github.io/DOM-Parsing/#dfn-xml-serialization
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_xml_serialization(
-    node: &NodeCell,
+pub(crate) fn fragment_xml_serialization(
+    main_thread: &mut MainThread<'_>,
+    node: NodeRef,
     require_well_formed: bool,
     children_only: bool,
-    exception: &mut XmlSerializationException,
-) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+) -> Result<ak::Utf16String> {
     let mut markup = Vec::new();
-    let serialized = match children_only {
+    match children_only {
         // AD-HOC: XML serialization algorithm returns the "outer" XML serialization of the node.
         //         For inner, concatenate the serialization of all children.
-        true => core::iter::successors(node.first_child(), |child| child.next_sibling())
-            .try_for_each(|child| xml_serialization(&mut main_thread, child, require_well_formed, &mut markup)),
-        false => xml_serialization(&mut main_thread, node, require_well_formed, &mut markup),
-    };
-    match serialized {
-        Ok(()) => {
-            *exception = XmlSerializationException::None;
-            ak::Utf16String::from_utf16(&markup).into_raw()
-        }
-        Err(error) => {
-            *exception = error;
-            0
-        }
+        true => node
+            .children()
+            .try_for_each(|child| xml_serialization(main_thread, child, require_well_formed, &mut markup))?,
+        false => xml_serialization(main_thread, node, require_well_formed, &mut markup)?,
     }
+    Ok(ak::Utf16String::from_utf16(&markup))
+}
+
+/// The XML serialization of each child of `node` given `require_well_formed`, concatenated, as the fragment serializing
+/// algorithm steps take it for a node of an XML document.
+/// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#fragment-serializing-algorithm-steps
+pub(crate) fn xml_serialization_of_children(
+    main_thread: &mut MainThread<'_>,
+    node: NodeRef,
+    require_well_formed: bool,
+) -> core::result::Result<Vec<u16>, XmlSerializationException> {
+    let mut markup = Vec::new();
+    node.children()
+        .try_for_each(|child| xml_serialization(main_thread, child, require_well_formed, &mut markup))?;
+    Ok(markup)
 }
 
 /// The XML serialization of `node`, the root that serializeToString() is given.

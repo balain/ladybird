@@ -22,7 +22,6 @@ use crate::stage::MainThread;
 crate::stage::main_thread_ffi_entries!(without_host);
 
 /// The nodes among the parent's children that the checks leave out, as the spec's childrenToExclude list names them.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChildrenToExclude {
     /// « », as pre-insert passes it.
@@ -256,30 +255,6 @@ pub(super) fn is_character_data(node: Node<'_>) -> bool {
             | NodeType::CDATA_SECTION_NODE
             | NodeType::PROCESSING_INSTRUCTION_NODE
             | NodeType::COMMENT_NODE
-    )
-}
-
-/// Ensures the pre-insert validity of `node` into `parent` before `child`, for DOM::Node.
-///
-/// # Safety
-///
-/// The nodes must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_ensure_pre_insert_validity(
-    node: &NodeCell,
-    parent: &NodeCell,
-    child: Option<&NodeCell>,
-    children_to_exclude: ChildrenToExclude,
-) -> PreInsertValidity {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The nodes are live, and nothing changes the DOM while the checks read it.
-    let from_cell = |cell| unsafe { Node::from_cell(cell, &main_thread) };
-    ensure_pre_insert_validity(
-        from_cell(node),
-        from_cell(parent),
-        child.map(from_cell),
-        children_to_exclude,
     )
 }
 

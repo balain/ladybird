@@ -726,7 +726,8 @@ ops! {
 
     // GC objects. A field or element is accessed with `Load`, `VectorLoad` and `Store` at its address, or at the
     // object with the field's offset where the data is inline.
-    /// args: instance, the module's type index. The `Rtt` of the type, which never changes.
+    /// args: instance, the offset of the type's identity in the instance's array of them. The `Rtt` of the type, which
+    /// never changes.
     Rtt: Fixed(1), Pure, "rtt";
     /// args: i32. The i31 reference of its low 31 bits.
     I31New: Fixed(1), Pure, "ref_i31";
@@ -906,6 +907,7 @@ pub struct Func {
     pub predecessors: Vec<BlockId>,
     pub successors: Vec<BlockId>,
     pub loops: Vec<Loop>,
+    pub imported_global_count: u32,
     /// The type of each parameter and result.
     pub params: Vec<Type>,
     pub results: Vec<Type>,
@@ -920,8 +922,14 @@ impl Func {
         self.predecessors.clear();
         self.successors.clear();
         self.loops.clear();
+        self.imported_global_count = 0;
         self.params.clear();
         self.results.clear();
+    }
+
+    /// Two imports can refer to the same mutable global. Each global defined by the module has its own storage.
+    pub fn global_alias_class(&self, global: u32) -> u32 {
+        if global < self.imported_global_count { 0 } else { global }
     }
 
     pub fn node(&self, value: Value) -> &Node {

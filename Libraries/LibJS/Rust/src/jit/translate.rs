@@ -33,7 +33,7 @@ use super::code::{
     CompileState, EXIT_COUNT_BEFORE_DISCARD, FRUITLESS_LOOP_CHECKS_AFTER_EXIT, FrameState, InlinedFunction, JitCode,
     Site,
 };
-use super::{executable_of, frame_of, frames_above};
+use super::{executable_of, frame_of, visit_frames_above};
 use crate::bytecode::executable::Executable;
 use crate::bytecode::instruction::{OpCode, instruction_length_from_bytes};
 use crate::bytecode::instruction_at;
@@ -373,12 +373,16 @@ enum CallKind {
     SuperCall,
 }
 
-/// The argument count, length and kind of the Call, CallConstruct or SuperCall* instruction at `pc`, or of the call of
-/// a getter a GetById instruction or of a setter a PutById instruction makes.
+/// The argument count, length and kind of the Call, CallConstruct, CallFieldInitializer or SuperCall* instruction at
+/// `pc`, or of the call of a getter a GetById or GetLength instruction or of a setter a PutById instruction makes.
 fn call_instruction_shape(executable: &Executable, pc: u32) -> (u32, u32, CallKind) {
     let opcode = executable.bytecode()[pc as usize];
     if opcode == OpCode::GetById as u8 {
         let get = instruction_at::<op::GetById>(executable, pc);
+        return (0, get.length(), CallKind::Call);
+    }
+    if opcode == OpCode::GetLength as u8 {
+        let get = instruction_at::<op::GetLength>(executable, pc);
         return (0, get.length(), CallKind::Call);
     }
     if opcode == OpCode::PutById as u8 {
@@ -393,6 +397,9 @@ fn call_instruction_shape(executable: &Executable, pc: u32) -> (u32, u32, CallKi
         let call = instruction_at::<op::SuperCall>(executable, pc);
         return (u32::from(call.argument_count), call.length(), CallKind::SuperCall);
     }
+    if opcode == OpCode::CallFieldInitializer as u8 {
+        return (0, op::CallFieldInitializer::LENGTH, CallKind::Call);
+    }
     // NB: Frame states at it list how many arguments it passes on.
     if opcode == OpCode::SuperCallWithForwardedArguments as u8 {
         return (0, op::SuperCallWithForwardedArguments::LENGTH, CallKind::SuperCall);
@@ -402,8 +409,8 @@ fn call_instruction_shape(executable: &Executable, pc: u32) -> (u32, u32, CallKi
 }
 
 /// The linkage of the frame of `executable` at the call of `frame_state`: its frame continues after the call (or
-/// CallConstruct, or the GetById of a getter or the PutById of a setter) instruction once the callee returns into its
-/// destination.
+/// CallConstruct, or the GetById or GetLength of a getter or the PutById of a setter) instruction once the callee
+/// returns into its destination.
 fn call_linkage(executable: &Executable, frame_state: FrameState<'_>) -> CallLinkage {
     let ResumeMode::ResumeAfter { dst } = frame_state.mode() else {
         unreachable!("frames at calls resume after them");
@@ -799,10 +806,13 @@ pub(super) fn exit(vm: &Vm, root: NonNull<ExecutionContext>, code: &JitCode, ind
         index >= code.snapshot_executable(0).known_builtin_exit_sites
     } else {
         // NB: Sites in inlined callees are their executables', but the compiled code learns from them too.
-        let new_site = executable.add_jit_exit_site((frame_state.pc(), kind)) >= snapshot_executable.known_exit_sites;
-        let learned_shapes = kind == libjs_jit::code::ExitKind::BadShape
-            && executable.note_jit_shape_exit(frame_state.pc(), &snapshot_executable.property_cache_sizes);
-        new_site || learned_shapes
+        let failed_size = if kind == libjs_jit::code::ExitKind::BadShape {
+            executable.note_jit_shape_exit(frame_state.pc(), &snapshot_executable.property_cache_sizes)
+        } else {
+            None
+        };
+        let index = executable.add_jit_exit_site((frame_state.pc(), kind), failed_size);
+        index >= snapshot_executable.known_exit_sites || failed_size.is_some()
     };
     if learned && is_installed_code(vm, &compiled_executable, code) {
         compiled_executable.note_learned_jit_exit_site();
@@ -826,7 +836,8 @@ pub(super) fn leave(vm: &Vm, root: NonNull<ExecutionContext>, code: &JitCode, in
     let site = code.site(index);
     assert_eq!(site.kind(), SiteKind::Leave);
     // NB: The pushed frames are right above the compiled function's, outermost first.
-    let Some(frames) = frames_above(vm, root) else {
+    let mut frames = Vec::new();
+    if visit_frames_above(vm, root, |frame| frames.push(frame)).is_none() {
         code.forget_materialized_objects(root.as_ptr());
         return;
     };
@@ -1173,7 +1184,7 @@ fn note_legacy_arguments_read(vm: &Vm, root: &ExecutionContext, code: &JitCode, 
     let snapshot_executable = code.snapshot_executable(frame_state.executable());
     let executable = snapshot_executable.executable;
     let site = (frame_state.pc(), libjs_jit::code::ExitKind::LegacyArgumentsRead);
-    let learned = executable.add_jit_exit_site(site) >= snapshot_executable.known_exit_sites;
+    let learned = executable.add_jit_exit_site(site, None) >= snapshot_executable.known_exit_sites;
     let compiled_executable = executable_of(root);
     if learned && is_installed_code(vm, &compiled_executable, code) {
         compiled_executable.note_learned_jit_exit_site();

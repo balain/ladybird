@@ -9,7 +9,6 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/HTML/DocumentState.h>
-#include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/HistoryExecutor.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Navigation.h>
@@ -60,8 +59,6 @@ bool web_html_session_history_entry_origin_is_same_origin_with(SessionHistoryEnt
 
 // Called by Bindings/Rust/src/html/navigation.rs and Bindings/Rust/src/html/navigate_event.rs.
 void* web_html_window_navigation(Window*);
-bool web_html_navigation_document_unload_counter_is_positive(DOM::Document*);
-bool web_html_navigation_document_is_initial_about_blank(DOM::Document*);
 bool web_html_navigation_is_too_deeply_nested_to_load(DOM::Document*, URL::FFI::RustUrl const*);
 bool web_html_navigation_must_be_a_replace(DOM::Document*, URL::FFI::RustUrl const*);
 bool web_html_navigation_can_have_its_url_rewritten(DOM::Document*, URL::FFI::RustUrl const*);
@@ -295,16 +292,6 @@ void* web_html_window_navigation(Window* window)
     return window->navigation().ptr();
 }
 
-bool web_html_navigation_document_unload_counter_is_positive(DOM::Document* document)
-{
-    return document->unload_counter() > 0;
-}
-
-bool web_html_navigation_document_is_initial_about_blank(DOM::Document* document)
-{
-    return document->is_initial_about_blank();
-}
-
 bool web_html_navigation_is_too_deeply_nested_to_load(DOM::Document* document, URL::FFI::RustUrl const* url)
 {
     return document->navigable()->is_too_deeply_nested_to_load(url_from_rust(url));
@@ -466,8 +453,7 @@ void web_html_navigation_scroll_to_the_fragment(Window* window)
 
     // 3. Otherwise, scroll to the fragment given document.
     else {
-        // FIXME: This will re-determine the indicated part. Can we avoid this extra work?
-        document.scroll_to_the_fragment();
+        document.scroll_to_the_fragment(indicated_part);
     }
 }
 
@@ -489,7 +475,7 @@ void web_html_navigation_reset_the_focus(Window* window)
         focus_target = document.document_element();
 
     // 11. Run the focusing steps for focusTarget, with document's viewport as the fallback target.
-    run_focusing_steps(focus_target, &document);
+    DOM::RustFFI::rust_html_run_focusing_steps(focus_target.ptr(), &document, DOM::RustFFI::FocusTrigger::Other, DOM::RustFFI::ScrollIntoViewOnFocus::Yes, DOM::RustFFI::RequestedFocusVisibility::Unspecified);
 
     // FIXME: 12. Move the sequential focus navigation starting point to focusTarget.
 }

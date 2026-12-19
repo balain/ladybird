@@ -6,16 +6,31 @@
 
 use core::ffi::c_void;
 
-use libjs_rust::api::{Gc, Object, Realm, Trace};
+use ak::Utf16String;
+use libjs_rust::api::{Gc, Realm, Root, Trace, Value, Vm};
 
+use crate::bindings::Exception;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
+use crate::bindings::promise::{exception_value, pending_steps, run_pending_steps};
+use crate::html::structured_serialize::cpp::IPCSerializationRecord;
+use crate::html::structured_serialize::exports::structured_serialize_to_ipc_writer;
 
 unsafe extern "C" {
-    fn web_fetch_controller_create(global_object: *mut c_void) -> *mut c_void;
+    fn web_fetch_controller_create() -> *mut c_void;
     fn web_fetch_controller_terminate(controller: *mut c_void);
-    fn web_fetch_controller_abort(controller: *mut c_void, realm: *mut c_void);
+    fn web_fetch_controller_set_state_to_aborted(controller: *mut c_void);
+    fn web_fetch_controller_reset_serialized_abort_reason(controller: *mut c_void) -> *mut c_void;
+    fn web_fetch_controller_stop_request(controller: *mut c_void);
     fn web_fetch_controller_has_report_timing_steps(controller: *mut c_void) -> bool;
-    fn web_fetch_controller_report_timing(controller: *mut c_void, global_object: *mut c_void);
+    fn web_fetch_controller_set_stop_steps(
+        controller: *mut c_void,
+        cell: *mut c_void,
+        steps: unsafe extern "C" fn(*mut c_void),
+    );
+    fn web_fetch_controller_report_timing(controller: *mut c_void, global_settings_object: *mut c_void);
+    fn web_fetch_controller_response_arrived(controller: *mut c_void) -> bool;
+    fn web_fetch_controller_retarget_for_sync_xhr(controller: *mut c_void);
 }
 
 /// https://fetch.spec.whatwg.org/#fetch-controller
@@ -29,9 +44,9 @@ impl PartialEq for CppFetchController {
 }
 
 impl CppFetchController {
-    pub(crate) fn create(global_object: Gc<Object>) -> Self {
-        // SAFETY: The global object is live, and LibWeb returns a new, live fetch controller.
-        Self(unsafe { CppCell::from_raw(web_fetch_controller_create(global_object.as_ptr().cast())) })
+    pub(crate) fn create() -> Self {
+        // SAFETY: LibWeb returns a new, live fetch controller.
+        Self(unsafe { CppCell::from_raw(web_fetch_controller_create()) })
     }
 
     pub(crate) fn from_lent(controller: &LentCppCell<cpp_class::FetchController>) -> Self {
@@ -56,10 +71,59 @@ impl CppFetchController {
         unsafe { web_fetch_controller_terminate(self.as_ptr()) };
     }
 
-    /// https://fetch.spec.whatwg.org/#fetch-controller-abort
+    /// https://fetch.spec.whatwg.org/#fetch-controller-abort, without an error.
     pub(crate) fn abort(&self, realm: Gc<Realm>) {
-        // SAFETY: The fetch controller and the realm are live.
-        unsafe { web_fetch_controller_abort(self.as_ptr(), realm.as_ptr().cast()) };
+        self.abort_with_error(Vm::of_this_thread(), realm, None);
+    }
+
+    /// https://fetch.spec.whatwg.org/#fetch-controller-abort, which creates the fallback error in the realm.
+    pub(crate) fn abort_with_error(&self, vm: &Vm, realm: Gc<Realm>, error: Option<Value>) {
+        // 1. Set controller’s state to "aborted".
+        // SAFETY: The fetch controller is live.
+        unsafe { web_fetch_controller_set_state_to_aborted(self.as_ptr()) };
+
+        // 2. Let fallbackError be an "AbortError" DOMException.
+        // NB: The fallback error stays rooted while the error is serialized, which can allocate.
+        let fallback_error = Root::new(
+            vm,
+            exception_value(
+                vm,
+                realm,
+                Exception::Dom("AbortError", Utf16String::from_ascii(b"Fetch was aborted")),
+            ),
+        );
+
+        // 3. Set error to fallbackError if it is not given.
+        let error = error.unwrap_or_else(|| fallback_error.value());
+
+        // 4. Let serializedError be StructuredSerialize(error). If that threw an exception, catch it, and let
+        //    serializedError be StructuredSerialize(fallbackError).
+        let serialized_error = match structured_serialize_to_ipc_writer(vm, error) {
+            Ok(serialized_error) => serialized_error,
+            Err(_) => {
+                let Ok(serialized_error) = structured_serialize_to_ipc_writer(vm, fallback_error.value()) else {
+                    unreachable!("a DOMException can be serialized");
+                };
+                serialized_error
+            }
+        };
+
+        // 5. Set controller’s serialized abort reason to serializedError.
+        // SAFETY: The fetch controller is live, and lends the record it now holds as its serialized abort reason.
+        serialized_error.finish_ipc_record(unsafe {
+            IPCSerializationRecord::from_raw(web_fetch_controller_reset_serialized_abort_reason(self.as_ptr()))
+        });
+
+        // NB: The controller stops its request once it is aborted.
+        // SAFETY: The fetch controller is live.
+        unsafe { web_fetch_controller_stop_request(self.as_ptr()) };
+    }
+
+    /// Sets the steps to run, once, if the fetch is stopped.
+    pub(crate) fn set_stop_steps<C: Trace + Clone + 'static>(&self, vm: &Vm, captures: C, steps: fn(&Vm, C)) {
+        let cell = pending_steps(vm, captures, steps);
+        // SAFETY: The fetch controller and the cell are live.
+        unsafe { web_fetch_controller_set_stop_steps(self.as_ptr(), cell, run_pending_steps) };
     }
 
     pub(crate) fn has_report_timing_steps(&self) -> bool {
@@ -67,9 +131,34 @@ impl CppFetchController {
         unsafe { web_fetch_controller_has_report_timing_steps(self.as_ptr()) }
     }
 
-    /// https://fetch.spec.whatwg.org/#finalize-and-report-timing
-    pub(crate) fn report_timing(&self, global_object: Gc<Object>) {
-        // SAFETY: The fetch controller and the global object are live.
-        unsafe { web_fetch_controller_report_timing(self.as_ptr(), global_object.as_ptr().cast()) };
+    /// https://fetch.spec.whatwg.org/#finalize-and-report-timing, given the relevant settings object of the global
+    /// object.
+    pub(crate) fn report_timing(&self, global_settings_object: &CppEnvironmentSettingsObject) {
+        // SAFETY: The fetch controller and the settings object are live.
+        unsafe { web_fetch_controller_report_timing(self.as_ptr(), global_settings_object.as_ptr()) };
     }
+
+    /// Whether the response of the fetch has arrived, which may not have been processed yet.
+    pub(crate) fn response_arrived(&self) -> bool {
+        // SAFETY: The fetch controller is live.
+        unsafe { web_fetch_controller_response_arrived(self.as_ptr()) }
+    }
+
+    /// Moves the fetch onto a parallel queue of its own, with the body intent of a sync XHR.
+    pub(crate) fn retarget_for_sync_xhr(&self) {
+        // SAFETY: The fetch controller is live.
+        unsafe { web_fetch_controller_retarget_for_sync_xhr(self.as_ptr()) };
+    }
+}
+
+/// Aborts the fetch controller without an error, creating the fallback error in the realm of the settings object,
+/// https://fetch.spec.whatwg.org/#fetch-controller-abort
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_fetch_controller_abort(
+    controller: &LentCppCell<cpp_class::FetchController>,
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
+) {
+    let vm = Vm::of_this_thread();
+    let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
+    CppFetchController::from_lent(controller).abort_with_error(vm, realm, None);
 }

@@ -7,8 +7,8 @@
  */
 
 #include <AK/HashMap.h>
+#include <LibGC/Heap.h>
 #include <LibGC/RootVector.h>
-#include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Geolocation/GeolocationCoordinates.h>
 #include <LibWeb/HTML/BrowsingContext.h>
@@ -25,7 +25,7 @@
 #include <LibWeb/HTML/SessionHistoryEntry.h>
 #include <LibWeb/HTML/SourceSnapshotParams.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/Layout/Viewport.h>
+#include <LibWeb/Layout/Node.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/WebDriver/BiDi/BiDi.h>
@@ -46,9 +46,8 @@ LocalTraversableNavigable::LocalTraversableNavigable(GC::Ref<Page> page)
 LocalTraversableNavigable::~LocalTraversableNavigable() = default;
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-top-level-traversable
-GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_a_new_top_level_traversable(GC::Ref<Page> page, GC::Ptr<HTML::BrowsingContext> opener, Optional<SessionHistoryEntryDescriptor> initial_history_entry_from_owner, Optional<CrossProcessId> document_id, Optional<EnvironmentId> environment_id)
+GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_a_new_top_level_traversable(GC::Ref<Page> page, GC::Ptr<HTML::BrowsingContext> opener, Optional<SessionHistoryEntryDescriptor> initial_history_entry_from_owner, Optional<CrossProcessId> document_id, Optional<EnvironmentId> environment_id, SandboxingFlagSet popup_sandboxing_flags)
 {
-    auto& vm = Bindings::main_thread_vm();
     page->ensure_compositor_host();
 
     // NB: A traversable with no owning process, such as an SVG image's, mints its own entry
@@ -63,12 +62,12 @@ GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_a_new_top_l
     // 2. If opener is null, then set document to the second return value of creating a new top-level browsing context and document.
     // NB: The UI process holds the group a top-level browsing context is created in.
     if (!opener) {
-        document = BrowsingContext::create_a_new_browsing_context_and_document(page, nullptr, nullptr, {}, initial_entry.document_state.origin, document_id, move(environment_id)).document;
+        document = BrowsingContext::create_a_new_browsing_context_and_document(page, nullptr, nullptr, {}, initial_entry.document_state.origin, document_id, move(environment_id), popup_sandboxing_flags).document;
     }
 
     // 3. Otherwise, set document to the second return value of creating a new auxiliary browsing context and document given opener.
     else {
-        document = BrowsingContext::create_a_new_auxiliary_browsing_context_and_document(page, *opener, document_id, move(environment_id)).document;
+        document = BrowsingContext::create_a_new_auxiliary_browsing_context_and_document(page, *opener, initial_entry.document_state.origin, document_id, move(environment_id), popup_sandboxing_flags).document;
     }
 
     // 4. Let documentState be a new document state, with
@@ -89,7 +88,7 @@ GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_a_new_top_l
     document_state->set_about_base_url(document->about_base_url());
 
     // 5. Let traversable be a new traversable navigable.
-    auto traversable = vm.heap().allocate<LocalTraversableNavigable>(page);
+    auto traversable = GC::Heap::the().allocate<LocalTraversableNavigable>(page);
 
     // 6. Initialize the navigable traversable given documentState.
     traversable->initialize_navigable(document_state, nullptr, *document, page->system_visibility_state());
@@ -120,9 +119,9 @@ GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_a_new_top_l
 
 // Creates a new top-level traversable in the page that the UI process created for it, adopting the identity the UI
 // process assigned to it.
-GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_for_new_web_view(PageClient::NewWebViewResult&& new_web_view, GC::Ptr<BrowsingContext> opener)
+GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_for_new_web_view(PageClient::NewWebViewResult&& new_web_view, GC::Ptr<BrowsingContext> opener, SandboxingFlagSet popup_sandboxing_flags)
 {
-    auto traversable = create_a_new_top_level_traversable(*new_web_view.page, opener, new_web_view.initial_history_entry.release_value(), new_web_view.initial_document_id.release_value(), new_web_view.initial_environment_id.release_value());
+    auto traversable = create_a_new_top_level_traversable(*new_web_view.page, opener, new_web_view.initial_history_entry.release_value(), new_web_view.initial_document_id.release_value(), new_web_view.initial_environment_id.release_value(), popup_sandboxing_flags);
     traversable->active_browsing_context()->set_browsing_context_group_id(new_web_view.browsing_context_group_id);
     new_web_view.page->set_top_level_traversable(traversable);
     traversable->set_window_handle(Utf16String::from_ascii_without_validation(new_web_view.window_handle.bytes()));
@@ -167,7 +166,7 @@ GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_stand_in(Ba
     // hold for the tab's document is its browsing context's.
     auto [browsing_context, document] = BrowsingContext::create_a_new_browsing_context_and_document(page, nullptr, nullptr, remote_navigable.window_proxy(), current_history_entry.document_state.origin);
 
-    auto traversable = Bindings::main_thread_vm().heap().allocate<LocalTraversableNavigable>(page);
+    auto traversable = GC::Heap::the().allocate<LocalTraversableNavigable>(page);
     traversable->initialize_stand_in(remote_navigable, current_history_entry, browsing_context, document, VisibilityState::Hidden);
 
     // The stand-in displays the tab until the document it populates does: its document completes as a fresh

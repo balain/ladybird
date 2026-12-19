@@ -17,7 +17,7 @@ use super::code::{
     CompileState, EXIT_COUNT_BEFORE_DISCARD, EXIT_COUNT_BEFORE_DISCARD_FROM_LOOP, EntryStatus, JitEntry, JitResult,
 };
 use super::translate::{self, RegisterDump};
-use super::{executable_of, frame_of, frames_above};
+use super::{executable_of, frame_of, visit_frames_above};
 use crate::bytecode::executable::Executable;
 use crate::bytecode::feedback::tier_up_costs;
 use crate::bytecode::{instruction_at, op};
@@ -67,6 +67,7 @@ fn enter_from_native_code(vm: &Vm, frame: NonNull<ExecutionContext>, entry: JitE
 
 /// Runs the JIT code of the frame's executable. The frame is the running execution context, fully built, at pc 0
 /// with Enter not run yet.
+#[inline(always)]
 pub fn enter_jit_code(vm: &Vm, frame: NonNull<ExecutionContext>) -> JitResult {
     assert_eq!(vm.running_execution_context(), Some(frame));
     let frame_ref = frame_of(frame);
@@ -197,6 +198,7 @@ pub fn control_after_entry(vm: &Vm, result: JitResult) -> i64 {
 /// `asm_helper_enter_jit_code`: negative if the interpreter leaves, 1 if the code returned (the frame is still the
 /// running execution context, with the value it returned in its return value register, for the interpreter to return
 /// it to the caller), and otherwise 0, to continue interpreting the running execution context.
+#[inline(always)]
 pub fn helper_enter_jit_code(vm: &Vm) -> i64 {
     if vm.debugging_enabled() {
         return 0;
@@ -249,10 +251,9 @@ pub unsafe extern "C" fn libjs_jit_exit(
 /// The frame a call at a call site in an inlined callee of the code running `root` made, from the running frame: the
 /// one linked to `root`.
 fn call_site_callee_frame(vm: &Vm, root: NonNull<ExecutionContext>) -> NonNull<ExecutionContext> {
-    *frames_above(vm, root)
-        .expect("the frame is on the running frame's chain")
-        .last()
-        .expect("the callee frame is linked to the frame")
+    let mut callee = None;
+    visit_frames_above(vm, root, |frame| callee = Some(frame)).expect("the frame is on the running frame's chain");
+    callee.expect("the callee frame is linked to the frame")
 }
 
 /// Called by compiled code on the generic paths of a call at an inlined call site, which run in the frames of its

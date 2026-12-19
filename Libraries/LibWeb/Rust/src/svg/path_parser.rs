@@ -4,10 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use super::parser::{Input, Parser as Lexer};
+use super::marker::{MarkerVertex, SegmentDirection, bisecting_direction, line_direction, orient_subpath};
+use super::parser::Input;
+use super::path_data::{self, PathInstruction};
 use crate::css::css_tokenizer::TokenizerInput;
-use crate::css::ffi_support::{FfiUtf16View, OwnedBox};
-use libgfx_rust::path::Path;
+use crate::css::ffi_support::FfiUtf16View;
+use libgfx_rust::path::{Path, elliptical_arc_tangent_angles};
 use libgfx_rust::{FloatPoint, FloatSize};
 use std::ffi::c_void;
 use std::fmt::Write;
@@ -77,55 +79,6 @@ impl<const CAPACITY: usize> Write for StackBuffer<CAPACITY> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum PathInstruction {
-    MoveTo {
-        absolute: bool,
-        point: [f32; 2],
-    },
-    ClosePath,
-    LineTo {
-        absolute: bool,
-        point: [f32; 2],
-    },
-    HorizontalLineTo {
-        absolute: bool,
-        x: f32,
-    },
-    VerticalLineTo {
-        absolute: bool,
-        y: f32,
-    },
-    CurveTo {
-        absolute: bool,
-        control_point_1: [f32; 2],
-        control_point_2: [f32; 2],
-        point: [f32; 2],
-    },
-    SmoothCurveTo {
-        absolute: bool,
-        control_point_2: [f32; 2],
-        point: [f32; 2],
-    },
-    QuadraticBezierCurveTo {
-        absolute: bool,
-        control_point: [f32; 2],
-        point: [f32; 2],
-    },
-    SmoothQuadraticBezierCurveTo {
-        absolute: bool,
-        point: [f32; 2],
-    },
-    EllipticalArc {
-        absolute: bool,
-        radius: [f32; 2],
-        x_axis_rotation: f32,
-        large_arc: bool,
-        sweep: bool,
-        point: [f32; 2],
-    },
-}
-
 impl PathInstruction {
     fn is_relative(&self) -> bool {
         match *self {
@@ -139,6 +92,47 @@ impl PathInstruction {
             | PathInstruction::QuadraticBezierCurveTo { absolute, .. }
             | PathInstruction::SmoothQuadraticBezierCurveTo { absolute, .. }
             | PathInstruction::EllipticalArc { absolute, .. } => !absolute,
+        }
+    }
+
+    fn segment_direction(self, start: FloatPoint, end: FloatPoint) -> Option<SegmentDirection> {
+        let bezier_directions = |controls: &[FloatPoint]| {
+            let start_direction = controls.iter().find_map(|&point| line_direction(start, point));
+            let end_direction = controls.iter().rev().find_map(|&point| line_direction(point, end));
+            let chord = || line_direction(start, end);
+            Some(SegmentDirection {
+                start: start_direction.or_else(chord)?,
+                end: end_direction.or_else(chord)?,
+            })
+        };
+        match self {
+            Self::LineTo { .. } | Self::HorizontalLineTo { .. } | Self::VerticalLineTo { .. } | Self::ClosePath => {
+                line_direction(start, end).map(SegmentDirection::uniform)
+            }
+            Self::CurveTo {
+                control_point_1,
+                control_point_2,
+                ..
+            } => bezier_directions(&[float_point(control_point_1), float_point(control_point_2)]),
+            Self::QuadraticBezierCurveTo { control_point, .. } => bezier_directions(&[float_point(control_point)]),
+            Self::EllipticalArc {
+                radius,
+                x_axis_rotation,
+                large_arc,
+                sweep,
+                ..
+            } => elliptical_arc_tangent_angles(
+                start,
+                end,
+                radius.into(),
+                f64::from(x_axis_rotation).to_radians() as f32,
+                large_arc,
+                sweep,
+            )
+            .map(|[start, end]| SegmentDirection { start, end }),
+            Self::MoveTo { .. } | Self::SmoothCurveTo { .. } | Self::SmoothQuadraticBezierCurveTo { .. } => {
+                unreachable!("expected an expanded drawing command")
+            }
         }
     }
 }
@@ -290,140 +284,34 @@ impl ParsedPath {
 
     pub(crate) fn to_gfx_path(&self) -> Path {
         let mut path = Path::new();
-        let mut current_point = [0.0, 0.0];
-        let mut subpath_start = [0.0, 0.0];
-        let mut previous_control_point = None;
-        let mut last_instruction = None;
-
-        for instruction in &self.instructions {
-            let relative_to_current = |point: [f32; 2]| [point[0] + current_point[0], point[1] + current_point[1]];
-            let point = match *instruction {
-                PathInstruction::MoveTo { absolute, point } => {
-                    let point = if absolute { point } else { relative_to_current(point) };
-                    path.move_to(float_point(point));
-                    subpath_start = point;
-                    point
-                }
-                PathInstruction::ClosePath => {
-                    path.close();
-                    subpath_start
-                }
-                PathInstruction::LineTo { absolute, point } => {
-                    let point = if absolute { point } else { relative_to_current(point) };
-                    path.line_to(float_point(point));
-                    point
-                }
-                PathInstruction::HorizontalLineTo { absolute, x } => {
-                    let point = [if absolute { x } else { current_point[0] + x }, current_point[1]];
-                    path.line_to(float_point(point));
-                    point
-                }
-                PathInstruction::VerticalLineTo { absolute, y } => {
-                    let point = [current_point[0], if absolute { y } else { current_point[1] + y }];
-                    path.line_to(float_point(point));
-                    point
-                }
+        for (instruction, _, point) in self.expanded_instructions() {
+            match instruction {
+                PathInstruction::MoveTo { .. } => path.move_to(float_point(point)),
+                PathInstruction::ClosePath => path.close(),
+                PathInstruction::LineTo { .. }
+                | PathInstruction::HorizontalLineTo { .. }
+                | PathInstruction::VerticalLineTo { .. } => path.line_to(float_point(point)),
                 PathInstruction::CurveTo {
-                    absolute,
                     control_point_1,
                     control_point_2,
-                    point,
+                    ..
                 } => {
-                    let control_point_1 = if absolute {
-                        control_point_1
-                    } else {
-                        relative_to_current(control_point_1)
-                    };
-                    let control_point_2 = if absolute {
-                        control_point_2
-                    } else {
-                        relative_to_current(control_point_2)
-                    };
-                    let point = if absolute { point } else { relative_to_current(point) };
                     path.cubic_bezier_curve_to(
                         float_point(control_point_1),
                         float_point(control_point_2),
                         float_point(point),
                     );
-                    previous_control_point = Some(control_point_2);
-                    point
                 }
-                PathInstruction::SmoothCurveTo {
-                    absolute,
-                    control_point_2,
-                    point,
-                } => {
-                    let reflected_from = if matches!(
-                        last_instruction,
-                        Some(PathInstruction::CurveTo { .. } | PathInstruction::SmoothCurveTo { .. })
-                    ) {
-                        previous_control_point.unwrap()
-                    } else {
-                        current_point
-                    };
-                    let control_point_1 = [
-                        2.0 * current_point[0] - reflected_from[0],
-                        2.0 * current_point[1] - reflected_from[1],
-                    ];
-                    let control_point_2 = if absolute {
-                        control_point_2
-                    } else {
-                        relative_to_current(control_point_2)
-                    };
-                    let point = if absolute { point } else { relative_to_current(point) };
-                    path.cubic_bezier_curve_to(
-                        float_point(control_point_1),
-                        float_point(control_point_2),
-                        float_point(point),
-                    );
-                    previous_control_point = Some(control_point_2);
-                    point
-                }
-                PathInstruction::QuadraticBezierCurveTo {
-                    absolute,
-                    control_point,
-                    point,
-                } => {
-                    let control_point = if absolute {
-                        control_point
-                    } else {
-                        relative_to_current(control_point)
-                    };
-                    let point = if absolute { point } else { relative_to_current(point) };
+                PathInstruction::QuadraticBezierCurveTo { control_point, .. } => {
                     path.quadratic_bezier_curve_to(float_point(control_point), float_point(point));
-                    previous_control_point = Some(control_point);
-                    point
-                }
-                PathInstruction::SmoothQuadraticBezierCurveTo { absolute, point } => {
-                    let reflected_from = if matches!(
-                        last_instruction,
-                        Some(
-                            PathInstruction::QuadraticBezierCurveTo { .. }
-                                | PathInstruction::SmoothQuadraticBezierCurveTo { .. }
-                        )
-                    ) {
-                        previous_control_point.unwrap()
-                    } else {
-                        current_point
-                    };
-                    let control_point = [
-                        2.0 * current_point[0] - reflected_from[0],
-                        2.0 * current_point[1] - reflected_from[1],
-                    ];
-                    let point = if absolute { point } else { relative_to_current(point) };
-                    path.quadratic_bezier_curve_to(float_point(control_point), float_point(point));
-                    previous_control_point = Some(control_point);
-                    point
                 }
                 PathInstruction::EllipticalArc {
-                    absolute,
                     radius,
                     x_axis_rotation,
                     large_arc,
                     sweep,
-                    point,
+                    ..
                 } => {
-                    let point = if absolute { point } else { relative_to_current(point) };
                     path.elliptical_arc_to(
                         float_point(point),
                         FloatSize {
@@ -434,36 +322,69 @@ impl ParsedPath {
                         large_arc,
                         sweep,
                     );
-                    point
                 }
-            };
-
-            if !matches!(
-                instruction,
-                PathInstruction::CurveTo { .. }
-                    | PathInstruction::SmoothCurveTo { .. }
-                    | PathInstruction::QuadraticBezierCurveTo { .. }
-                    | PathInstruction::SmoothQuadraticBezierCurveTo { .. }
-            ) {
-                previous_control_point = None;
+                PathInstruction::SmoothCurveTo { .. } | PathInstruction::SmoothQuadraticBezierCurveTo { .. } => {
+                    unreachable!("expanded instructions contain explicit control points")
+                }
             }
-            current_point = point;
-            last_instruction = Some(*instruction);
         }
 
         path
     }
 
-    /// The same path with each relative command replaced by its absolute equivalent, or `None` when the path has
-    /// no relative commands.
-    pub(crate) fn to_absolute(&self) -> Option<ParsedPath> {
-        if !self.instructions.iter().any(PathInstruction::is_relative) {
-            return None;
+    /// The endpoints of the original SVG commands.
+    pub(crate) fn vertices(&self) -> Vec<MarkerVertex> {
+        // https://svgwg.org/svg2-draft/paths.html#ArcOutOfRangeParameters
+        // If the endpoint (x, y) of the segment is identical to the current point (e.g., the endpoint of the
+        // previous segment), then this is equivalent to omitting the elliptical arc segment entirely.
+        let has_vertex =
+            |&(command, start, end): &_| !matches!(command, PathInstruction::EllipticalArc { .. }) || start != end;
+        let mut vertices = Vec::with_capacity(self.instructions.len());
+        let mut segments = Vec::new();
+        let mut previous_closepath_direction = None;
+        let mut commands = self.expanded_instructions().filter(has_vertex).peekable();
+        while commands.peek().is_some() {
+            let move_to = commands.next_if(|(command, ..)| matches!(command, PathInstruction::MoveTo { .. }));
+            if let Some((_, _, end)) = move_to {
+                vertices.push(MarkerVertex::unoriented(float_point(end)));
+            }
+            let first = vertices.len() - 1;
+            let closed = loop {
+                let Some((command, start, end)) =
+                    commands.next_if(|(command, ..)| !matches!(command, PathInstruction::MoveTo { .. }))
+                else {
+                    break false;
+                };
+                let end = float_point(end);
+                vertices.push(MarkerVertex::unoriented(end));
+                segments.push(command.segment_direction(float_point(start), end));
+                if matches!(command, PathInstruction::ClosePath) {
+                    break true;
+                }
+            };
+            let directions = orient_subpath(&mut vertices[first..], &segments, closed);
+            // https://www.w3.org/TR/SVG11/painting.html#OrientAttribute
+            // When a 'closepath' command is followed by a command other than a 'moveto' command, then the orientation
+            // of the marker corresponding to the 'closepath' command is calculated assuming that:
+            // * the path segment going into the vertex is the path segment corresponding to the closepath
+            // * the path segment coming out of the vertex is the first path segment of the subsequent subpath
+            if let Some(incoming) = previous_closepath_direction
+                && move_to.is_none()
+            {
+                let outgoing = directions.start;
+                vertices[first].direction = bisecting_direction(incoming, outgoing);
+            }
+            previous_closepath_direction = closed.then_some(directions.end);
+            segments.clear();
         }
+        vertices
+    }
+
+    /// Each command, its starting point, and its endpoint, resolved to absolute coordinates.
+    fn resolved_instructions(&self) -> impl ExactSizeIterator<Item = (PathInstruction, [f32; 2], [f32; 2])> + '_ {
         let mut current_point = [0.0f32, 0.0];
         let mut subpath_start = [0.0f32, 0.0];
-        let mut instructions = Vec::with_capacity(self.instructions.len());
-        for instruction in &self.instructions {
+        self.instructions.iter().map(move |instruction| {
             let resolve = |absolute: bool, point: [f32; 2]| {
                 if absolute {
                     point
@@ -572,9 +493,52 @@ impl ParsedPath {
                     )
                 }
             };
-            instructions.push(converted);
+            let start_point = current_point;
             current_point = end_point;
+            (converted, start_point, end_point)
+        })
+    }
+
+    /// Absolute instructions with smooth Bézier commands expanded to their explicit control points.
+    fn expanded_instructions(&self) -> impl Iterator<Item = (PathInstruction, [f32; 2], [f32; 2])> + '_ {
+        let mut previous = None;
+        self.resolved_instructions().map(move |(instruction, start, end)| {
+            let reflect = |point: [f32; 2]| [2.0 * start[0] - point[0], 2.0 * start[1] - point[1]];
+            let instruction = match instruction {
+                PathInstruction::SmoothCurveTo { control_point_2, .. } => PathInstruction::CurveTo {
+                    absolute: true,
+                    control_point_1: reflect(match previous {
+                        Some(PathInstruction::CurveTo { control_point_2, .. }) => control_point_2,
+                        _ => start,
+                    }),
+                    control_point_2,
+                    point: end,
+                },
+                PathInstruction::SmoothQuadraticBezierCurveTo { .. } => PathInstruction::QuadraticBezierCurveTo {
+                    absolute: true,
+                    control_point: reflect(match previous {
+                        Some(PathInstruction::QuadraticBezierCurveTo { control_point, .. }) => control_point,
+                        _ => start,
+                    }),
+                    point: end,
+                },
+                instruction => instruction,
+            };
+            previous = Some(instruction);
+            (instruction, start, end)
+        })
+    }
+
+    /// The same path with each relative command replaced by its absolute equivalent, or `None` when the path has
+    /// no relative commands.
+    pub(crate) fn to_absolute(&self) -> Option<ParsedPath> {
+        if !self.instructions.iter().any(PathInstruction::is_relative) {
+            return None;
         }
+        let instructions = self
+            .resolved_instructions()
+            .map(|(instruction, ..)| instruction)
+            .collect();
         let mut path = ParsedPath { instructions };
         path.normalize_for_serialization();
         Some(path)
@@ -585,12 +549,8 @@ impl ParsedPath {
     /// Interpolates two paths with the same commands, in order, component by component. Returns `None` when the
     /// commands do not match.
     pub(crate) fn interpolate(&self, to: &ParsedPath, delta: f32) -> Option<ParsedPath> {
-        if self.instructions.len() != to.instructions.len() {
-            return None;
-        }
         let delta = f64::from(delta);
         let number = |from: f32, to: f32| (f64::from(from) + (f64::from(to) - f64::from(from)) * delta) as f32;
-        let point = |from: [f32; 2], to: [f32; 2]| [number(from[0], to[0]), number(from[1], to[1])];
         // NB: Like the arc command of shape(), an arc whose flags differ between the starting and ending list uses the
         //     set flag for any progress value between 0 and 1.
         let flag = |from: bool, to: bool| {
@@ -602,6 +562,27 @@ impl ParsedPath {
                 true
             }
         };
+        self.combine(to, number, flag)
+    }
+
+    pub(crate) fn add(&self, other: &ParsedPath, count: f64) -> Option<ParsedPath> {
+        self.combine(
+            other,
+            |a, b| (f64::from(a) + f64::from(b) * count) as f32,
+            |a, b| a || b,
+        )
+    }
+
+    fn combine(
+        &self,
+        to: &ParsedPath,
+        number: impl Fn(f32, f32) -> f32,
+        flag: impl Fn(bool, bool) -> bool,
+    ) -> Option<ParsedPath> {
+        if self.instructions.len() != to.instructions.len() {
+            return None;
+        }
+        let point = |from: [f32; 2], to: [f32; 2]| [number(from[0], to[0]), number(from[1], to[1])];
         let mut instructions = Vec::with_capacity(self.instructions.len());
         for (from, to) in self.instructions.iter().zip(&to.instructions) {
             instructions.push(match (*from, *to) {
@@ -892,6 +873,7 @@ impl ParsedPath {
         matches!(self.instructions.last(), Some(PathInstruction::ClosePath))
     }
 
+    #[cfg(test)]
     pub(crate) fn serialize(&self) -> String {
         let mut output = String::new();
         self.serialize_into(&mut output);
@@ -1035,270 +1017,17 @@ impl ParsedPath {
 
 #[cfg(test)]
 fn parse_ascii_path(input: &[u8], allow_error_recovery: bool) -> Option<ParsedPath> {
-    Parser::new(Input::Latin1(input))
-        .parse(allow_error_recovery)
-        .map(|instructions| ParsedPath { instructions })
+    parse_instructions(Input::Latin1(input), allow_error_recovery).map(|instructions| ParsedPath { instructions })
 }
 
 pub(crate) fn parse_utf16_path(input: &[u16], allow_error_recovery: bool) -> Option<ParsedPath> {
-    Parser::new(Input::Utf16(input))
-        .parse(allow_error_recovery)
-        .map(|instructions| ParsedPath { instructions })
+    parse_instructions(Input::Utf16(input), allow_error_recovery).map(|instructions| ParsedPath { instructions })
 }
 
-struct Parser<'a> {
-    lexer: Lexer<'a>,
-    instructions: Vec<PathInstruction>,
-}
-
-impl<'a> Parser<'a> {
-    fn new(input: Input<'a>) -> Self {
-        Self {
-            lexer: Lexer::new(input),
-            instructions: Vec::new(),
-        }
-    }
-
-    fn parse(mut self, allow_error_recovery: bool) -> Option<Vec<PathInstruction>> {
-        self.lexer.parse_whitespace();
-        while !self.lexer.done() {
-            if self.parse_draw_to().is_err() {
-                if !allow_error_recovery {
-                    return None;
-                }
-                break;
-            }
-        }
-
-        if !self.instructions.is_empty() && !matches!(self.instructions[0], PathInstruction::MoveTo { .. }) {
-            return None;
-        }
-        Some(self.instructions)
-    }
-
-    fn parse_draw_to(&mut self) -> Result<(), ()> {
-        match self.lexer.current_ascii() {
-            Some(b'M' | b'm') => self.parse_move_to(),
-            Some(b'Z' | b'z') => {
-                self.lexer.consume();
-                self.lexer.parse_whitespace();
-                self.instructions.push(PathInstruction::ClosePath);
-                Ok(())
-            }
-            Some(b'L' | b'l') => self.parse_line_to(),
-            Some(b'H' | b'h') => self.parse_horizontal_line_to(),
-            Some(b'V' | b'v') => self.parse_vertical_line_to(),
-            Some(b'C' | b'c') => self.parse_curve_to(),
-            Some(b'S' | b's') => self.parse_smooth_curve_to(),
-            Some(b'Q' | b'q') => self.parse_quadratic_bezier_curve_to(),
-            Some(b'T' | b't') => self.parse_smooth_quadratic_bezier_curve_to(),
-            Some(b'A' | b'a') => self.parse_elliptical_arc(),
-            _ => Err(()),
-        }
-    }
-
-    // https://www.w3.org/TR/SVG2/paths.html#PathDataMovetoCommands
-    fn parse_move_to(&mut self) -> Result<(), ()> {
-        let absolute = self.lexer.consume() == u16::from(b'M');
-        self.lexer.parse_whitespace();
-
-        let mut first = true;
-        self.parse_coordinate_pair_sequence(|parser, point| {
-            if first {
-                parser.instructions.push(PathInstruction::MoveTo { absolute, point });
-            } else {
-                // NOTE: "M 1 2 3 4" is equivalent to "M 1 2 L 3 4".
-                parser.instructions.push(PathInstruction::LineTo { absolute, point });
-            }
-            first = false;
-        })
-    }
-
-    fn parse_line_to(&mut self) -> Result<(), ()> {
-        let absolute = self.lexer.consume() == u16::from(b'L');
-        self.lexer.parse_whitespace();
-        self.parse_coordinate_pair_sequence(|parser, point| {
-            parser.instructions.push(PathInstruction::LineTo { absolute, point });
-        })
-    }
-
-    fn parse_horizontal_line_to(&mut self) -> Result<(), ()> {
-        let absolute = self.lexer.consume() == u16::from(b'H');
-        self.lexer.parse_whitespace();
-        self.parse_coordinate_sequence(|parser, x| {
-            parser
-                .instructions
-                .push(PathInstruction::HorizontalLineTo { absolute, x });
-        })
-    }
-
-    fn parse_vertical_line_to(&mut self) -> Result<(), ()> {
-        let absolute = self.lexer.consume() == u16::from(b'V');
-        self.lexer.parse_whitespace();
-        self.parse_coordinate_sequence(|parser, y| {
-            parser
-                .instructions
-                .push(PathInstruction::VerticalLineTo { absolute, y });
-        })
-    }
-
-    fn parse_curve_to(&mut self) -> Result<(), ()> {
-        let absolute = self.lexer.consume() == u16::from(b'C');
-        self.lexer.parse_whitespace();
-        loop {
-            let control_point_1 = self.lexer.parse_coordinate_pair()?;
-            self.lexer.parse_optional_comma_whitespace();
-            let control_point_2 = self.lexer.parse_coordinate_pair()?;
-            self.lexer.parse_optional_comma_whitespace();
-            let point = self.lexer.parse_coordinate_pair()?;
-            self.instructions.push(PathInstruction::CurveTo {
-                absolute,
-                control_point_1,
-                control_point_2,
-                point,
-            });
-            self.lexer.parse_optional_comma_whitespace();
-            if !self.lexer.matches_coordinate() {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    fn parse_smooth_curve_to(&mut self) -> Result<(), ()> {
-        let absolute = self.lexer.consume() == u16::from(b'S');
-        self.lexer.parse_whitespace();
-        loop {
-            let control_point_2 = self.lexer.parse_coordinate_pair()?;
-            self.lexer.parse_optional_comma_whitespace();
-            let point = self.lexer.parse_coordinate_pair()?;
-            self.instructions.push(PathInstruction::SmoothCurveTo {
-                absolute,
-                control_point_2,
-                point,
-            });
-            self.lexer.parse_optional_comma_whitespace();
-            if !self.lexer.matches_coordinate() {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    fn parse_quadratic_bezier_curve_to(&mut self) -> Result<(), ()> {
-        let absolute = self.lexer.consume() == u16::from(b'Q');
-        self.lexer.parse_whitespace();
-        loop {
-            let control_point = self.lexer.parse_coordinate_pair()?;
-            self.lexer.parse_optional_comma_whitespace();
-            let point = self.lexer.parse_coordinate_pair()?;
-            self.instructions.push(PathInstruction::QuadraticBezierCurveTo {
-                absolute,
-                control_point,
-                point,
-            });
-            self.lexer.parse_optional_comma_whitespace();
-            if !self.lexer.matches_coordinate() {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    fn parse_smooth_quadratic_bezier_curve_to(&mut self) -> Result<(), ()> {
-        let absolute = self.lexer.consume() == u16::from(b'T');
-        self.lexer.parse_whitespace();
-        loop {
-            let point = self.lexer.parse_coordinate_pair()?;
-            self.instructions
-                .push(PathInstruction::SmoothQuadraticBezierCurveTo { absolute, point });
-            self.lexer.parse_optional_comma_whitespace();
-            if !self.lexer.matches_coordinate() {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    fn parse_elliptical_arc(&mut self) -> Result<(), ()> {
-        let absolute = self.lexer.consume() == u16::from(b'A');
-        self.lexer.parse_whitespace();
-        loop {
-            let radius_x = self.lexer.parse_number()?;
-            self.lexer.parse_optional_comma_whitespace();
-            let radius_y = self.lexer.parse_number()?;
-            self.lexer.parse_optional_comma_whitespace();
-            let x_axis_rotation = self.lexer.parse_number()?;
-            self.lexer.parse_optional_comma_whitespace();
-            let large_arc = self.parse_flag()?;
-            self.lexer.parse_optional_comma_whitespace();
-            let sweep = self.parse_flag()?;
-            self.lexer.parse_optional_comma_whitespace();
-            let point = self.lexer.parse_coordinate_pair()?;
-            self.instructions.push(PathInstruction::EllipticalArc {
-                absolute,
-                radius: [radius_x, radius_y],
-                x_axis_rotation,
-                large_arc,
-                sweep,
-                point,
-            });
-            self.lexer.parse_optional_comma_whitespace();
-            if !self.lexer.matches_coordinate() {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    fn parse_coordinate_sequence(&mut self, mut visit: impl FnMut(&mut Self, f32)) -> Result<(), ()> {
-        let mut first = true;
-        loop {
-            let coordinate = match self.lexer.parse_number() {
-                Ok(coordinate) => coordinate,
-                Err(()) if first => return Err(()),
-                Err(()) => break,
-            };
-            first = false;
-            visit(self, coordinate);
-            self.lexer.parse_optional_comma_whitespace();
-            if !self.lexer.matches_comma_whitespace() && !self.lexer.matches_coordinate() {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    fn parse_coordinate_pair_sequence(&mut self, mut visit: impl FnMut(&mut Self, [f32; 2])) -> Result<(), ()> {
-        let mut first = true;
-        loop {
-            let pair = match self.lexer.parse_coordinate_pair() {
-                Ok(pair) => pair,
-                Err(()) if first => return Err(()),
-                Err(()) => break,
-            };
-            first = false;
-            visit(self, pair);
-            self.lexer.parse_optional_comma_whitespace();
-            if !self.lexer.matches_comma_whitespace() && !self.lexer.matches_coordinate() {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    fn parse_flag(&mut self) -> Result<bool, ()> {
-        match self.lexer.current_ascii() {
-            Some(b'0') => {
-                self.lexer.consume();
-                Ok(false)
-            }
-            Some(b'1') => {
-                self.lexer.consume();
-                Ok(true)
-            }
-            _ => Err(()),
-        }
+fn parse_instructions(input: Input<'_>, allow_error_recovery: bool) -> Option<Vec<PathInstruction>> {
+    match input {
+        Input::Latin1(units) => path_data::parse::<_, true>(units, allow_error_recovery),
+        Input::Utf16(units) => path_data::parse::<_, true>(units, allow_error_recovery),
     }
 }
 
@@ -1317,53 +1046,27 @@ pub fn gfx_path_from_path_data(input: ak::Utf16StringUnits<'_>) -> Path {
         ak::Utf16StringUnits::Ascii(units) | ak::Utf16StringUnits::Latin1(units) => Input::Latin1(units),
         ak::Utf16StringUnits::Utf16(units) => Input::Utf16(units),
     };
-    let instructions = Parser::new(input).parse(true).unwrap_or_default();
+    let instructions = parse_instructions(input, true).unwrap_or_default();
     ParsedPath { instructions }.to_gfx_path()
 }
 
-/// The path `input` describes, as a new path C++ owns, or null where it describes none.
+/// Parse an SVG d attribute directly into the same value as CSS path(), with SVG error recovery.
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_parse_svg_path_data(input: FfiUtf16View<'_>) -> *mut ParsedPath {
-    let Some(input) = svg_input(input) else {
-        return std::ptr::null_mut();
-    };
-    let Some(instructions) = Parser::new(input).parse(true) else {
-        return std::ptr::null_mut();
-    };
-    Box::into_raw(Box::new(ParsedPath { instructions }))
-}
+pub extern "C" fn rust_parse_svg_path_presentation_attribute(input: FfiUtf16View<'_>) -> *const c_void {
+    use crate::css::parser::positions_shapes_parser::path_value;
+    use crate::css::style_value_arc::StyleValueArc;
 
-/// A copy of `path`, as a new path C++ owns.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_svg_path_clone(path: &ParsedPath) -> *mut ParsedPath {
-    Box::into_raw(Box::new(path.clone()))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_svg_path_destroy(path: OwnedBox<ParsedPath>) {
-    drop(path);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_svg_path_equals(a: &ParsedPath, b: &ParsedPath) -> bool {
-    a == b
-}
-
-/// # Safety
-/// `context` must be valid for `append` for the duration of this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_svg_path_serialize(
-    path: &ParsedPath,
-    context: *mut c_void,
-    append: unsafe extern "C" fn(*mut c_void, *const u8, usize),
-) {
-    let serialized = path.serialize();
-    unsafe { append(context, serialized.as_ptr(), serialized.len()) };
+    let value = svg_input(input)
+        .and_then(|input| parse_instructions(input, true))
+        .and_then(|instructions| path_value(ParsedPath { instructions }, 0));
+    value.map_or(std::ptr::null(), |value| {
+        StyleValueArc::into_raw(StyleValueArc::new(value)).cast()
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Input, ParsedPath, Parser, PathInstruction};
+    use super::{Input, ParsedPath, PathInstruction, parse_instructions};
 
     fn path_hash(input: &str) -> u64 {
         use std::hash::Hasher;
@@ -1386,7 +1089,7 @@ mod tests {
     }
 
     fn parse(input: &str, allow_error_recovery: bool) -> Option<Vec<PathInstruction>> {
-        Parser::new(Input::Latin1(input.as_bytes())).parse(allow_error_recovery)
+        parse_instructions(Input::Latin1(input.as_bytes()), allow_error_recovery)
     }
 
     #[test]
@@ -1434,7 +1137,7 @@ mod tests {
     #[test]
     fn parses_utf16_without_converting_the_input() {
         let input: Vec<u16> = "M.5-.25L1e2 2E-1".encode_utf16().collect();
-        let instructions = Parser::new(Input::Utf16(&input)).parse(false).unwrap();
+        let instructions = parse_instructions(Input::Utf16(&input), false).unwrap();
         assert_eq!(
             instructions[0],
             PathInstruction::MoveTo {

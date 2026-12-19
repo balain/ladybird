@@ -181,8 +181,7 @@ void show_search_results_pages_as_searches(StringView query, Vector<Autocomplete
 static Optional<URL::URL> url_of_suggestion(AutocompleteSuggestion const& suggestion)
 {
     // NB: Most rows hold serialized URLs. The row for the text as typed holds that text, and a learned row holds the
-    //     address as the user typed it, unless they chose a row for it. Only such text is classified, as that looks at
-    //     the file system.
+    //     address as the user typed it, unless they chose a row for it. Only such text is classified.
     Optional<URL::URL> url;
     if (suggestion.source != AutocompleteSuggestionSource::LiteralURL)
         url = URL::Parser::basic_parse(suggestion.text);
@@ -242,9 +241,9 @@ static bool suggestion_destinations_are_the_same(SuggestionDestination const& le
 
 Optional<size_t> index_of_suggestion_with_same_destination(AutocompleteSuggestion const& needle, ReadonlySpan<AutocompleteSuggestion> suggestions)
 {
-    // OPTIMIZATION: The row looked for is usually still there as it was, and working out where the row for the text as
-    //               typed goes looks at the file system, so rows with the same text are looked for first. The muxer
-    //               never gives two rows that go to the same place, so this is still the first that goes there.
+    // OPTIMIZATION: The row looked for is usually still there as it was, and working out where a row goes means parsing
+    //               its text, so rows with the same text are looked for first. The muxer never gives two rows that go
+    //               to the same place, so this is still the first that goes there.
     for (size_t index = 0; index < suggestions.size(); ++index) {
         if (suggestions[index].source == needle.source && suggestions[index].text == needle.text)
             return index;
@@ -419,6 +418,8 @@ static bool are_equivalent_origin_presentations(AutocompleteSuggestion const& le
     auto left_url = URL::Parser::basic_parse(left.text);
     auto right_url = URL::Parser::basic_parse(right.text);
     VERIFY(left_url.has_value() && right_url.has_value());
+    if (left_url->includes_credentials() || right_url->includes_credentials())
+        return false;
     if (!left_url->scheme().is_one_of("http"sv, "https"sv) || !right_url->scheme().is_one_of("http"sv, "https"sv))
         return false;
 
@@ -456,6 +457,8 @@ static void coalesce_equivalent_origin_presentations(Vector<AutocompleteSuggesti
 
         // NB: A remote address has no title or favicon, so a local presentation of the same origin is kept over it.
         auto& existing = representatives[*existing_index];
+        auto can_be_automatically_selected = existing.can_be_automatically_selected || candidate.can_be_automatically_selected;
+        auto can_be_inline_completed = existing.can_be_inline_completed || candidate.can_be_inline_completed;
         if (is_remote_address_meeting_local_row(existing, candidate)) {
             auto relevance = relevance_of_local_row_for_remote_address(existing, candidate);
             if (existing.source == AutocompleteSuggestionSource::RemoteURL)
@@ -464,6 +467,8 @@ static void coalesce_equivalent_origin_presentations(Vector<AutocompleteSuggesti
         } else if (suggestion_is_better(candidate, existing)) {
             swap(existing, candidate);
         }
+        existing.can_be_automatically_selected = can_be_automatically_selected;
+        existing.can_be_inline_completed = can_be_inline_completed;
 
         // NB: A learned row has no favicon or title, so the row kept takes those of the folded row.
         if (!existing.favicon_png.has_value() && candidate.favicon_png.has_value())

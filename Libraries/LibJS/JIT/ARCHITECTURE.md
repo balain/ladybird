@@ -74,9 +74,11 @@ node against. Every pass decides what it may do with a node from its effects alo
   it like any other node that does.
 - **Memory.** `reads` and `writes`: sets of abstract locations (`ir::Locations`): `FRAME`,
   `NAMED_SLOTS` (property values), `SHAPES` (shapes and prototypes), `ELEMENTS` (element values),
-  `ELEMENT_COUNTS` (element storage kind, length, capacity and the storage offset of typed arrays), `GLOBAL_BINDINGS` and `BINDINGS` (the
-  bindings of declarative environments), `ITERATORS` (the state of iterators), `COLLECTIONS` (the
-  entries of Map, Set, WeakMap and WeakSet objects), and `INTERRUPT`, which only `CheckInterrupt`
+  `ELEMENT_COUNTS` (element storage kind, length and capacity), `TYPED_ARRAY_STORAGE` (typed array
+  lengths and cached storage offsets), `GLOBAL_BINDINGS` and `BINDINGS` (the bindings of
+  declarative environments), `ITERATORS` (the state of iterators), `COLLECTIONS` (the
+  entries of Map, Set, WeakMap and WeakSet objects), `HOST_FIELDS` (fields of wrapped host objects
+  and their cached wrappers), and `INTERRUPT`, which only `CheckInterrupt`
   writes, so that loop invariant code motion leaves it in its loop and nothing else cares. Passes ask
   one question: whether one node's writes intersect another's reads. `runs_code`: may run other
   code, which may write anything, or invalidate the compiled code. The op table below names the
@@ -102,7 +104,7 @@ can resume inside the callee. Speculation gates identify the executable as well 
 ### 3.2 Refinements
 
 A node that relies on a check takes the check's value as its input, never the checked value
-itself. Checks that exit (`CheckObject`, `CheckShape`, `CheckValue`, `CheckClosure`,
+itself. Checks that exit (`CheckObject`, `CheckObjectOrNull`, `CheckShape`, `CheckValue`, `CheckClosure`,
 `CheckAccessorFunction`, `CheckElements`, `CheckTypedArray`, `CheckArray`,
 `CheckNonNegativeInt32`, `CheckIdentityComparable`, `CheckAppendableArray`, `CheckBounds`,
 `CheckTypedArrayStorage`, `CheckNotHole`, `CheckInitialized`) have their input 0 as their value,
@@ -152,6 +154,7 @@ Exits: E = eager, L = lazy. Every node that can exit has a frame state. "Call" m
 | Float64Binary, Float64Compare, Float64ToInt32, Float64ToUint8Clamped | Float64 arithmetic, comparison as a bool (false for NaN but in inequalities), ToInt32, and ToUint8Clamp. | | | | cse |
 | IsCallable | Whether input 0 is a function object. | | | | cse |
 | Typeof, TypeofIs | `typeof` of input 0, or whether it is one kind. | | | | cse |
+| StrictlyEquals | Strict equality or inequality of tagged values, through the runtime, preserving every register. | | | | cse |
 | ToBoolean | Truthiness through the runtime's `to_boolean`; the slow path of `BranchTruthy`. | | | | call, cse |
 | CallFloat64Function | `Math.exp`, `log`, `sin`, `cos`, `tan` and `pow` of float64 values, through the runtime's function of doubles for each, which only computes. | | | | call, cse |
 | PrimitiveToString, ToObject | ToString of a primitive, and ToObject of a primitive (but undefined and null) as a builtin of the running realm makes it (else the empty value), through the runtime. | | | | call, allocates |
@@ -159,7 +162,7 @@ Exits: E = eager, L = lazy. Every node that can exit has a frame state. "Call" m
 | CallArraySplice | `Array.prototype.splice` of a plain packed array with int32 start and delete count and up to three inserted values, through the runtime without a native frame. The inserted values are passed on the native stack, where GC can see them. The helper checks the receiver, prototype chain and default species before allocating the removed-elements array and moving the suffix in bulk; it returns the empty value without observable effects for other cases, which take the call's slow path. | | Named, Elements | Elements | call, allocates |
 | ArrayCreate | `new Array(length)` as the running realm's `Array` constructor makes it, through the runtime. | | | | call, allocates |
 | **Checks** | | | | | |
-| CheckObject, CheckValue, CheckClosure, CheckIdentityComparable | Exit unless input 0 is an object, a given value, a closure of a given function, or identity comparable. The value is input 0, refined (section 3.2). | E | | | cse |
+| CheckObject, CheckObjectOrNull, CheckValue, CheckClosure, CheckIdentityComparable | Exit unless input 0 is an object, an object or null, a given value, a closure of a given function, or identity comparable. The value is input 0, refined (section 3.2). | E | | | cse |
 | CheckShape | Exits unless the object has one of the shapes. The value is the object, refined. | E | Named | | |
 | CheckPrototypeChainValid | Exits unless a prototype chain validity cell is still valid. | E | Named | | |
 | CheckAccessorFunction | Exits unless an accessor property holds a given getter or setter. The value is the object, refined. | E | Named | | |
@@ -180,16 +183,18 @@ Exits: E = eager, L = lazy. Every node that can exit has a frame state. "Call" m
 | StoreNamed | Stores an existing named property; exits for accessors, unless it `holds_data` like a `LoadNamed`. | E unless `holds_data` | Named | Named | |
 | AddNamed | Adds a property to a fresh object and gives it the new shape. | | Named | Named | |
 | LoadAccessorFunction | The getter or setter of an accessor property. | E | Named | | |
+| LoadDirectGetter | Reads a field after checking the getter and receiver class. Exits where the getter needs to run. After an exit at the access, `CallNativeAccessor` tries the same load with a native call as its fallback. | E | Host fields unless immutable | | |
 | HasInPrototypeChain | Whether input 1 is on input 0's prototype chain (the OrdinaryHasInstance loop). | E | Named | | |
-| LoadElementAt, StoreElementAt | An element of a known elements kind at an index in bounds, without checks; holes load as the empty value. Typed arrays load int32 or float64 and store int32 (integer kinds) or float64; their accesses take the `TypedArrayDataAddress` of the typed array in place of the object, and address their element at it plus the zero-extended index, scaled. | | (Load) Elements | (Store) Elements | |
-| LoadTypedArrayLength | The length of a typed array, or 0 while its data is not cached (detached or resizable buffers). | | Elements | | |
-| LoadTypedArrayDataOffset | The offset of the cached data of a typed array in the primitive storage cage, invalid while its data is not cached. Calls that may detach a buffer invalidate it; stores of elements in bounds do not. | | Elements | | |
-| TypedArrayDataAddress | The address of the elements of a typed array: the base of the primitive storage cage, a constant of the process, plus its storage offset (input 0, a `LoadTypedArrayDataOffset` or its `CheckTypedArrayStorage` where a fixed length bounds the index, which the verifier enforces) masked into the cage. Whatever the offset, accesses at a zero-extended 32-bit index scaled by at most 8 from it stay within the cage or the 32 GiB guard region LibGC reserves past it. | | | | cse |
+| LoadElementAt, StoreElementAt | An element of a known elements kind at an index in bounds, without checks; holes load as the empty value. Typed arrays load int32 or float64 and store int32 (integer kinds) or float64; their accesses take the `TypedArrayDataAddress` of the typed array in place of the object, and address their element at it plus the zero-extended index, scaled. They also take the address of the typed array as their last input, which no code reads: it keeps the typed array alive up to the access (see 3.5). | | (Load) Elements | (Store) Elements | |
+| LoadTypedArrayLength | The length of a typed array, or 0 while its data is not cached (detached or resizable buffers). | | Typed array storage | | |
+| LoadTypedArrayDataOffset | The offset of the cached data of a typed array in the primitive storage cage, invalid while its data is not cached. Calls that may detach or resize a buffer invalidate it. Growing an ordinary array preserves it. | | Typed array storage | | |
+| TypedArrayDataAddress | The address of the elements of a typed array: the base of the primitive storage cage, a constant of the process, plus its storage offset (input 0, a `LoadTypedArrayDataOffset` or its `CheckTypedArrayStorage` where a fixed length bounds the index, which the verifier enforces) masked into the cage. Whatever the offset, accesses at a zero-extended 32-bit index scaled by at most 8 from it stay within the cage or the 32 GiB guard region LibGC reserves past it. It keeps no typed array alive: only typed array element accesses may use it, with the typed array (see 3.5). | | | | cse |
 | CheckAppendableArray | Exits unless `push` can append to the array without observable steps. The value is the array, refined. | E | Any | | |
 | LoadElementsLength, LoadElementsCapacity | The array-like size, and the room of packed or holey storage (which holey elements may have less of than their size). | | Elements | | |
-| ProbePropertyCache | The data property (own or of an unchanged prototype chain), or `undefined` for a missing one, that the instruction's property lookup cache has for the object, like `GetById` reads it; the empty value if none. The runtime probes the other entries out of line. One atomic read of a cache the interpreter keeps changing. | | Named | | saves GPRs |
+| ProbePropertyCache | The cached data property (own or of an unchanged prototype chain), `undefined` for a missing one, or the empty value for a miss. For a direct getter, also reads its field after checking the actual getter and receiver class. The runtime probes the other entries out of line. | | Named, host fields for direct getters | | saves GPRs |
+| ProbeDirectIndexedGetter | A cached object at an integer index of a host object, or the empty value on a miss. | | Host fields | | |
 | ProbeKeyedCache | The own data property, or `undefined` for a missing one, that the keyed cache or the VM's keyed cache has for the object and key; the empty value if none. | | Named | | |
-| ProbePropertyStore, ProbeKeyedStore | Stores (or adds) the property through such an entry, like `PutById` and `PutByValue`, as a bool telling whether it did. The named one also probes through the runtime, outside inlined callees. | | Named | Named | allocates, saves GPRs |
+| ProbePropertyStore, ProbeKeyedStore, ProbeFieldDefinition | Stores (or adds) the property through such an entry, like `PutById`, `PutByValue` and `DefineField` (of a field whose name differs between evaluations of the class), as a bool telling whether it did. The named one also probes through the runtime, outside inlined callees. | | Named | Named | allocates, saves GPRs |
 | ProbeGlobalCache, ProbeGlobalStore | The global variable a global variable cache is for (a data property of the global object of the cached shape, or an initialized binding of the global declarative environment), like `GetGlobal` and `SetGlobal`; the empty value, or false, where the cache does not apply. Inputs: the realm and the executable (and for stores, the value first). | | Any | (Store) Any | |
 | ProbeHasProperty | Whether the object has the property the key names, as its own (`hasOwnProperty`) or at all (`in`), where the VM can tell without running code: from the VM's keyed cache and, for `in`, the elements inline, and from the runtime's lookup out of line; the empty value otherwise. | | Any | | saves GPRs |
 | AppendElement | Appends an element below the capacity. | | Elements | Elements | |
@@ -198,14 +203,14 @@ Exits: E = eager, L = lazy. Every node that can exit has a frame state. "Call" m
 | **Strings and for-in** | | | | | |
 | StringLength, LoadStringCodeUnit | The length of a string, and a code unit of a readable string at an index in bounds, which the refinements of their branches establish. Strings never change. | | | | cse |
 | SingleCharacterString | The VM's string of an ASCII code unit (refined below 128). | | | | cse |
-| StringsEqual | Whether two strings are equal, as a tagged boolean, or the empty value where only the slow path can tell. | | | | cse |
+| StringsEqual | Equality or inequality of two strings. May compare their contents out of line through the runtime. | | | | cse |
+| StringEqualsValue | StringsEqual for a string and a value, which need not be a string. | | | | cse |
 | ConcatenateStrings | The concatenation of two strings, a rope or a cached short string, or the empty value where only the slow path makes it. If it is a `key` (`ConcatenateKeyStrings` in dumps), it is the string that the same two strings made when it became a property key before, where the VM remembers that, which the caches of keyed accesses know. | | | | allocates |
 | IntegerToString | The VM's cached string of an int32, or the empty value. | | | | cse |
 | LoadPropertyIteratorKeyCount, LoadPropertyIteratorKey | The keys of a property iterator cache, at an index refined to be in bounds. The keys never change. | | | | cse |
 | OpenArrayIteration | `GetIterator` in fast array mode, through a runtime call that preserves every register: the iterable, if it is an array that iterates with `%Array.prototype.values%` and whose array iterators have the builtin `next`, or the empty value. The iteration then keeps the index of the next element in the iterator operand and the array in the next operand, and makes no iterator. | | Any | | |
 | LoadArrayIteratorArray, LoadArrayIteratorIndex | The iterated array (`undefined` once done) and the low 32 bits of the next index of an array iterator (a `Repr::Pointer` that `BranchCondition::ArrayIterator` established is one). | | Iterators | | |
 | StoreArrayIteratorIndex, FinishArrayIterator | Sets the next index of an array iterator, or makes it done. | | | Iterators | |
-| LoadGeneratorCompletionType, LoadGeneratorCompletionValue | The type (as an int32) and the value of the completion a generator object (which a branch on `GeneratorObject` established it is) resumed with. | | Iterators | | |
 | LoadGlobalBinding | A binding of the global declarative environment; exits while uninitialized. | E | Global | | cse |
 | StoreGlobalBinding | Stores a mutable global binding; exits while uninitialized. | E | Global | Global | |
 | **Allocation** | | | | | |
@@ -216,7 +221,7 @@ Exits: E = eager, L = lazy. Every node that can exit has a frame state. "Call" m
 | **Frames and environments** | | | | | |
 | InitializeFrame, EnsureFrameInitialized | The `Enter` bytecode: publishes the frame, empties the registers and locals, copies the constants (the second only if the frame is not initialized yet). | | | Frame | |
 | PublishFrame | Makes the frame the running execution context, which direct calls leave to their callee's code. | | | Frame | |
-| Suspend | Records where the frame's generator or async function resumes (a continuation, or none once it completes) and what the value it returns is (yielded, an iterator result, or awaited), right before the `Return` of a `Yield`, `YieldIteratorResult` or `Await` (section 4.1). | | Frame | Frame | |
+| Suspend | Records where the frame's generator or async function resumes and what the value it returns is (yielded, an iterator result, or awaited), right before the `Return` of a `Yield`, `YieldIteratorResult` or `Await` (section 4.1). | | Frame | Frame | |
 | LoadFrameField | A field of the running execution context (an environment, the realm, the executable) as a pointer. The builder loads each once per path, until an instruction may replace it. | | Frame | | |
 | SetLexicalEnvironment | Makes a cell value the frame's lexical environment; its value is the environment's pointer. | | Frame | Frame | |
 | LeavePrivateEnvironment | Makes the private environment's outer one the frame's. | | Frame | Frame | |
@@ -225,20 +230,19 @@ Exits: E = eager, L = lazy. Every node that can exit has a frame state. "Call" m
 | LoadOuterEnvironment | The outer environment of an environment, which never changes. | | | | cse |
 | LoadEnvironmentBinding | A binding of a declarative environment, or the empty value while it is uninitialized. | | Bindings | | |
 | StoreEnvironmentBinding | Stores a binding of a declarative environment. | | | Bindings | |
-| AppendEnvironmentBinding | Appends the uninitialized binding a declarative environment's shape has next, where a branch on `NextBindingOfShape` found room. | | | Bindings | |
 | ArgumentCount | The running frame's passed argument count. | | Frame | | cse |
 | LoadArgument | `arguments[i]` of an arguments object never created; exits out of range. | E | Frame | | cse |
 | SliceArguments | `Array.prototype.slice.call(arguments, start)` of an arguments object never created. | E | Frame | | call, allocates |
 | **Calls** | | | | | |
 | CallDirect | A `Call` to its feedback's ECMAScript target, entering its code directly. | L, throws | Any | Any | call, allocates |
-| CallNative | A `Call` to its feedback's raw or capturing native target, in the interpreter's lightweight frame. Capturing functions enter through a thunk that reads the function from that frame. | L, throws | Any | Any | call, allocates |
-| CallNativeAccessor | The raw native getter (of a `GetById` or `GetLength`) or setter (of a `PutById`) that the checks before it established the property has, called like `CallNative` calls its target. A getter of a platform object attribute backed by a field reads the main world wrapper it would return inline where there is one, if the interpreter validated the cache entries for that. The getter's result (for the setter, its result too). | L, throws | Any | Any | call, allocates |
+| CallNative | A `Call` to its feedback's raw or capturing native target, in the interpreter's lightweight frame, or of `Function.prototype.call` to the native target it forwarded to, with the arguments shifted. Capturing functions enter through a thunk that reads the function from that frame. | L, throws | Any | Any | call, allocates |
+| CallNativeAccessor | The raw native getter (of a `GetById` or `GetLength`) or setter (of a `PutById`) that the checks before it established the property has, called like `CallNative` calls its target. For a direct getter, tries the guarded field load before calling the getter. The getter's result (for the setter, its result too). | L, throws | Any | Any | call, allocates |
 | CallForwardingArguments | `f.apply(this, arguments)` with an arguments object never created. | L, throws | Any | Any | call, allocates |
 | CallSlowPath | One bytecode instruction through the interpreter's slow path, on SSA operands, with SSA outputs, with a frame state after the instruction. `saves_registers`: in a cold block, preserving every register. | L unless it saves registers; throws per opcode | Any | Any | call unless it saves registers; allocates |
 | SlowPathOutput | A further output of the `CallSlowPath` right before it, which is its input (the verifier checks that it follows it). | | | | |
 | Generic | One instruction through its slow path, on frame memory only. Left for instructions that read the whole frame (`eval`, `CreateArguments`, ...) and reads of an arguments object never created. | L, throws per opcode | Any | Any | call, allocates |
 | **Control** | | | | | |
-| Jump, Branch, BranchTruthy, BranchOnPc | Unconditional and conditional control flow. `Branch` conditions include `ElementsKind` (as `CheckElements` checks), `IndexInBounds` (as `CheckBounds` checks), `MagicalLength`, `Extensible`, `ArrayIterator` (whether an object is an array iterator over values), `BindingMutable` (whether a binding of a declarative environment is mutable, which never changes) and `NextBindingOfShape` (whether an environment can append the binding its shape has next). Code generation fuses a probe with the branch on its result where the result is not live into the branch's target for failure. | | | | |
+| Jump, Branch, BranchTruthy, BranchOnPc | Unconditional and conditional control flow. `Branch` conditions include `ElementsKind` (as `CheckElements` checks), `IndexInBounds` (as `CheckBounds` checks), `MagicalLength`, `Extensible`, `ArrayIterator` (whether an object is an array iterator over values) and `ProxyObject`. Code generation fuses a probe with the branch on its result where the result is not live into the branch's target for failure. | | | | |
 | ShapeSwitch | Continues at the case of the object's shape; exits for other shapes. Each case starts with a `Refine` on `Shape` of the object. | E | Named | | |
 | Return | Returns input 0. | | | | |
 | Exit | Exits to the interpreter unconditionally. | E | | | |
@@ -248,6 +252,34 @@ Exits: E = eager, L = lazy. Every node that can exit has a frame state. "Call" m
 
 To be written: tagged values, unboxed int32, float64 and bool, pointers, where boxing happens
 (`passes/representation.rs`), and what frame states accept.
+
+### 3.5 What keeps a cell alive
+
+The garbage collector scans the native stack and the saved registers conservatively. It finds a
+cell through a tagged value that holds it or through an address of the cell or into it (`CellAddress`,
+`StringAddress`, the environment pointers), and through nothing else: no address into memory that a
+cell owns but that is outside the cell, like the bytes of an ArrayBuffer in the primitive storage
+cage or the elements of an array.
+
+A cell is therefore alive in compiled code exactly as long as a value that holds it or its address
+is: an input of a node that is still to run, or a value of a frame state. A value computed from a
+cell that is neither (a **derived address**) says nothing to the collector, and passes move such
+values freely: out of loops, onto other paths, past the last use of the cell they came from. Once
+that last use is gone, the register allocator drops the cell, and the next allocation may free what
+the derived address points into.
+
+So the rule is: **a node that accesses memory through a derived address takes the cell that owns the
+memory as an input too.** The input generates no code (`InputConstraint::Anywhere`); it only makes
+the cell live up to the access, wherever the address was computed. `TypedArrayDataAddress` is the
+only derived address in the IR. The typed array `LoadElementAt` and `StoreElementAt` take the address
+of the typed array as their last input, and the verifier rejects every other use of a
+`TypedArrayDataAddress`, as well as an access without its typed array. A new op whose value is an
+address the collector does not know needs the same two things: an owner input on everything that
+uses it, and a verifier rule that nothing else does.
+
+Within the lowering of one node, temps may hold such addresses (the elements of an array, the
+property storage of an object), as the object they belong to is an input of the node and stays
+where it is until the node is done.
 
 ## 4. Frame states, sites and the translator
 
@@ -310,29 +342,21 @@ without such a node after them keep the objects among legacy arguments allocated
 
 ### 4.1 Generators and async functions
 
-A generator runs in its own frame, which it keeps while it is suspended. Compiled code suspends it
-like the interpreter's `Yield` and `YieldIteratorResult` do: `StoreSlot`s put every slot live at
-the continuation in frame memory, `Suspend` records the continuation in the frame, and `Return`
-returns the yielded value to the runtime. So a suspended generator's frame is the frame the
-interpreter would have left, whichever of the two ran it.
+Generators and async functions keep their frame while suspended. Each `Yield`, `YieldIteratorResult`
+or `Await` ends a block. Its continuation starts at the next instruction. Compiled code puts the
+slots live at the continuation in frame memory with `StoreSlot`s. `Suspend` records the next pc
+and the kind of suspension in the frame, then `Return` returns the value to the runtime.
 
-Async functions and async generators are generators to the runtime: `AsyncFunctionDriverWrapper`
-and `AsyncGenerator` resume them the same way, and their `Await` suspends them like a `Yield`, except
-that `Suspend` marks the value as awaited (`yield_is_await`), which tells an async generator to
-await it rather than yield it.
+Each continuation gets a resume entry (`builder/osr.rs`), like an on-stack replacement entry.
+This block has no predecessors, loads the slots live there from the frame and jumps to the
+continuation's block. Both kinds of entry are listed in `Graph::osr_entries` by pc.
+`Vm::resume_suspended_bytecode()` puts the completion type in the accumulator and its value in
+the return value slot. `run_executable()` enters compiled code at the resume entry if the
+executable has code with one there, and interprets the continuation otherwise.
 
-Each continuation then gets a resume entry (`builder/osr.rs`), like an on-stack replacement entry:
-a block without predecessors that loads the slots live there from the frame (the accumulator the
-runtime resumes with among them) and jumps to the
-continuation's block, which nothing else in compiled code reaches. Both kinds of entry are listed in
-`Graph::osr_entries` by pc, since both continue a frame whose memory holds every value at that pc.
-`GeneratorObject::execute()` runs the generator from its continuation through `run_executable()`,
-which enters compiled code at the resume entry if the executable has code with one there, and
-interprets it otherwise. A continuation starts by reading the completion the generator resumed
-with (`GetCompletionFields`), which compiled code loads from the generator object; an async
-generator's completion comes from its `AsyncGenerator` through the slow path. The function's start
-is compiled like any function's: its `Enter`, and for generators and async generators the initial
-`Yield`. Async functions have no initial `Yield`; their call runs the body until it first awaits.
+Generators and async generators suspend at an initial `Yield` before the body runs. An async
+function runs in its call's frame until an await schedules a job. Its `AsyncFunctionDriverWrapper`
+keeps a copy of that frame for all subsequent resumptions.
 
 ### 4.2 Exception handlers
 
@@ -484,6 +508,17 @@ explicitly:
 - The interpreter calls the runtime functions in `interpreter::runtime_functions` with the Win64
   convention on Windows, so `runtime_function_addresses()` gives JIT code System V forwarders to
   them there.
+- Raw native functions have the calling convention of the platform, since embedders write them in
+  C++. Where that returns their completion in two registers, JIT code calls them as it calls
+  anything else. On Windows and on x86-64 macOS they take a pointer to the completion first
+  (`RawNativeResult::Memory`), and `call_with_result_pointer()` makes the call the way the platform
+  does: with room for the completion on the stack, and on Windows with the arguments in RCX and RDX
+  below the 32 bytes a callee may use.
+- Windows has no per-thread write protection for code, unlike the protection keys of Linux and the
+  `MAP_JIT` toggle of macOS, and changing page protections around every install costs two system
+  calls that interrupt every processor the process runs on. So the pages of JIT code are committed
+  writable and executable when code is first written to them, and stay that way
+  (`Chunk::commit_pages()` in `jit/executable_memory.rs`), as other engines do there.
 - Windows commits a thread's stack as code touches its guard pages, so JIT code that moves the
   stack pointer goes through `emit_prologue()` or `allocate_stack()`, which touch the pages on the
   way down (with the stack probes in `asm::x86_64`, which the Wasm JIT shares). Code that moves it
@@ -506,6 +541,16 @@ before, loads of the binding stay plain loads; for a captured binding, that hold
 loads. Closures are counted where they are created (`SharedFunctionInstanceData::closure_count()`),
 so compiled code only copies closure templates of functions that have several closures already.
 
+**Imports.** An executable belongs to one module, whose imports name the same bindings for good once
+the module is linked, as do the exports of a module namespace object. The snapshot records what each
+import that the code reads gives (`ExecutableSnapshot::imports`), and each export that it reads from
+an imported namespace object (`ExecutableSnapshot::namespace_exports`), which needs no property
+lookup cache. Namespace objects, and the values of initialized immutable bindings, are constants
+without any check. A mutable binding, like that of a function declaration, is loaded from the
+environment of the module that declares it, as `LoadEnvironmentBinding` of a constant environment,
+so that stores of code inlined from that module are known to change it, and an object that it held is
+speculated on as above. Reads of bindings that were not initialized yet stay generic.
+
 **Methods of prototypes.** A property lookup cache entry that found an object in a prototype (like
 a method) is a constant to the builder. Where the prototype's shape watches the property's slot
 (`PropertyCacheEntrySnapshot::prototype_property_watchpoint`), the code depends on the slot's
@@ -522,6 +567,20 @@ bring the constants, each inlined call starts on its edges, which keep what the 
 where it could inline none of them. Callees that are small but for moves and jumps
 (`OpCode::is_free_when_inlined()`) are always inlined, whatever the budget, except as cases of
 such calls, which may each inline several and nest.
+
+**Fresh closures.** When a call targets a closure allocated in the graph, inlining can also remove
+the allocation. If any of the instruction budget remains, the builder can inline such a call even
+if the callee uses more than remains. The per-callee size limit still applies and the full cost
+counts against the budget for later calls.
+
+**Class fields.** Constructors add private methods and fields with instructions of their own
+(`AddPrivateMethods`, `CallFieldInitializer`, `DefineField`), so an exit from an initializer continues
+the construct in the interpreter like any other. An inlined construct of a base constructor knows the
+shape `this` starts with, so the snapshot works out every addition ahead
+(`ConstructTarget::private_methods`, `ConstructTarget::field_definitions`), whatever the caches of the
+constructor saw of its other subclasses. Anywhere else, and once an initializer changed the shape of
+`this`, `DefineField` goes by its property lookup cache. An entry for a private or computed name has
+the constructor as its key, because these names differ between evaluations of the class.
 
 **Shapes the caches learned.** A speculation that failed is never made again at the same place,
 with one exception: a `BadShape` exit at an instruction whose property lookup cache the code
@@ -631,9 +690,65 @@ LIBJS_JIT=threshold=100,help ./Build/release/bin/js script.js
 | `inline-budget=N`       | 250     | How many bytecode instructions the inlined callees of one compile may have together.                               |
 | `inline-max-size=N`     | 30      | How many bytecode instructions one inlined callee may have.                                                        |
 | `inline-depth=N`        | 5       | How deeply inlined calls may nest; 0 turns inlining off.                                                           |
+| `no-hints`              | off     | Do not keep what the JIT learned about the functions of cached scripts, nor use it when they run again. |
 
 The thresholds are the knobs for tuning: `threshold=0,warmup=0` compiles every function at its first
 call (without feedback), and larger values compile less and later.
+
+Unless `no-hints` is given, the JIT keeps what it learned about the functions of scripts that the
+embedder gives a hint key, as the browser does for scripts in its cache of compiled scripts, in one
+table per process (`Libraries/LibJS/Rust/src/jit_hints.rs` and `jit/hints.rs`). A hint is found by
+the partition of the HTTP cache, a fingerprint of the script's content, the function's row in the
+script and its bytecode length, so the same content compiled again in the same partition finds it.
+It says whether the function got code, an 11-bit fingerprint of the feedback that code used,
+whether compilation was refused, a compile floor, and up to fourteen exit sites. The fingerprint
+describes cache tiers, property offsets, call patterns and observed types. It holds no identities.
+The invocation finishing warm-up starts collecting feedback. On the next entry the JIT checks for
+a match, then checks at increasing intervals if the feedback differs, up to the regular threshold.
+Without warm-up, the first check leaves more than one boosted call's worth of profiling budget,
+since entry charges the budget before the body runs. A match, including a collision, only changes
+when the compiler takes its snapshot. The compiler still needs the current executable's feedback.
+
+The first code leaves out the speculations that exited
+before, and a refused function stays refused. Only a refusal for what the code is, like bytecode the
+JIT does not handle, goes into the hint, never one for what happened in a run, like too many
+discards. The first code of a function leaves out a bad shape speculation at an exit site from a
+hint, whatever the property lookup cache there learned before, and later code speculates there again
+once the cache has more shapes than both that first code and the largest failed check in the hint.
+The hint keeps the count in the site's feedback byte. With `dump-feedback`, a hint
+leaves alone when a function is compiled and whether it is refused. When code compiled early from a
+hint is discarded because a speculation failed, the floor rises to 100 invocations after the point
+where that code was compiled, but not past the tier-up threshold. A floor past 1016 invocations does
+not fit, and then the function is never compiled earlier than without the hint. A function with a floor compiles at the floor,
+subject to the regular budget. Each successful install replaces the fingerprint and keeps the floor.
+
+Where an exit met a type, element kind or callee that the feedback keeps, the hint also keeps 8
+bits of that feedback, which the next run ORs into its own before the first compile, so that its
+first code makes the speculation that a recompile made in the last run. The exit is noted before
+the interpreter records what it met, so that observation reaches the hint with the next install,
+discard or refusal. A run that ends before one of those leaves the site with the feedback from
+before the exit, which keeps the failed speculation out all the same.
+
+Property lookup caches that went megamorphic, of the first 16 of a function, start megamorphic in
+the next run when the function got code in the last one. A megamorphic cache makes compiled code
+look its entries up instead of speculating on a shape, so it causes no exits, and the hint keeps
+these bits through discards.
+
+The table has 8192 entries and allocates 192 KiB when the first hint is written. Each entry
+keeps its two latest exit sites. Each set has room for twelve older sites shared by its eight
+entries. The last entry written with more than two sites gets that space, so a function that
+exits on several paths can remember them across runs without enlarging every entry.
+It keeps only hints that change something, and a full set of 8 entries forgets a hint of a function
+without code first, then the hint used the longest time ago. Functions look for their hint once
+they are done warming up, so cold functions spend nothing on hints. A key can find the hint of
+another function, so a function checks a found hint against its bytecode before it uses it, and
+forgets one that does not fit before it writes its own. WebContent clears the hints when it clears
+the HTTP memory caches of all its threads. Hints are never written to disk, hold no pointers, and
+only change when functions are compiled and what their code speculates on, never what a program
+computes. `hint-stats` prints what they did at powers of two of the evictions, when a VM goes away,
+and after `js` ran a script. WebContent destroys the VM of a dedicated worker when the worker
+closes, which prints a report, but keeps its window VM until the process exits, like the `js` REPL
+keeps its VM, so those print only at evictions.
 
 Options for debugging the JIT:
 
@@ -642,9 +757,10 @@ Options for debugging the JIT:
 | `dump-ir`            | Print the IR of every compile.                                                                  |
 | `dump-passes`        | Print the IR after building it and after every pass.                                            |
 | `dump-asm`           | Print the machine code of every compile.                                                        |
-| `dump-feedback`      | Print the interpreter feedback of each function the first time it gets hot.                     |
+| `dump-feedback`      | Print the interpreter feedback of each function the first time it gets hot, which JIT hints then neither move nor prevent. |
 | `verify-ir`          | Check the IR, the register allocation and the lowerings (sections 6 and 7), also in release builds.|
 | `log-exits`          | Print every exit from compiled code to the interpreter, and every discard of compiled code.     |
+| `hint-stats`         | Print what the JIT hints did in one line, at evictions, when a VM goes away and after `js` ran a script (see above). |
 | `perf-map`           | Describe compiled code in `/tmp/perf-<pid>.map` for `perf`.                                     |
 | `coverage=DIRECTORY` | Write what compiled code contained and did into `DIRECTORY`, one JSON file per VM.              |
 

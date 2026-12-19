@@ -6,7 +6,8 @@
 
 use super::{
     ClipNode, ClipNodeData, ClipNodeIndex, ClipPathData, CompositorScrollTable, EffectNode, EffectNodeData,
-    EffectNodeIndex, SpatialData, SpatialNode, SpatialNodeIndex, VISUAL_VIEWPORT_NODE_INDEX, VisualContextTree,
+    EffectNodeIndex, SpatialData, SpatialNode, SpatialNodeIndex, VISUAL_VIEWPORT_NODE_INDEX, VisualContextNodeSink,
+    VisualContextTree,
 };
 use crate::host::FfiVisualAnimationTransformOperationKind;
 use crate::visual_animation::{
@@ -103,7 +104,7 @@ impl Decode for EffectNode {
         Ok(Self {
             parent: decoder.decode()?,
             spatial: decoder.decode()?,
-            local_clip: decoder.decode()?,
+            output_clip: decoder.decode()?,
             data: decoder.decode()?,
         })
     }
@@ -198,26 +199,27 @@ impl VisualContextTree {
         if !clip_order.back_edges.is_empty() || !clip_order.dangling_references.is_empty() {
             return false;
         }
-        // Starting clips are local facts and may cross along the effect chain. The
-        // display list's replay plan derives nested output clips from its actual runs.
+        let effect_order = self.effect_dependency_order_with_back_edges();
+        if !effect_order.back_edges.is_empty() || !effect_order.dangling_references.is_empty() {
+            return false;
+        }
         for node in &self.effect_nodes {
             if !spatial_reference_is_consistent(node.spatial, node.data.is_live()) {
                 return false;
             }
-            if node.data.is_live() && !self.clip_is_none_or_live(node.local_clip) {
+            if node.data.is_live()
+                && (!self.clip_is_none_or_live(node.output_clip)
+                    || !self.clip_is_ancestor_or_self(self.effect_output_clip(node.parent), node.output_clip))
+            {
                 return false;
             }
-        }
-        let effect_order = self.effect_dependency_order_with_back_edges();
-        if !effect_order.back_edges.is_empty() || !effect_order.dangling_references.is_empty() {
-            return false;
         }
         // Plane clips are pushed immediately above this root isolation layer.
         if let Some(effect) = self.root_isolation_effect {
             let Some(node) = self.effect_nodes.get(effect.0 as usize) else {
                 return false;
             };
-            if !matches!(node.data, EffectNodeData::Effects(_)) || !node.parent.is_none() || !node.local_clip.is_none()
+            if !matches!(node.data, EffectNodeData::Effects(_)) || !node.parent.is_none() || !node.output_clip.is_none()
             {
                 return false;
             }
@@ -369,7 +371,6 @@ mod tests {
                 border_box_size: size(800.0, 50.0),
                 scrollport_size: size(800.0, 600.0),
                 containing_block_region: FloatRect::new(0.0, 0.0, 800.0, 2000.0),
-                needs_parent_offset_adjustment: true,
                 inset_top: Some(0.0),
                 inset_bottom: Some(2.5),
                 box_node_id: UniqueNodeId(41),
@@ -384,6 +385,7 @@ mod tests {
                 border_box_size: size(800.0, 10.0),
                 scrollport_size: size(800.0, 600.0),
                 containing_block_region: FloatRect::new(0.0, 100.0, 800.0, 50.0),
+                containing_block_sticky: Some(outer_sticky),
                 non_scrolling_scroll_container: NodeSlotId { index: 7 },
                 inset_right: Some(1.0),
                 inset_left: Some(3.0),
@@ -638,6 +640,7 @@ mod tests {
             scroll_node_index: viewport,
             parent_scroll_node_index: VISUAL_VIEWPORT_NODE_INDEX,
             scrollport_rect: IntRect::new(0, 0, 800, 600),
+            page_step: FloatPoint { x: 760.0, y: 460.0 },
             min_scroll_offset: FloatPoint { x: -12.5, y: 0.0 },
             max_scroll_offset: FloatPoint { x: 42.25, y: 1200.0 },
             scroll_node_kind: CompositorScrollNodeKind::Viewport,
@@ -835,14 +838,16 @@ mod tests {
         rejected(|tree| std::sync::Arc::make_mut(&mut tree.compositor_scroll_table.snap_areas)[0].align_x = 4);
         rejected(|tree| std::sync::Arc::make_mut(&mut tree.compositor_scroll_table.snap_areas)[0].align_y = 4);
         for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            for coordinate in 0..4 {
+            for coordinate in 0..6 {
                 let mut tree = tree_with_compositor_scroll_table();
                 let node = &mut node_records(&mut tree)[0];
                 match coordinate {
                     0 => node.min_scroll_offset.x = value,
                     1 => node.min_scroll_offset.y = value,
                     2 => node.max_scroll_offset.x = value,
-                    _ => node.max_scroll_offset.y = value,
+                    3 => node.max_scroll_offset.y = value,
+                    4 => node.page_step.x = value,
+                    _ => node.page_step.y = value,
                 }
                 assert!(VisualContextTree::from_bytes(&tree.to_bytes()).is_err());
             }
@@ -874,8 +879,8 @@ mod tests {
             invalid[offset..offset + 4].copy_from_slice(&u32::MAX.to_ne_bytes());
             assert!(VisualContextTree::from_bytes(&invalid).is_err());
         }
-        for offset in std::iter::once(nodes_start + 48)
-            .chain((nodes_start + 50)..(nodes_start + 57))
+        for offset in std::iter::once(nodes_start + 56)
+            .chain((nodes_start + 58)..(nodes_start + 65))
             .chain((container_start + 36)..(container_start + 40))
             .chain((area_start + 25)..(area_start + 28))
         {
@@ -1114,17 +1119,17 @@ mod tests {
         assert!(nodes_in_tombstone.tombstone_spatial_slot(spatial));
         rejected(&nodes_in_tombstone);
 
-        let mut effect_under_tombstoned_local_clip = fresh();
+        let mut effect_under_tombstoned_output_clip = fresh();
         let output_clip =
-            effect_under_tombstoned_local_clip.append_clip(rect(), ClipNodeIndex::NONE, VISUAL_VIEWPORT_NODE_INDEX);
-        effect_under_tombstoned_local_clip.append_effect(
+            effect_under_tombstoned_output_clip.append_clip(rect(), ClipNodeIndex::NONE, VISUAL_VIEWPORT_NODE_INDEX);
+        effect_under_tombstoned_output_clip.append_effect(
             effects(1.0),
             EffectNodeIndex::NONE,
             VISUAL_VIEWPORT_NODE_INDEX,
             output_clip,
         );
-        assert!(effect_under_tombstoned_local_clip.tombstone_clip_slot(output_clip));
-        rejected(&effect_under_tombstoned_local_clip);
+        assert!(effect_under_tombstoned_output_clip.tombstone_clip_slot(output_clip));
+        rejected(&effect_under_tombstoned_output_clip);
 
         let mut tombstoned_isolation_effect = fresh();
         let isolation_effect = tombstoned_isolation_effect.append_effect(
@@ -1167,7 +1172,7 @@ mod tests {
         tree.append_spatial(scroll(), VISUAL_VIEWPORT_NODE_INDEX);
         tree.append_spatial(unconstrained_sticky(SpatialNodeIndex(1), None), SpatialNodeIndex(1));
         // Clips: c0 at the root, c1 under it in s2. Effects: e0 at the root under no clip, e1 under
-        // e0 begins under local clip c0.
+        // e0 is entered inside c0.
         tree.append_clip(
             ClipNodeData::rect_clip(FloatRect::new(0.0, 0.0, 10.0, 10.0)),
             ClipNodeIndex::NONE,
@@ -1200,13 +1205,13 @@ mod tests {
         child_stored_below_its_parent.clip_nodes[1].parent = ClipNodeIndex::NONE;
         child_stored_below_its_parent.effect_nodes[0].parent = EffectNodeIndex(1);
         child_stored_below_its_parent.effect_nodes[1].parent = EffectNodeIndex::NONE;
-        child_stored_below_its_parent.effect_nodes[1].local_clip = ClipNodeIndex::NONE;
-        child_stored_below_its_parent.effect_nodes[0].local_clip = ClipNodeIndex(1);
+        child_stored_below_its_parent.effect_nodes[1].output_clip = ClipNodeIndex::NONE;
+        child_stored_below_its_parent.effect_nodes[0].output_clip = ClipNodeIndex(1);
         let decoded = VisualContextTree::from_bytes(&child_stored_below_its_parent.to_bytes())
             .expect("acyclic forward references decode");
         assert_eq!(decoded.spatial_dependency_order(), vec![0, 2, 1]);
         assert_eq!(decoded.clip_dependency_order_with_back_edges().order, vec![1, 0]);
-        assert_eq!(decoded.effect_dependency_order(), vec![1, 0]);
+        assert_eq!(decoded.effect_dependency_order_with_back_edges().order, vec![1, 0]);
         assert_eq!(
             super::super::WorldTransforms::new(&decoded, &[], None).transform_rect_to_viewport(
                 SpatialNodeIndex(1),
@@ -1319,9 +1324,13 @@ mod tests {
         effect_spatial_out_of_range.effect_nodes[1].spatial = SpatialNodeIndex(3);
         rejected(&effect_spatial_out_of_range);
 
-        let mut local_clip_out_of_range = hostile_tree();
-        local_clip_out_of_range.effect_nodes[1].local_clip = ClipNodeIndex(9);
-        rejected(&local_clip_out_of_range);
+        let mut output_clip_out_of_range = hostile_tree();
+        output_clip_out_of_range.effect_nodes[1].output_clip = ClipNodeIndex(9);
+        rejected(&output_clip_out_of_range);
+
+        let mut child_outside_parent_output_clip = hostile_tree();
+        child_outside_parent_output_clip.effect_nodes[0].output_clip = ClipNodeIndex(1);
+        rejected(&child_outside_parent_output_clip);
 
         let mut isolation_effect_out_of_range = hostile_tree();
         isolation_effect_out_of_range.root_isolation_effect = Some(EffectNodeIndex(2));

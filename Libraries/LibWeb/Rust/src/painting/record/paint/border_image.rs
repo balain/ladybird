@@ -6,6 +6,7 @@
 
 use crate::css::computed_value_types::ComputedStyleValueHandle;
 use crate::css::style_value::BorderImageSlicePayload;
+use crate::painting::display_list::recorder::ImageBlend;
 use crate::painting::paint_read::PaintRead;
 use crate::painting::record::trace::Observer;
 
@@ -29,7 +30,8 @@ use crate::painting::record::vector_images::{
     VectorImageRenderRequest, VectorImageSource, vector_image_render_geometry,
 };
 use crate::painting::style_queries;
-use libgfx_rust::{AffineTransform, CompositingAndBlendingOperator, FloatRect, FloatSize, IntRect, IntSize};
+use libgfx_rust::image_frame::ImageFrameHandle;
+use libgfx_rust::{AffineTransform, FloatRect, FloatSize, IntRect, IntSize};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Track {
@@ -204,10 +206,30 @@ fn tile_size_for_scaling(tiling: &SliceTiling) -> (i32, i32) {
     )
 }
 
+struct RasterBorderImage {
+    frame_id: ImageFrameResourceId,
+    frame: ImageFrameHandle,
+}
+
+/// The rect in the pixels of `frame` that `rect` in the image's own pixels covers, where the frame may hold the image
+/// at a reduced size.
+fn rect_in_frame_pixels(frame: &ImageFrameHandle, rect: FloatRect) -> FloatRect {
+    let natural_size = frame.natural_size();
+    let scale_x = frame.width() as f32 / natural_size.0.max(1) as f32;
+    let scale_y = frame.height() as f32 / natural_size.1.max(1) as f32;
+    FloatRect::new(
+        rect.x * scale_x,
+        rect.y * scale_y,
+        rect.width * scale_x,
+        rect.height * scale_y,
+    )
+}
+
+/// Draws the part `source_rect` of a raster image, in the image's own pixels, into `dest_rect`.
 #[allow(clippy::too_many_arguments)]
 fn paint_border_image_slice<O: Observer>(
     recorder: &mut PaintRecorder<'_, O>,
-    frame_id: ImageFrameResourceId,
+    image: &RasterBorderImage,
     source_rect: FloatRect,
     dest_rect: IntRect,
     device_tile_size: FloatSize,
@@ -221,24 +243,35 @@ fn paint_border_image_slice<O: Observer>(
     let Some(tiling) = slice_tiling(dest_rect, device_tile_size, repeat_x, repeat_y) else {
         return;
     };
-    let source_size = (
+    recorder.note_image_draw(
+        &image.frame,
+        (source_rect.width, source_rect.height),
+        (tiling.first_tile.width, tiling.first_tile.height),
+        image_rendering,
+    );
+    let natural_source_size = (
         source_rect.width.round_ties_even() as i32,
         source_rect.height.round_ties_even() as i32,
     );
-    let scaling_mode = to_gfx_scaling_mode(image_rendering, source_size, tile_size_for_scaling(&tiling));
+    let frame_source_rect = rect_in_frame_pixels(&image.frame, source_rect);
+    let frame_source_size = (
+        frame_source_rect.width.round_ties_even() as i32,
+        frame_source_rect.height.round_ties_even() as i32,
+    );
+    let scaling_mode = to_gfx_scaling_mode(image_rendering, frame_source_size, tile_size_for_scaling(&tiling));
     let force_dark_role = crate::painting::force_dark::role_for_image(
         ForceDarkRole::Border,
         tiling.first_tile.width,
         tiling.first_tile.height,
         recorder.inputs.device_pixels_per_css_pixel,
-        source_size,
+        natural_source_size,
     );
     recorder.recorder.draw_tiled_decoded_image_frame(
         tiling.first_tile,
         dest_rect,
-        source_rect,
+        frame_source_rect,
         tiling.step,
-        frame_id,
+        image.frame_id,
         scaling_mode,
         tiling.count_x,
         tiling.count_y,
@@ -334,7 +367,7 @@ fn paint_vector_border_image_slice<O: Observer>(
             (tile_width, tile_height),
             tile_size_for_scaling(&tiling),
         ),
-        CompositingAndBlendingOperator::Normal,
+        ImageBlend::NORMAL,
         // NB: The clip to the piece's destination stops a repeat at either end of it.
         Repeat {
             x: tiling.count_x != Some(1),
@@ -344,7 +377,7 @@ fn paint_vector_border_image_slice<O: Observer>(
 }
 
 enum BorderImageContent {
-    Raster(ImageFrameResourceId),
+    Raster(RasterBorderImage),
     Vector(VectorBorderImage),
     Gradient(ResolvedGradientPaint),
 }
@@ -367,8 +400,12 @@ fn paint_gradient_border_image_slice<O: Observer>(
     let Some(tiling) = slice_tiling(dest_rect, device_tile_size, repeat_x, repeat_y) else {
         return;
     };
-    let image_size = recorder.converter.rounded_device_size(source_size);
-    if image_size.width <= 0 || image_size.height <= 0 {
+    let mut image_size = recorder.converter.float_device_size(source_size);
+    if matches!(gradient, ResolvedGradientPaint::Linear(_)) {
+        image_size.width = image_size.width.round();
+        image_size.height = image_size.height.round();
+    }
+    if image_size.is_empty() {
         return;
     }
     let tile = tiling.first_tile;
@@ -381,8 +418,8 @@ fn paint_gradient_border_image_slice<O: Observer>(
         width: (tile.width * scale).ceil().max(1.0) as i32,
         height: (tile.height * scale).ceil().max(1.0) as i32,
     };
-    let source_scale_x = image_size.width as f32 / source_size.width.to_float();
-    let source_scale_y = image_size.height as f32 / source_size.height.to_float();
+    let source_scale_x = image_size.width / source_size.width.to_float();
+    let source_scale_y = image_size.height / source_size.height.to_float();
     let scale_x = tile_size.width as f32 / (source_rect.width * source_scale_x);
     let scale_y = tile_size.height as f32 / (source_rect.height * source_scale_y);
     let transform = AffineTransform::new(
@@ -401,8 +438,8 @@ fn paint_gradient_border_image_slice<O: Observer>(
         &mut recorder.recorder,
         recorder.converter,
         gradient,
-        FloatRect::new(0.0, 0.0, image_size.width as f32, image_size.height as f32),
-        CompositingAndBlendingOperator::Normal,
+        FloatRect::new(0.0, 0.0, image_size.width.ceil(), image_size.height.ceil()),
+        ImageBlend::NORMAL,
         ForceDarkRole::Border,
     );
     recorder.recorder.set_ambient_inline_transform(previous_transform);
@@ -417,7 +454,7 @@ fn paint_gradient_border_image_slice<O: Observer>(
             (tile_size.width, tile_size.height),
             tile_size_for_scaling(&tiling),
         ),
-        CompositingAndBlendingOperator::Normal,
+        ImageBlend::NORMAL,
         Repeat {
             x: tiling.count_x != Some(1),
             y: tiling.count_y != Some(1),
@@ -781,13 +818,21 @@ pub(crate) fn paint_nine_piece_image<O: Observer>(
             return false;
         };
         match facts.content {
-            ImageContent::Raster(Some(frame)) => (
-                BorderImageContent::Raster(recorder.register_image_frame(&frame)),
-                CssPixelSize::new(
-                    CssPixels::from_integer(i64::from(frame.width())),
-                    CssPixels::from_integer(i64::from(frame.height())),
-                ),
-            ),
+            // https://drafts.csswg.org/css-backgrounds-3/#border-image-slice
+            // Numbers represent pixels in the image, which the frame may hold fewer of.
+            ImageContent::Raster(Some(frame)) => {
+                let natural_size = frame.natural_size();
+                (
+                    BorderImageContent::Raster(RasterBorderImage {
+                        frame_id: recorder.register_image_frame(&frame),
+                        frame,
+                    }),
+                    CssPixelSize::new(
+                        CssPixels::from_integer(i64::from(natural_size.0)),
+                        CssPixels::from_integer(i64::from(natural_size.1)),
+                    ),
+                )
+            }
             ImageContent::Vector {
                 content_identity,
                 has_active_view_box,
@@ -896,9 +941,9 @@ pub(crate) fn paint_nine_piece_image<O: Observer>(
                 border_image_repeat::STRETCH
             };
             match &content {
-                BorderImageContent::Raster(frame_id) => paint_border_image_slice(
+                BorderImageContent::Raster(image) => paint_border_image_slice(
                     recorder,
-                    *frame_id,
+                    image,
                     source_rect,
                     destination_device_rect,
                     tile_device_size,

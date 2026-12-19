@@ -13,49 +13,84 @@ use core::ptr::NonNull;
 
 use libgc_api::Trace;
 
+use crate::css::style::bridge::FfiStateFact;
+use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::dom::attributes::set_an_attribute_value;
-use crate::dom::element::Element;
+use crate::dom::element::{Element, as_element};
+use crate::dom::element_factory;
+use crate::dom::element_factory::CreatedElementName;
 use crate::dom::element_objects::PayloadClass;
 use crate::dom::element_objects::RustPayload;
 use crate::dom::element_objects::payload_class;
 use crate::dom::hooks;
+use crate::dom::hooks::ShadowHostPseudoElement;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::strings::BorrowedString;
+use crate::dom::strings::units_equal_ascii;
+use crate::html::html_element::set_attribute_value;
 use crate::html::microsyntaxes::code_units;
 use crate::html::microsyntaxes::parse_floating_point_number;
 use crate::html::presentational_hints::attribute;
+use crate::html::select_rendering::append;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
-/// The raw word of the short string `name`, the name of an attribute of a progress or meter element.
-const fn short_string(name: &str) -> usize {
-    ak::utf16_short_string_raw(name)
-        .expect("the names of the attributes of a progress or meter element are short strings")
-}
-
 /// The result of parsing the attribute `name` of `element` with the rules for parsing floating-point number values,
 /// where it has the attribute and parsing it does not result in an error.
 /// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-floating-point-number-values
-fn parse_attribute(element: Element<'_>, name: &str) -> Option<f64> {
+fn parse_attribute(element: Element<'_>, name: usize) -> Option<f64> {
     attribute(element, name).and_then(|value| parse_floating_point_number(&code_units(value.units())))
 }
 
 /// Gives `host`, a progress or meter element, its shadow tree if it has none yet, and returns the bar of the tree and
 /// the element in it that draws the value.
 fn create_shadow_tree_if_needed(main_thread: &mut MainThread<'_>, host: NodeRef) -> Option<(NodeRef, NodeRef)> {
-    if host.shadow_root().is_some() {
+    // OPTIMIZATION: Only a connected element is rendered, so the tree is made as the element connects, which runs its
+    //               insertion steps again. An element in the contents of a template, or in a fragment it never left,
+    //               has none.
+    if host.shadow_root().is_some() || !host.is_connected() {
         return None;
     }
-    let bar = hooks::create_slider_shadow_tree(main_thread, host);
-    let fill = bar
-        .first_child()
-        .expect("the bar of a slider shadow tree holds its fill");
+    let shadow_root = hooks::create_user_agent_shadow_root(main_thread, host, false);
+
+    let bar = element_factory::create_html_element(main_thread, host.document(), CreatedElementName::Div);
+    append(main_thread, shadow_root, bar);
+    hooks::set_associated_shadow_host_pseudo_element(main_thread, bar, ShadowHostPseudoElement::SliderTrack);
+
+    let fill = element_factory::create_html_element(main_thread, host.document(), CreatedElementName::Div);
+    append(main_thread, bar, fill);
+    hooks::set_associated_shadow_host_pseudo_element(main_thread, fill, ShadowHostPseudoElement::SliderFill);
     Some((bar, fill))
+}
+
+/// Sets the inline size of `fill`, the fill of the shadow tree of a progress or meter element, to `percentage` percent,
+/// or removes it where that is None.
+fn set_fill_width(main_thread: &mut MainThread<'_>, fill: NodeRef, percentage: Option<f64>) {
+    // NB: The fill grows along the inline axis, so it follows the writing mode of its gauge. Its style attribute holds
+    //     only that declaration, as the CSSOM would serialize it.
+    let current = attribute(as_element(main_thread, fill), ak::fly_string_raw!("style"));
+    let style = match percentage {
+        // NB: A value that is not a number does not parse as a percentage, so the CSSOM would keep the declaration.
+        Some(percentage) if !percentage.is_finite() => return,
+        Some(percentage) => format!("inline-size: {}%;", ak::float_format::format_f64(percentage)),
+        // NB: Removing a declaration that is not there leaves the style attribute as it is.
+        None if current.is_none_or(|current| current.units().is_empty()) => return,
+        None => String::new(),
+    };
+    if current.is_some_and(|current| units_equal_ascii(current.units(), &style)) {
+        return;
+    }
+    set_attribute_value(
+        main_thread,
+        fill,
+        ak::fly_string_raw!("style"),
+        ak::Utf16String::from_ascii(style.as_bytes()),
+    );
 }
 
 /// The region of the gauge of a meter element that its actual value is in, which the :optimal-value,
@@ -106,15 +141,6 @@ fn meter_core(meter: &NodeRef) -> &MeterCore {
     unsafe { meter.payload::<MeterCore>() }
 }
 
-/// `element`, a progress or meter element, as an element, to read its attributes, for as long as `main_thread` is
-/// borrowed.
-fn as_element<'a>(main_thread: &'a MainThread<'_>, element: NodeRef) -> Element<'a> {
-    element
-        .read(main_thread)
-        .as_element()
-        .expect("a progress or meter element is an element")
-}
-
 /// AK::clamp(), which the values of the progress and meter elements keep the behavior of.
 fn clamp(value: f64, minimum: f64, maximum: f64) -> f64 {
     assert!(maximum >= minimum);
@@ -131,14 +157,14 @@ fn clamp(value: f64, minimum: f64, maximum: f64) -> f64 {
 fn minimum_value(meter: Element<'_>) -> f64 {
     // If the min attribute is specified and a value could be parsed out of it, then the minimum value is that value.
     // Otherwise, the minimum value is zero.
-    parse_attribute(meter, "min").unwrap_or(0.0)
+    parse_attribute(meter, ak::fly_string_raw!("min")).unwrap_or(0.0)
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#concept-meter-maximum
 fn maximum_value(meter: Element<'_>) -> f64 {
     // If the max attribute is specified and a value could be parsed out of it, then the candidate maximum value is
     // that value. Otherwise, the candidate maximum value is 1.0.
-    let candidate_maximum = parse_attribute(meter, "max").unwrap_or(1.0);
+    let candidate_maximum = parse_attribute(meter, ak::fly_string_raw!("max")).unwrap_or(1.0);
 
     // If the candidate maximum value is greater than or equal to the minimum value, then the maximum value is the
     // candidate maximum value. Otherwise, the maximum value is the same as the minimum value.
@@ -154,7 +180,7 @@ fn maximum_value(meter: Element<'_>) -> f64 {
 fn actual_value(meter: Element<'_>) -> f64 {
     // If the value attribute is specified and a value could be parsed out of it, then that value is the candidate
     // actual value. Otherwise, the candidate actual value is zero.
-    let candidate_actual = parse_attribute(meter, "value").unwrap_or(0.0);
+    let candidate_actual = parse_attribute(meter, ak::fly_string_raw!("value")).unwrap_or(0.0);
 
     // If the candidate actual value is less than the minimum value, then the actual value is the minimum value.
     // Otherwise, if the candidate actual value is greater than the maximum value, then the actual value is the
@@ -167,7 +193,7 @@ fn actual_value(meter: Element<'_>) -> f64 {
 fn low_boundary(meter: Element<'_>) -> f64 {
     // If the low attribute is specified and a value could be parsed out of it, then the candidate low boundary is that
     // value. Otherwise, the candidate low boundary is the same as the minimum value.
-    let candidate_low = parse_attribute(meter, "low").unwrap_or_else(|| minimum_value(meter));
+    let candidate_low = parse_attribute(meter, ak::fly_string_raw!("low")).unwrap_or_else(|| minimum_value(meter));
 
     // If the candidate low boundary is less than the minimum value, then the low boundary is the minimum value.
     // Otherwise, if the candidate low boundary is greater than the maximum value, then the low boundary is the maximum
@@ -180,7 +206,7 @@ fn low_boundary(meter: Element<'_>) -> f64 {
 fn high_boundary(meter: Element<'_>) -> f64 {
     // If the high attribute is specified and a value could be parsed out of it, then the candidate high boundary is
     // that value. Otherwise, the candidate high boundary is the same as the maximum value.
-    let candidate_high = parse_attribute(meter, "high").unwrap_or_else(|| maximum_value(meter));
+    let candidate_high = parse_attribute(meter, ak::fly_string_raw!("high")).unwrap_or_else(|| maximum_value(meter));
 
     // If the candidate high boundary is less than the low boundary, then the high boundary is the low boundary.
     // Otherwise, if the candidate high boundary is greater than the maximum value, then the high boundary is the
@@ -194,8 +220,8 @@ fn optimum_point(meter: Element<'_>) -> f64 {
     // If the optimum attribute is specified and a value could be parsed out of it, then the candidate optimum point is
     // that value. Otherwise, the candidate optimum point is the midpoint between the minimum value and the maximum
     // value.
-    let candidate_optimum =
-        parse_attribute(meter, "optimum").unwrap_or_else(|| (maximum_value(meter) + minimum_value(meter)) / 2.0);
+    let candidate_optimum = parse_attribute(meter, ak::fly_string_raw!("optimum"))
+        .unwrap_or_else(|| (maximum_value(meter) + minimum_value(meter)) / 2.0);
 
     // If the candidate optimum point is less than the minimum value, then the optimum point is the minimum value.
     // Otherwise, if the candidate optimum point is greater than the maximum value, then the optimum point is the
@@ -218,19 +244,13 @@ pub enum MeterMember {
 impl MeterMember {
     /// The content attribute that the IDL attribute sets.
     fn content_attribute(self) -> usize {
-        const VALUE: usize = short_string("value");
-        const MIN: usize = short_string("min");
-        const MAX: usize = short_string("max");
-        const LOW: usize = short_string("low");
-        const HIGH: usize = short_string("high");
-        const OPTIMUM: usize = short_string("optimum");
         match self {
-            Self::Value => VALUE,
-            Self::Min => MIN,
-            Self::Max => MAX,
-            Self::Low => LOW,
-            Self::High => HIGH,
-            Self::Optimum => OPTIMUM,
+            Self::Value => ak::fly_string_raw!("value"),
+            Self::Min => ak::fly_string_raw!("min"),
+            Self::Max => ak::fly_string_raw!("max"),
+            Self::Low => ak::fly_string_raw!("low"),
+            Self::High => ak::fly_string_raw!("high"),
+            Self::Optimum => ak::fly_string_raw!("optimum"),
         }
     }
 }
@@ -291,12 +311,16 @@ pub(crate) fn meter_attribute_change_steps(
 
 /// The insertion steps of a meter element.
 pub(crate) fn meter_insertion_steps(main_thread: &mut MainThread<'_>, meter: NodeRef) {
-    let Some((bar, fill)) = create_shadow_tree_if_needed(main_thread, meter) else {
+    if meter.shadow_root().is_some() {
         return;
-    };
-    let core = meter_core(&meter);
-    core.bar.set(Some(bar.pointer()));
-    core.fill.set(Some(fill.pointer()));
+    }
+    if let Some((bar, fill)) = create_shadow_tree_if_needed(main_thread, meter) {
+        let core = meter_core(&meter);
+        core.bar.set(Some(bar.pointer()));
+        core.fill.set(Some(fill.pointer()));
+    }
+    // NB: An element that is not connected has no shadow tree yet, but still works out the region its actual value is
+    //     in, which its pseudo-classes match.
     update_meter_value_element(main_thread, meter);
 }
 
@@ -348,20 +372,32 @@ fn update_meter_value_element(main_thread: &mut MainThread<'_>, meter: NodeRef) 
 
     // NB: The state is decided here, and the element published the facts it arrived with before this ever ran, so the
     //     style engine hears of it from here or not at all.
-    hooks::meter_value_state_changed(main_thread, meter);
+    for (fact, holds) in [
+        (FfiStateFact::OptimalValue, value_state == MeterValueState::Optimal),
+        (
+            FfiStateFact::SuboptimalValue,
+            value_state == MeterValueState::Suboptimal,
+        ),
+        (
+            FfiStateFact::EvenLessGoodValue,
+            value_state == MeterValueState::EvenLessGood,
+        ),
+        (FfiStateFact::HighValue, value > high),
+        (FfiStateFact::LowValue, value < low),
+    ] {
+        record_element_state_changed(meter, fact, holds);
+    }
 
     // SAFETY: The element keeps the elements of its shadow tree alive.
     let Some(fill) = (unsafe { NodeRef::from_member(&meter_core(&meter).fill) }) else {
         return;
     };
     let position = (value - minimum) / (maximum - minimum) * 100.0;
-    hooks::set_slider_fill_width(main_thread, fill, Some(position));
+    set_fill_width(main_thread, fill, Some(position));
 }
 
-/// The values of a meter element that C++ reads, to match the pseudo-classes of its gauge and to describe it to
-/// assistive technology.
-#[repr(C)]
-pub struct MeterValues {
+/// The values of a meter element, which match the pseudo-classes of its gauge and describe it to assistive technology.
+pub(crate) struct MeterValues {
     /// https://html.spec.whatwg.org/multipage/form-elements.html#concept-meter-actual
     pub actual: f64,
     /// https://html.spec.whatwg.org/multipage/form-elements.html#concept-meter-minimum
@@ -377,17 +413,8 @@ pub struct MeterValues {
 }
 
 /// The values of `meter`, a meter element.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_meter_values(meter: &NodeCell) -> MeterValues {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let meter = unsafe { NodeRef::from_cell(meter, &main_thread) };
-    let element = as_element(&main_thread, meter);
+pub(crate) fn meter_values(main_thread: &MainThread<'_>, meter: NodeRef) -> MeterValues {
+    let element = as_element(main_thread, meter);
     MeterValues {
         actual: actual_value(element),
         minimum: minimum_value(element),
@@ -438,7 +465,7 @@ fn progress_core(progress: &NodeRef) -> &ProgressCore {
 fn is_determinate(progress: Element<'_>) -> bool {
     // If the value attribute is omitted, then the progress bar is an indeterminate progress bar. Otherwise, it is a
     // determinate progress bar.
-    attribute(progress, "value").is_some()
+    attribute(progress, ak::fly_string_raw!("value")).is_some()
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#concept-progress-maximum
@@ -448,7 +475,7 @@ fn progress_maximum_value(progress: Element<'_>) -> f64 {
     // result in an error, and if the parsed value is greater than zero, then the maximum value of the progress bar is
     // that value. Otherwise, if the element has no max attribute, or if it has one but parsing it resulted in an
     // error, or if the parsed value was less than or equal to zero, then the maximum value of the progress bar is 1.0.
-    parse_attribute(progress, "max")
+    parse_attribute(progress, ak::fly_string_raw!("max"))
         .filter(|maximum| *maximum > 0.0)
         .unwrap_or(1.0)
 }
@@ -458,7 +485,8 @@ fn progress_value(progress: Element<'_>) -> f64 {
     // The value getter steps are to return 0 if this is an indeterminate progress bar; otherwise this's current value.
     // NB: The current value is the value, at most the maximum value, and the value is the parsed value attribute where
     //     it is greater than zero, and zero otherwise.
-    parse_attribute(progress, "value").map_or(0.0, |value| clamp(value, 0.0, progress_maximum_value(progress)))
+    parse_attribute(progress, ak::fly_string_raw!("value"))
+        .map_or(0.0, |value| clamp(value, 0.0, progress_maximum_value(progress)))
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-progress-position
@@ -501,18 +529,16 @@ pub(crate) fn set_progress_member(
     value: f64,
     serialize: impl FnOnce(f64) -> ak::Utf16String,
 ) {
-    const VALUE: usize = short_string("value");
-    const MAX: usize = short_string("max");
     let (name, value) = match member {
         // INTEROP: Like other browsers, a negative value sets the value content attribute to zero.
-        ProgressMember::Value => (VALUE, if value < 0.0 { 0.0 } else { value }),
+        ProgressMember::Value => (ak::fly_string_raw!("value"), if value < 0.0 { 0.0 } else { value }),
         ProgressMember::Max => {
             // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#xattr-reflectpositive
             // NB: A max that is not positive is ignored.
             if value <= 0.0 {
                 return;
             }
-            (MAX, value)
+            (ak::fly_string_raw!("max"), value)
         }
         ProgressMember::Position => unreachable!("the position IDL attribute is read-only"),
     };
@@ -560,13 +586,11 @@ fn update_progress_value_element(main_thread: &mut MainThread<'_>, progress: Nod
     let element = as_element(main_thread, progress);
     // NB: An indeterminate progress bar takes the width of its animated fill from the UA style sheet.
     let width = is_determinate(element).then(|| position(element) * 100.0);
-    hooks::set_slider_fill_width(main_thread, fill, width);
+    set_fill_width(main_thread, fill, width);
 }
 
-/// The current value and the maximum value of `progress`, a progress element, which C++ describes it to assistive
-/// technology with.
-#[repr(C)]
-pub struct ProgressValues {
+/// The current value and the maximum value of a progress element, which describe it to assistive technology.
+pub(crate) struct ProgressValues {
     /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-progress-value
     pub value: f64,
     /// https://html.spec.whatwg.org/multipage/form-elements.html#concept-progress-maximum
@@ -574,17 +598,8 @@ pub struct ProgressValues {
 }
 
 /// The values of `progress`, a progress element.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_progress_values(progress: &NodeCell) -> ProgressValues {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let progress = unsafe { NodeRef::from_cell(progress, &main_thread) };
-    let element = as_element(&main_thread, progress);
+pub(crate) fn progress_values(main_thread: &MainThread<'_>, progress: NodeRef) -> ProgressValues {
+    let element = as_element(main_thread, progress);
     ProgressValues {
         value: progress_value(element),
         maximum: progress_maximum_value(element),
@@ -600,9 +615,7 @@ pub unsafe extern "C" fn rust_html_progress_values(progress: &NodeCell) -> Progr
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_slider_track(element: &NodeCell) -> Option<NonNull<NodeCell>> {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (_, element) = unsafe { main_thread_and_node(element) };
     let bar = match element.class_id() {
         NodeClassId::HTMLMeterElement => &meter_core(&element).bar,
         NodeClassId::HTMLProgressElement => &progress_core(&element).bar,

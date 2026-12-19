@@ -18,6 +18,8 @@ use crate::css::declaration_block::SharedDeclarationBlock;
 pub(crate) struct ProcessStyle {
     /// The atoms every engine and document host of the process interns names in.
     pub(super) atoms: Arc<ProcessAtoms>,
+    /// The names of attributes for which style sharing checks each matching rule.
+    pub(super) revalidated_attributes: std::sync::OnceLock<[super::atoms::AtomLease; 2]>,
     /// The serial the next selector arena of the process takes.
     selector_arena_serials: std::sync::atomic::AtomicU64,
     /// The sheets the process parsed, which a page of the same site finds as it parses them again.
@@ -32,6 +34,9 @@ pub(crate) struct ProcessStyle {
     pub(super) fact_lists: Mutex<pipeline::projection::FactListsTable>,
     /// The initial groups the documents of the process share, one entry for what each computed from.
     initial_groups: Mutex<Vec<std::sync::Weak<SharedInitialGroups>>>,
+    /// What a document that defines no counter style of its own registers: the predefined counter styles, which are the
+    /// same for every document.
+    user_agent_counter_styles: Mutex<Option<Arc<crate::css::counter_representation::RegisteredCounterStyles>>>,
     /// The groups of default values every computation starting from nothing starts from.
     pub(super) default_groups: crate::css::computed_values::DefaultGroups,
     /// Whether what is read of an element's values is checked against what its groups build from
@@ -139,12 +144,15 @@ impl ProcessStyle {
     pub(super) fn with_atoms(atoms: Arc<ProcessAtoms>) -> Self {
         Self {
             atoms,
-            selector_arena_serials: std::sync::atomic::AtomicU64::new(1),
+            revalidated_attributes: Default::default(),
+            // Reserve serials 1..=4 for the compile-time parsed UA stylesheet selector arenas.
+            selector_arena_serials: std::sync::atomic::AtomicU64::new(5),
             parsed_sheets: Default::default(),
             user_agent_rules: Default::default(),
             rule_indexes: Default::default(),
             fact_lists: Default::default(),
             initial_groups: Default::default(),
+            user_agent_counter_styles: Default::default(),
             default_groups: Default::default(),
             verifies_reads: cfg!(debug_assertions) || std::env::var_os("LIBWEB_VERIFY_STYLE_CHUNKS").is_some(),
         }
@@ -152,6 +160,12 @@ impl ProcessStyle {
 }
 
 impl ProcessStyle {
+    pub(super) fn user_agent_counter_styles(
+        &self,
+    ) -> &Mutex<Option<Arc<crate::css::counter_representation::RegisteredCounterStyles>>> {
+        &self.user_agent_counter_styles
+    }
+
     /// The initial groups another document of the process computed from `inputs`, if one is alive.
     pub(super) fn initial_groups_of(&self, inputs: &InitialGroupsInputs) -> Option<Arc<SharedInitialGroups>> {
         self.initial_groups
@@ -281,8 +295,7 @@ impl ProcessStyle {
         if newest.sheet_of_source(source_identity).is_some() {
             return;
         }
-        let mut engine = StyleEngine::new();
-        engine.share_process_style(Arc::clone(self));
+        let mut engine = StyleEngine::with_process_style(self);
         *engine.rules = newest.store().clone();
         let sheet = engine.add_sheet(CascadeOrigin::UserAgent);
         engine.attach_sheet(sheet, TreeScopeID::DOCUMENT);
@@ -301,15 +314,21 @@ impl ProcessStyle {
     }
 
     /// Build the user agent index of the documents deciding with the sheet published from the native
-    /// sheet `source_identity` alone, but for the native rules `failing`, on a thread of its own, where
-    /// no document waits for it: one that needs the index meanwhile waits for the lock it builds under.
+    /// sheet `source_identity` alone, but for the native rules `failing`, ahead of the first document
+    /// that needs it. On a thread of its own, no document waits for it: one that needs the index
+    /// meanwhile waits for the lock it builds under.
     pub(crate) fn index_user_agent_sheet_ahead(
         self: &Arc<Self>,
         source_identity: u64,
         failing: &[u64],
+        index_on: crate::css::style_sheet::UserAgentIndexThread,
     ) -> Option<std::thread::JoinHandle<()>> {
         let rules = self.user_agent_rules();
         let variant = pipeline::rule_store::UserAgentVariant::of_published_sheet(&rules, source_identity, failing)?;
+        if index_on == crate::css::style_sheet::UserAgentIndexThread::Calling {
+            self.rule_indexes.index_ahead(rules.store(), &variant);
+            return None;
+        }
         let process = Arc::clone(self);
         let thread = std::thread::Builder::new()
             .name("Style UA index".into())
@@ -332,6 +351,7 @@ impl ProcessStyle {
 impl StyleEngine {
     /// Share the style data of `process` with the other engines of the process. Nothing is indexed
     /// yet.
+    #[cfg(test)]
     pub(crate) fn share_process_style(&mut self, process: Arc<ProcessStyle>) {
         debug_assert!(self.retained.live_style.is_none());
         self.retained.atoms.share_process_atoms(&process.atoms);

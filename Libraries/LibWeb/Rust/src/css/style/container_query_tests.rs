@@ -181,6 +181,29 @@ fn native_appearance_atomic_controls() {
 }
 
 #[test]
+fn removing_a_size_query_dependent_discards_its_starting_style_recheck() {
+    let (mut engine, [_, container, target]) = engine_with_containers();
+    engine.document_style_computation_inputs.has_starting_style_rules = true;
+    engine.set_element_size_container_query_facts(container, true, false);
+    engine.set_element_size_container_query_facts(target, false, true);
+    engine.record_size_container_query_dependents(container);
+    assert!(
+        engine
+            .size_container_queries
+            .invalidated_starting_styles
+            .contains(&target)
+    );
+
+    let relations = TreeRelations {
+        parent: Some(container),
+        ..TreeRelations::detached(TreeScopeID::DOCUMENT)
+    };
+    engine.record_tree_delta(target, Some(relations), None);
+    super::tests::discard_transaction(&mut engine);
+    assert!(engine.size_container_queries.invalidated_starting_styles.is_empty());
+}
+
+#[test]
 fn box_kind_change_invalidates_same_size_dependents() {
     let (mut engine, nodes) = engine_with_containers();
     publish_box(
@@ -362,11 +385,13 @@ fn foreign_object_inline_box_matches_layout_atomicity_and_selection() {
     let available = engine.container_query_inputs(nodes[1]).unwrap().size_queries_available;
     let mut length = crate::css::style_compute::FfiLengthResolutionContext::default();
     engine.container_unit_bases(nodes[2], false).apply_to(&mut length);
-    assert_eq!((available, length.container_width_basis), (true, 200.0));
+    // https://drafts.csswg.org/css-contain-2/#containment-types
+    // NB: Containment does not apply to the boxes SVG lays out, so container units skip the foreignObject.
+    assert_eq!((available, length.container_width_basis), (false, 500.0));
 }
 
 #[test]
-fn foreign_object_eligibility_preserves_display_and_no_box_exclusions() {
+fn eligibility_preserves_display_and_no_box_exclusions() {
     use crate::css::css_enums::keyword;
     for (display, available) in [
         (keyword::BLOCK, true),
@@ -380,7 +405,7 @@ fn foreign_object_eligibility_preserves_display_and_no_box_exclusions() {
         publish_box(
             &mut engine,
             nodes[1],
-            bridge::ElementBoxKind::SvgForeignObject,
+            bridge::ElementBoxKind::FromDisplay,
             crate::css::display::FfiDisplay::from_single_keyword(display).unwrap(),
             crate::css::css_enums::appearance::AUTO,
         );
@@ -409,6 +434,21 @@ fn foreign_object_eligibility_preserves_display_and_no_box_exclusions() {
         engine.container_unit_bases(nodes[2], false).apply_to(&mut length);
         assert_eq!(length.container_width_basis, 500.0);
     }
+    // https://drafts.csswg.org/css-contain-2/#containment-types
+    // NB: Containment does not apply to the boxes SVG lays out, so a foreignObject answers no size queries even with a
+    //     display that would otherwise allow them.
+    let (mut engine, nodes) = engine_with_containers();
+    publish_box(
+        &mut engine,
+        nodes[1],
+        bridge::ElementBoxKind::SvgForeignObject,
+        crate::css::display::FfiDisplay::block(),
+        crate::css::css_enums::appearance::AUTO,
+    );
+    assert!(!engine.container_query_inputs(nodes[1]).unwrap().size_queries_available);
+    let mut length = crate::css::style_compute::FfiLengthResolutionContext::default();
+    engine.container_unit_bases(nodes[2], false).apply_to(&mut length);
+    assert_eq!(length.container_width_basis, 500.0);
 }
 
 #[test]

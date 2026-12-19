@@ -16,75 +16,151 @@ use crate::asm::Label;
 use crate::asm::PortableMacroAssembler;
 use crate::asm::Scale;
 use crate::ir::NodeId;
+use crate::ir::Op;
 use crate::ir::TypeofKind;
 use crate::ir::value;
 
 impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
-    /// `StringsEqual`: strings with the same bits are equal. Others are not
-    /// if both are interned (two interned strings are equal only if they are
-    /// the same string, like the interpreter's `string_compare`) or if their
-    /// lengths differ, and short strings (whose ASCII bytes are in their
-    /// storage word, so that equal ones have equal words) compare their
-    /// words. The others result in the empty value. Needs a temp.
-    pub(in crate::codegen) fn emit_strings_equal(&mut self, node: NodeId) {
+    /// Strings with the same bits are equal. Other strings are unequal if both
+    /// are interned or if their lengths differ. Short strings, whose ASCII bytes
+    /// are in their storage word, compare those words. The rest compare out of
+    /// line. With `check_rhs`, input 1 need not be a string.
+    pub(in crate::codegen) fn emit_strings_equal(&mut self, node: NodeId, equal: bool, check_rhs: bool) {
         let (lhs, rhs, output) = (self.input(node, 0), self.input(node, 1), self.output(node));
-        let temp = self.temp(node, 0);
-        let (equal, not_equal, slow, done) = (
+        let left = self.temp(node, 0);
+        let right = self.temp(node, 1);
+        let (same, different, slow, done) = (
             self.masm.new_label(),
             self.masm.new_label(),
             self.masm.new_label(),
             self.masm.new_label(),
         );
-        self.masm.branch64(Condition::Equal, lhs, rhs, equal);
+        self.masm.branch64(Condition::Equal, lhs, rhs, same);
+        if check_rhs {
+            self.branch_on_tag(Condition::NotEqual, rhs, value::STRING_TAG, right, different);
+        }
         let scratch = self.pinned.scratch;
         let layout = self.runtime.layout;
         let is_interned = layout.primitive_string_is_interned as i32;
         let interned_mask = u32::from(layout.primitive_string_interned_mask);
         let contents = self.masm.new_label();
-        for string in [lhs, rhs] {
-            self.emit_unbox_cell(temp, string);
-            self.masm.load8(scratch, &Address::new(temp, is_interned));
-            self.masm
-                .branch_test32(Condition::Zero, scratch, interned_mask, contents);
-        }
-        self.masm.jump(not_equal);
+        self.emit_unbox_cell(left, lhs);
+        self.emit_unbox_cell(right, rhs);
+        self.masm.load8(scratch, &Address::new(left, is_interned));
+        self.masm
+            .branch_test32(Condition::Zero, scratch, interned_mask, contents);
+        self.masm.load8(scratch, &Address::new(right, is_interned));
+        self.masm
+            .branch_test32(Condition::NonZero, scratch, interned_mask, different);
 
         self.masm.bind(contents);
         let length = layout.primitive_string_length as i32;
-        self.emit_unbox_cell(temp, lhs);
-        self.masm.load32(temp, &Address::new(temp, length));
-        self.emit_unbox_cell(scratch, rhs);
-        self.masm.load32(scratch, &Address::new(scratch, length));
-        self.masm.branch32(Condition::NotEqual, temp, scratch, not_equal);
+        self.masm.load32(scratch, &Address::new(left, length));
+        self.masm
+            .branch32_memory(Condition::NotEqual, &Address::new(right, length), scratch, different);
         // NB: Strings without storage yet (deferred ones) have no short flag.
         let storage = layout.primitive_string_storage as i32;
         let short_flag = u32::from(layout.utf16_short_string_flag);
-        self.emit_unbox_cell(temp, lhs);
-        self.masm.load64(temp, &Address::new(temp, storage));
-        self.masm.branch_test32(Condition::Zero, temp, short_flag, slow);
-        self.emit_unbox_cell(scratch, rhs);
-        self.masm.load64(scratch, &Address::new(scratch, storage));
-        self.masm.branch_test32(Condition::Zero, scratch, short_flag, slow);
-        self.masm.branch64(Condition::Equal, temp, scratch, equal);
-        self.masm.jump(not_equal);
+        for string in [left, right] {
+            self.masm.load64(string, &Address::new(string, storage));
+            self.masm.branch_test32(Condition::Zero, string, short_flag, slow);
+        }
+        self.masm.branch64(Condition::NotEqual, left, right, different);
+        self.masm.bind(same);
+        self.masm.move_imm64(output, u64::from(equal));
+        self.masm.jump(done);
+        self.masm.bind(different);
+        self.masm.move_imm64(output, u64::from(!equal));
+        self.masm.bind(done);
+        self.deferred_equality_calls.push((node, slow, done));
+    }
 
-        for (label, result) in [(equal, value::TRUE), (not_equal, value::FALSE), (slow, value::EMPTY)] {
-            self.masm.bind(label);
-            self.masm.move_imm64(output, result);
+    /// Object.is of unchanged values needs only a bit comparison. Different objects and
+    /// different int32s can never compare equal. Other pairs may need value comparisons,
+    /// including numbers represented as both an int32 and a double.
+    pub(super) fn emit_same_value(&mut self, node: NodeId) {
+        let (lhs, rhs, output) = (self.input(node, 0), self.input(node, 1), self.output(node));
+        let scratch = self.pinned.scratch;
+        let equal = self.masm.new_label();
+        let different = self.masm.new_label();
+        let slow = self.masm.new_label();
+        let done = self.masm.new_label();
+
+        self.masm.branch64(Condition::Equal, lhs, rhs, equal);
+        self.branch_on_tag(Condition::Equal, lhs, value::OBJECT_TAG, scratch, different);
+        self.masm
+            .branch32_imm(Condition::NotEqual, scratch, i32::from(value::INT32_TAG), slow);
+        self.branch_on_tag(Condition::NotEqual, rhs, value::INT32_TAG, scratch, slow);
+        self.masm.bind(different);
+        self.masm.move_imm64(output, 0);
+        self.masm.jump(done);
+        self.masm.bind(equal);
+        self.masm.move_imm64(output, 1);
+        self.masm.bind(done);
+        self.deferred_equality_calls.push((node, slow, done));
+    }
+
+    pub(super) fn emit_deferred_equality_calls(&mut self) {
+        for (node, slow, done) in self.deferred_equality_calls.take() {
+            self.annotate(super::CodeAnnotation::Deferred(node));
+            self.masm.bind(slow);
+            match self.graph.node(node).op {
+                // Loosely equal strings are strictly equal too.
+                Op::StringsEqual { equal } | Op::StringEqualsValue { equal } => self.emit_strictly_equals(node, equal),
+                _ => self.emit_same_value_call(node),
+            }
             self.masm.jump(done);
         }
-        self.masm.bind(done);
+    }
+
+    /// SameValue cannot run JavaScript or collect.
+    fn emit_same_value_call(&mut self, node: NodeId) {
+        let output = self.output(node);
+        let saved = self.registers_live_across_call(node);
+        self.emit_save_registers(&saved);
+        // Either input may be in an argument register.
+        let args = M::ARGUMENT_GPRS;
+        self.masm.move64(self.pinned.scratch, self.input(node, 1));
+        self.masm.move64(args[2], self.input(node, 0));
+        self.masm.move64(args[3], self.pinned.scratch);
+        self.masm.move64(args[0], self.pinned.vm);
+        self.masm.move_imm64(args[1], value::UNDEFINED);
+        let helper = (self.runtime.helper_calls.0)(crate::snapshot::Intrinsic::ObjectIs);
+        self.masm.call_absolute(helper);
+        self.masm.move32(output, M::RETURN_GPRS[0]);
+        self.emit_restore_registers(&saved, None);
+    }
+
+    /// Strict equality cannot run JavaScript or collect.
+    pub(super) fn emit_strictly_equals(&mut self, node: NodeId, equal: bool) {
+        let output = self.output(node);
+        let saved = self.registers_live_across_call(node);
+        self.emit_save_registers(&saved);
+        // Either input may be in an argument register.
+        let args = M::ARGUMENT_GPRS;
+        self.masm.move64(self.pinned.scratch, self.input(node, 1));
+        self.masm.move64(args[0], self.input(node, 0));
+        self.masm.move64(args[1], self.pinned.scratch);
+        self.masm.call_absolute(self.runtime.strictly_equals);
+        if equal {
+            self.masm.move32(output, M::RETURN_GPRS[0]);
+        } else {
+            self.masm.xor32_imm(output, M::RETURN_GPRS[0], 1);
+        }
+        self.emit_restore_registers(&saved, None);
     }
 
     /// Loads the code unit at `index` (an int32 in bounds) of the string at
     /// `string` (a `PrimitiveString` pointer), whose characters are
     /// readable, into `code_unit`, like the interpreter's
     /// `load_primitive_string_utf16_code_unit()`: from the bytes of an inline
-    /// or a short string, or the ASCII or UTF-16 storage of a long one.
+    /// or a short string, or the ASCII or UTF-16 storage of a long or a
+    /// static one.
     fn emit_string_code_unit(&mut self, string: Gpr, index: Gpr, code_unit: Gpr) {
         let scratch = self.pinned.scratch;
         let layout = self.runtime.layout;
-        let (inline, short, wide, done) = (
+        let (inline, short, long, wide, done) = (
+            self.masm.new_label(),
             self.masm.new_label(),
             self.masm.new_label(),
             self.masm.new_label(),
@@ -112,6 +188,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         );
 
         // `code_unit` points at the string's data.
+        self.masm.bind(long);
         self.masm
             .load32(scratch, &Address::new(code_unit, layout.utf16_string_data_flags as i32));
         self.masm.branch_test32(
@@ -145,15 +222,35 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         );
         self.masm.jump(done);
 
-        // The bytes of short strings follow their count in the storage word.
+        // The data of static strings is in the table of static strings, at the offset in 8-byte words above their tag
+        // byte, with the layout of the data of a long string. Without the table, no static string is readable.
         self.masm.bind(short);
+        if layout.utf16_static_string_data != 0 {
+            let not_static = self.masm.new_label();
+            self.masm.and32_imm(scratch, code_unit, 0xFF);
+            self.masm.branch32_imm(
+                Condition::NotEqual,
+                scratch,
+                i32::from(layout.utf16_static_string_tag),
+                not_static,
+            );
+            self.masm
+                .shr64_imm(code_unit, code_unit, ak::STATIC_STRING_OFFSET_SHIFT as u8);
+            self.masm.shl64_imm(code_unit, code_unit, 3);
+            self.masm.move_imm64(scratch, layout.utf16_static_string_data);
+            self.masm.add64(code_unit, code_unit, scratch);
+            self.masm.jump(long);
+            self.masm.bind(not_static);
+        }
+
+        // The bytes of short strings follow their count in the storage word.
         self.masm.move32(scratch, index);
         self.masm
             .load8(code_unit, &Address::indexed(string, scratch, Scale::One, storage + 1));
         self.masm.bind(done);
     }
 
-    /// Jumps to `yes` if the characters of the string at `string` are readable,
+    /// Falls through or jumps to `yes` if the characters of the string at `string` are readable,
     /// because it is no deferred string other than an inline one and has
     /// storage, and to `no` otherwise (see `emit_load_string_code_unit()`).
     pub(super) fn emit_resolved_string_test(&mut self, string: Gpr, yes: Label, no: Label) {
@@ -175,11 +272,16 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm
             .load64(scratch, &Address::new(string, layout.primitive_string_storage as i32));
         self.masm.branch_test64(Condition::Zero, scratch, u64::MAX, no);
-        self.masm.jump(yes);
+        if layout.utf16_static_string_data == 0 {
+            // NB: Without the table of static strings, the characters of a static string are not readable.
+            self.masm.and32_imm(scratch, scratch, 0xFF);
+            self.masm
+                .branch32_imm(Condition::Equal, scratch, i32::from(layout.utf16_static_string_tag), no);
+        }
     }
 
     /// Jumps to `yes` if `value` is the function object of builtin `id`, like
-    /// `validate_builtin` checks it, and to `no` otherwise.
+    /// `validate_builtin` checks it. Other values branch to `no` or fall through.
     pub(super) fn emit_builtin_test(&mut self, node: NodeId, value: Gpr, id: u8, yes: Label, no: Label) {
         let (scratch, function) = (self.pinned.scratch, self.temp(node, 0));
         let layout = self.runtime.layout;
@@ -198,7 +300,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             .load8(scratch, &Address::new(function, layout.function_object_builtin as i32));
         self.masm
             .branch32_imm(Condition::Equal, scratch, i32::from(id) + 1, yes);
-        self.masm.jump(no);
     }
 
     /// `StringLength`: the length of a string.

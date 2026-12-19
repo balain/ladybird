@@ -10,36 +10,15 @@
 #include <AK/Error.h>
 #include <AK/Format.h>
 #include <AK/SourceLocation.h>
-#include <LibIPC/Forward.h>
 #include <LibMediaCodecs/Export.h>
 #include <LibMediaCodecs/Forward.h>
+#include <LibMediaCodecs/VocabularyRustFFI.h>
 #include <errno.h>
 
 namespace Media {
 
 template<typename T>
 using DecoderErrorOr = ErrorOr<T, DecoderError>;
-
-enum class DecoderErrorCategory : u8 {
-    Aborted,
-    PermanentlyUnavailable,
-    Unknown,
-    IO,
-    NeedsMoreInput,
-    TryAgain,
-    EndOfStream,
-    Memory,
-    // The input is corrupted.
-    Corrupted,
-    // Invalid call.
-    Invalid,
-    // The input uses features that are not yet implemented.
-    NotImplemented,
-    // A reader doesn't recognize the provided data.
-    UnrecognizedFormat,
-    // The decoder lost its state, so coded data must be submitted to it again starting from a keyframe.
-    NeedsResubmission,
-};
 
 inline bool is_stream_control_flow(DecoderErrorCategory category)
 {
@@ -52,6 +31,8 @@ inline bool is_stream_control_flow(DecoderErrorCategory category)
 
 class DecoderError {
 public:
+    AK_ALLOC_WITH_KMALLOC;
+
     template<OneOf<StringView, ByteString> T>
     static DecoderError with_description(DecoderErrorCategory category, T description)
     {
@@ -167,15 +148,5 @@ struct Formatter<Media::DecoderError> : Formatter<FormatString> {
         return Formatter<FormatString>::format(builder, "[DecoderError] ({}): {}"sv, decoder_error.category(), decoder_error.description());
     }
 };
-
-}
-
-namespace IPC {
-
-template<>
-MEDIACODECS_API ErrorOr<void> encode(Encoder&, Media::DecoderError const&);
-
-template<>
-MEDIACODECS_API ErrorOr<Media::DecoderError> decode(Decoder&);
 
 }

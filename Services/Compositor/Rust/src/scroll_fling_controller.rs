@@ -7,12 +7,12 @@
 //! Synthesizes the momentum of a touchpad flick as wheel events, for platforms that send no momentum scroll events.
 
 use crate::input_event::wheel_tick_120ths_from_pixel_delta;
+use ak::time::MonotonicTime;
 use libcompositing_rust::scrolling::scroll_fling::{ScrollFling, ScrollFlingBooster, ScrollVelocityTracker};
 use libcompositing_rust::scrolling::{
     DevicePixelPoint, KeyModifier, MouseButton, MouseEvent, MouseEventType, PointerInputData, ScrollGesturePhase,
     WheelDeltaPrecision, WheelGestureMark,
 };
-use libcompositing_rust::time::MonotonicTime;
 use libgfx_rust::FloatPoint;
 
 #[derive(Default)]
@@ -148,6 +148,8 @@ impl ScrollFlingController {
             scrollbar_dragged_by_compositor: None,
             pointer_data: PointerInputData { properties: None },
             wheel_gesture_mark: active.wheel_gesture_mark.clone(),
+            locked_pointer_movement: None,
+            ends_middle_button_scroll: false,
         }
     }
 }

@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<div id="container"></div>
+<script src="../include.js"></script>
+<script>
+    test(() => {
+        const repeated = '<span id="item" class="a b" data-value="x>y"></span>';
+        const other = '<span id="next" class="a c" data-value="x>z"></span>';
+        container.innerHTML = repeated.repeat(3) + "<span></span>" + repeated + other + repeated.repeat(2);
+
+        const items = container.querySelectorAll("#item.b[data-value]");
+        println(items.length);
+        println(document.getElementById("item") === items[0]);
+        println(container.querySelector(".c").dataset.value);
+
+        items[0].id = "changed";
+        items[3].classList.remove("a");
+        const attribute = items[4].getAttributeNode("data-value");
+        println(attribute.ownerElement === items[4]);
+        attribute.value = "edited";
+
+        println(document.getElementById("item") === items[1]);
+        for (const element of container.children)
+            println(JSON.stringify([element.id, element.className, element.getAttribute("data-value")]));
+
+        const observer = new MutationObserver(() => {});
+        observer.observe(container, { childList: true, subtree: true, attributes: true, attributeOldValue: true });
+        container.innerHTML = repeated.repeat(6);
+        container.lastElementChild.dataset.value = "changed";
+        for (const record of observer.takeRecords()) {
+            if (record.type === "childList")
+                println(`Added ${record.addedNodes.length} children`);
+            else
+                println(`${record.attributeName} was ${record.oldValue} on last child: ${record.target === container.lastElementChild}`);
+        }
+
+        // The last attribute can have steps of its own. Earlier attributes can affect
+        // those steps too, so check both orders and changes to a single copy.
+        observer.disconnect();
+        const controls = '<input class="a" id="x" type="checkbox"><button class="b" type="button"></button>';
+        container.innerHTML = controls.repeat(6);
+        const first = container.firstElementChild;
+        const last = container.lastElementChild;
+        first.classList.add("c");
+        first.type = "text";
+        last.type = "reset";
+        println(container.querySelectorAll("input#x.a[type=checkbox]").length);
+        println(container.querySelectorAll("button.b[type=button]").length);
+        const checkbox = last.previousElementSibling;
+        println(JSON.stringify([checkbox.type, checkbox.value, checkbox.defaultValue, checkbox.className]));
+        println(container.children[1].type);
+
+        container.innerHTML = '<input class="other" checked>'.repeat(6);
+        container.firstElementChild.removeAttribute("checked");
+        println(container.firstElementChild.checked);
+        println(container.lastElementChild.checked);
+
+        for (const attributes of ['class="a" type="checkbox" value="x"', 'class="a" value="x" type="checkbox"']) {
+            container.innerHTML = `<input ${attributes}>`.repeat(6);
+            const input = container.lastElementChild;
+            println(JSON.stringify([input.type, input.value, input.defaultValue, input.checked]));
+        }
+    });
+</script>

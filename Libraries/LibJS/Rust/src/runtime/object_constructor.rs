@@ -4,8 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::ops::ControlFlow;
-
 use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
@@ -14,10 +12,12 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{
     PropertyKeyGroups, group_by, ordinary_create_from_constructor, require_object_coercible,
 };
 use crate::runtime::array::Array;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Completion, Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -25,7 +25,9 @@ use crate::runtime::function_object::FunctionObject;
 use crate::runtime::intrinsics::Intrinsics;
 use crate::runtime::iterator::get_iterator_values;
 use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
-use crate::runtime::object::{IndexedStorageKind, IntegrityLevel, PropertyKind, ShouldThrowExceptions};
+use crate::runtime::object::{
+    CopyPropertiesWith, IndexedStorageKind, IntegrityLevel, PropertyKind, ShouldThrowExceptions,
+};
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_descriptor::{from_property_descriptor, to_property_descriptor};
 use crate::runtime::property_key::PropertyKey;
@@ -46,6 +48,9 @@ define_native_function_class!(
     construct: ObjectConstructor::construct
 );
 
+pub(crate) static IS_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectConstructor::is);
+pub(crate) static KEYS_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectConstructor::keys);
+
 impl ObjectConstructor {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<ObjectConstructor> {
         realm.create_object(vm, |_| ObjectConstructor {
@@ -54,13 +59,13 @@ impl ObjectConstructor {
                 Self::CLASS,
                 realm,
                 realm.function_prototype(),
-                Some(vm.names.Object.as_string().clone()),
+                Some(NAMES.Object.as_string().clone()),
             ),
         })
     }
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 20.1.2.21 Object.prototype, https://tc39.es/ecma262/#sec-object.prototype
         object.define_direct_property(
@@ -84,7 +89,7 @@ impl ObjectConstructor {
             raw_native!(ObjectConstructor::define_properties),
             2,
         );
-        define_native_function(&names.is, raw_native!(ObjectConstructor::is), 2);
+        define_native_function(&names.is, IS_FUNCTION, 2);
         define_native_function(
             &names.getOwnPropertyDescriptor,
             raw_native!(ObjectConstructor::get_own_property_descriptor),
@@ -127,7 +132,7 @@ impl ObjectConstructor {
         define_native_function(&names.freeze, raw_native!(ObjectConstructor::freeze), 1);
         define_native_function(&names.fromEntries, raw_native!(ObjectConstructor::from_entries), 1);
         define_native_function(&names.seal, raw_native!(ObjectConstructor::seal), 1);
-        define_native_function(&names.keys, raw_native!(ObjectConstructor::keys), 1);
+        define_native_function(&names.keys, KEYS_FUNCTION, 1);
         define_native_function(&names.values, raw_native!(ObjectConstructor::values), 1);
         define_native_function(&names.entries, raw_native!(ObjectConstructor::entries), 1);
         define_native_function(&names.create, raw_native!(ObjectConstructor::object_create), 2);
@@ -193,16 +198,16 @@ impl ObjectConstructor {
             // i. Let from be ! ToObject(nextSource).
             let from = next_source.to_object(vm).must();
 
-            // OPTIMIZATION: Setting the properties of an ordinary source on an empty target that has no setters or
-            //               read-only properties in the way gives it a copy of them, which can be made directly.
-            if to != from && to.assign_properties_to_new_object(vm, &from) {
+            // OPTIMIZATION: A new ordinary object takes a copy of the properties of an ordinary source directly.
+            if to != from && to.copy_properties_to_new_object(vm, &from, CopyPropertiesWith::Set) {
                 continue;
             }
 
-            // OPTIMIZATION: Snapshot named property keys and offsets without converting keys to JS strings.
-            // Read current values directly while the source shape is unchanged. Getters and target setters
-            // can mutate the source, so retain every original key and recheck the shape before each read.
-            if try_assign_from_shape(vm, &to, &from)? {
+            // OPTIMIZATION: The properties of an ordinary source are read from its shape and its storage.
+            if from.indexed_storage_kind() == IndexedStorageKind::None
+                && from.own_named_properties_are_those_of_its_shape()
+            {
+                to.copy_named_properties_of(vm, &from, CopyPropertiesWith::Set, |_| false)?;
                 continue;
             }
 
@@ -442,7 +447,7 @@ impl ObjectConstructor {
             let array = Array::create(vm, realm, 0, None).must();
             object
                 .shape()
-                .with_own_string_keys(vm, |keys, _| array.set_indexed_property_elements(keys));
+                .with_own_string_keys(vm, |keys, _| array.set_packed_indexed_property_elements(keys));
             return Ok(Value::from_object(array));
         }
         let keys = get_own_property_keys(vm, vm.argument(0), GetOwnPropertyKeysType::String)?;
@@ -567,20 +572,8 @@ impl ObjectConstructor {
         let object = vm.argument(0).to_object(vm)?;
 
         // 2. Let keyList be ? EnumerableOwnProperties(obj, key).
-        // OPTIMIZATION: The enumerable own keys of an object whose own keys are those of its shape are the enumerable
-        //               string keys of the shape, which the shape keeps as strings.
-        if object.own_property_keys_are_those_of_its_shape() {
-            let array = Array::create(vm, realm, 0, None).must();
-            object.shape().with_own_string_keys(vm, |keys, enumerable| {
-                let count = enumerable.iter().filter(|enumerable| **enumerable).count();
-                array
-                    .set_indexed_property_elements_to_undefined(u32::try_from(count).expect("a key count fits in u32"));
-                let enumerable_keys = keys.iter().zip(enumerable).filter(|(_, enumerable)| **enumerable);
-                for (index, (key, _)) in enumerable_keys.enumerate() {
-                    array.set_packed_indexed_element(index as u32, *key);
-                }
-            });
-            return Ok(Value::from_object(array));
+        if let Some(keys) = try_keys_from_shape(vm, realm, object) {
+            return Ok(keys);
         }
         let name_list = object.enumerable_own_property_names(vm, PropertyKind::Key)?;
 
@@ -720,74 +713,15 @@ fn get_own_property_keys(
     Ok(name_list)
 }
 
-fn try_assign_from_shape(vm: &Vm, target: &Object, source: &Object) -> ThrowCompletionOr<bool> {
-    if !source.eligible_for_own_property_enumeration_fast_path()
-        || source.has_intrinsic_accessors()
-        || source.may_interfere_with_indexed_property_access()
-        || source.has_parameter_map()
-        || source.is_ecmascript_function_object()
-        || source.indexed_storage_kind() != IndexedStorageKind::None
-        || source.shape().is_dictionary()
-    {
-        return Ok(false);
+/// Returns a fresh array of enumerable string keys when the shape supplies all own keys.
+/// This path can also run without a native frame in JIT code since it never calls user code.
+pub(crate) fn try_keys_from_shape(vm: &Vm, realm: Gc<Realm>, object: Gc<Object>) -> Option<Value> {
+    if !object.own_property_keys_are_those_of_its_shape() {
+        return None;
     }
-
-    // The key, storage offset and enumerability of each property, read out first since nothing may allocate while
-    // the shape is borrowed.
-    let properties: MarkedVec<(PropertyKey, u32, bool)> =
-        MarkedVec::with_capacity(vm, source.shape().property_count() as usize);
-    let mut has_non_string_keys = false;
-    source
-        .shape()
-        .for_each_property_in_insertion_order(|property_key, metadata| {
-            if !property_key.is_string() {
-                has_non_string_keys = true;
-                return ControlFlow::Break(());
-            }
-            properties.push((
-                property_key.clone(),
-                metadata.offset,
-                metadata.attributes.is_enumerable(),
-            ));
-            ControlFlow::Continue(())
-        });
-    if has_non_string_keys {
-        return Ok(false);
-    }
-
-    let source_shape = source.shape();
-    for index in 0..properties.len() {
-        let (property_key, offset, is_enumerable) = properties.get(index).expect("the index is in bounds");
-        let mut value;
-        if source.shape() == source_shape {
-            if !is_enumerable {
-                continue;
-            }
-            value = source.get_direct(offset);
-            if value.is_accessor() {
-                value = source.get(vm, &property_key)?;
-            }
-        } else {
-            let descriptor = source.internal_get_own_property(vm, &property_key)?;
-            if !descriptor
-                .is_some_and(|descriptor| descriptor.enumerable.expect("an own property descriptor is complete"))
-            {
-                continue;
-            }
-            value = source.get(vm, &property_key)?;
-        }
-        // OPTIMIZATION: [[Set]] of an own writable data property of an object with ordinary property lookup and [[Set]]
-        //               changes its value, and nothing else.
-        if target.has_ordinary_named_property_lookup_and_set()
-            && !target.has_intrinsic_accessors()
-            && let Some(metadata) = target.shape().lookup(&property_key)
-            && metadata.attributes.is_writable()
-            && !target.get_direct(metadata.offset).is_accessor()
-        {
-            target.replace_direct(vm, metadata.offset, value);
-            continue;
-        }
-        target.set(vm, &property_key, value, ShouldThrowExceptions::Yes)?;
-    }
-    Ok(true)
+    let array = Array::create(vm, realm, 0, None).must();
+    object.shape().with_own_string_keys(vm, |_, enumerable_keys| {
+        array.set_packed_indexed_property_elements(enumerable_keys);
+    });
+    Some(Value::from_object(array))
 }

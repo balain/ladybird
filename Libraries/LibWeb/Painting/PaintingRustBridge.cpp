@@ -8,13 +8,13 @@
 #include <AK/StringBuilder.h>
 #include <LibCore/ElapsedTimer.h>
 #include <LibCore/Environment.h>
+#include <LibGfx/CompositingAndBlendingOperator.h>
 #include <LibGfx/CornerRadii.h>
 #include <LibGfx/DecodedImageFrame.h>
 #include <LibGfx/GradientInterpolation.h>
 #include <LibGfx/Matrix4x4.h>
 #include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/CSS/Enums.h>
-#include <LibWeb/CSS/StyleValues/AbstractImageStyleValue.h>
 #include <LibWeb/CSS/VisualViewport.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/Compositor/NavigablePresenter.h>
@@ -31,34 +31,24 @@
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLVideoElement.h>
-#include <LibWeb/HTML/ImageRequest.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
-#include <LibWeb/Layout/Box.h>
-#include <LibWeb/Layout/ImageProvider.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Layout/Node.h>
-#include <LibWeb/Layout/TextNode.h>
-#include <LibWeb/Layout/Viewport.h>
 #include <LibWeb/Page/EventHandler.h>
-#include <LibWeb/Page/MiddleButtonScrollHandler.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/Painting/Blending.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/ChromeMetrics.h>
-#include <LibWeb/Painting/ChromeWidget.h>
 #include <LibWeb/Painting/DocumentPaintState.h>
 #include <LibWeb/Painting/ImagePaint.h>
 #include <LibWeb/Painting/PaintFacts.h>
 #include <LibWeb/Painting/PaintingRustBridge.h>
-#include <LibWeb/Painting/ResizeHandle.h>
 #include <LibWeb/Painting/ScrollSnap.h>
 #include <LibWeb/Painting/Scrolling.h>
 #include <LibWeb/Platform/FontPlugin.h>
 #include <LibWeb/SVG/SVGClipPathElement.h>
 #include <LibWeb/SVG/SVGDecodedImageData.h>
 #include <LibWeb/SVG/SVGFilterElement.h>
-#include <LibWeb/SVG/SVGGradientElement.h>
 #include <LibWeb/SVG/SVGGraphicsElement.h>
 #include <LibWeb/SVG/SVGImageElement.h>
 #include <LibWeb/SVG/SVGMaskElement.h>
@@ -169,21 +159,6 @@ static bool rust_painting_timing_enabled()
     return enabled;
 }
 
-static Layout::NodeWithStyle::ImageObserver const* layer_image_observer(Layout::NodeWithStyle const& layout_node, Layout::RustFFI::FfiLayerImageList list, u32 computed_index)
-{
-    switch (list) {
-    case Layout::RustFFI::FfiLayerImageList::Background:
-        return layout_node.background_image_observer(computed_index);
-    case Layout::RustFFI::FfiLayerImageList::Mask:
-        return layout_node.mask_image_observer(computed_index);
-    case Layout::RustFFI::FfiLayerImageList::BorderImageSource:
-        return layout_node.border_image_source_observer();
-    case Layout::RustFFI::FfiLayerImageList::MaskBorderSource:
-        return layout_node.mask_border_source_observer();
-    }
-    VERIFY_NOT_REACHED();
-}
-
 }
 
 Compositing::RustFFI::FfiVisualContextTreeInputs visual_context_tree_inputs(DOM::Document& document)
@@ -203,11 +178,6 @@ static Layout::RustFFI::DocumentHost* document_host(DOM::Document const& documen
     return const_cast<DOM::Document&>(document).layout_node_arena().host();
 }
 
-Layout::RustFFI::FfiPhysicalOverflowDirections rust_physical_overflow_directions(Layout::Node const& box)
-{
-    return Layout::RustFFI::render_state_physical_overflow_directions(box.document_host(), committed_row_slot(box));
-}
-
 void register_geometry_host(Layout::NodeArena& arena)
 {
     Layout::RustFFI::FfiGeometryHostCallbacks callbacks {
@@ -217,8 +187,9 @@ void register_geometry_host(Layout::NodeArena& arena)
             VERIFY(layout_node);
             // NB: The compositor keeps the box in the same scroll range as it takes in the frame of this layout, from
             //     wherever the user has scrolled it since. A jump to the offset this thread knows would take that
-            //     scroll back.
-            (void)set_scroll_offset(*layout_node, offset, CompositorScrollRequest::None); },
+            //     scroll back. But a later layout can widen the range again before any frame has this one's in it, and
+            //     the compositor then never clamps the box, so it reports where it keeps the box instead.
+            (void)set_scroll_offset(*layout_node, offset, CompositorScrollRequest::OffsetReport); },
     };
     Layout::RustFFI::document_host_set_geometry_host(arena.host(), callbacks);
 }
@@ -228,27 +199,14 @@ void rust_update_visual_viewport_transform(Layout::BegunRead const& read, DOM::D
     Layout::RustFFI::render_state_update_visual_viewport_transform(document.layout_node_arena().host(), &read, visual_context_tree_inputs(document));
 }
 
-// Describes the row in the slot as its layout node describes itself, for a dump or a trace.
-static void push_debug_description(DOM::Document const& document, Compositing::RustFFI::NodeSlotId slot, void* description_sink)
-{
-    Layout::ForcedReadScope read { document };
-    auto const* layout_node = const_cast<DOM::Document&>(document).layout_node_arena().node_if_live(read, slot);
-    VERIFY(layout_node);
-    auto description = layout_node->debug_description();
-    auto bytes = description.bytes();
-    Layout::RustFFI::layout_arena_paint_push_bytes(description_sink, bytes.data(), bytes.size());
-}
-
 Utf16String serialize_painting_dump(Layout::BegunRead const& read, DOM::Document const& document, DisplayListDumpOptions const& options)
 {
     struct DumpContext {
-        GC::Ref<DOM::Document const> document;
         Utf16String dump;
-    } context { document, {} };
+    } context;
 
     Layout::RustFFI::FfiPaintingDumpCallbacks callbacks {
         .context = &context,
-        .debug_description = [](void* context_pointer, Compositing::RustFFI::NodeSlotId slot, void* description_sink) { push_debug_description(*static_cast<DumpContext*>(context_pointer)->document, slot, description_sink); },
         .append_text = [](void* context_pointer, u8 const* bytes, size_t byte_count) { static_cast<DumpContext*>(context_pointer)->dump = Utf16String::from_utf8_without_validation(StringView { bytes, byte_count }); },
         .describe_font = [](void*, void const* font_pointer, void* description_sink) {
             auto const& font = *static_cast<Gfx::Font const*>(font_pointer);
@@ -270,16 +228,15 @@ Utf16String serialize_painting_dump(Layout::BegunRead const& read, DOM::Document
         .raw_node_indices = options.raw_node_indices,
         .jsonl = options.jsonl,
     };
-    Layout::RustFFI::painting_dump(document_host(document), &read, viewport_row_slot(read, document), device_viewport_rect, ffi_options, callbacks);
+    Layout::RustFFI::painting_dump(&document, document_host(document), &read, viewport_row_slot(read, document), device_viewport_rect, ffi_options, callbacks);
     return move(context.dump);
 }
 
 OwnersOfVisualContextNodes describe_owners_of_visual_context_nodes(DOM::Document const& document, ReadonlySpan<u32> spatial_node_indices, ReadonlySpan<u32> effect_node_indices)
 {
     struct DescribeContext {
-        GC::Ref<DOM::Document const> document;
         Vector<String> owners;
-    } context { document, {} };
+    } context;
     context.owners.resize(spatial_node_indices.size() + effect_node_indices.size());
 
     Layout::ForcedReadScope read_scope { document };
@@ -293,13 +250,12 @@ OwnersOfVisualContextNodes describe_owners_of_visual_context_nodes(DOM::Document
 
     Layout::RustFFI::FfiVisualContextNodeOwnerCallbacks callbacks {
         .context = &context,
-        .debug_description = [](void* context_pointer, Compositing::RustFFI::NodeSlotId slot, void* description_sink) { push_debug_description(*static_cast<DescribeContext*>(context_pointer)->document, slot, description_sink); },
         .take_owner = [](void* context_pointer, size_t position, u8 const* bytes, size_t byte_count) {
             auto& context = *static_cast<DescribeContext*>(context_pointer);
             VERIFY(position < context.owners.size());
             context.owners[position] = String::from_utf8_with_replacement_character(StringView { bytes, byte_count }); },
     };
-    auto structural_epoch = Layout::RustFFI::painting_describe_owners_of_visual_context_nodes(document_host(document), &read, viewport_row_slot(read, document),
+    auto structural_epoch = Layout::RustFFI::painting_describe_owners_of_visual_context_nodes(&document, document_host(document), &read, viewport_row_slot(read, document),
         spatial_node_indices.data(), spatial_node_indices.size(), effect_node_indices.data(), effect_node_indices.size(), callbacks);
     return { .structural_epoch = structural_epoch, .owners = move(context.owners) };
 }
@@ -326,16 +282,14 @@ static void append_bytes_to_string_builder(void* context, u8 const* bytes, size_
 void dump_stacking_context_tree(Layout::BegunRead const& read, StringBuilder& builder, DOM::Document const& document)
 {
     struct DumpContext {
-        GC::Ref<DOM::Document const> document;
         StringBuilder& builder;
-    } context { document, builder };
+    } context { builder };
     Layout::RustFFI::FfiStackingContextDumpCallbacks callbacks {
         .context = &context,
-        .debug_description = [](void* context_pointer, Compositing::RustFFI::NodeSlotId slot, void* description_sink) { push_debug_description(*static_cast<DumpContext*>(context_pointer)->document, slot, description_sink); },
         .append_text = [](void* context_pointer, u8 const* bytes, size_t byte_count) { static_cast<DumpContext*>(context_pointer)->builder.append(StringView { bytes, byte_count }); },
     };
     Layout::RustFFI::render_state_dump_stacking_context_tree(
-        document_host(document), &read, viewport_row_slot(read, document), callbacks);
+        &document, document_host(document), &read, viewport_row_slot(read, document), callbacks);
 }
 
 static void push_bytes_to_dump_sink(void* sink, ReadonlyBytes bytes)
@@ -343,36 +297,19 @@ static void push_bytes_to_dump_sink(void* sink, ReadonlyBytes bytes)
     Layout::RustFFI::layout_arena_paint_push_bytes(sink, bytes.data(), bytes.size());
 }
 
+static DOM::Document& document_of_dump(void* document)
+{
+    return static_cast<DOM::Document&>(*static_cast<DOM::Node*>(document));
+}
+
 static void dump_layout_tree(Layout::Node const& root, size_t initial_indent, bool interactive, void* output_context, void (*append_text)(void*, u8 const*, size_t))
 {
     Layout::RustFFI::FfiLayoutTreeDumpCallbacks callbacks {
         .context = output_context,
-        .document = &const_cast<DOM::Document&>(root.document()),
-        .describe_dom_node = [](void* document, Layout::RustFFI::FfiNodeIdentity node, void* tag_name_sink, void* identifier_sink) {
-            // A row whose node has been removed no longer names one, and the dump says so.
-            auto dom_node = node_identity_of(node).resolve(*static_cast<DOM::Document*>(document));
-            if (!dom_node) {
-                push_bytes_to_dump_sink(tag_name_sink, "(detached)"sv.bytes());
-                return;
-            }
-            auto const* element = as_if<DOM::Element>(*dom_node);
-            StringBuilder tag_name_builder;
-            tag_name_builder.append(element ? element->local_name() : dom_node->node_name());
-            push_bytes_to_dump_sink(tag_name_sink, tag_name_builder.string_view().bytes());
-            if (!element)
-                return;
-            StringBuilder identifier_builder;
-            if (element->id().has_value() && !element->id()->is_empty()) {
-                identifier_builder.append('#');
-                identifier_builder.append(*element->id());
-            }
-            for (auto const& class_name : element->class_names()) {
-                identifier_builder.append('.');
-                identifier_builder.append(class_name);
-            }
-            push_bytes_to_dump_sink(identifier_sink, identifier_builder.string_view().bytes()); },
+        // NB: Rust reads the document as a node.
+        .document = static_cast<DOM::Node*>(&const_cast<DOM::Document&>(root.document())),
         .navigable_container_content_document = [](void* document, Layout::RustFFI::FfiNodeIdentity node, void* url_sink) -> Layout::RustFFI::FfiNestedLayoutRoot {
-            auto const* container = as_if<HTML::NavigableContainer>(node_identity_of(node).resolve(*static_cast<DOM::Document*>(document)).ptr());
+            auto const* container = as_if<HTML::NavigableContainer>(node_identity_of(node).resolve(document_of_dump(document)).ptr());
             auto const* content_document = container ? container->content_document_without_origin_check() : nullptr;
             if (!content_document)
                 return { .has_document = false, .layout_root = nullptr };
@@ -380,17 +317,17 @@ static void dump_layout_tree(Layout::Node const& root, size_t initial_indent, bo
             push_bytes_to_dump_sink(url_sink, serialized_url.bytes());
             // The nested document's tree is the dump's own read of that document's render state.
             Layout::ForcedReadScope read { *content_document };
-            return { .has_document = true, .layout_root = const_cast<Layout::Viewport*>(content_document->layout_node(read)) }; },
+            return { .has_document = true, .layout_root = const_cast<Layout::NodeWithStyle*>(content_document->layout_node(read)) }; },
         .svg_as_image_layout_root = [](void* document, Layout::RustFFI::FfiNodeIdentity node) -> void* {
-            auto const* image_element = as_if<HTML::HTMLImageElement>(node_identity_of(node).resolve(*static_cast<DOM::Document*>(document)).ptr());
+            auto const* image_element = as_if<HTML::HTMLImageElement>(node_identity_of(node).resolve(document_of_dump(document)).ptr());
             if (!image_element)
                 return nullptr;
-            auto const* svg_image_data = as_if<SVG::SVGDecodedImageData>(image_element->current_request().image_data().ptr());
-            if (!svg_image_data)
+            auto svg_image_data = image_element->decoded_image_data();
+            if (!svg_image_data || !svg_image_data->is_vector())
                 return nullptr;
             // The image's tree is the dump's own read of its document's render state.
             Layout::ForcedReadScope read { svg_image_data->svg_document() };
-            return const_cast<Layout::Viewport*>(svg_image_data->svg_document().unsafe_layout_node(read)); },
+            return const_cast<Layout::NodeWithStyle*>(svg_image_data->svg_document().unsafe_layout_node(read)); },
         .dump_nested_layout_tree = [](void*, void* layout_root, size_t indent, bool interactive, void* output_sink) { dump_layout_tree(*static_cast<Layout::Node const*>(layout_root), indent, interactive, output_sink, Layout::RustFFI::layout_arena_paint_push_bytes); },
         .append_text = append_text,
     };
@@ -417,29 +354,23 @@ static Layout::RustFFI::FfiRecordingPublishCallbacks recording_publish_callbacks
         .context = &context,
         .render_vector_image = [](void* context_pointer, Layout::RustFFI::FfiVectorImageRenderRequest const* request) -> Layout::RustFFI::DocumentHost const* {
             auto& context = *static_cast<RecordingPublishContext*>(context_pointer);
-            auto const* layout_node = static_cast<Layout::NodeWithStyle const*>(Layout::RustFFI::render_state_node_shell_if_live(context.host, &context.read, request->owner));
-            if (!layout_node)
-                return nullptr;
-            GC::Ptr<HTML::DecodedImageData> decoded_image_data;
+            GC::Ptr<HTML::DecodedImageData> decoded_image_data = static_cast<HTML::DecodedImageData*>(request->layer_image_data);
             // A recording that lands after its boxes' elements were removed may draw a box whose element is gone.
             if (request->is_replaced_content) {
+                auto const* layout_node = static_cast<Layout::Node const*>(Layout::RustFFI::render_state_node_shell_if_live(context.host, &context.read, request->owner));
+                if (!layout_node)
+                    return nullptr;
                 if (layout_node->kind() == Layout::RustFFI::NodeKind::ImageBox) {
-                    if (auto const* image_provider = static_cast<Layout::Box const&>(*layout_node).image_provider_if_any())
-                        decoded_image_data = image_provider->decoded_image_data();
+                    if (auto image = HTML::shown_image_of_box(*layout_node); image.has_value())
+                        decoded_image_data = image->data;
                 } else if (auto const* image = as_if<SVG::SVGImageElement>(layout_node->dom_node())) {
-                    decoded_image_data = image->decoded_image_data();
+                    decoded_image_data = HTML::shown_image_of(*image)->data;
                 }
-            } else if (auto const* observer = layer_image_observer(*layout_node, request->list, request->computed_index)) {
-                decoded_image_data = observer->decoded_image_data();
             }
-            auto const* svg_image_data = as_if<SVG::SVGDecodedImageData>(decoded_image_data.ptr());
-            if (!svg_image_data)
+            if (!decoded_image_data || !decoded_image_data->is_vector())
                 return nullptr;
             VectorImageKey key { { request->css_width, request->css_height }, request->raster_scale, static_cast<CSS::PreferredColorScheme>(request->color_scheme) };
-            auto const* host = svg_image_data->render_at_scale(key);
-            if (host && request->classifies_for_force_dark)
-                svg_image_data->classify_for_force_dark(key);
-            return host;
+            return decoded_image_data->render_at_scale(key, request->classifies_for_force_dark ? HTML::DecodedImageData::ClassifiesForForceDark::Yes : HTML::DecodedImageData::ClassifiesForForceDark::No);
         },
     };
 }
@@ -465,20 +396,6 @@ static OverlayLabelFonts overlay_label_fonts(float css_size, double device_pixel
 
 }
 
-void take_recording_trace_if_pending(Layout::BegunRead const& read, DOM::Document& document)
-{
-    struct TraceContext {
-        GC::Ref<DOM::Document const> document;
-        StringBuilder trace;
-    } context { document, {} };
-    bool has_pending_trace = Layout::RustFFI::render_state_take_recording_trace(
-        document_host(document), &read, &context,
-        [](void* context_pointer, Compositing::RustFFI::NodeSlotId slot, void* description_sink) { push_debug_description(*static_cast<TraceContext*>(context_pointer)->document, slot, description_sink); },
-        [](void* context_pointer, u8 const* bytes, size_t byte_count) { static_cast<TraceContext*>(context_pointer)->trace.append(StringView { bytes, byte_count }); });
-    if (has_pending_trace)
-        document.paint_state().append_recording_trace(MUST(context.trace.to_string()));
-}
-
 // The time of the document's timeline its rendering update sampled the animations at: the frames sampled after the
 // update's never show them before it.
 static double rendering_update_timestamp(DOM::Document& document)
@@ -498,7 +415,6 @@ void commit_unrecorded_frame(Layout::BegunRead const& read, DOM::Document& docum
 
 struct RecordingInputsStorage {
     Layout::RustFFI::FfiRecordingInputs inputs {};
-    Vector<Layout::RustFFI::FfiTextFragmentIndicationRange> text_fragment_indications;
     Vector<Layout::RustFFI::FfiGridOverlayInput> grid_overlays;
     OverlayLabelFonts grid_label_fonts;
     Vector<Layout::RustFFI::FfiFlexOverlayInput> flex_overlays;
@@ -511,36 +427,8 @@ static void fill_recording_inputs(RecordingInputsStorage& storage, Layout::Begun
     auto device_pixels_per_css_pixel = document.page().client().device_pixels_per_css_pixel();
     auto navigable_of_document = document.navigable();
     auto device_viewport_rect = navigable_of_document ? navigable_of_document->present_viewport_rect() : Gfx::IntRect {};
-    auto wheel_event_region_state = document.paint_state().collect_root_blocking_wheel_event_regions(document);
+    auto has_root_blocking_wheel_event_listener = Painting::has_root_blocking_wheel_event_listener(document);
     auto& inputs = storage.inputs;
-    auto& text_fragment_indications = storage.text_fragment_indications;
-    if (!document.text_fragment_ranges().is_empty()) {
-        document.for_each_shadow_including_inclusive_descendant([&](DOM::Node& node) {
-            auto* text = as_if<DOM::Text>(&node);
-            if (!text)
-                return TraversalDecision::Continue;
-            auto* layout_text = as_if<Layout::TextNode>(text->unsafe_layout_node(read));
-            if (!layout_text)
-                return TraversalDecision::Continue;
-
-            for (auto const& range : document.text_fragment_ranges()) {
-                if (!range->intersects_node(*text))
-                    continue;
-                auto start = range->start_container().ptr() == text ? static_cast<size_t>(range->start_offset()) : 0;
-                auto end = range->end_container().ptr() == text ? static_cast<size_t>(range->end_offset()) : text->length();
-                if (start < end) {
-                    text_fragment_indications.append({
-                        .text_node = committed_row_slot(*layout_text),
-                        .start = start,
-                        .end = end,
-                    });
-                }
-            }
-            return TraversalDecision::Continue;
-        });
-    }
-    inputs.text_fragment_indications = text_fragment_indications.data();
-    inputs.text_fragment_indication_count = text_fragment_indications.size();
     inputs.find_in_page_dim_opacity = document.page().find_in_page_dim_opacity(document);
     // The page counts as dimmed until the fade timer has ended the fade, because that is when the matches of an ended
     // find are cleared. Before then they would be painted as ordinary highlights.
@@ -586,16 +474,16 @@ static void fill_recording_inputs(RecordingInputsStorage& storage, Layout::Begun
     inputs.flex_overlays = ffi_flex_overlays.data();
     inputs.flex_overlay_count = ffi_flex_overlays.size();
     inputs.caret_debug_rect = overlay_inputs.caret_debug_rect;
-    if (overlay_inputs.drag_image.has_value()) {
-        inputs.drag_image_frame = &overlay_inputs.drag_image->frame;
-        inputs.drag_image_rect = overlay_inputs.drag_image->rect;
-    }
     auto& inspector_highlight_label_text = storage.inspector_highlight_label_text;
     auto& inspector_label_fonts = storage.inspector_label_fonts;
     if (overlay_inputs.highlighted_layout_node) {
         auto const& layout_node = *overlay_inputs.highlighted_layout_node;
         auto border_rect = absolute_border_box_rect(layout_node);
-        inspector_highlight_label_text = ByteString::formatted("{} {}x{} @ {},{}", layout_node.debug_description(), border_rect.width(), border_rect.height(), border_rect.x(), border_rect.y());
+        StringBuilder description;
+        DOM::RustFFI::rust_layout_row_describe(&layout_node.document(), layout_node.document_host(), &read, Layout::Node::slot_id(&layout_node), &description, [](void* sink, u8 const* bytes, size_t length) {
+            static_cast<StringBuilder*>(sink)->append(StringView { bytes, length });
+        });
+        inspector_highlight_label_text = ByteString::formatted("{} {}x{} @ {},{}", description.string_view(), border_rect.width(), border_rect.height(), border_rect.x(), border_rect.y());
         inspector_label_fonts = overlay_label_fonts(12.0f, device_pixels_per_css_pixel);
         inputs.inspector_highlight_label = {
             .fonts = inspector_label_fonts.ffi(),
@@ -614,14 +502,14 @@ static void fill_recording_inputs(RecordingInputsStorage& storage, Layout::Begun
     inputs.records_in_finest_runs = config.records_in_finest_runs;
     inputs.records_whole_document = config.records_whole_document;
     inputs.notes_record_origins = config.notes_record_origins;
-    inputs.has_blocking_wheel_event_region_covering_viewport = wheel_event_region_state.has_blocking_wheel_event_region_covering_viewport;
+    inputs.has_blocking_wheel_event_region_covering_viewport = has_root_blocking_wheel_event_listener;
     inputs.wheel_event_listener_state_generation = document.page().wheel_event_listener_state_generation();
     inputs.chrome_metrics = document.page().chrome_metrics();
     inputs.paint_viewport_scrollbars = should_paint_viewport_scrollbars();
     if (auto navigable = document.navigable()) {
-        if (auto handler = navigable->event_handler().middle_button_scroll_handler(); handler.has_value()) {
+        if (auto origin = navigable->middle_button_scroll_origin(); origin.has_value()) {
             inputs.middle_button_scroll_active = true;
-            inputs.middle_button_scroll_origin = handler->origin();
+            inputs.middle_button_scroll_origin = *origin;
         }
     }
     inputs.publishes_recording = cache_mode == PaintCommandCacheMode::ReadWrite;
@@ -649,8 +537,6 @@ static void fill_recording_inputs(RecordingInputsStorage& storage, Layout::Begun
         inputs.accessibility_focus_target = Layout::Node::slot_id(accessibility_focus_target ? accessibility_focus_target->layout_node(read) : nullptr);
     }
     inputs.caret = resolve_document_caret_paint(read, document);
-    inputs.focused_text_control = resolve_focused_text_control_selection(read, document);
-    inputs.focused_area_outline = resolve_focused_area_outline(read, document);
     {
         auto color_scheme = document.canvas_color_scheme(read);
         bool opaque_canvas = false;
@@ -686,12 +572,7 @@ static void fill_recording_inputs(RecordingInputsStorage& storage, Layout::Begun
         }
         inputs.has_async_scrolling_metadata = true;
         inputs.async_scrolling_metadata = {
-            .has_document_id = true,
             .document_id = document.unique_id().value(),
-            .viewport_rect = device_viewport_rect,
-            .wheel_event_listener_state_generation = navigable->page().wheel_event_listener_state_generation(),
-            .has_blocking_wheel_event_listeners = wheel_event_region_state.has_blocking_wheel_event_listeners,
-            .has_blocking_wheel_event_region_covering_viewport = wheel_event_region_state.has_blocking_wheel_event_region_covering_viewport,
             .viewport_keeps_horizontal_scrolls = viewport_keeps_horizontal_scrolls,
             .viewport_keeps_vertical_scrolls = viewport_keeps_vertical_scrolls,
             .device_pixels_per_css_pixel = device_pixels_per_css_pixel,
@@ -716,16 +597,16 @@ Optional<DisplayListRecording> start_rust_display_list_recording(Layout::BegunRe
     if (committed.has_value()) {
         recording.in_flight = true;
         committed->presenter->lend_seal(committed->sealed, [&](Layout::RustFFI::FfiSeal const& seal) {
-            Layout::RustFFI::render_state_commit_recorded_frame(host, &read, viewport, inputs, rendering_update_timestamp(document), &seal);
+            Layout::RustFFI::render_state_commit_recorded_frame(&document, host, &read, viewport, inputs, document.text_fragment_ranges(), rendering_update_timestamp(document), &seal);
         });
         return recording;
     }
-    if (Layout::RustFFI::render_state_record_display_list(host, &read, viewport, inputs) == Layout::RustFFI::FfiRecordingStart::NothingToRecord)
+    if (Layout::RustFFI::render_state_record_display_list(&document, host, &read, viewport, inputs, document.text_fragment_ranges()) == Layout::RustFFI::FfiRecordingStart::NothingToRecord)
         return {};
     return recording;
 }
 
-Optional<ElementRaster> rasterize_element(Layout::BegunRead const& read, DOM::Document& document, Layout::Node const& layout_node, Optional<CSSPixelSize> maximum_size, Optional<CSSPixelPoint> point_in_viewport)
+Optional<ElementSnapshot> snapshot_element(Layout::BegunRead const& read, DOM::Document& document, Layout::Node const& layout_node, Optional<CSSPixelSize> maximum_size, Optional<CSSPixelPoint> point_in_viewport)
 {
     auto* host = document_host(document);
     HTML::PaintConfig paint_config { .records_whole_document = true };
@@ -734,28 +615,13 @@ Optional<ElementRaster> rasterize_element(Layout::BegunRead const& read, DOM::Do
     RecordingInputsStorage storage;
     fill_recording_inputs(storage, read, document, {}, PaintCommandCacheMode::ReadOnly, paint_config, {});
     RecordingPublishContext publish_context { host, read };
-    RefPtr<Gfx::Bitmap> bitmap;
-    Layout::RustFFI::FfiElementRasterTarget target {
-        .context = &bitmap,
-        .allocate = [](void* context, Gfx::IntSize size) -> void const* {
-            auto new_bitmap = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, size);
-            if (new_bitmap.is_error())
-                return nullptr;
-            auto& bitmap = *static_cast<RefPtr<Gfx::Bitmap>*>(context);
-            bitmap = new_bitmap.release_value();
-            return bitmap.ptr();
-        },
-    };
     CSSPixelSize size;
     CSSPixelPoint point_in_raster;
-    if (!document.page().compositor_host().rasterize_element(*host, read, viewport_row_slot(read, document), storage.inputs, committed_row_slot(layout_node), recording_publish_callbacks(publish_context), maximum_size, point_in_viewport, target, size, point_in_raster))
+    auto snapshot = document.page().compositor_host().snapshot_element(document, *host, read, viewport_row_slot(read, document), storage.inputs, document.text_fragment_ranges(), committed_row_slot(layout_node), recording_publish_callbacks(publish_context), maximum_size, point_in_viewport, size, point_in_raster);
+    if (!snapshot.has_value())
         return {};
-
-    auto frame = Gfx::DecodedImageFrame::create(*bitmap);
-    if (frame.is_error())
-        return {};
-    return ElementRaster {
-        .frame = frame.release_value(),
+    return ElementSnapshot {
+        .snapshot = *snapshot,
         .size = size,
         .point_in_raster = point_in_raster,
     };
@@ -772,7 +638,7 @@ void publish_rust_display_list_recording(Layout::BegunRead const& read, DOM::Doc
     RecordingPublishContext publish_context { document_host(document), read };
     auto rust_timer = Core::ElapsedTimer::start_new(Core::TimerType::Precise);
     Layout::RustFFI::render_state_publish_recording(publish_context.host, recording_publish_callbacks(publish_context));
-    take_recording_trace_if_pending(read, document);
+    Layout::RustFFI::render_state_take_recording_trace(&document, document_host(document), &read);
     if (rust_painting_timing_enabled())
         dbgln("PAINT_RECORD rust={} µs", rust_timer.elapsed_time().to_microseconds());
 }
@@ -823,6 +689,24 @@ bool rasterize_image_frame(Compositor::CompositorHost const& compositor_host, Gf
     image.image_frame = &frame;
     image.scaling_mode = scaling_mode;
     return compositor_host.rasterize_image(image, move(target));
+}
+
+Optional<Compositor::Snapshot> snapshot_image_frame(Compositor::CompositorHost const& compositor_host, Gfx::DecodedImageFrame const& frame, Gfx::IntSize size)
+{
+    Layout::RustFFI::FfiImageRasterization image {};
+    image.kind = Layout::RustFFI::FfiImageRasterizationKind::DecodedFrame;
+    image.image_frame = &frame;
+    image.scaling_mode = Gfx::ScalingMode::Bilinear;
+    return compositor_host.snapshot_image(image, size);
+}
+
+Optional<Compositor::Snapshot> snapshot_canvas(Compositor::CompositorHost const& compositor_host, Optional<Compositing::CanvasId> canvas_id, Gfx::IntSize size)
+{
+    Layout::RustFFI::FfiImageRasterization image {};
+    image.kind = Layout::RustFFI::FfiImageRasterizationKind::Canvas;
+    image.scaling_mode = Gfx::ScalingMode::Bilinear;
+    image.canvas_id = canvas_id.has_value() ? canvas_id->value() : 0;
+    return compositor_host.snapshot_image(image, size);
 }
 
 }

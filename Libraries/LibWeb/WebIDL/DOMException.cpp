@@ -4,101 +4,52 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibJS/HostClassBuilder.h>
-#include <LibWeb/Bindings/DOMException.h>
-#include <LibWeb/Bindings/Wrappable.h>
-#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/WebIDL/DOMException.h>
+#include <LibWeb/WebIDL/ExceptionOr.h>
 
 namespace Web::WebIDL {
 
-GC_DEFINE_ALLOCATOR(DOMException);
+// Defined in Bindings/Rust/src/webidl/dom_exception.rs.
+extern "C" {
+DOMException* web_dom_exception_create(FlatPtr name, FlatPtr message);
+FlatPtr web_dom_exception_name(DOMException const*);
+FlatPtr web_dom_exception_message(DOMException const*);
+}
 
 GC::Ref<DOMException> DOMException::create(Utf16FlyString name, Utf16String const& message)
 {
-    return GC::Heap::the().allocate<DOMException>(move(name), message);
+    return *web_dom_exception_create(name.to_utf16_string().into_raw(), Utf16String { message }.into_raw());
 }
 
-DOMException::DOMException(Utf16FlyString name, Utf16String const& message)
-    : m_error_data(JS::ErrorDataCell::capture(JS::VM::the()))
-    , m_name(move(name))
-    , m_message(message)
+Utf16String DOMException::name() const
 {
+    return Utf16String::from_raw(web_dom_exception_name(this));
 }
 
-DOMException::~DOMException() = default;
-
-void DOMException::visit_edges(GC::Cell::Visitor& visitor)
+Utf16String DOMException::message() const
 {
-    Base::visit_edges(visitor);
-    visitor.visit(m_error_data);
+    return Utf16String::from_raw(web_dom_exception_message(this));
 }
 
 }
 
-namespace Web::Bindings {
-
-WebIDL::DOMException* dom_exception_from_object(JS::Object& object)
-{
-    return Bindings::impl_from<WebIDL::DOMException>(&object);
-}
-
-}
-
-namespace Web {
-
-JS::Completion throw_completion(JS::Realm& realm, GC::Ref<WebIDL::DOMException> exception)
-{
-    return JS::throw_completion(Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, exception));
-}
-
-}
-
-// What the serialization steps of DOMException, which run in Rust (Libraries/LibWeb/Bindings/Rust/src/webidl), read of a
-// DOMException and create one with. Rust owns the strings that it reads, and lends those that it creates one with.
+// The pending JavaScript exception of the Rust bindings, see Bindings/Rust/src/bindings/pending_exception.rs.
 extern "C" {
-
-bool web_dom_exception_name_and_message(JSObject*, FlatPtr* name, FlatPtr* message);
-JSObject* web_dom_exception_create(void* realm, FlatPtr name, FlatPtr message);
-
-// Called by the Rust bindings of DOMException, which own the string this returns and lend those it takes.
-WEB_API FlatPtr web_dom_exception_name(Web::WebIDL::DOMException const*);
-WEB_API FlatPtr web_dom_exception_message(Web::WebIDL::DOMException const*);
-WEB_API Web::WebIDL::DOMException* web_dom_exception_create_for_constructor(FlatPtr message, FlatPtr name);
+void web_bindings_discard_pending_exception();
+FlatPtr web_bindings_pending_exception_message();
 }
 
-FlatPtr web_dom_exception_name(Web::WebIDL::DOMException const* exception)
+namespace Web::WebIDL {
+
+void discard_exception(Exception const& exception)
 {
-    return exception->name().to_utf16_string().into_raw();
+    if (exception.has<PendingJavaScriptException>())
+        web_bindings_discard_pending_exception();
 }
 
-FlatPtr web_dom_exception_message(Web::WebIDL::DOMException const* exception)
+Utf16String pending_javascript_exception_message()
 {
-    return exception->message().to_utf16_string().into_raw();
+    return Utf16String::adopt_raw(web_bindings_pending_exception_message());
 }
 
-Web::WebIDL::DOMException* web_dom_exception_create_for_constructor(FlatPtr message, FlatPtr name)
-{
-    auto name_string = Utf16String::from_raw(name);
-    auto exception = Web::WebIDL::DOMException::create(Utf16FlyString::from_utf16(name_string.utf16_view()), Utf16String::from_raw(message));
-    return exception.ptr();
-}
-
-// Writes the name and the message of the object if it is a DOMException, and returns whether it is one.
-bool web_dom_exception_name_and_message(JSObject* object, FlatPtr* name, FlatPtr* message)
-{
-    auto const* exception = Web::Bindings::dom_exception_from_object(*JS::HostABI::object_from_abi(object));
-    if (!exception)
-        return false;
-    *name = exception->name().to_utf16_string().into_raw();
-    *message = exception->message().to_utf16_string().into_raw();
-    return true;
-}
-
-JSObject* web_dom_exception_create(void* realm, FlatPtr name, FlatPtr message)
-{
-    auto& js_realm = *static_cast<JS::Realm*>(realm);
-    auto name_string = Utf16String::from_raw(name);
-    auto exception = Web::WebIDL::DOMException::create(Utf16FlyString::from_utf16(name_string.utf16_view()), Utf16String::from_raw(message));
-    return JS::HostABI::object_to_abi(Web::Bindings::wrap(Web::Bindings::host_defined_wrapper_world(js_realm), js_realm, exception).ptr());
 }

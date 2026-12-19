@@ -11,6 +11,7 @@
 use libregex_compiler::ast::Flags;
 
 use crate::regex::Regex;
+use crate::vm::{MatchPair, MatchSink, VmResult};
 
 /// Opaque regex handle.
 pub struct RustRegex(Regex);
@@ -138,6 +139,15 @@ pub unsafe extern "C" fn rust_regex_free(regex: *mut RustRegex) {
     }
 }
 
+/// 1 for a match, 0 for no match, and -1 for a search that was cut short.
+fn match_result_code(result: VmResult) -> i32 {
+    match result {
+        VmResult::Match => 1,
+        VmResult::NoMatch => 0,
+        VmResult::LimitExceeded | VmResult::Interrupted => -1,
+    }
+}
+
 fn exec_into_internal<I: crate::vm::Input>(
     regex: &RustRegex,
     input: I,
@@ -145,23 +155,30 @@ fn exec_into_internal<I: crate::vm::Input>(
     out_captures: *mut i32,
     out_capture_slots: u32,
 ) -> i32 {
-    use crate::vm::VmResult;
-
     let out = unsafe { ak::slice_from_raw_parts_mut(out_captures, out_capture_slots as usize) };
-    match regex.0.exec_into_input(input, start_pos, out) {
-        VmResult::Match => 1,
-        VmResult::NoMatch => 0,
-        VmResult::LimitExceeded | VmResult::Interrupted => -1,
-    }
+    match_result_code(regex.0.exec_into_input(input, start_pos, out))
 }
 
 fn test_internal<I: crate::vm::Input>(regex: &RustRegex, input: I, start_pos: usize) -> i32 {
-    use crate::vm::VmResult;
+    match_result_code(regex.0.test_input(input, start_pos))
+}
 
-    match regex.0.test_input(input, start_pos) {
-        VmResult::Match => 1,
-        VmResult::NoMatch => 0,
-        VmResult::LimitExceeded | VmResult::Interrupted => -1,
+/// The (start, end) i32 pairs of a C caller's find-all buffer, which ends the search when it is full.
+struct FixedMatchBuffer<'a> {
+    pairs: core::slice::IterMut<'a, [i32; 2]>,
+    count: i32,
+    is_full: bool,
+}
+
+impl MatchSink for FixedMatchBuffer<'_> {
+    fn push(&mut self, found: MatchPair) -> bool {
+        let Some(pair) = self.pairs.next() else {
+            self.is_full = true;
+            return false;
+        };
+        *pair = [found.start as i32, found.end as i32];
+        self.count += 1;
+        true
     }
 }
 
@@ -173,7 +190,19 @@ fn find_all_internal<I: crate::vm::Input>(
     out_capacity: u32,
 ) -> i32 {
     let out_slice = unsafe { ak::slice_from_raw_parts_mut(out, out_capacity as usize) };
-    regex.0.find_all_into_input(input, start_pos, out_slice)
+    let mut buffer = FixedMatchBuffer {
+        pairs: out_slice.as_chunks_mut::<2>().0.iter_mut(),
+        count: 0,
+        is_full: false,
+    };
+    let result = regex.0.find_all_input(input, start_pos, &mut buffer);
+    if buffer.is_full {
+        return -1;
+    }
+    if result.is_err() {
+        return -2;
+    }
+    buffer.count
 }
 
 /// Execute a regex, writing captures into a caller-provided buffer.
@@ -197,11 +226,7 @@ pub unsafe extern "C" fn rust_regex_exec_into(
         return 0;
     }
     let regex = unsafe { &*regex };
-    let input = if input.is_null() {
-        &[]
-    } else {
-        unsafe { ak::slice_from_raw_parts(input, input_len) }
-    };
+    let input = unsafe { ak::slice_from_raw_parts(input, input_len) };
     exec_into_internal(regex, input, start_pos, out_captures, out_capture_slots)
 }
 
@@ -224,11 +249,7 @@ pub unsafe extern "C" fn rust_regex_exec_into_latin1(
         return 0;
     }
     let regex = unsafe { &*regex };
-    let input = if input.is_null() {
-        &[]
-    } else {
-        unsafe { ak::slice_from_raw_parts(input, input_len) }
-    };
+    let input = unsafe { ak::slice_from_raw_parts(input, input_len) };
     exec_into_internal(regex, input, start_pos, out_captures, out_capture_slots)
 }
 
@@ -248,11 +269,7 @@ pub unsafe extern "C" fn rust_regex_test(
         return 0;
     }
     let regex = unsafe { &*regex };
-    let input = if input.is_null() {
-        &[]
-    } else {
-        unsafe { ak::slice_from_raw_parts(input, input_len) }
-    };
+    let input = unsafe { ak::slice_from_raw_parts(input, input_len) };
     test_internal(regex, input, start_pos)
 }
 
@@ -271,11 +288,7 @@ pub unsafe extern "C" fn rust_regex_test_latin1(
         return 0;
     }
     let regex = unsafe { &*regex };
-    let input = if input.is_null() {
-        &[]
-    } else {
-        unsafe { ak::slice_from_raw_parts(input, input_len) }
-    };
+    let input = unsafe { ak::slice_from_raw_parts(input, input_len) };
     test_internal(regex, input, start_pos)
 }
 
@@ -292,23 +305,9 @@ pub unsafe extern "C" fn rust_regex_capture_count(regex: *const RustRegex) -> u3
     regex.0.capture_count()
 }
 
-/// Return whether this regex is a whole-pattern literal for a single non-BMP
-/// code point in unicode mode.
-///
-/// # Safety
-/// `regex` must be a valid pointer from `rust_regex_compile`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_regex_is_single_non_bmp_literal(regex: *const RustRegex) -> bool {
-    if regex.is_null() {
-        return false;
-    }
-    let regex = unsafe { &*regex };
-    regex.0.is_single_non_bmp_literal()
-}
-
 /// Find all non-overlapping matches and return a flat array of (start, end) i32 pairs.
-/// Returns the number of matches (NOT the number of i32s). The output buffer must have
-/// space for at least `max_matches * 2` i32s. Returns -1 if the buffer is too small.
+/// Returns the number of matches (NOT the number of i32s), -1 if the `out_capacity` i32s at `out` cannot hold them, or -2
+/// if the step limit was exceeded.
 ///
 /// # Safety
 /// - `regex` must be a valid pointer from `rust_regex_compile`.
@@ -327,11 +326,7 @@ pub unsafe extern "C" fn rust_regex_find_all(
         return 0;
     }
     let regex = unsafe { &*regex };
-    let input = if input.is_null() {
-        &[]
-    } else {
-        unsafe { ak::slice_from_raw_parts(input, input_len) }
-    };
+    let input = unsafe { ak::slice_from_raw_parts(input, input_len) };
     find_all_internal(regex, input, start_pos, out, out_capacity)
 }
 
@@ -354,11 +349,7 @@ pub unsafe extern "C" fn rust_regex_find_all_latin1(
         return 0;
     }
     let regex = unsafe { &*regex };
-    let input = if input.is_null() {
-        &[]
-    } else {
-        unsafe { ak::slice_from_raw_parts(input, input_len) }
-    };
+    let input = unsafe { ak::slice_from_raw_parts(input, input_len) };
     find_all_internal(regex, input, start_pos, out, out_capacity)
 }
 

@@ -7,9 +7,12 @@
 #include <LibURL/InternalURLs.h>
 #include <LibURL/URL.h>
 #include <LibWebView/AutocompleteRanker.h>
+#include <LibWebView/FaviconStore.h>
+#include <LibWebView/HistoryStore.h>
 #include <LibWebView/URL.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/Bookmarks.h>
+#include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/Menu.h>
@@ -19,10 +22,6 @@
 
 #include <QActionGroup>
 #include <QMenu>
-
-#ifndef LADYBIRD_HUB_IN_OWN_PROCESS
-#    include <LibWebView/Application.h>
-#endif
 
 namespace Ladybird {
 
@@ -118,7 +117,7 @@ void Bookmarks::create_actions()
             auto folder_id = m_store.add_folder(move(folder.title), result.target_folder_id);
 
             for (auto& bookmark : bookmarks)
-                m_store.add_bookmark(move(bookmark.url), move(bookmark.title), move(bookmark.favicon_hash), folder_id);
+                add_bookmark(move(bookmark), folder_id);
         });
     });
     m_bookmark_all_tabs_action->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_D));
@@ -154,7 +153,7 @@ void Bookmarks::add_show_bookmarks_bar_menu(QMenu& parent)
 
 QMenu& Bookmarks::create_menu(QWidget& parent)
 {
-    auto* menu = new QMenu("&Bookmarks", &parent);
+    auto* menu = ChromeStyle::create_width_limited_menu("&Bookmarks", parent);
     menu->addAction(m_manage_bookmarks_action);
     add_show_bookmarks_bar_menu(*menu);
     menu->addSeparator();
@@ -169,14 +168,66 @@ QMenu& Bookmarks::create_menu(QWidget& parent)
     return *menu;
 }
 
+static void load_cached_favicon(BookmarkItem::Bookmark& bookmark)
+{
+    if (bookmark.favicon_hash.has_value() && !bookmark.favicon_is_site_fallback)
+        return;
+
+    auto& history = Application::history_store();
+    auto& favicon_store = Application::favicon_store(WebView::IsPrivate::No);
+
+    auto find_page_favicon = [&history](URL::URL const& url) -> Optional<ByteBuffer> {
+        if (auto entry = history.entry_for_url(url); entry.has_value() && !entry->favicon_root_site.has_value())
+            return move(entry->favicon_png);
+        return {};
+    };
+
+    auto page_url = WebView::favicon_page_url(bookmark.url);
+    auto page_favicon = find_page_favicon(bookmark.url);
+    if (!page_favicon.has_value() && bookmark.url.includes_credentials())
+        page_favicon = find_page_favicon(page_url);
+    if (page_favicon.has_value()) {
+        if (auto hash = favicon_store.add_favicon(page_favicon.release_value()); hash.has_value()) {
+            bookmark.favicon_hash = move(hash);
+            bookmark.favicon_is_site_fallback = false;
+            return;
+        }
+    }
+
+    if (bookmark.favicon_hash.has_value())
+        return;
+
+    if (auto favicon = history.root_favicon_for_url(bookmark.url); favicon.has_value()) {
+        bookmark.favicon_hash = favicon_store.add_favicon(favicon.release_value());
+        bookmark.favicon_is_site_fallback = bookmark.favicon_hash.has_value();
+        return;
+    }
+
+    // A loaded page can have an icon even when history is disabled.
+    auto const* tab = Application::the().active_tab();
+    if (!tab || !tab->is_loaded())
+        return;
+
+    auto const& view = tab->view();
+    if (view.is_private() == WebView::IsPrivate::No && WebView::favicon_page_url(view.url()).equals(page_url, URL::ExcludeFragment::Yes)) {
+        bookmark.favicon_hash = view.favicon_hash();
+        bookmark.favicon_is_site_fallback = view.favicon_is_root();
+    }
+}
+
+void Bookmarks::add_bookmark(BookmarkItem::Bookmark bookmark, Optional<String const&> target_folder_id)
+{
+    load_cached_favicon(bookmark);
+    m_store.add_bookmark(move(bookmark.url), move(bookmark.title), move(bookmark.favicon_hash), target_folder_id, bookmark.favicon_is_site_fallback);
+}
+
 QMenu& Bookmarks::create_context_menu(QWidget& parent, ContextMenuType type, String const& id, Optional<String> target_folder_id, Optional<String> parent_folder_id)
 {
     auto* menu = new QMenu(&parent);
 
     auto add_bookmark = [this, target_folder_id]() {
         Application::the().display_add_bookmark_dialog(target_folder_id)->when_resolved([this](Application::BookmarkDialogResult result) {
-            auto& bookmark = result.data.get<BookmarkItem::Bookmark>();
-            m_store.add_bookmark(move(bookmark.url), move(bookmark.title), move(bookmark.favicon_hash), result.target_folder_id);
+            this->add_bookmark(move(result.data.get<BookmarkItem::Bookmark>()), result.target_folder_id);
         });
     };
 
@@ -207,9 +258,18 @@ QMenu& Bookmarks::create_context_menu(QWidget& parent, ContextMenuType type, Str
             auto current_bookmark = m_store.find_item_by_id(id);
             if (!current_bookmark.has_value() || !current_bookmark->is_bookmark())
                 return;
+
             Application::the().display_edit_bookmark_dialog(*current_bookmark, parent_folder_id)->when_resolved([this, id, parent_folder_id](Application::BookmarkDialogResult result) {
+                auto saved_item = m_store.find_item_by_id(id);
+                if (!saved_item.has_value() || !saved_item->is_bookmark())
+                    return;
+
                 auto& bookmark = result.data.get<BookmarkItem::Bookmark>();
-                auto edited_id = m_store.edit_bookmark(id, move(bookmark.url), move(bookmark.title));
+
+                if (!saved_item->bookmark().url.equals(bookmark.url, URL::ExcludeFragment::Yes))
+                    load_cached_favicon(bookmark);
+
+                auto edited_id = m_store.edit_bookmark(id, move(bookmark.url), move(bookmark.title), move(bookmark.favicon_hash), bookmark.favicon_is_site_fallback);
                 if (parent_folder_id != result.target_folder_id)
                     m_store.move_item(edited_id, result.target_folder_id, NumericLimits<size_t>::max());
             });
@@ -253,11 +313,17 @@ QMenu& Bookmarks::create_context_menu(QWidget& parent, ContextMenuType type, Str
     return *menu;
 }
 
+static String bookmark_menu_title(String const& title)
+{
+    // Qt treats text after a tab in a menu label as a keyboard shortcut.
+    return MUST(title.replace("\t"sv, " "sv, ReplaceMode::All));
+}
+
 QAction& Bookmarks::create_bookmark_action(QWidget& parent, BookmarkItem const& item, Optional<String const&> parent_folder_id)
 {
     auto const& bookmark = item.bookmark();
 
-    auto* action = create_action(parent, bookmark.title.value_or({}), [this, url = bookmark.url] {
+    auto* action = create_action(parent, bookmark_menu_title(bookmark.title.value_or({})), [this, url = bookmark.url] {
         open_url(url);
         if (auto* tab = Application::the().active_tab())
             tab->view().setFocus();
@@ -282,7 +348,8 @@ QMenu& Bookmarks::create_folder_menu(QWidget& parent, BookmarkItem const& item, 
 {
     auto const& folder = item.folder();
 
-    auto* menu = new QMenu(folder.title.has_value() ? qstring_from_ak_string(*folder.title) : QStringLiteral("(no title)"), &parent);
+    auto title = bookmark_menu_title(folder.title.value_or("(no title)"_string));
+    auto* menu = ChromeStyle::create_width_limited_menu(qstring_from_ak_string(title), parent);
     size_t bookmark_count = 0;
 
     for (auto const& child : folder.children) {
@@ -401,10 +468,14 @@ void Bookmarks::open_url_in_new_tab(URL::URL const& url, Web::HTML::ActivateTab 
         Application::the().open_url_in_new_tab(url, activate_tab, {}, WebView::IsPrivate::No);
 }
 
-void Bookmarks::open_in_new_tab(String const& bookmark_id, Web::HTML::ActivateTab activate_tab)
+void Bookmarks::open_in_new_tab(String const& bookmark_id, Web::HTML::ActivateTab activate_tab, WebContentView* source_view)
 {
-    if (auto bookmark = m_store.find_item_by_id(bookmark_id); bookmark.has_value() && bookmark->is_bookmark())
-        open_url_in_new_tab(bookmark->bookmark().url, activate_tab);
+    if (auto bookmark = m_store.find_item_by_id(bookmark_id); bookmark.has_value() && bookmark->is_bookmark()) {
+        if (source_view)
+            source_view->open_url_in_new_tab(bookmark->bookmark().url, activate_tab);
+        else
+            open_url_in_new_tab(bookmark->bookmark().url, activate_tab);
+    }
 }
 
 void Bookmarks::open_url_in_new_window(String const& bookmark_id, WebView::IsPrivate is_private) const

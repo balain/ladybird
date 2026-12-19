@@ -93,7 +93,7 @@ fn split_on_commas(mut values: Values<'_>) -> Vec<Values<'_>> {
 }
 
 fn is_css_wide_keyword(value: &[u16]) -> bool {
-    ["initial", "inherit", "unset", "revert", "revert-layer"]
+    ["initial", "inherit", "unset", "revert", "revert-layer", "revert-rule"]
         .iter()
         .any(|keyword| ascii_eq(value, keyword))
 }
@@ -503,10 +503,18 @@ impl<'a> SelectorParser<'a> {
                 pseudo_element_count += 1;
             }
         }
+        // https://drafts.csswg.org/css-shadow-1/#slotted-pseudo
+        // The ::slotted() pseudo-element can be followed by a tree-abiding pseudo-element, like ::slotted()::marker.
         if pseudo_element_count > 1
             && !(pseudo_element_count == 2
                 && pseudo_elements[0] == PseudoElementType::Part
                 && pseudo_elements[1] != PseudoElementType::Part)
+            && !(pseudo_element_count == 2
+                && pseudo_elements[0] == PseudoElementType::Slotted
+                && matches!(
+                    pseudo_elements[1],
+                    PseudoElementType::Before | PseudoElementType::After | PseudoElementType::Marker
+                ))
         {
             return Err(());
         }
@@ -987,6 +995,15 @@ impl<'a> SelectorParser<'a> {
 
     #[inline(never)]
     fn parse_pseudo_element(&mut self, stream: &mut Values<'_>) -> Result<SimpleSelector, ()> {
+        // https://drafts.csswg.org/selectors-4/#logical-combination
+        // Pseudo-elements are not valid within :is(), :where(), :not() or :has(). In the forgiving lists of :is() and
+        // :where() that makes the selector an invalid item, which matches nothing and adds no specificity.
+        if matches!(
+            self.pseudo_class_context.last(),
+            Some(PseudoClassType::Is | PseudoClassType::Where | PseudoClassType::Not | PseudoClassType::Has)
+        ) {
+            return Err(());
+        }
         if !stream.next().is_some_and(|value| value.is_colon()) {
             return Err(());
         }
@@ -1052,6 +1069,16 @@ impl<'a> SelectorParser<'a> {
                     .iter()
                     .map(|identifier| self.name(identifier.units()))
                     .collect(),
+                PseudoElementValue::TransitionName(argument) => {
+                    let name = match &argument.name {
+                        Some(TransitionNameSelector::Name(name)) => Some(name),
+                        _ => None,
+                    };
+                    name.into_iter()
+                        .chain(&argument.classes)
+                        .map(|identifier| self.name(identifier.units()))
+                        .collect()
+                }
                 _ => Box::new([]),
             },
             value,
@@ -1632,7 +1659,7 @@ pub(crate) unsafe fn parse_selector_list_from_ffi(
 pub struct FfiParsedPseudoElement {
     pub selector: *mut RustSelector,
     pub pseudo_element: u8,
-    pub highlight_name: usize,
+    pub name_argument: usize,
 }
 
 /// Parses the restricted pseudo-element syntax accepted by `getComputedStyle()` and animation APIs.
@@ -1644,7 +1671,7 @@ pub extern "C" fn rust_selector_parse_pseudo_element(
     let failure = FfiParsedPseudoElement {
         selector: std::ptr::null_mut(),
         pseudo_element: u8::MAX,
-        highlight_name: 0,
+        name_argument: 0,
     };
     let Some(input) = input.units() else {
         return failure;
@@ -1652,13 +1679,13 @@ pub extern "C" fn rust_selector_parse_pseudo_element(
     let Ok((selector, pseudo_element)) = parse_pseudo_element_selector(input, for_computed_style) else {
         return failure;
     };
-    let highlight_name = selector.view().target_highlight_name_text().map_or(0, |name| {
+    let name_argument = selector.view().target_name_argument_text().map_or(0, |name| {
         std::mem::ManuallyDrop::new(RetainedUtf16FlyString::from_utf16(name)).raw()
     });
     FfiParsedPseudoElement {
         selector: Box::into_raw(Box::new(RustSelector { selector })),
         pseudo_element: pseudo_element as u8,
-        highlight_name,
+        name_argument,
     }
 }
 

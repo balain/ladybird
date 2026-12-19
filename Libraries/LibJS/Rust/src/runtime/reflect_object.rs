@@ -6,6 +6,7 @@
 
 use libgc_api::Trace;
 
+use crate::bytecode::property_access::get_by_value_with_keyed_cache;
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
@@ -15,6 +16,7 @@ use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{call_function_object, construct, create_argument_list_from_array_like};
 use crate::runtime::array::Array;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -61,7 +63,7 @@ impl ReflectObject {
     }
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
         let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
         let define_native_function = |property_key: &PropertyKey, function, length| {
             object.define_native_function(vm, realm, property_key, function, length, attr, None);
@@ -212,9 +214,9 @@ impl ReflectObject {
         }
 
         // 4. Return ? target.[[Get]](key, receiver).
-        target
-            .as_object()
-            .internal_get(vm, &key, receiver, None, PropertyLookupPhase::OwnProperty)
+        // A forwarding proxy often reads the same named properties on many objects of one shape.
+        // As with GetByValueWithThis, look up the slot on the target and call getters with the receiver.
+        get_by_value_with_keyed_cache(vm, target.as_object(), receiver, &key, None)
     }
 
     // 28.1.6 Reflect.getOwnPropertyDescriptor ( target, propertyKey ), https://tc39.es/ecma262/#sec-reflect.getownpropertydescriptor

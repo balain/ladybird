@@ -160,6 +160,10 @@ impl AnimatedOverlay {
         self.entries.iter().find(|entry| entry.property == property)
     }
 
+    pub(crate) fn holds_values_of_transitions(&self) -> bool {
+        self.entries.iter().any(|entry| entry.result_of_transition)
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty() && self.implicit_will_change.is_empty()
     }
@@ -206,36 +210,10 @@ pub(crate) fn overlay_wins(entry: &FfiAnimatedOverlayEntry, base_value_is_import
     entry.result_of_transition || entry.post_compute_adjustment || !base_value_is_important
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_animated_overlay_create() -> *mut AnimatedOverlay {
-    Box::into_raw(Box::new(AnimatedOverlay {
-        entries: Vec::new(),
-        implicit_will_change: Vec::new(),
-        animation_preparation: None,
-        keyframe_conversions: None,
-    }))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_animated_overlay_is_empty(overlay: &AnimatedOverlay) -> bool {
-    overlay.is_empty()
-}
-
 /// Returns a new overlay holding retained copies of `overlay`'s entries.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_animated_overlay_clone(overlay: &AnimatedOverlay) -> *mut AnimatedOverlay {
     Box::into_raw(Box::new(overlay.clone()))
-}
-
-/// Returns a new overlay holding retained copies of `overlay`'s inherited entries.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_animated_overlay_clone_inherited(overlay: &AnimatedOverlay) -> *mut AnimatedOverlay {
-    Box::into_raw(Box::new(overlay.clone_inherited()))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_animated_overlay_contains(overlay: &AnimatedOverlay, property: u16) -> bool {
-    overlay.get(property).is_some()
 }
 
 #[unsafe(no_mangle)]
@@ -271,4 +249,31 @@ pub extern "C" fn rust_animated_overlay_effective_value(
         .filter(|entry| overlay_wins(entry, base_value_is_important))
         .map_or(std::ptr::null(), FfiAnimatedOverlayEntry::value_pointer)
         .cast()
+}
+
+/// Whether the values of `overlay`'s animations may have substituted against the element's custom properties: they did,
+/// or `overlay` keeps no preparation that says otherwise.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_animated_overlay_may_read_custom_properties(overlay: &AnimatedOverlay) -> bool {
+    overlay
+        .animation_preparation
+        .as_ref()
+        .is_none_or(|preparation| preparation.reads_custom_properties())
+}
+
+/// Whether an animation in `overlay`, rather than a transition, sets `property` over the style `record`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_animated_overlay_animates_over_record(
+    overlay: &AnimatedOverlay,
+    record: &crate::css::style::pipeline::Record,
+    property: u16,
+) -> bool {
+    overlay.get(property).is_some_and(|entry| {
+        !entry.result_of_transition
+            && !entry.post_compute_adjustment
+            && overlay_wins(
+                entry,
+                crate::css::style::ViewLonghands::of_record(record).is_important(property),
+            )
+    })
 }

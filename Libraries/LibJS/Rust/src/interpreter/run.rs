@@ -7,12 +7,12 @@
 use core::ffi::c_void;
 use core::ops::ControlFlow;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
 
 use ak::ScopeGuard;
 
 use super::vm::Vm;
+use crate::ast::FunctionKind;
+use crate::bytecode::dump_options::should_dump_bytecode;
 use crate::bytecode::executable::Executable;
 use crate::gc::root::Root;
 use crate::jit::code::EntryStatus;
@@ -21,10 +21,13 @@ use crate::layout::execution_context::{ExecutionContext, ScriptOrModule};
 use crate::layout::function_object::EcmascriptFunctionObject;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
-use crate::runtime::completion::{Throw, ThrowCompletionOr};
+use crate::runtime::async_function_driver_wrapper::AsyncFunctionDriverWrapper;
+use crate::runtime::async_generator::AsyncGenerator;
+use crate::runtime::completion::{Completion, Throw, ThrowCompletionOr};
 use crate::runtime::environment::Environment;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
+use crate::runtime::generator_object::GeneratorObject;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
 use crate::runtime::promise::Promise;
 use crate::runtime::source_text_module::SourceTextModule;
@@ -34,37 +37,6 @@ use libjs_abi::register;
 unsafe extern "C" {
     /// Defined in the assembly flapc generates from interpreter.flap.
     fn js_interpreter(bytecode: *const u8, entry_point: u32, values: *mut Value, vm: *const c_void);
-}
-
-/// Bytecode::g_dump_bytecode, which js --dump-bytecode sets.
-static DUMP_BYTECODE: AtomicBool = AtomicBool::new(false);
-
-pub fn set_dump_bytecode(dump_bytecode: bool) {
-    DUMP_BYTECODE.store(dump_bytecode, Ordering::Relaxed);
-}
-
-pub fn should_dump_interpreter_assembly() -> bool {
-    static SHOULD_DUMP: OnceLock<bool> = OnceLock::new();
-    *SHOULD_DUMP.get_or_init(|| {
-        let Some(value) = std::env::var_os("LADYBIRD_JS_INTERPRETER_DUMP") else {
-            return false;
-        };
-        if value == "0" {
-            return false;
-        }
-        if value == "1" {
-            return true;
-        }
-        ak::warnln!(
-            "Ignoring LADYBIRD_JS_INTERPRETER_DUMP value '{}': expected 0 or 1",
-            value.to_string_lossy()
-        );
-        false
-    })
-}
-
-pub fn should_dump_bytecode() -> bool {
-    DUMP_BYTECODE.load(Ordering::Relaxed) || should_dump_interpreter_assembly()
 }
 
 impl Vm {
@@ -246,22 +218,63 @@ impl Vm {
         }
     }
 
-    /// Runs `executable` like run_executable(), with `initial_accumulator_value` in the accumulator, which is how a
-    /// resumed generator receives itself.
-    pub fn run_executable_with_initial_accumulator_value(
-        &self,
-        context: NonNull<ExecutionContext>,
-        executable: Gc<Executable>,
-        entry_point: u32,
-        initial_accumulator_value: Value,
-    ) -> Result<Value, Value> {
-        // SAFETY: The caller passes a live context.
-        unsafe { context.as_ref() }
+    /// Runs a JavaScript function, including a builtin written in JavaScript, in its call's frame.
+    pub(crate) fn run_function_body(&self, executable: Gc<Executable>, kind: FunctionKind) -> ThrowCompletionOr<Value> {
+        let context = self.running_execution_context_ref();
+        let result = self.run_executable(NonNull::from(context), executable, 0);
+        if kind == FunctionKind::Normal {
+            return result.map_err(Throw::new);
+        }
+
+        let realm = self.current_realm().expect("a function runs in a realm");
+        if kind == FunctionKind::Async {
+            return Ok(Value::from_object(AsyncFunctionDriverWrapper::start(
+                self, realm, result,
+            )));
+        }
+
+        // A generator runs up to its initial yield. Any exception in the parameters leaves the call directly.
+        result.map_err(Throw::new)?;
+        let function = context
+            .function
+            .get()
+            .expect("a generator runs in its function's frame");
+        if kind == FunctionKind::AsyncGenerator {
+            return Ok(Value::from_object(AsyncGenerator::create(
+                self,
+                realm,
+                function,
+                context.copy_for_suspension(),
+            )));
+        }
+        debug_assert!(kind == FunctionKind::Generator);
+        Ok(Value::from_object(GeneratorObject::create(
+            self,
+            realm,
+            function,
+            context.copy_for_suspension(),
+        )))
+    }
+
+    /// Resumes the running context of a generator or async function after a yield or await.
+    pub(crate) fn resume_suspended_bytecode(&self, completion: Completion) -> Result<Value, Value> {
+        let frame = self.running_execution_context_ref();
+        let executable = Executable::from_head(frame.executable.get().expect("a suspended function ran bytecode"));
+        // Clear the continuation so that a return without another suspension completes the function.
+        let entry_point = frame
+            .yield_continuation
+            .replace(ExecutionContext::NO_YIELD_CONTINUATION);
+        assert!(entry_point != ExecutionContext::NO_YIELD_CONTINUATION);
+        // NB: The continuation reads both fields directly from the frame, in the interpreter and in compiled code.
+        //     The next suspension or return overwrites the return value.
+        frame
             .register(register::ACCUMULATOR)
-            .set(initial_accumulator_value);
+            .set(Value::from_i32(completion.completion_type() as i32));
+        frame.register(register::RETURN_VALUE).set(completion.value());
         // NB: A resumed frame continues after its Enter, so the resume counts as entering the executable.
         executable.head.idle_collection_count.set(0);
-        self.run_executable(context, executable, entry_point)
+        self.run_executable(NonNull::from(frame), executable, entry_point)
+            .map(|value| if value.is_empty() { Value::UNDEFINED } else { value })
     }
 
     // 16.1.6 ScriptEvaluation ( scriptRecord ), https://tc39.es/ecma262/#sec-runtime-semantics-scriptevaluation
@@ -282,7 +295,7 @@ impl Vm {
         // NB: The top-level code runs once, so the script lets it go when this returns, on every path.
         let _forget_executable_guard = ScopeGuard::new(|| script_record.forget_executable());
         if should_dump_bytecode() {
-            executable.dump();
+            executable.dump(None);
         }
 
         let registers_and_locals_count = executable.registers_and_locals_count();

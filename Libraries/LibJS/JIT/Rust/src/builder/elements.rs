@@ -21,6 +21,7 @@ use crate::ir::ElementsKind;
 use crate::ir::NodeId;
 use crate::ir::Op;
 use crate::ir::TypedArrayElement;
+use crate::snapshot::keyed_feedback_bits::DIRECT_INDEXED_GETTER;
 use crate::snapshot::keyed_feedback_bits::HOLEY;
 use crate::snapshot::keyed_feedback_bits::INT32_INDEX;
 use crate::snapshot::keyed_feedback_bits::KEY_KINDS_MASK;
@@ -53,7 +54,8 @@ impl GraphBuilder<'_, '_> {
     /// only int32 indices in bounds of one kind.
     fn speculated_elements_kind(&self, instruction: &Instruction) -> Option<ElementsKind> {
         let bits = self.keyed_feedback_bits(instruction)?;
-        if bits & KEY_KINDS_MASK != INT32_INDEX || bits & (OTHER_ELEMENTS | OUT_OF_BOUNDS) != 0 {
+        if bits & KEY_KINDS_MASK != INT32_INDEX || bits & (OTHER_ELEMENTS | OUT_OF_BOUNDS | DIRECT_INDEXED_GETTER) != 0
+        {
             return None;
         }
         let mut typed_arrays = self.typed_array_elements_seen(bits);
@@ -138,18 +140,61 @@ impl GraphBuilder<'_, '_> {
         }
     }
 
+    /// The inputs of an access of the elements of `kind` with the `storage`
+    /// that `element_storage_and_bound()` gave, at `index` (and of `value`,
+    /// for a store). Accesses of typed arrays take the address of the typed
+    /// array last: their storage is a bare address into the cage, which
+    /// passes may compute long before the access (out of a loop, say), and
+    /// which keeps nothing alive.
+    fn element_access_inputs(
+        &self,
+        kind: ElementsKind,
+        storage: NodeId,
+        index: NodeId,
+        value: Option<NodeId>,
+    ) -> ([NodeId; 4], usize) {
+        let mut inputs = [storage, index, index, index];
+        let mut count = 2;
+        if let Some(value) = value {
+            inputs[count] = value;
+            count += 1;
+        }
+        if let ElementsKind::TypedArray(_) = kind {
+            let data = self.graph.node(storage);
+            assert_eq!(
+                data.op,
+                Op::TypedArrayDataAddress,
+                "typed arrays are accessed at their data address"
+            );
+            let mut offset = self.graph.node(data.inputs[0]);
+            if offset.op == Op::CheckTypedArrayStorage {
+                offset = self.graph.node(offset.inputs[0]);
+            }
+            assert_eq!(
+                offset.op,
+                Op::LoadTypedArrayDataOffset,
+                "a data address is that of a storage offset"
+            );
+            inputs[count] = offset.inputs[0];
+            count += 1;
+        }
+        (inputs, count)
+    }
+
     /// The element at `index` of the elements of `kind` with the `storage`
     /// that `element_storage_and_bound()` gave, with doubles boxed.
     pub(super) fn load_element(&mut self, kind: ElementsKind, storage: NodeId, index: NodeId) -> NodeId {
+        let (inputs, count) = self.element_access_inputs(kind, storage, index, None);
+        let inputs = &inputs[..count];
         // OPTIMIZATION: A Uint32 element is read as its bits and converted, so that the uses that only want the bits
         //               back (bitwise operations, stores to integer typed arrays) take them without the double.
         if kind == ElementsKind::TypedArray(TypedArrayElement::Uint32) {
             let bits = ElementsKind::TypedArray(TypedArrayElement::Int32);
-            let element = self.emit(Op::LoadElementAt { kind: bits }, &[storage, index], Some(Repr::Int32));
+            let element = self.emit(Op::LoadElementAt { kind: bits }, inputs, Some(Repr::Int32));
             let number = self.emit(Op::Uint32ToFloat64, &[element], Some(Repr::Float64));
             return self.emit(Op::BoxFloat64, &[number], Some(Repr::Tagged));
         }
-        let element = self.emit(Op::LoadElementAt { kind }, &[storage, index], Some(kind.loaded_repr()));
+        let element = self.emit(Op::LoadElementAt { kind }, inputs, Some(kind.loaded_repr()));
         match kind.loaded_repr() {
             Repr::Float64 => self.emit(Op::BoxFloat64, &[element], Some(Repr::Tagged)),
             _ => element,
@@ -159,7 +204,8 @@ impl GraphBuilder<'_, '_> {
     /// Stores `value` at the checked `index` of the elements of `kind` with
     /// the `storage` that `element_storage_and_bound()` gave.
     pub(super) fn store_element(&mut self, kind: ElementsKind, storage: NodeId, index: NodeId, value: NodeId) {
-        self.emit(Op::StoreElementAt { kind }, &[storage, index, value], None);
+        let (inputs, count) = self.element_access_inputs(kind, storage, index, Some(value));
+        self.emit(Op::StoreElementAt { kind }, &inputs[..count], None);
     }
 
     /// The storage of the checked object (see
@@ -182,6 +228,32 @@ impl GraphBuilder<'_, '_> {
         Ok((storage, index))
     }
 
+    /// For `if (index in object) ... object[index]`, use the load's feedback to speculate that
+    /// the element is present. The same kind and bounds checks guard both operations, and a
+    /// failed check resumes at `in`, before looking up the property or converting the key.
+    pub(super) fn try_build_element_presence(
+        &mut self,
+        dst: Operand,
+        index: Operand,
+        object: Operand,
+    ) -> Result<bool, CompileFailure> {
+        let [branch, load, ..] = &self.function.instructions[self.function.instruction_index + 1..] else {
+            return Ok(false);
+        };
+        if !matches!(branch.instruction, Instruction::JumpFalse { condition, .. }
+            if condition == dst)
+            || !matches!(load.instruction, Instruction::GetByValue { base, property, .. }
+                if base == object && property == index)
+            || self.speculated_elements_kind(&load.instruction) != Some(ElementsKind::Packed)
+        {
+            return Ok(false);
+        }
+        self.element_access(ElementsKind::Packed, object, index)?;
+        let present = self.constant(crate::ir::value::TRUE);
+        self.write(dst, present)?;
+        Ok(true)
+    }
+
     /// Builds `dst = base[property]` as an element load, if the keyed
     /// feedback speculates on one elements kind. Returns false, having built
     /// nothing, otherwise.
@@ -192,6 +264,21 @@ impl GraphBuilder<'_, '_> {
         base: Operand,
         property: Operand,
     ) -> Result<bool, CompileFailure> {
+        // A host object's indexed getter has no ordinary indexed storage. Try its own bounds and class
+        // checks before falling back to a probe with a slow path at sites that have missed.
+        if let Some(bits) = self.keyed_feedback_bits(instruction)
+            && bits == INT32_INDEX | DIRECT_INDEXED_GETTER
+            && self.may_speculate(ExitKind::SlowPath)
+            && self.may_speculate(ExitKind::NotInt32)
+        {
+            let object = self.read(base)?;
+            let index = self.read_value(property)?;
+            let index = self.int32(index);
+            let value = self.emit(Op::ProbeDirectIndexedGetter, &[object, index], Some(Repr::Tagged));
+            let value = self.exit_if_empty(value, ExitKind::SlowPath);
+            self.write(dst, value)?;
+            return Ok(true);
+        }
         let Some(kind) = self.speculated_elements_kind(instruction) else {
             return Ok(false);
         };

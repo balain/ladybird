@@ -133,6 +133,10 @@ private:
 struct ProcessSpawnOptions {
     StringView name {};
     ByteString executable {};
+#if defined(AK_OS_LINUX)
+    // Execute this close-on-exec descriptor, keeping the executable path as argv[0].
+    Optional<int> executable_fd {};
+#endif
     bool search_for_executable_in_path { false };
     // On supported platforms, ask the kernel to terminate this process when its parent dies.
     bool die_with_parent { false };
@@ -180,6 +184,10 @@ public:
     static ErrorOr<String> get_name();
 
     [[noreturn]] static void terminate_immediately(int status);
+#if defined(LADYBIRD_PGO_GENERATE)
+    static void write_profile_counters();
+    static void stop_writing_profile_counters();
+#endif
 
     enum class TerminationMode {
         Graceful,
@@ -202,6 +210,8 @@ public:
 
 private:
 #ifndef AK_OS_WINDOWS
+    friend class Zygote;
+
     Process(pid_t pid = -1)
         : m_pid(pid)
     {
@@ -219,3 +229,7 @@ private:
 };
 
 }
+
+#if defined(LADYBIRD_PGO_GENERATE)
+extern "C" void ladybird_core_process_write_profile_counters();
+#endif

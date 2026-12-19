@@ -15,6 +15,7 @@
 use ak::Utf16StringUnits;
 
 use crate::dom::attributes::set_an_attribute_value;
+use crate::dom::element::as_element;
 use crate::dom::element_core::BUTTON_TYPE_STATE_AUTO;
 use crate::dom::element_core::BUTTON_TYPE_STATE_BUTTON;
 use crate::dom::element_core::BUTTON_TYPE_STATE_RESET;
@@ -30,8 +31,8 @@ use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::queries::is_shadow_including_inclusive_descendant_of;
-use crate::dom::strings::BorrowedString;
 use crate::dom::strings::units_equal_ascii;
+use crate::dom::strings::{BorrowedString, units_start_with_ascii};
 use crate::html::attr_associated::ReflectedElementAttribute;
 use crate::html::attr_associated::clear_explicitly_set_attr_element;
 use crate::html::attr_associated::get_the_attr_associated_element;
@@ -46,11 +47,6 @@ use crate::html::presentational_hints::equals_ignoring_case;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
-
-/// The element of `element`, a node that is an element.
-fn as_element<'a>(main_thread: &'a MainThread<'_>, element: NodeRef) -> crate::dom::element::Element<'a> {
-    element.read(main_thread).as_element().expect("a button is an element")
-}
 
 /// The type attribute state of `button`, a button element.
 fn type_state(button: NodeRef) -> u8 {
@@ -102,8 +98,9 @@ pub(crate) fn attribute_change_steps(
     };
     match local_name {
         b"type" => {
-            let state =
-                parse_type_attribute(attribute(as_element(main_thread, button), "type").map(|value| value.units()));
+            let state = parse_type_attribute(
+                attribute(as_element(main_thread, button), ak::fly_string_raw!("type")).map(|value| value.units()),
+            );
             button
                 .element_core()
                 .expect("a button element is an element")
@@ -141,7 +138,7 @@ pub(crate) fn attribute_change_steps(
 pub(crate) fn optional_value(main_thread: &mut MainThread<'_>, button: NodeRef) -> Option<ak::Utf16String> {
     // The element's value is the value of the element's value attribute, if there is one; otherwise the empty string.
     // The element's optional value is the value of the element's value attribute, if there is one; otherwise null.
-    attribute(as_element(main_thread, button), "value").map(|value| value.to_utf16_string())
+    attribute(as_element(main_thread, button), ak::fly_string_raw!("value")).map(|value| value.to_utf16_string())
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-button-type
@@ -167,7 +164,6 @@ pub(crate) fn type_for_bindings(main_thread: &MainThread<'_>, button: NodeRef) -
 }
 
 /// A member of HTMLButtonElement that reads or writes a content attribute of the element.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonMember {
     /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-button-type
@@ -177,11 +173,11 @@ pub enum ButtonMember {
 }
 
 impl ButtonMember {
-    /// The local name of the content attribute that the member writes.
-    const fn local_name(self) -> &'static str {
+    /// The raw word of the interned local name of the content attribute that the member writes.
+    const fn local_name(self) -> usize {
         match self {
-            Self::Type => "type",
-            Self::Command => "command",
+            Self::Type => ak::fly_string_raw!("type"),
+            Self::Command => ak::fly_string_raw!("command"),
         }
     }
 }
@@ -203,8 +199,7 @@ pub(crate) fn set_member(
     value: ak::Utf16String,
 ) {
     // NB: Both members are [ReflectSetter], whose setter steps set the content attribute to the given value.
-    let local_name = ak::Utf16FlyString::from_utf8(member.local_name());
-    set_an_attribute_value(main_thread, button, local_name.raw_identity(), value, 0, 0);
+    set_an_attribute_value(main_thread, button, member.local_name(), value, 0, 0);
 }
 
 /// The keywords of the command attribute, and the states they map to, but for the Custom state.
@@ -221,17 +216,14 @@ const COMMAND_KEYWORDS: [&str; 6] = [
 /// Whether `value` is a custom command keyword: a string that starts with "--".
 /// https://html.spec.whatwg.org/multipage/form-elements.html#attr-button-command-custom
 fn is_custom_command_keyword(value: Utf16StringUnits<'_>) -> bool {
-    match value {
-        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => units.starts_with(b"--"),
-        Utf16StringUnits::Utf16(units) => units.starts_with(&[u16::from(b'-'), u16::from(b'-')]),
-    }
+    units_start_with_ascii(value, "--")
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-button-command
 pub(crate) fn command(main_thread: &MainThread<'_>, button: NodeRef) -> ak::Utf16String {
     // The command getter steps are:
     // 1. Let command be this's command attribute.
-    let Some(command) = attribute(as_element(main_thread, button), "command") else {
+    let Some(command) = attribute(as_element(main_thread, button), ak::fly_string_raw!("command")) else {
         // 3. If command is in the Unknown state, then return the empty string.
         // NB: The attribute's missing value default is the Unknown state.
         return ak::Utf16String::default();
@@ -253,7 +245,7 @@ pub(crate) fn command(main_thread: &MainThread<'_>, button: NodeRef) -> ak::Utf1
 }
 
 /// Whether `command`, the value the command getter returns, is in the state whose keyword is `keyword`.
-fn command_is(command: &ak::Utf16String, keyword: &str) -> bool {
+pub(crate) fn command_is(command: &ak::Utf16String, keyword: &str) -> bool {
     units_equal_ascii(command.as_units(), keyword)
 }
 
@@ -308,7 +300,7 @@ pub(crate) fn activation_behavior(main_thread: &mut MainThread<'_>, element: Nod
     }
 
     // AD-HOC: The cancel button of a search input element, a button element in its shadow tree, clears the input.
-    if hooks::clear_search_input_of_cancel_button(main_thread, element) {
+    if crate::html::input_interaction::clear_search_input_of_cancel_button(main_thread, element) {
         return;
     }
 
@@ -487,7 +479,7 @@ pub(crate) fn popover_target_element(main_thread: &MainThread<'_>, node: NodeRef
 
     // 6. If popoverElement's popover attribute is in the No Popover state, then return null.
     // NB: The attribute is in the No Popover state exactly where it is missing.
-    attribute(as_element(main_thread, popover_element), "popover")?;
+    attribute(as_element(main_thread, popover_element), ak::fly_string_raw!("popover"))?;
 
     // 7. Return popoverElement.
     Some(popover_element)
@@ -521,7 +513,11 @@ pub(crate) fn popover_target_attribute_activation_behavior(
     // 5. If node's popovertargetaction attribute is in the hide state and popover's popover visibility state is hidden,
     //    then return.
     // NB: The attribute's missing value default and invalid value default are both the toggle state.
-    let action = attribute(as_element(main_thread, node), "popovertargetaction").map(|value| value.units());
+    let action = attribute(
+        as_element(main_thread, node),
+        ak::fly_string_raw!("popovertargetaction"),
+    )
+    .map(|value| value.units());
     let is_show_action = action.is_some_and(|action| equals_ignoring_case(action, "show"));
     let is_hide_action = action.is_some_and(|action| equals_ignoring_case(action, "hide"));
     let is_showing = popover::is_showing(popover);
@@ -559,49 +555,6 @@ pub(crate) fn popover_target_attribute_activation_behavior(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_is_button(node: &NodeCell) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (_, node) = unsafe { main_thread_and_node(node) };
     is_button(node)
-}
-
-/// The popover target element of `node`, for C++.
-/// https://html.spec.whatwg.org/multipage/popover.html#popover-target-element
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_popover_target_element(node: &NodeCell) -> Option<&NodeCell> {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
-    let popover = popover_target_element(&main_thread, node)?;
-    // SAFETY: The popover is live as long as the tree or the caller keeps it.
-    Some(unsafe { &*core::ptr::from_ref(popover.cell()) })
-}
-
-/// Runs the popover target attribute activation behavior given `node` and `event_target`, for the activation behavior
-/// of input elements, which C++ runs.
-/// https://html.spec.whatwg.org/multipage/popover.html#popover-target-attribute-activation-behavior
-///
-/// # Safety
-///
-/// The nodes must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_run_popover_target_attribute_activation_behavior(
-    node: &NodeCell,
-    event_target: &NodeCell,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The nodes are live.
-    let (node, event_target) = unsafe {
-        (
-            NodeRef::from_cell(node, &main_thread),
-            NodeRef::from_cell(event_target, &main_thread),
-        )
-    };
-    popover_target_attribute_activation_behavior(&mut main_thread, node, event_target);
 }

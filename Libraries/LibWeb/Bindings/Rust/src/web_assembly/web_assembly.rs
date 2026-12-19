@@ -11,6 +11,7 @@
 
 use core::cell::RefCell;
 use libjs_rust::api::ref_cell_for_trace;
+use libwebcommon_rust::fetch::mime::extract_mime_type;
 use std::sync::Arc;
 
 use libjs_rust::api::{
@@ -22,12 +23,11 @@ use crate::bindings::callback::CallbackFunction;
 #[cfg(web_idl_bindings)]
 use crate::bindings::conversions::ToJs;
 use crate::bindings::conversions::{BufferSource, UsvString};
-use crate::bindings::interface::{Ref, allocate, to_interface, with_temporary_execution_context_and_callbacks, wrap};
-use crate::bindings::promise::{
-    TaskSource, WebIdlPromise, create_promise, in_parallel, promise_realm, queue_a_task, react_to_promise,
-    reject_promise, resolve_promise,
-};
-use crate::bindings::{CallContext, Exception, MustNotThrow, WebIdlResult};
+use crate::bindings::interface::{Ref, allocate, to_interface, with_temporary_execution_context_and_callbacks};
+use crate::bindings::promise::{TaskSource, in_parallel, queue_a_task};
+use crate::bindings::world::with_call_context;
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue};
+use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
 use crate::fetch::body::ConsumeBodyType;
 use crate::fetch::response::{Response, is_ok_status};
 use crate::web_assembly::builtins::validate_builtins_and_imported_strings;
@@ -46,7 +46,7 @@ pub(crate) struct WebAssemblyInstantiatedSource {
 }
 
 impl WebAssemblyInstantiatedSource {
-    fn into_js(self, cx: &CallContext) -> libjs_rust::api::ThrowCompletionOr<Value> {
+    fn into_js(self, cx: &BrandedCallContext<'_>) -> libjs_rust::api::ThrowCompletionOr<Value> {
         // NB: The generated bindings convert the dictionary, which a build of the crate on its own leaves out.
         #[cfg(web_idl_bindings)]
         return ToJs::to_js(self, cx);
@@ -81,7 +81,7 @@ pub(crate) struct WebAssembly;
 struct CompileJob {
     bytes: RefCell<Vec<u8>>,
     options: RefCell<WebAssemblyCompileOptions>,
-    result: RefCell<Option<Result<CompiledModule, Value>>>,
+    result: RefCell<Option<Result<CompiledModule, StoredValue>>>,
 }
 
 // SAFETY: The exception that compiling the bytes throws is the one cell the job holds.
@@ -107,9 +107,9 @@ fn asynchronously_compile_a_webassembly_module(
     bytes: Vec<u8>,
     options: WebAssemblyCompileOptions,
     task_source: TaskSource,
-) -> WebIdlPromise {
+) -> StoredPromise {
     // 1. Let promise be a new Promise.
-    let promise = create_promise(vm, realm);
+    let promise = StoredPromise::create(vm, realm);
 
     // 2. Run the following steps in parallel:
     let job = COMPILE_JOB_CLASS.allocate(vm, |_| CompileJob {
@@ -124,18 +124,19 @@ fn asynchronously_compile_a_webassembly_module(
         |vm, (promise, job, task_source)| {
             // 1. Compile the WebAssembly module bytes and store the result as module.
             let realm = vm.current_realm().expect("the steps run in the realm of the promise");
-            let result = compile_a_webassembly_module(vm, realm, &job.bytes.borrow()).map_err(|throw| throw.value());
+            let result = compile_a_webassembly_module(vm, realm, &job.bytes.borrow())
+                .map_err(|throw| StoredValue::from(throw.value()));
             *job.result.borrow_mut() = Some(result);
 
             // 2. Queue a task on taskSource, if provided, to perform the following steps:
             queue_a_task(vm, task_source, (promise, job), |vm, (promise, job)| {
-                let realm = crate::bindings::promise::promise_realm(promise);
+                let realm = promise.realm();
                 with_temporary_execution_context_and_callbacks(realm, || {
                     // 1. If module is error, reject promise with a CompileError exception and return.
                     let module = match job.result.take().expect("the module is compiled before the task runs") {
                         Ok(module) => module,
                         Err(exception) => {
-                            reject_promise(vm, promise, exception);
+                            promise.reject(vm, exception);
                             return;
                         }
                     };
@@ -162,7 +163,7 @@ fn asynchronously_compile_a_webassembly_module(
                             WebAssemblyError::Compile,
                             "Invalid builtin or imported string",
                         );
-                        reject_promise(vm, promise, throw.value());
+                        promise.reject(vm, throw.value());
                     }
                     // 5. Otherwise,
                     else {
@@ -174,8 +175,7 @@ fn asynchronously_compile_a_webassembly_module(
                         });
 
                         // 2. Resolve promise with moduleObject.
-                        let cx = CallContext::new(vm, realm);
-                        resolve_promise(vm, promise, Value::from_object(wrap(&cx, module_object)));
+                        promise.resolve(vm, module_object);
                     }
                 });
             });
@@ -192,9 +192,9 @@ fn asynchronously_instantiate_a_webassembly_module(
     realm: Gc<Realm>,
     module_object: Ref<Module>,
     import_object: Option<Gc<Object>>,
-) -> WebIdlPromise {
+) -> StoredPromise {
     // 1. Let promise be a new promise.
-    let promise = create_promise(vm, realm);
+    let promise = StoredPromise::create(vm, realm);
 
     // 2. Let module be moduleObject.[[Module]].
     let module = module_object.compiled_module().clone();
@@ -211,7 +211,7 @@ fn asynchronously_instantiate_a_webassembly_module(
     let imports = match read_the_imports(vm, &module, import_object, builtin_set_names, imported_string_module) {
         Ok(imports) => imports,
         Err(throw) => {
-            reject_promise(vm, promise, throw.value());
+            promise.reject(vm, throw.value());
             return promise;
         }
     };
@@ -223,7 +223,7 @@ fn asynchronously_instantiate_a_webassembly_module(
         TaskSource::Unspecified,
         (promise, module_object, imports),
         |vm, (promise, module_object, imports)| {
-            let realm = crate::bindings::promise::promise_realm(promise);
+            let realm = promise.realm();
             with_temporary_execution_context_and_callbacks(realm, || {
                 let module = module_object.compiled_module().clone();
 
@@ -232,7 +232,7 @@ fn asynchronously_instantiate_a_webassembly_module(
                 let instance = match instantiate_the_core_of_a_webassembly_module(vm, &module, &imports) {
                     Ok(instance) => instance,
                     Err(throw) => {
-                        reject_promise(vm, promise, throw.value());
+                        promise.reject(vm, throw.value());
                         return;
                     }
                 };
@@ -242,8 +242,7 @@ fn asynchronously_instantiate_a_webassembly_module(
                 let instance_object = allocate(vm, |_| Instance::initialize(vm, realm, instance));
 
                 // 4. Resolve promise with instanceObject.
-                let cx = CallContext::new(vm, realm);
-                resolve_promise(vm, promise, Value::from_object(wrap(&cx, instance_object)));
+                promise.resolve(vm, instance_object);
             });
         },
     );
@@ -256,64 +255,61 @@ fn asynchronously_instantiate_a_webassembly_module(
 fn instantiate_a_promise_of_a_module(
     vm: &Vm,
     realm: Gc<Realm>,
-    promise_of_module: WebIdlPromise,
+    promise_of_module: StoredPromise,
     import_object: Option<Gc<Object>>,
-) -> WebIdlPromise {
+) -> StoredPromise {
     // 1. Let promise be a new Promise.
-    let promise = create_promise(vm, realm);
+    let promise = StoredPromise::create(vm, realm);
 
     // FIXME: Spec should use react to promise here instead of separate upon fulfillment and upon rejection steps
 
-    react_to_promise(
+    promise_of_module.react(
         vm,
-        promise_of_module,
         (promise, import_object),
         // 2. Upon fulfillment of promiseOfModule with value module:
-        Some(|cx: &CallContext, (promise, import_object), module_value: Value| {
-            let module_object = Module::from_value(module_value).expect("the promise is fulfilled with a Module");
+        Some(|cx, (promise, import_object), module_value| {
+            let module_object = Module::from_value(module_value.raw()).expect("the promise is fulfilled with a Module");
 
             // 1. Instantiate the WebAssembly module module importing importObject, and let innerPromise be the result.
-            let realm = crate::bindings::promise::promise_realm(promise);
+            let realm = promise.realm();
             let inner_promise =
                 asynchronously_instantiate_a_webassembly_module(cx.vm(), realm, module_object, import_object);
 
-            react_to_promise(
+            inner_promise.react(
                 cx.vm(),
-                inner_promise,
                 (promise, module_object),
                 // 2. Upon fulfillment of innerPromise with value instance.
-                Some(|cx: &CallContext, (promise, module_object), instance_value: Value| {
-                    let instance = crate::web_assembly::implementation_of_value::<Instance>(instance_value)
+                Some(|cx, (promise, module_object), instance_value| {
+                    let instance = crate::web_assembly::implementation_of_value::<Instance>(instance_value.raw())
                         .expect("the promise is fulfilled with an Instance");
 
                     // 1. Let result be the WebAssemblyInstantiatedSource value «[ "module" → module, "instance" → instance ]».
-                    let result = WebAssemblyInstantiatedSource {
-                        module: module_object,
-                        instance,
-                    }
-                    .into_js(&CallContext::new(
-                        cx.vm(),
-                        crate::bindings::promise::promise_realm(promise),
-                    ))?;
+                    let result = with_call_context(cx.vm(), promise.realm(), |cx| {
+                        WebAssemblyInstantiatedSource {
+                            module: module_object,
+                            instance,
+                        }
+                        .into_js(cx)
+                    })?;
 
                     // 2. Resolve promise with result.
-                    resolve_promise(cx.vm(), promise, result);
-                    Ok(Value::UNDEFINED)
+                    promise.resolve(cx.vm(), result);
+                    Ok(world::Value::UNDEFINED)
                 }),
                 // 3. Upon rejection of innerPromise with reason reason.
-                Some(|cx: &CallContext, (promise, _), reason: Value| {
+                Some(|cx, (promise, _), reason| {
                     // 1. Reject promise with reason.
-                    reject_promise(cx.vm(), promise, reason);
-                    Ok(Value::UNDEFINED)
+                    promise.reject(cx.vm(), reason);
+                    Ok(world::Value::UNDEFINED)
                 }),
             );
-            Ok(Value::UNDEFINED)
+            Ok(world::Value::UNDEFINED)
         }),
         // 3. Upon rejection of promiseOfModule with reason reason:
-        Some(|cx: &CallContext, (promise, _), reason: Value| {
+        Some(|cx, (promise, _), reason| {
             // 1. Reject promise with reason.
-            reject_promise(cx.vm(), promise, reason);
-            Ok(Value::UNDEFINED)
+            promise.reject(cx.vm(), reason);
+            Ok(world::Value::UNDEFINED)
         }),
     );
 
@@ -326,12 +322,12 @@ fn instantiate_a_promise_of_a_module(
 /// https://webassembly.github.io/spec/web-api/index.html#compile-a-potential-webassembly-response
 fn consume_webassembly_response(
     vm: &Vm,
-    return_value: WebIdlPromise,
+    return_value: StoredPromise,
     unwrapped_source: Value,
-) -> ThrowCompletionOr<WebIdlPromise> {
+) -> ThrowCompletionOr<StoredPromise> {
     // 1. Let response be unwrappedSource’s response.
     let response_object = to_interface::<Response>(vm, unwrapped_source)?;
-    let response = response_object.response();
+    let response = response_object.record();
 
     // 2. Let mimeType be the result of getting `Content-Type` from response’s header list.
     // 3. If mimeType is null, reject returnValue with a TypeError and abort these substeps.
@@ -340,7 +336,7 @@ fn consume_webassembly_response(
     //    and abort these substeps.
     // Note: extra parameters are not allowed, including the empty `application/wasm;`.
     // FIXME: Validate these extra constraints that are not checked by extract_mime_type()
-    let is_wasm = response.extract_mime_type().is_some_and(|mime_type| {
+    let is_wasm = extract_mime_type(&*response.header_list.borrow()).is_some_and(|mime_type| {
         let essence = mime_type.essence();
         essence.type_ == "application" && essence.subtype == "wasm"
     });
@@ -354,12 +350,12 @@ fn consume_webassembly_response(
     }
 
     // 7. If response’s status is not an ok status, reject returnValue with a TypeError and abort these substeps.
-    if !is_ok_status(response.status()) {
+    if !is_ok_status(response.status) {
         return type_error(vm, "Response does not represent an ok status");
     }
 
     // 8. Consume response’s body as an ArrayBuffer, and let bodyPromise be the result.
-    let body_promise = create_promise(vm, promise_realm(return_value));
+    let body_promise = StoredPromise::create(vm, return_value.realm());
     response_object
         .consume_body(vm, body_promise, ConsumeBodyType::ArrayBuffer)
         .must();
@@ -374,9 +370,9 @@ fn type_error<T>(vm: &Vm, message: &str) -> ThrowCompletionOr<T> {
 fn compile_a_potential_webassembly_response(
     vm: &Vm,
     realm: Gc<Realm>,
-    source: WebIdlPromise,
+    source: StoredPromise,
     options: WebAssemblyCompileOptions,
-) -> WebIdlPromise {
+) -> StoredPromise {
     // Note: This algorithm accepts a Response object, or a promise for one, and compiles and instantiates the resulting bytes of the response.
     //       This compilation can be performed in the background and in a streaming manner.
     //       If the Response is not CORS-same-origin, does not represent an ok status, or does not match the `application/wasm` MIME type,
@@ -384,39 +380,37 @@ fn compile_a_potential_webassembly_response(
     //       the returned promise will be rejected with a CompileError or other relevant error type, depending on the cause of failure.
 
     // 1. Let returnValue be a new promise
-    let return_value = create_promise(vm, realm);
+    let return_value = StoredPromise::create(vm, realm);
 
     // NB: The reactions hold the options in a cell of their own, as what they capture is traced.
     let options = COMPILE_OPTIONS_CLASS.allocate(vm, |_| options);
 
-    react_to_promise(
+    source.react(
         vm,
-        source,
         (return_value, options),
         // 2. Upon fulfillment of source with value unwrappedSource:
-        Some(|cx: &CallContext, (return_value, options), unwrapped_source: Value| {
-            let body_promise = match consume_webassembly_response(cx.vm(), return_value, unwrapped_source) {
+        Some(|cx, (return_value, options), unwrapped_source| {
+            let body_promise = match consume_webassembly_response(cx.vm(), return_value, unwrapped_source.raw()) {
                 Ok(body_promise) => body_promise,
                 Err(throw) => {
-                    reject_promise(cx.vm(), return_value, throw.value());
-                    return Ok(Value::UNDEFINED);
+                    return_value.reject(cx.vm(), throw.value());
+                    return Ok(world::Value::UNDEFINED);
                 }
             };
 
-            react_to_promise(
+            body_promise.react(
                 cx.vm(),
-                body_promise,
                 (return_value, options),
                 // 9. Upon fulfillment of bodyPromise with value bodyArrayBuffer:
-                Some(|cx: &CallContext, (return_value, options), body_array_buffer: Value| {
+                Some(|cx, (return_value, options), body_array_buffer| {
                     // 1. Let stableBytes be a copy of the bytes held by the buffer bodyArrayBuffer.
-                    let bytes = crate::bindings::conversions::buffer_source_type_of(body_array_buffer)
+                    let bytes = crate::bindings::conversions::buffer_source_type_of(body_array_buffer.raw())
                         .expect("a body consumed as an ArrayBuffer is one");
                     let stable_bytes = stable_bytes_of(bytes);
 
                     // 2. Asynchronously compile the WebAssembly module stableBytes using the networking task source and options
                     //    and resolve returnValue with the result.
-                    let realm = crate::bindings::promise::promise_realm(return_value);
+                    let realm = return_value.realm();
                     let result = asynchronously_compile_a_webassembly_module(
                         cx.vm(),
                         realm,
@@ -424,23 +418,23 @@ fn compile_a_potential_webassembly_response(
                         (*options).clone(),
                         TaskSource::Networking,
                     );
-                    resolve_promise(cx.vm(), return_value, Value::from_object(result.promise()));
-                    Ok(Value::UNDEFINED)
+                    return_value.resolve(cx.vm(), result);
+                    Ok(world::Value::UNDEFINED)
                 }),
                 // 10. Upon rejection of bodyPromise with reason reason:
-                Some(|cx: &CallContext, (return_value, _), reason: Value| {
+                Some(|cx, (return_value, _), reason| {
                     // 1. Reject returnValue with reason.
-                    reject_promise(cx.vm(), return_value, reason);
-                    Ok(Value::UNDEFINED)
+                    return_value.reject(cx.vm(), reason);
+                    Ok(world::Value::UNDEFINED)
                 }),
             );
-            Ok(Value::UNDEFINED)
+            Ok(world::Value::UNDEFINED)
         }),
         // 3. Upon rejection of source with reason reason:
-        Some(|cx: &CallContext, (return_value, _), reason: Value| {
+        Some(|cx, (return_value, _), reason| {
             // 1. Reject returnValue with reason.
-            reject_promise(cx.vm(), return_value, reason);
-            Ok(Value::UNDEFINED)
+            return_value.reject(cx.vm(), reason);
+            Ok(world::Value::UNDEFINED)
         }),
     );
 
@@ -451,15 +445,8 @@ fn compile_a_potential_webassembly_response(
 impl WebAssembly {
     // https://webassembly.github.io/spec/js-api/#error-objects
     // https://webassembly.github.io/js-promise-integration/js-api/#error-objects
-    pub(crate) fn initialize(cx: &mut CallContext, namespace_object: Gc<Object>) {
+    pub(crate) fn initialize(cx: &BrandedCallContext<'_>, namespace_object: Gc<Object>) {
         let vm = cx.vm();
-
-        // AD-HOC: WebAssembly calls are not suspended on Windows, so the namespace has none of the members of
-        //         JavaScript Promise Integration there, and a page that looks for one finds that it cannot use them.
-        let has_promise_integration = cfg!(not(windows));
-        if !has_promise_integration {
-            namespace_object.storage_delete(vm, &PropertyKey::from_utf8("promising"));
-        }
 
         // 1. Let namespaceObject be the namespace object.
         // 2. For each error of « "CompileError", "LinkError", "RuntimeError", "SuspendError" »,
@@ -467,9 +454,6 @@ impl WebAssembly {
         // 2.2. ! DefineMethodProperty(namespaceObject, error, constructor, false).
         let attributes = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
         for error in WebAssemblyError::ALL {
-            if error == WebAssemblyError::Suspend && !has_promise_integration {
-                continue;
-            }
             let constructor = error_constructor(vm, cx.realm(), error);
             namespace_object.define_direct_property(
                 vm,
@@ -481,7 +465,7 @@ impl WebAssembly {
     }
 
     // https://webassembly.github.io/spec/js-api/#dom-webassembly-jstag
-    pub(crate) fn js_tag(cx: &mut CallContext) -> WebIdlResult<Ref<Tag>> {
+    pub(crate) fn js_tag(cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<Tag>> {
         // 1. Let JSTagAddr be the result of getting the JavaScript exception tag.
         // 2. Let JSTagObject be the result of creating a Tag object from JSTagAddr.
         // 3. Return JSTagObject.
@@ -490,7 +474,10 @@ impl WebAssembly {
     }
 
     // https://webassembly.github.io/js-promise-integration/js-api/#dom-webassembly-promising
-    pub(crate) fn promising(cx: &mut CallContext, wasm_func: CallbackFunction) -> WebIdlResult<Gc<FunctionObject>> {
+    pub(crate) fn promising(
+        cx: &BrandedCallContext<'_>,
+        wasm_func: CallbackFunction,
+    ) -> WebIdlResult<Gc<FunctionObject>> {
         // 1. If IsCallable(wasmFunc) is false, throw a TypeError.
         // NB: Converting the argument to a Function has thrown it.
         // 2. If wasmFunc does not have a [[FunctionAddress]] internal slot, throw a TypeError.
@@ -505,7 +492,7 @@ impl WebAssembly {
 
     // https://webassembly.github.io/spec/js-api/#dom-webassembly-validate
     pub(crate) fn validate(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         bytes: BufferSource,
         options: WebAssemblyCompileOptions,
     ) -> WebIdlResult<bool> {
@@ -538,48 +525,45 @@ impl WebAssembly {
     }
 
     // https://webassembly.github.io/spec/js-api/#dom-webassembly-compile
-    pub(crate) fn compile(
-        cx: &mut CallContext,
+    pub(crate) fn compile<'w>(
+        cx: &mut BrandedCallContext<'w>,
         bytes: BufferSource,
         options: WebAssemblyCompileOptions,
-    ) -> WebIdlResult<WebIdlPromise> {
+    ) -> WebIdlResult<world::Promise<'w>> {
         // 1. Let stableBytes be a copy of the bytes held by the buffer bytes.
         let stable_bytes = stable_bytes_of(bytes);
 
         // 2. Asynchronously compile a WebAssembly module from stableBytes using options and return the result.
-        Ok(asynchronously_compile_a_webassembly_module(
+        let promise = asynchronously_compile_a_webassembly_module(
             cx.vm(),
             cx.realm(),
             stable_bytes,
             options,
             TaskSource::Unspecified,
-        ))
+        );
+        Ok(promise.load(cx))
     }
 
     // https://webassembly.github.io/spec/web-api/index.html#dom-webassembly-compilestreaming
-    pub(crate) fn compile_streaming(
-        cx: &mut CallContext,
-        source: WebIdlPromise,
+    pub(crate) fn compile_streaming<'w>(
+        cx: &mut BrandedCallContext<'w>,
+        source: StoredPromise,
         options: WebAssemblyCompileOptions,
-    ) -> WebIdlResult<WebIdlPromise> {
+    ) -> WebIdlResult<world::Promise<'w>> {
         // The compileStreaming(source, options) method, when invoked, returns the result of compiling a potential
         // WebAssembly response with source using options.
-        Ok(compile_a_potential_webassembly_response(
-            cx.vm(),
-            cx.realm(),
-            source,
-            options,
-        ))
+        let promise = compile_a_potential_webassembly_response(cx.vm(), cx.realm(), source, options);
+        Ok(promise.load(cx))
     }
 
     // https://webassembly.github.io/spec/js-api/#dom-webassembly-instantiate
     // https://webassembly.github.io/content-security-policy/js-api/#dom-webassembly-instantiate
-    pub(crate) fn instantiate_bytes(
-        cx: &mut CallContext,
+    pub(crate) fn instantiate_bytes<'w>(
+        cx: &mut BrandedCallContext<'w>,
         bytes: BufferSource,
-        import_object: Option<Gc<Object>>,
+        import_object: Option<world::Object<'w>>,
         options: WebAssemblyCompileOptions,
-    ) -> WebIdlResult<WebIdlPromise> {
+    ) -> WebIdlResult<world::Promise<'w>> {
         let vm = cx.vm();
         let realm = cx.realm();
 
@@ -595,48 +579,47 @@ impl WebAssembly {
             asynchronously_compile_a_webassembly_module(vm, realm, stable_bytes, options, TaskSource::Unspecified);
 
         // 4. Instantiate promiseOfModule with imports importObject and return the result.
-        Ok(instantiate_a_promise_of_a_module(
-            vm,
-            realm,
-            promise_of_module,
-            import_object,
-        ))
+        let promise =
+            instantiate_a_promise_of_a_module(vm, realm, promise_of_module, import_object.map(world::Object::raw));
+        Ok(promise.load(cx))
     }
 
     // https://webassembly.github.io/spec/js-api/#dom-webassembly-instantiate-moduleobject-importobject
-    pub(crate) fn instantiate_module(
-        cx: &mut CallContext,
+    pub(crate) fn instantiate_module<'w>(
+        cx: &mut BrandedCallContext<'w>,
         module_object: Ref<Module>,
-        import_object: Option<Gc<Object>>,
-        _: Option<Value>,
-    ) -> WebIdlResult<WebIdlPromise> {
+        import_object: Option<world::Object<'w>>,
+        _: Option<world::Value<'w>>,
+    ) -> WebIdlResult<world::Promise<'w>> {
         // 1. Asynchronously instantiate the WebAssembly module moduleObject importing importObject, and return the result.
-        Ok(asynchronously_instantiate_a_webassembly_module(
+        let promise = asynchronously_instantiate_a_webassembly_module(
             cx.vm(),
             cx.realm(),
             module_object,
-            import_object,
-        ))
+            import_object.map(world::Object::raw),
+        );
+        Ok(promise.load(cx))
     }
 
     // https://webassembly.github.io/spec/web-api/index.html#dom-webassembly-instantiatestreaming
-    pub(crate) fn instantiate_streaming(
-        cx: &mut CallContext,
-        source: WebIdlPromise,
-        import_object: Option<Gc<Object>>,
+    pub(crate) fn instantiate_streaming<'w>(
+        cx: &mut BrandedCallContext<'w>,
+        source: StoredPromise,
+        import_object: Option<world::Object<'w>>,
         options: WebAssemblyCompileOptions,
-    ) -> WebIdlResult<WebIdlPromise> {
+    ) -> WebIdlResult<world::Promise<'w>> {
         // The instantiateStreaming(source, importObject, options) method, when invoked, performs the following steps:
 
         // 1. Let promiseOfModule be the result of compiling a potential WebAssembly response with source using options.
         let promise_of_module = compile_a_potential_webassembly_response(cx.vm(), cx.realm(), source, options);
 
         // 2. Return the result of instantiating the promise of a module promiseOfModule with imports importObject.
-        Ok(instantiate_a_promise_of_a_module(
+        let promise = instantiate_a_promise_of_a_module(
             cx.vm(),
             cx.realm(),
             promise_of_module,
-            import_object,
-        ))
+            import_object.map(world::Object::raw),
+        );
+        Ok(promise.load(cx))
     }
 }

@@ -14,7 +14,6 @@ use super::edit;
 use crate::ir::Graph;
 use crate::ir::Op;
 use ak::Zone;
-use ak::ZoneBitSet;
 use ak::ZoneVec;
 
 /// Whether a node can be dropped when its value is unused.
@@ -22,62 +21,81 @@ fn is_removable(op: &Op) -> bool {
     if matches!(op, Op::Phi | Op::Int32Binary { .. }) {
         return true;
     }
-    let properties = op.properties();
-    !op.is_control()
-        && !op.can_eager_exit()
-        && !properties.can_lazy_exit
-        && !properties.allocates
-        && properties.writes.is_empty()
-        && !properties.runs_code
+    let info = op.info();
+    if info.is_control || info.exit_kind.is_some() {
+        return false;
+    }
+    let properties = info.properties();
+    !properties.can_lazy_exit && !properties.allocates && properties.writes.is_empty() && !properties.runs_code
 }
 
-pub fn run(graph: &mut Graph, work: &Zone) {
-    remove_dead_nodes(graph, work);
-    // NB: Branches whose edges did the same are left jumping where they go,
-    //     which leaves what only they used dead.
-    if edit::fold_branches_to_one_target(graph, work) {
-        remove_dead_nodes(graph, work);
+pub struct Sweep<'w> {
+    /// Folding branches may have exposed more branches to fold.
+    pub folded_branches: bool,
+    /// The frame states reachable from the nodes that survived.
+    pub live_frames: &'w [bool],
+}
+
+pub fn run<'w>(graph: &mut Graph, work: &'w Zone) -> Sweep<'w> {
+    let mut live_frames = remove_dead_nodes(graph, work);
+    let folded_branches = edit::fold_branches_to_one_target(graph, work);
+    if folded_branches {
+        // NB: What only the branches used is now dead.
+        live_frames = remove_dead_nodes(graph, work);
+    }
+    Sweep {
+        folded_branches,
+        live_frames,
     }
 }
 
-fn remove_dead_nodes(graph: &mut Graph, work: &Zone) {
+fn remove_dead_nodes<'w>(graph: &mut Graph, work: &'w Zone) -> &'w [bool] {
     let count = graph.nodes.len();
-    let mut live = ZoneBitSet::new_in(count, work);
-    let mut live_frames = ZoneBitSet::new_in(graph.frame_states.len(), work);
-    let mut pending = ZoneVec::new_in(work);
-    for block in &graph.blocks {
-        pending.extend(block.nodes().filter(|node| {
-            let data = graph.node(*node);
-            data.repr.is_none() || !is_removable(&data.op)
-        }));
-    }
-    while let Some(node) = pending.pop() {
-        if live.contains(node.index()) {
+    let live = work.alloc_slice_fill(count, false);
+    let live_frames = work.alloc_slice_fill(graph.frame_states.len(), false);
+    let mut pending = ZoneVec::with_capacity_in(count.min(256), work);
+    // Visit users before their inputs where possible. By the time we reach
+    // a live input we've already marked it and needn't look at its effects.
+    for root in graph.blocks.iter().flat_map(|block| block.nodes()).rev() {
+        if live[root.index()] {
             continue;
         }
-        live.insert(node.index());
-        let data = graph.node(node);
-        pending.extend(data.inputs.iter().copied());
-        let mut frame = data.frame_state;
-        while let Some(id) = frame {
-            if live_frames.contains(id.index()) {
-                break;
+        let data = graph.node(root);
+        if data.repr.is_some() && is_removable(&data.op) {
+            continue;
+        }
+        live[root.index()] = true;
+        let mut current = Some(data);
+        while let Some(data) = current {
+            for &input in &data.inputs {
+                if !live[input.index()] {
+                    live[input.index()] = true;
+                    pending.push(input);
+                }
             }
-            live_frames.insert(id.index());
-            let state = graph.frame_state(id);
-            pending.extend(state.values.iter().map(|(_, value)| *value));
-            frame = state.parent;
+            let mut frame = data.frame_state;
+            while let Some(id) = frame {
+                if live_frames[id.index()] {
+                    break;
+                }
+                live_frames[id.index()] = true;
+                let state = graph.frame_state(id);
+                for &(_, value) in &state.values {
+                    if !live[value.index()] {
+                        live[value.index()] = true;
+                        pending.push(value);
+                    }
+                }
+                frame = state.parent;
+            }
+            current = pending.pop().map(|next| graph.node(next));
         }
     }
-    let mut removed = ZoneBitSet::new_in(count, work);
-    for block in &graph.blocks {
-        for node in block.nodes() {
-            if !live.contains(node.index()) {
-                removed.insert(node.index());
-            }
-        }
+    for block in &mut graph.blocks {
+        block.body.retain(|node| live[node.index()]);
+        block.phis.retain(|node| live[node.index()]);
     }
-    edit::remove_nodes(graph, &removed);
+    live_frames
 }
 
 #[cfg(test)]
@@ -91,20 +109,19 @@ mod tests {
     fn unused_cycles_of_pure_values_are_removed() {
         let mut graph = Graph::default();
         graph.add_block(Block::default());
-        let constant = graph.add(Op::Constant(1), &[], Some(Repr::Int32), 0);
-        let phi = graph.add(Op::Phi, &[], Some(Repr::Int32), 0);
+        let constant = graph.add(Op::Constant(1), &[], Some(Repr::Int32));
+        let phi = graph.add(Op::Phi, &[], Some(Repr::Int32));
         let add = graph.add(
             Op::Int32Binary {
                 op: BinaryOp::BitwiseOr,
             },
             &[phi, constant],
             Some(Repr::Int32),
-            0,
         );
         graph.nodes[phi.index()].inputs.assign(&[phi, add]);
         graph.blocks[0].phis.push(phi);
         graph.blocks[0].body.push(add);
-        let returned = graph.add(Op::Return, &[constant], None, 0);
+        let returned = graph.add(Op::Return, &[constant], None);
         graph.blocks[0].control = Some(returned);
         remove_dead_nodes(&mut graph, crate::test_zone());
         assert!(graph.blocks[0].phis.is_empty());
@@ -113,11 +130,59 @@ mod tests {
     }
 
     #[test]
+    fn folding_a_branch_can_kill_the_only_use_of_a_frame_state() {
+        use crate::ir::{BranchCondition, Comparison};
+
+        let mut graph = Graph::default();
+        let entry = graph.add_block(Block::default());
+        let left = graph.add_block(Block::default());
+        let right = graph.add_block(Block::default());
+        let join = graph.add_block(Block::default());
+        let one = graph.add(Op::Constant(1), &[], Some(Repr::Int32));
+        let add = graph.add(Op::Int32Binary { op: BinaryOp::Add }, &[one, one], Some(Repr::Int32));
+        let frame = graph.add_frame_state(FrameState {
+            executable: 0,
+            pc: 0,
+            mode: ResumeMode::ResumeAt,
+            values: graph.list(&[]),
+            in_frame: graph.list(&[]),
+            parent: None,
+            passed_argument_count: None,
+            legacy_arguments: 0..0,
+        });
+        graph.nodes[add.index()].frame_state = Some(frame);
+        graph.blocks[entry.index()].body.push(add);
+        let branch = graph.add(
+            Op::Branch {
+                condition: BranchCondition::Int32(Comparison::LessThan),
+                if_true: left,
+                if_false: right,
+            },
+            &[add, one],
+            None,
+        );
+        graph.blocks[entry.index()].control = Some(branch);
+        for block in [left, right] {
+            graph.blocks[block.index()].predecessors.push(entry);
+            let jump = graph.add(Op::Jump { target: join }, &[], None);
+            graph.blocks[block.index()].control = Some(jump);
+            graph.blocks[join.index()].predecessors.push(block);
+        }
+        let returned = graph.add(Op::Return, &[one], None);
+        graph.blocks[join.index()].control = Some(returned);
+
+        let sweep = run(&mut graph, crate::test_zone());
+        assert!(sweep.folded_branches);
+        assert!(graph.blocks[entry.index()].body.is_empty());
+        assert!(!sweep.live_frames[frame.index()]);
+    }
+
+    #[test]
     fn shared_frame_states_keep_nested_virtual_object_properties_alive() {
         let mut graph = Graph::default();
         graph.add_block(Block::default());
-        let constant = graph.add(Op::Constant(1), &[], Some(Repr::Int32), 0);
-        let boxed = graph.add(Op::BoxInt32, &[constant], Some(Repr::Tagged), 0);
+        let constant = graph.add(Op::Constant(1), &[], Some(Repr::Int32));
+        let boxed = graph.add(Op::BoxInt32, &[constant], Some(Repr::Tagged));
         let object = graph.add(
             Op::VirtualObject {
                 kind: crate::ir::VirtualObjectKind::Object {
@@ -127,9 +192,8 @@ mod tests {
             },
             &[boxed],
             Some(Repr::Tagged),
-            0,
         );
-        let frame = graph.add_frame_state(FrameState {
+        let state = FrameState {
             executable: 0,
             pc: 0,
             mode: ResumeMode::ResumeAt,
@@ -138,16 +202,26 @@ mod tests {
             parent: None,
             passed_argument_count: None,
             legacy_arguments: 0..0,
+        };
+        let unused = graph.add_frame_state(state.clone());
+        let parent = graph.add_frame_state(state.clone());
+        let frame = graph.add_frame_state(FrameState {
+            parent: Some(parent),
+            values: graph.list(&[]),
+            ..state
         });
         graph.blocks[0].body.push(boxed);
         for _ in 0..2 {
-            let check = graph.add(Op::CheckObject, &[boxed], Some(Repr::Tagged), 0);
+            let check = graph.add(Op::CheckObject, &[boxed], Some(Repr::Tagged));
             graph.nodes[check.index()].frame_state = Some(frame);
             graph.blocks[0].body.push(check);
         }
-        let returned = graph.add(Op::Return, &[constant], None, 0);
+        let returned = graph.add(Op::Return, &[constant], None);
         graph.blocks[0].control = Some(returned);
-        remove_dead_nodes(&mut graph, crate::test_zone());
+        let sweep = run(&mut graph, crate::test_zone());
+        assert!(!sweep.live_frames[unused.index()]);
+        assert!(sweep.live_frames[parent.index()]);
+        assert!(sweep.live_frames[frame.index()]);
         assert!(graph.blocks[0].body.contains(&boxed));
         assert_eq!(graph.blocks[0].body.len(), 3);
     }

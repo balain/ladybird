@@ -13,15 +13,9 @@
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/PropertyNameAndID.h>
 #include <LibWeb/CSS/StyleComputeFFI.h>
-#include <LibWeb/CSS/StyleValues/AngleStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FlexStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FrequencyStyleValue.h>
-#include <LibWeb/CSS/StyleValues/IntegerStyleValue.h>
 #include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
 #include <LibWeb/CSS/StyleValues/NumberStyleValue.h>
 #include <LibWeb/CSS/StyleValues/PercentageStyleValue.h>
-#include <LibWeb/CSS/StyleValues/ResolutionStyleValue.h>
-#include <LibWeb/CSS/StyleValues/TimeStyleValue.h>
 
 namespace Web::CSS {
 
@@ -81,28 +75,11 @@ struct CalcResolutionSnapshot {
             length_resolution_context = to_ffi_length_resolution_context(*resolution_context.length_resolution_context);
             ffi_context.length_resolution_context = &length_resolution_context.value();
         }
-        resolution_context.percentage_basis.visit(
-            [](Empty const&) { },
-            [&](Angle const& angle) {
-                ffi_context.basis_kind = 1;
-                ffi_context.basis_value = angle.raw_value();
-                ffi_context.basis_unit = to_underlying(angle.unit());
-            },
-            [&](Frequency const& frequency) {
-                ffi_context.basis_kind = 2;
-                ffi_context.basis_value = frequency.raw_value();
-                ffi_context.basis_unit = to_underlying(frequency.unit());
-            },
-            [&](Length const& length) {
-                ffi_context.basis_kind = 3;
-                ffi_context.basis_value = length.raw_value();
-                ffi_context.basis_unit = to_underlying(length.unit());
-            },
-            [&](Time const& time) {
-                ffi_context.basis_kind = 4;
-                ffi_context.basis_value = time.raw_value();
-                ffi_context.basis_unit = to_underlying(time.unit());
-            });
+        if (auto const& basis = resolution_context.percentage_basis; basis.has_value()) {
+            ffi_context.basis_kind = 3;
+            ffi_context.basis_value = basis->raw_value();
+            ffi_context.basis_unit = to_underlying(basis->unit());
+        }
     }
 
     CalcResolutionSnapshot(CalcResolutionSnapshot const&) = delete;
@@ -135,17 +112,6 @@ Optional<CalculatedStyleValue::ResolvedValue> CalculatedStyleValue::resolve_valu
     return ResolvedValue { rust_result.value, from_ffi_numeric_type(rust_result.numeric_type) };
 }
 
-Optional<Angle> CalculatedStyleValue::resolve_angle(CalculationResolutionContext const& context) const
-{
-    auto calculation_context = this->calculation_context();
-    auto result = resolve_value(context);
-
-    if (result.has_value() && result->type.has_value() && result->type->matches_angle(calculation_context.percentages_resolve_as))
-        return Angle::make_degrees(result->value);
-
-    return {};
-}
-
 Optional<Length> CalculatedStyleValue::resolve_length(CalculationResolutionContext const& context) const
 {
     auto calculation_context = this->calculation_context();
@@ -163,17 +129,6 @@ Optional<Percentage> CalculatedStyleValue::resolve_percentage(CalculationResolut
 
     if (result.has_value() && result->type.has_value() && result->type->matches_percentage())
         return Percentage { result->value };
-
-    return {};
-}
-
-Optional<Resolution> CalculatedStyleValue::resolve_resolution(CalculationResolutionContext const& context) const
-{
-    auto calculation_context = this->calculation_context();
-    auto result = resolve_value(context);
-
-    if (result.has_value() && result->type.has_value() && result->type->matches_resolution(calculation_context.percentages_resolve_as))
-        return Resolution::make_dots_per_pixel(result->value);
 
     return {};
 }

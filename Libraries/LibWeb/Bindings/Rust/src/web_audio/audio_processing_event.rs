@@ -5,17 +5,16 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::ffi::c_void;
-use core::ptr::NonNull;
+use core::mem::offset_of;
 
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
 
 use super::audio_buffer::AudioBuffer;
-use crate::bindings::event_target::CppEvent;
-use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
-use crate::dom::event::EventInit;
+use crate::bindings::WebIdlResult;
+use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::world::BrandedCallContext;
+use crate::dom::event::{Event, EventInit};
 
 pub(crate) struct AudioProcessingEventInit {
     pub(crate) parent: EventInit,
@@ -26,49 +25,46 @@ pub(crate) struct AudioProcessingEventInit {
 
 // https://webaudio.github.io/web-audio-api/#AudioProcessingEvent
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct AudioProcessingEvent {
-    pub(crate) event: CppEvent,
+    event: Event,
     playback_time: f64,
     input_buffer: Ref<AudioBuffer>,
     output_buffer: Ref<AudioBuffer>,
 }
 
-impl Wrappable for AudioProcessingEvent {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.event.as_cpp_parent()
+impl Inherits<Event> for AudioProcessingEvent {
+    const PARENT_IS_AT_START: bool = offset_of!(Self, event) == 0;
+
+    fn parent(&self) -> &Event {
+        &self.event
     }
 }
+
+impl Wrappable for AudioProcessingEvent {}
 
 impl AudioProcessingEvent {
     pub(crate) fn create(
         vm: &Vm,
-        event: CppEvent,
+        event: Event,
         playback_time: f64,
         input_buffer: Ref<AudioBuffer>,
         output_buffer: Ref<AudioBuffer>,
     ) -> Ref<Self> {
-        let object = allocate(vm, |_| Self {
+        allocate(vm, |_| Self {
             event,
             playback_time,
             input_buffer,
             output_buffer,
-        });
-        object.event.set_owner(object);
-        object
+        })
     }
 
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: AudioProcessingEventInit,
     ) -> WebIdlResult<Ref<Self>> {
-        let event = CppEvent::create_for_owner(
-            cx.realm(),
-            &r#type,
-            event_init_dict.parent.bubbles,
-            event_init_dict.parent.cancelable,
-            event_init_dict.parent.composed,
-        );
+        let event = Event::new::<AudioProcessingEvent>(cx.realm(), &r#type, &event_init_dict.parent);
         Ok(Self::create(
             cx.vm(),
             event,
@@ -78,19 +74,15 @@ impl AudioProcessingEvent {
         ))
     }
 
-    pub(crate) fn event(&self) -> &CppEvent {
-        &self.event
-    }
-
-    pub(crate) fn playback_time(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn playback_time(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.playback_time)
     }
 
-    pub(crate) fn input_buffer(&self, _: &mut CallContext) -> WebIdlResult<Ref<AudioBuffer>> {
+    pub(crate) fn input_buffer(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AudioBuffer>> {
         Ok(self.input_buffer)
     }
 
-    pub(crate) fn output_buffer(&self, _: &mut CallContext) -> WebIdlResult<Ref<AudioBuffer>> {
+    pub(crate) fn output_buffer(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AudioBuffer>> {
         Ok(self.output_buffer)
     }
 }

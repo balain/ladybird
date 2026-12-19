@@ -51,6 +51,11 @@ describe("async functions in compiled code", () => {
     });
 
     test("receive the values of the promises they await", () => {
+        const sum = prepared(AsyncFunction, "x", "y", "return (await x) + (await y);");
+        compile(sum, () => sum(2, 3));
+        expect(settle(sum(Promise.resolve(2), Promise.resolve(3)))).toEqual({ value: 5 });
+        expect(settle(sum("left", "right"))).toEqual({ value: "leftright" });
+
         const add = prepared(
             AsyncFunction,
             "a",
@@ -218,18 +223,103 @@ describe("async functions run in their call until they first await", () => {
         expect(settle(guarded(Promise.resolve()))).toEqual({ value: "resolved" });
     });
 
-    test("show up once in stack traces before their first await", () => {
-        async function listsItselfOnce() {
-            const stack = new Error().stack;
+    test("show up once in stack traces before and after each await", () => {
+        const listsItselfOnce = new Function(`return async function listsItselfOnce(pending) {
+            const stacks = [new Error().stack];
             await 0;
-            return stack;
+            stacks.push(new Error().stack);
+            await pending;
+            stacks.push(new Error().stack);
+            return stacks;
+        }`)();
+        const check = () => {
+            let resolve;
+            const pending = new Promise(r => (resolve = r));
+            const result = listsItselfOnce(pending);
+            runQueuedPromiseJobs();
+            gc();
+            resolve();
+            const { value } = settle(result);
+            expect(value).toHaveLength(3);
+            for (const stack of value)
+                expect(stack.split("\n").filter(line => line.includes("listsItselfOnce"))).toHaveLength(1);
+        };
+        jit.prepare(listsItselfOnce);
+        check();
+        compile(listsItselfOnce, () => listsItselfOnce(1));
+        check();
+    });
+
+    test("a throwing promise constructor getter resumes the first await synchronously in the same frame", () => {
+        const steps = [];
+        async function catchInPlace(promise) {
+            try {
+                await promise;
+            } catch (error) {
+                steps.push(error);
+                const stack = new Error().stack;
+                await 0;
+                steps.push("resumed");
+                return stack;
+            }
         }
-        const { value } = settle(listsItselfOnce());
-        expect(value.split("\n").filter(line => line.includes("listsItselfOnce"))).toHaveLength(1);
+        const promise = Promise.resolve();
+        Object.defineProperty(promise, "constructor", {
+            get() {
+                throw "constructor";
+            },
+        });
+        const result = catchInPlace(promise);
+        expect(steps).toEqual(["constructor"]);
+        const { value } = settle(result);
+        expect(steps).toEqual(["constructor", "resumed"]);
+        expect(value.split("\n").filter(line => line.includes("catchInPlace"))).toHaveLength(1);
     });
 });
 
 describe("async generators in compiled code", () => {
+    test("keep a pending return across the await of an iterator close", () => {
+        let closed = 0;
+        const iterable = {
+            [Symbol.asyncIterator]() {
+                return this;
+            },
+            next() {
+                return { value: 17, done: false };
+            },
+            async return() {
+                await 0;
+                ++closed;
+                return { value: "closed", done: true };
+            },
+        };
+        const delegate = {
+            [Symbol.asyncIterator]: iterable[Symbol.asyncIterator],
+            next: iterable.next,
+        };
+        for (const body of ["yield x;", "return yield* delegate;"]) {
+            const values = prepared(
+                AsyncGeneratorFunction,
+                "iterable",
+                "delegate",
+                `for await (const x of iterable) ${body}`
+            );
+            compile(values, () => {
+                const generator = values(iterable, delegate);
+                generator.next();
+                generator.return(1);
+            });
+            closed = 0;
+            const generator = values(iterable, delegate);
+            expect(settle(generator.next()).value).toEqual({ value: 17, done: false });
+            const token = {};
+            const { value } = settle(generator.return(Promise.resolve(token)));
+            expect(closed).toBe(1);
+            expect(value.done).toBeTrue();
+            expect(value.value).toBe(token);
+        }
+    });
+
     test("yield and await with the values live across both", () => {
         const values = prepared(
             AsyncGeneratorFunction,

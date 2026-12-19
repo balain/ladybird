@@ -41,7 +41,7 @@ macro_rules! define_id {
 }
 
 pub(crate) mod animations;
-mod atoms;
+pub(crate) mod atoms;
 pub(crate) mod boundary;
 pub mod bridge;
 pub mod cascade;
@@ -61,7 +61,9 @@ mod dom_tree_relations;
 pub(crate) mod drag_selection;
 pub(crate) mod effect_descriptions;
 mod element_declarations;
+pub(crate) mod element_facts;
 mod element_host_facts;
+pub(crate) mod element_parts;
 mod engine;
 pub mod engine_calls;
 pub(crate) mod engine_sample;
@@ -73,6 +75,7 @@ pub(crate) use crate::fast_hash;
 mod engine_handle;
 mod flush;
 mod font_resolution;
+pub(crate) use font_resolution::resolve_font_taking_reference;
 pub(crate) mod hover_lane;
 pub mod identities;
 pub mod index;
@@ -80,9 +83,14 @@ mod inputs;
 mod installed_records;
 pub(crate) use inputs::LayoutInputsPrefetch;
 pub(crate) use inputs::next_declaration_block_version;
+pub(crate) mod arrival_walk;
+pub(crate) mod arrivals;
+pub(crate) mod departure_walk;
 pub mod instrumentation;
+pub(crate) mod language_inputs;
 pub(crate) mod layout_style;
 pub(crate) mod memory_report;
+pub(crate) mod non_author_sheets;
 pub mod order;
 mod ordering;
 pub(crate) mod pointer_key;
@@ -90,13 +98,18 @@ pub(crate) mod position_try;
 mod process_style;
 mod projection_writes;
 mod publication;
-mod random_bases;
+pub(crate) mod random_bases;
 pub mod reaction_application;
 mod resource_contexts;
 pub(crate) mod rule_cache;
 pub(crate) mod rule_writes;
+pub mod scope_sheets;
+pub(crate) mod shared_sheets;
+pub mod sheet_input;
+pub(crate) mod sheet_owners;
 mod style_invalidation;
-pub(crate) use style_invalidation::SampleBounds;
+pub(crate) mod style_nodes;
+pub(crate) use style_invalidation::{SampleBounds, style_value_is_none};
 pub(crate) mod pipeline;
 mod transition_baselines;
 pub(crate) use atoms::{AtomLease, AtomLeases, ProcessAtoms, process_atoms};
@@ -111,6 +124,7 @@ pub mod input_types;
 pub mod selector;
 pub mod selector_evaluation;
 mod size_container_invalidation;
+pub(crate) mod slot_assignment;
 mod specified_value;
 
 /// Whether the host has to note what `value` reads of its element's attributes.
@@ -151,10 +165,16 @@ pub(crate) struct RelationalArrivalKeys {
     pub(crate) reached_by_any_arrival: bool,
 }
 
+impl RelationalArrivalKeys {
+    /// Whether the raw identity of a name is among `names`, which are sorted.
+    pub(crate) fn has_name(&self, raw: usize) -> bool {
+        self.names.binary_search(&raw).is_ok()
+    }
+}
+
 use crate::css::cascaded_properties::CascadeOrigin;
 #[cfg(test)]
 use crate::css::cascaded_properties::CascadedPropertyStore;
-use crate::css::computed_values::computed_group_output_mask;
 use crate::css::host_shared::HostShared;
 use crate::css::style_value::RetainedStyleValueData;
 use crate::css::style_value::StyleValueData;
@@ -328,6 +348,9 @@ pub struct RetainedState {
     /// The elements a style() container query asked as containers with a value counting their place among their
     /// siblings. A fork shares them, as too many only walk more. An element's identity used again stays here too.
     containers_counted_by_style_queries: Arc<Mutex<HashSet<StyleNodeID>>>,
+    /// The elements a style() container query asked as containers with a value reading their attributes. A fork
+    /// shares them, as too many only restyle more. An element's identity used again stays here too.
+    containers_whose_attributes_style_queries_read: Arc<Mutex<HashSet<StyleNodeID>>>,
     /// What the engine keeps of the document it owns, which a fork goes on keeping.
     live_style: Option<Box<pipeline::Live>>,
     /// Whether this is the state the host writes, on which alone the engine starts.
@@ -378,6 +401,9 @@ pub struct RetainedState {
     /// The HTML namespace when this is an HTML document, and none otherwise. Some attribute names
     /// compare their values ASCII case-insensitively on an HTML element in an HTML document.
     html_element_namespace: StyleAtomID,
+    /// The class list of the captured element of each view transition name of the document's active view transition,
+    /// which the selectors of the named view transition pseudo-elements match their classes against.
+    view_transition_classes: HashMap<StyleAtomID, SmallVec<[StyleAtomID; 2]>>,
     /// Whether the document matches id and class selectors ASCII case-insensitively, which a
     /// quirks-mode one does. Selectors are then compiled against the lowercase folding of the name,
     /// and the DOM side publishes the folding too, so `.item` and `ITEM` name one atom.
@@ -454,6 +480,11 @@ impl RetainedState {
     /// The groups of default values every computation starting from nothing starts from.
     pub(crate) fn default_groups(&self) -> &crate::css::computed_values::DefaultGroups {
         &self.process_style.default_groups
+    }
+
+    /// Whether a style scope of the document holds a `@starting-style` rule, as of the last style update.
+    pub(crate) fn has_starting_style_rules(&self) -> bool {
+        self.document_style_computation_inputs.has_starting_style_rules
     }
 }
 

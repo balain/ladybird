@@ -9,7 +9,6 @@
 #include <LibJS/Runtime/ExternalMemory.h>
 #include <LibUnicode/Segmenter.h>
 #include <LibWeb/CSS/ComputedValues.h>
-#include <LibWeb/CSS/Invalidation/LanguageInvalidator.h>
 #include <LibWeb/CSS/PseudoClass.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/DOM/CharacterData.h>
@@ -19,8 +18,6 @@
 #include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/Editing/EditingHistory.h>
-#include <LibWeb/Editing/SpellingMarkers.h>
-#include <LibWeb/Editing/WritingSuggestionController.h>
 #include <LibWeb/Selection/Selection.h>
 
 namespace Web::DOM {
@@ -107,16 +104,6 @@ void CharacterData::set_data(Utf16String const& data)
     MUST(replace_data(0, this->length_in_utf16_code_units(), data.utf16_view(), &data));
 }
 
-// https://dom.spec.whatwg.org/#concept-cd-substring
-WebIDL::ExceptionOr<Utf16String> CharacterData::substring_data(size_t offset, size_t count) const
-{
-    // NB: libweb_rust runs the algorithm, see Rust/src/dom/character_data.rs.
-    auto substring = RustFFI::rust_dom_substring_data(this, offset, count);
-    if (substring == 0)
-        return WebIDL::IndexSizeError::create("Substring offset out of range."_utf16);
-    return Utf16String::adopt_raw(substring);
-}
-
 // https://dom.spec.whatwg.org/#concept-cd-replace
 WebIDL::ExceptionOr<void> CharacterData::replace_data(size_t offset, size_t count, Utf16View const& data)
 {
@@ -135,14 +122,10 @@ WebIDL::ExceptionOr<void> CharacterData::replace_data(size_t offset, size_t coun
     return {};
 }
 
-void RustCharacterDataHooks::character_data_replaced(Node* node, size_t old_raw_data, size_t offset, size_t count, size_t data_length, u8 steps)
+void RustCharacterDataHooks::character_data_replaced(Node* node, size_t old_raw_data, u8 steps)
 {
     auto& character_data = static_cast<CharacterData&>(*node);
     auto old_data = Utf16String::from_raw(old_raw_data);
-
-    // NB: Mutations during a recorded editing command must go through the Editing proxy functions.
-    if (steps & RustFFI::CHARACTER_DATA_NOTIFY_EDITING_HISTORY)
-        character_data.document().editing_history_if_exists()->notify_dom_mutation();
 
     // NB: libweb_rust queues the mutation record of step 4 before this, see Rust/src/dom/character_data.rs.
 
@@ -154,29 +137,28 @@ void RustCharacterDataHooks::character_data_replaced(Node* node, size_t old_raw_
         }
     }
 
+    // NB: libweb_rust moved the spelling markers of the node, see Rust/src/editing/spelling.rs.
+    if (steps & RustFFI::CHARACTER_DATA_SPELLING_MARKERS_CHANGED)
+        character_data.document().note_spelling_markers_changed();
+    if (steps & RustFFI::CHARACTER_DATA_WRITING_SUGGESTION_SELECTION_CHECK)
+        Editing::queue_editing_tasks(character_data.document(), RustFFI::EDITING_TASK_WRITING_SUGGESTION_SELECTION_CHECK);
+
     if (steps & RustFFI::CHARACTER_DATA_DATA_CHANGED)
-        character_data.did_replace_data(old_data, offset, count, data_length);
+        character_data.did_replace_data(old_data);
 }
 
-AbstractRange* RustCharacterDataHooks::selection_range(Node* document)
+static Utf16String text_for_word_segmentation(CharacterData const& character_data)
 {
-    if (auto selection = static_cast<Document&>(*document).get_selection())
-        return selection->range().ptr();
-    return nullptr;
+    // INTEROP: Like in other browsers, a password is a single word. Moving, selecting or deleting by word would
+    //          otherwise give away where it has spaces and punctuation.
+    if (auto const* text = as_if<Text>(character_data); text && text->is_password_input())
+        return Utf16String::repeated('x', text->length_in_utf16_code_units());
+    return character_data.data();
 }
 
-// What replacing the data of the node does to its spelling markers, its style and its layout, where the new data is not
-// the old data.
-void CharacterData::did_replace_data(Utf16String const& old_data, size_t offset, size_t count, size_t data_length)
+// What replacing the data of the node does to its style and its layout, where the new data is not the old data.
+void CharacterData::did_replace_data(Utf16String const& old_data)
 {
-    // A spelling marker covers the text it was flagged on: Data replaced around it moves it, and data replaced inside
-    // it ends it.
-    if (has_spelling_markers())
-        document().spelling_markers().did_replace_data(as<Text>(*this), offset, count, data_length);
-
-    if (auto* controller = document().writing_suggestion_controller_if_exists(); controller && is<Text>(*this))
-        controller->did_change_text(as<Text>(*this));
-
     // A text node holding nothing leaves its parent `:empty`, so data arriving in it or leaving it
     // moves the parent's emptiness without any node being created or destroyed.
     if (is<Text>(*this) && old_data.is_empty() != m_character_data_core.data.is_empty()) {
@@ -214,12 +196,12 @@ void CharacterData::did_replace_data(Utf16String const& old_data, size_t offset,
         // lazy getter re-pick the implementation against the new data.
         rare_data->line_segmenter = nullptr;
         if (rare_data->word_segmenter)
-            rare_data->word_segmenter->set_segmented_text(m_character_data_core.data);
+            rare_data->word_segmenter->set_segmented_text(text_for_word_segmentation(*this));
     }
 
-    if (is<Text>(*this)) {
+    if (is<Text>(*this) && document().has_element_with_auto_directionality()) {
         if (auto parent = parent_element())
-            CSS::Invalidation::invalidate_style_after_text_change_under(*parent);
+            CSS::StyleEngineFFI::style_engine_record_element_input_changed(parent.ptr(), CSS::StyleEngineFFI::ElementInputChange::TextUnder);
     }
 }
 
@@ -228,13 +210,6 @@ WebIDL::ExceptionOr<void> CharacterData::append_data(Utf16View const& data)
 {
     // The appendData(data) method steps are to replace data with node this, offset this’s length, count 0, and data data.
     return replace_data(this->length_in_utf16_code_units(), 0, data);
-}
-
-// https://dom.spec.whatwg.org/#dom-characterdata-deletedata
-WebIDL::ExceptionOr<void> CharacterData::delete_data(size_t offset, size_t count)
-{
-    // The deleteData(offset, count) method steps are to replace data with node this, offset offset, count count, and data the empty string.
-    return replace_data(offset, count, {});
 }
 
 Unicode::Segmenter& CharacterData::grapheme_segmenter() const
@@ -268,7 +243,7 @@ Unicode::Segmenter& CharacterData::word_segmenter() const
     auto& segmenter = ensure_character_data_rare_data().word_segmenter;
     if (!segmenter) {
         segmenter = document().word_segmenter().clone();
-        segmenter->set_segmented_text(m_character_data_core.data);
+        segmenter->set_segmented_text(text_for_word_segmentation(*this));
     }
 
     return *segmenter;

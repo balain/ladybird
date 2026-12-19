@@ -6,25 +6,24 @@
 
 use crate::layout::LayoutNodeArena;
 use crate::layout::node_data::NodeSlotId;
+use crate::layout::node_facts::NodeShape;
 use crate::painting::node_painting;
 use crate::painting::paint_read::{PaintRead, PaintRow};
-use crate::painting::style_queries;
 use std::cmp::Ordering;
 
 pub(crate) fn order_for_painting(arena: &impl PaintRead, slot: NodeSlotId) -> i32 {
     // Absolutely positioned children of flex/grid containers have order: 0 for painting.
     // https://drafts.csswg.org/css-display-3/#order-modified-document-order
-    if !style_queries::is_flex_or_grid_item(arena, slot) {
+    let Some(row) = arena.node(slot).filter(|row| row.is_flex_or_grid_item()) else {
         return 0;
-    }
-    let Some(style) = arena.node_style_if_live(slot) else {
+    };
+    let Some(style) = row.style() else {
         return 0;
     };
     // AD-HOC: The items of a legacy webkit box are ordered by their -webkit-box-ordinal-group, and order doesn't
     //         apply, matching other engines.
     let parent_is_legacy_webkit_box = arena
-        .node(slot)
-        .and_then(|row| arena.node_style_if_live(row.parent()))
+        .node_style_if_live(row.parent())
         .is_some_and(|parent_style| parent_style.display().is_webkit_box_inside());
     // NB: The ordinal groups start at 1, so the initial one gives the key of a box that isn't an item, as order: 0 does.
     if parent_is_legacy_webkit_box {
@@ -66,23 +65,23 @@ impl LayoutNodeArena {
 }
 
 pub(crate) fn paint_parent(layout_arena: &impl PaintRead, slot: NodeSlotId) -> Option<NodeSlotId> {
-    if !layout_arena.paintable_row_is_populated(slot)
-        || layout_arena
-            .node_kind_if_live(slot)
-            .is_some_and(crate::layout::node_facts::kind_is_svg_resource_box)
-    {
+    if !layout_arena.paintable_row_is_populated(slot) {
         return None;
     }
-
-    let mut ancestor = layout_arena.node_parent_if_live(slot);
-    while let Some(node) = ancestor {
+    let row = layout_arena.node(slot)?;
+    if crate::layout::node_facts::kind_is_svg_resource_box(row.kind()) {
+        return None;
+    }
+    let mut node = row.parent();
+    while !node.is_invalid() {
         if layout_arena.paintable_row_is_populated(node) {
             return Some(node);
         }
-        if !node_painting::is_fragmented_inline(layout_arena, node) {
+        let row = layout_arena.node(node)?;
+        if !row.is_fragmented_inline() {
             return None;
         }
-        ancestor = layout_arena.node_parent_if_live(node);
+        node = row.parent();
     }
     None
 }
@@ -99,10 +98,13 @@ fn first_paintable_in_layout_siblings(
             // A table cell whose columns all have 'visibility: collapse' is removed from the display along with them,
             // descendants included: "This value causes the entire row or column to be removed from the display".
             // https://www.w3.org/TR/CSS22/tables.html#dynamic-effects
+            // https://drafts.csswg.org/css-anchor-position-1/#position-visibility
+            // So is an absolutely positioned box whose position-visibility makes its visibility compute to
+            // force-hidden.
             if !layout_arena
                 .node_kind_if_live(node)
                 .is_some_and(crate::layout::node_facts::kind_is_svg_resource_box)
-                && !crate::painting::paintable_geometry::committed_hidden_by_collapsed_columns(layout_arena, node)
+                && !crate::painting::paintable_geometry::committed_hidden_from_display(layout_arena, node)
             {
                 return Some(node);
             }

@@ -285,9 +285,15 @@ impl<'zone, T> ZoneVec<'zone, T> {
     where
         T: Clone,
     {
-        let mut list = Self::with_capacity_in(values.len(), zone);
-        list.extend_from_slice(values);
-        list
+        let len = Self::checked_capacity(values.len());
+        let copy = zone.alloc_uninit_slice(values.len()).write_clone_of_slice(values);
+        Self {
+            zone,
+            first: NonNull::from(copy).cast(),
+            len,
+            capacity: len,
+            elements: PhantomData,
+        }
     }
 
     /// A list of `len` copies of `value`.
@@ -346,9 +352,13 @@ impl<'zone, T> ZoneVec<'zone, T> {
         unsafe { crate::slice_from_raw_parts_mut(self.first.as_ptr(), self.len()) }
     }
 
+    fn checked_capacity(len: usize) -> u32 {
+        u32::try_from(len).expect("a list of a zone has room for fewer than 2^32 elements")
+    }
+
     /// Makes `buffer`, which the zone gave out, the memory of the list. The list has no elements in other memory.
     fn set_buffer(&mut self, buffer: &'zone mut [MaybeUninit<T>]) {
-        self.capacity = u32::try_from(buffer.len()).expect("a list of a zone has room for fewer than 2^32 elements");
+        self.capacity = Self::checked_capacity(buffer.len());
         self.first = NonNull::from(buffer).cast();
     }
 
@@ -371,8 +381,8 @@ impl<'zone, T> ZoneVec<'zone, T> {
         let capacity = needed.max(self.capacity() * 2).clamp(4, u32::MAX as usize);
         let first = self.first.cast::<MaybeUninit<T>>();
         // NB: A list that is the last thing the zone gave out grows where it is.
-        // SAFETY: A list with capacity has its memory from the zone as one slice (see set_buffer()), and only the
-        //         list refers to it. When a slice comes back, it takes the place of `first`.
+        // SAFETY: A list with capacity has its memory from the zone as one slice, and only the list refers
+        //         to it. When a slice comes back, it takes the place of `first`.
         if let Some(buffer) = unsafe { self.zone.grow_in_place(first, self.capacity(), capacity) } {
             self.set_buffer(buffer);
             return;
@@ -459,7 +469,9 @@ impl<'zone, T> ZoneVec<'zone, T> {
         unsafe {
             let place = self.first.add(index);
             let value = place.read();
-            core::ptr::copy(place.as_ptr().add(1), place.as_ptr(), self.len() - index);
+            if index != self.len() {
+                core::ptr::copy(place.as_ptr().add(1), place.as_ptr(), self.len() - index);
+            }
             value
         }
     }
@@ -483,7 +495,9 @@ impl<'zone, T> ZoneVec<'zone, T> {
         for index in 0..self.len() {
             if keep(&mut self[index]) {
                 // NB: A swap and not a copy, so that each element is in the list one time even if `keep` panics.
-                self.swap(index, kept);
+                if index != kept {
+                    self.swap(index, kept);
+                }
                 kept += 1;
             }
         }
@@ -760,6 +774,7 @@ mod tests {
         let zone = Zone::new(4095, c"test");
         zone.alloc_slice_fill(4095, 1u8);
         assert!(zone.alloc_slice_copy::<u64>(&[]).is_empty());
+        assert!(ZoneVec::<u64>::from_slice_in(&[], &zone).is_empty());
         assert_eq!(zone.used(), 4095);
     }
 
@@ -823,6 +838,27 @@ mod tests {
     }
 
     #[test]
+    fn retaining_elements_visits_each_once_in_order() {
+        let zone = Zone::new(1 << 20, c"test");
+        for first_removal in 0..=6 {
+            let mut list = ZoneVec::from_iter_in(0..6, &zone);
+            let mut next = 0;
+            list.retain_mut(|value| {
+                assert_eq!(*value, next);
+                next += 1;
+                let keep = *value < first_removal || (*value - first_removal) % 2 == 1;
+                *value += 10;
+                keep
+            });
+            assert_eq!(next, 6);
+            let expected = (0..first_removal)
+                .chain((first_removal + 1..6).step_by(2))
+                .map(|x| x + 10);
+            assert!(list.iter().copied().eq(expected));
+        }
+    }
+
+    #[test]
     fn a_list_grows_like_a_vec() {
         let zone = Zone::new(1 << 20, c"test");
         let mut list = ZoneVec::new_in(&zone);
@@ -834,6 +870,8 @@ mod tests {
         assert_eq!(list.len(), 1000);
         assert!(list.iter().copied().eq(0..1000));
         assert_eq!(list.pop(), Some(999));
+        assert_eq!(list.remove(998), 998);
+        assert_eq!(list.len(), 998);
         list.truncate(10);
         list.insert(0, 77);
         list.insert(11, 88);

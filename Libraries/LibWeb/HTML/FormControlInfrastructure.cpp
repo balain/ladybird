@@ -4,17 +4,16 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibJS/HostClassBuilder.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/FileAPI/File.h>
 #include <LibWeb/HTML/FormControlInfrastructure.h>
 #include <LibWeb/HTML/FormDataEvent.h>
-#include <LibWeb/HTML/HTMLFormControlsCollection.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
+#include <LibWeb/HTML/HTMLOptionElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
-#include <LibWeb/HTML/RadioNodeList.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/XHR/FormData.h>
 
 namespace Web::HTML {
@@ -22,10 +21,9 @@ namespace Web::HTML {
 extern "C" {
 
 // Called by Bindings/Rust/src/html/html_form_element.rs.
-void web_html_form_element_submittable_elements(JSObject* form, void* elements, void (*on_element)(void*, DOM::Element*));
+void web_html_form_element_submittable_elements(HTMLFormElement&, void* elements, void (*on_element)(void*, DOM::Element*));
 
 // Defined in Bindings/Rust/src/html/form_submission.rs.
-void web_html_entry_list_append_entry(void* list, XHR::FormDataEntryABI entry);
 void web_html_entry_list_take(void* list, void* context, void (*on_entry)(void*, XHR::FormDataEntryABI));
 }
 
@@ -34,32 +32,8 @@ void fire_formdata_event(HTMLFormElement& form, XHR::FormData& form_data)
 {
     // 7. Fire an event named formdata at form using FormDataEvent, with the formData attribute initialized to form data
     //    and the bubbles attribute initialized to true.
-    auto form_data_event = create_form_data_event(relevant_realm(form), HTML::EventNames::formdata, { .bubbles = true }, form_data);
+    auto form_data_event = create_form_data_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(form)), HTML::EventNames::formdata, { .bubbles = true }, form_data);
     form.dispatch_event(form_data_event);
-}
-
-// https://html.spec.whatwg.org/multipage/custom-elements.html#face-submission-value
-// NB: The entries of a submission value that is a list of entries are appended to entry_list here.
-DOM::RustFFI::FaceSubmissionValue face_submission_value(HTMLElement const& element, void* entry_list)
-{
-    using Kind = DOM::RustFFI::FaceSubmissionValueKind;
-    DOM::RustFFI::FaceSubmissionValue result { .kind = Kind::Null, .file = nullptr, .string = 0 };
-    element.face_submission_value().visit(
-        [&](GC::Ref<FileAPI::File> file) {
-            result.kind = Kind::File;
-            result.file = file.ptr();
-        },
-        [&](Utf16String const& string) {
-            result.kind = Kind::String;
-            result.string = Utf16String { string }.into_raw();
-        },
-        [&](GC::RootVector<XHR::FormDataEntry> const& entries) {
-            result.kind = Kind::Entries;
-            for (auto const& entry : entries)
-                web_html_entry_list_append_entry(entry_list, XHR::form_data_entry_to_abi(entry));
-        },
-        [](Empty) { });
-    return result;
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-form-submit
@@ -147,52 +121,15 @@ GC::RootVector<GC::Ref<DOM::Element>> form_submittable_elements(HTMLFormElement 
     return submittable_elements;
 }
 
-bool form_has_invalid_associated_element(HTMLFormElement const& form)
+// https://html.spec.whatwg.org/multipage/form-elements.html#dom-option-selected
+void option_set_selected(HTMLOptionElement& option, bool selected)
 {
-    for (auto const& node : form_associated_elements_in_tree_order(form)) {
-        auto const& element = as<HTMLElement>(*node);
-        if (element.is_candidate_for_constraint_validation() && !element.satisfies_its_constraints())
-            return true;
-    }
-    return false;
+    DOM::RustFFI::rust_html_option_set_selected(&option, selected);
 }
 
-// https://html.spec.whatwg.org/multipage/forms.html#dom-form-nameditem
-// NB: libweb_rust finds the candidates and keeps the past names map, see Rust/src/html/form.rs, and this builds the live
-//     RadioNodeList of step 4 where there is more than one.
-Variant<Empty, GC::Ref<DOM::Node>, GC::Ref<RadioNodeList>> form_named_item_or_radio_node_list(HTMLFormElement const& form, Utf16FlyString const& name)
+void web_html_form_element_submittable_elements(HTMLFormElement& form, void* elements, void (*on_element)(void*, DOM::Element*))
 {
-    u8 many = 0;
-    if (auto const* node = DOM::RustFFI::rust_html_form_named_item(&form, name.raw_identity(), &many))
-        return GC::Ref { const_cast<DOM::Node&>(*node) };
-    if (!many)
-        return Empty {};
-    bool images = many == 2;
-    auto& root = as<DOM::ParentNode>(const_cast<HTMLFormElement&>(form).root());
-    auto filter = GC::create_function(GC::Heap::the(), GC::captures(form, name, images), [](HTMLFormElement const& form, Utf16FlyString const& name, bool images, DOM::Node const& node) {
-        return DOM::RustFFI::rust_html_form_is_named_item_candidate(&form, &node, name.raw_identity(), images);
-    });
-    if (images)
-        return RadioNodeList::create(root, DOM::LiveNodeList::Scope::Descendants, filter);
-    return RadioNodeList::create(root, DOM::LiveNodeList::Scope::Descendants, filter, DOM::LiveNodeList::Kind::FormControls);
-}
-
-GC::Ref<HTMLFormControlsCollection> create_form_controls_collection(HTMLFormElement& form)
-{
-    // The elements IDL attribute must return an HTMLFormControlsCollection rooted at the form element's root, whose
-    // filter matches listed elements whose form owner is the form element, with the exception of input elements whose
-    // type attribute is in the Image Button state, which must, for historical reasons, be excluded from this particular
-    // collection.
-    auto& root = as<DOM::ParentNode>(form.root());
-    return HTMLFormControlsCollection::create(root, DOM::HTMLCollection::Scope::Descendants, form, GC::create_function(GC::Heap::the(), GC::captures(form), [](HTMLFormElement const& form, DOM::Element const& element) {
-        return DOM::RustFFI::rust_html_form_is_form_control(&form, &element);
-    }));
-}
-
-void web_html_form_element_submittable_elements(JSObject* form, void* elements, void (*on_element)(void*, DOM::Element*))
-{
-    auto& form_element = as<HTMLFormElement>(*Bindings::wrappable_impl_from(JS::HostABI::object_from_abi(form)));
-    for (auto& element : form_submittable_elements(form_element))
+    for (auto& element : form_submittable_elements(form))
         on_element(elements, element.ptr());
 }
 

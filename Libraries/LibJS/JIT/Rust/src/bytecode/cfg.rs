@@ -156,8 +156,8 @@ impl<'w> Cfg<'w> {
             result?;
             // NB: Compiled code enters handlers after their Catch, which the
             //     interpreter runs (see `build_catch_entries()`).
-            let ends_block =
-                instruction.instruction.is_terminator() || instruction.instruction.opcode() == OpCode::Catch;
+            let opcode = instruction.instruction.opcode();
+            let ends_block = opcode.is_terminator() || opcode == OpCode::Catch;
             if ends_block && index + 1 < instructions.len() {
                 is_leader[index + 1] = true;
             }
@@ -394,10 +394,9 @@ mod tests {
     fn if_else_splits_at_targets_and_after_terminators() {
         let program = assemble(|label| {
             vec![
-                Instruction::JumpIf {
+                Instruction::JumpFalse {
                     condition: r(5),
-                    true_target: label(1),
-                    false_target: label(3),
+                    target: label(3),
                 },
                 Instruction::Mov { dst: r(6), src: c(0) },
                 Instruction::Jump { target: label(4) },
@@ -412,7 +411,7 @@ mod tests {
             .map(|block| block.instructions.clone())
             .collect::<Vec<_>>();
         assert_eq!(instruction_ranges, [0..1, 1..3, 3..4, 4..5]);
-        assert_eq!(cfg.blocks[0].successors, [1, 2]);
+        assert_eq!(cfg.blocks[0].successors, [2, 1]);
         assert_eq!(cfg.blocks[1].successors, [3]);
         // The else block falls through into the join block.
         assert_eq!(cfg.blocks[2].successors, [3]);
@@ -536,18 +535,19 @@ mod tests {
 
     #[test]
     fn generator_continuations_are_successors() {
-        let program = assemble(|label| {
+        let program = assemble(|_| {
             vec![
-                Instruction::Yield {
-                    continuation_label: Some(label(1)),
-                    value: r(5),
-                },
+                Instruction::Yield { value: r(5) },
+                Instruction::YieldIteratorResult { value: r(5) },
+                Instruction::Await { argument: r(5) },
                 Instruction::Return { value: r(5) },
             ]
         });
         let cfg = program.cfg();
-        assert_eq!(cfg.blocks.len(), 2);
+        assert_eq!(cfg.blocks.len(), 4);
         assert_eq!(cfg.blocks[0].successors, [1]);
+        assert_eq!(cfg.blocks[1].successors, [2]);
+        assert_eq!(cfg.blocks[2].successors, [3]);
     }
 
     #[test]

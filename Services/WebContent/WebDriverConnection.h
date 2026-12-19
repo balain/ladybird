@@ -36,11 +36,11 @@ public:
     static NonnullRefPtr<WebDriverConnection> create(PageClient&);
     ~WebDriverConnection() = default;
 
-    void visit_edges(JS::Cell::Visitor&);
+    void visit_edges(GC::Cell::Visitor&);
 
     void page_did_open_dialog(Badge<PageClient>);
 
-    void run_command(u64 command_id, Optional<Web::HTML::CrossProcessId> navigable_id, String const& name, JsonValue payload, Vector<String> arguments);
+    void run_command(u64 command_id, Optional<Web::HTML::CrossProcessId> navigable_id, String const& name, JsonValue payload, Vector<String> arguments, Optional<Compositing::ScreenshotRequestId>);
     void set_session_config(Web::WebDriver::PageLoadStrategy, bool strict_file_interactability, JsonValue const& timeouts);
 
 private:
@@ -95,8 +95,8 @@ private:
     Web::WebDriver::Response accept_alert();
     Web::WebDriver::Response get_alert_text();
     Web::WebDriver::Response send_alert_text(JsonValue payload);
-    Web::WebDriver::Response take_screenshot();
-    Web::WebDriver::Response take_element_screenshot(String element_id);
+    Web::WebDriver::Response take_screenshot(Optional<Compositing::ScreenshotRequestId>);
+    Web::WebDriver::Response take_element_screenshot(String element_id, Optional<Compositing::ScreenshotRequestId>);
     Web::WebDriver::Response print_page(JsonValue payload);
     Web::WebDriver::Response ensure_top_level_browsing_context_is_open();
 
@@ -133,10 +133,10 @@ private:
 
     struct ScriptArguments {
         String script;
-        GC::RootVector<JS::Value> arguments;
+        GC::Root<GC::Cell> arguments;
     };
     ErrorOr<ScriptArguments, Web::WebDriver::Error> extract_the_script_arguments_from_a_request(JsonValue const& payload);
-    void handle_script_response(Web::WebDriver::ExecutionResult, size_t script_execution_id);
+    void handle_script_response(Function<Web::WebDriver::Response()> make_response, size_t script_execution_id);
 
     void delete_cookies(Optional<StringView> const& name = {});
 
@@ -167,7 +167,7 @@ private:
     friend class ElementLocator;
     GC::Ptr<ElementLocator> m_element_locator;
 
-    GC::Ptr<JS::Cell> m_action_executor;
+    GC::Ptr<GC::Cell> m_action_executor;
 
     GC::Ptr<Web::DOM::DocumentObserver> m_document_observer;
     GC::Ptr<Web::HTML::NavigationObserver> m_navigation_observer;

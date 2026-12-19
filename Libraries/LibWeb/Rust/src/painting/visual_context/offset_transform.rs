@@ -15,6 +15,7 @@ use crate::css::style_value::{
 };
 use crate::css::style_value::{BorderRadiusPayload, BorderRadiusRectPayload, PositionPayload, RayPayload};
 use crate::layout::node_data::NodeSlotId;
+use crate::layout::node_facts::NodeShape;
 use crate::painting::paint_read::PaintRead;
 use crate::painting::style_queries;
 use ak::math;
@@ -187,6 +188,25 @@ pub(crate) fn compute_offset_transform(
     // FIXME: In SVG contexts, all values behave as view-box.
     let border_box = geometry.border_box();
     let containing_box = geometry.containing_block_box(coord_box);
+    // INTEROP: Other engines place the coordinates of a path() on an SVG element in its user space, while those on a
+    //          CSS box start at the top left of the box.
+    // NB: An outermost <svg> is a CSS box, whose user space starts at its top left.
+    let is_svg_element_box = arena
+        .node(node)
+        .is_some_and(|row| crate::painting::node_painting::is_svg(row.kind()));
+    let path_origin = match geometry.svg_geometry().filter(|_| is_svg_element_box) {
+        // NB: The content box of an SVG element's box is its stroke bounding box, so this is its user space origin.
+        Some(svg_geometry) => {
+            let content_box = geometry.content_box();
+            let stroke_bounding_box =
+                crate::layout::svg_formatting_context::css_pixel_rect_of(svg_geometry.stroke_bounding_box);
+            (
+                (content_box.x - stroke_bounding_box.x).to_double(),
+                (content_box.y - stroke_bounding_box.y).to_double(),
+            )
+        }
+        None => (border_box.x.to_double(), border_box.y.to_double()),
+    };
 
     // https://drafts.csswg.org/motion-1/#offset-position-property
     let offset_position = style_queries::handle_value(&transform_values.offset_position);
@@ -258,8 +278,8 @@ pub(crate) fn compute_offset_transform(
                     let shape = shape.as_ref();
                     if shape.kind == basic_shape_kind::PATH {
                         // NB: Like other engines, the coordinates of a path() start at the offset starting position, or
-                        //     at the top left of the box when it has none.
-                        let start = starting_position.unwrap_or((border_box.x.to_double(), border_box.y.to_double()));
+                        //     at the path origin when it has none.
+                        let start = starting_position.unwrap_or(path_origin);
                         let closed = shape
                             .path
                             .parsed()
@@ -301,7 +321,7 @@ pub(crate) fn compute_offset_transform(
                 Some(_) => {
                     let mut builder = libgfx_rust::path::Path::new();
                     builder.move_to(FloatPoint { x: 0.0, y: 0.0 });
-                    let start = starting_position.unwrap_or((border_box.x.to_double(), border_box.y.to_double()));
+                    let start = starting_position.unwrap_or(path_origin);
                     (builder, false, start)
                 }
             };
@@ -333,10 +353,14 @@ pub(crate) fn compute_offset_transform(
     // https://drafts.csswg.org/motion-1/#path-distance
     // 1. Let the total length be the total length of offset path with all sub-paths.
     // 2. Convert offset distance to pixels, with 100% being converted to total length.
+    // NB: A percentage resolves against the unrounded length, so that a percentage of the path such as 150% of a closed
+    //     loop lands exactly on its vertex.
     let offset_distance = style_queries::handle_value(&transform_values.offset_distance).map_or(0.0, |distance| {
-        LengthPercentageRef::over(distance)
-            .to_px(CssPixels::nearest_value_for(path_length))
-            .to_double()
+        let distance = LengthPercentageRef::over(distance);
+        distance.percentage_fraction().map_or_else(
+            || distance.to_px(CssPixels::nearest_value_for(path_length)).to_double(),
+            |fraction| fraction * path_length,
+        )
     });
     // 3. If offset path is an unbounded ray: Let used offset distance be equal to offset distance.
     let used_distance = if is_unbounded_ray {

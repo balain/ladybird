@@ -12,7 +12,7 @@ use crate::css::css_enums::{white_space_collapse, writing_mode};
 use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels};
 use crate::layout::RenderedTextBoundary;
 use crate::layout::inline_content::{ClusterGeometry, LineRecord};
-use crate::layout::node_data::{NodeKind, NodeSlotId};
+use crate::layout::node_data::{DomPaintFact, NodeKind, NodeSlotId};
 use crate::layout::node_facts;
 use crate::painting::paint_read::{PaintRead, PaintRow};
 use crate::painting::paintable_data::{FragmentRecord, SELECTION_STATE_START_AND_END};
@@ -26,6 +26,21 @@ use crate::painting::{node_painting, paint_order};
 pub(crate) struct InlineLine {
     pub(crate) root: NodeSlotId,
     pub(crate) index: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunExtent {
+    PartOfLine,
+    Line,
+    Paragraph { block_rtl: bool },
+}
+
+pub(crate) struct OppositeRun {
+    pub(crate) entry: (NodeSlotId, usize),
+    pub(crate) exit: (NodeSlotId, usize),
+    pub(crate) exit_at_line_edge: bool,
+    pub(crate) caret: (NodeSlotId, usize),
+    pub(crate) extent: RunExtent,
 }
 
 /// Where on its line a position is: in the fragment with this index in the line root's fragments, or on a line that
@@ -234,6 +249,44 @@ impl<'a, A: PaintRead> InlineCursor<'a, A> {
         }
     }
 
+    /// The rect caret_rect() gives a downstream caret at the start offset of each of `lines`, which are lines with
+    /// fragments of the DOM text whose layout node is `text`, in the order of their start offsets.
+    pub(crate) fn caret_rects_at_line_starts(&self, text: NodeSlotId, lines: &[TextLine]) -> Vec<Option<CssPixelRect>> {
+        let arena = self.arena;
+        let fragments = arena.text_fragments(text);
+        // The fragment line_of() finds for each line's start offset: the first that holds the offset, or else the first
+        // that ends at it.
+        let mut direct = vec![None; lines.len()];
+        let mut fallback = vec![None; lines.len()];
+        text_fragment::for_each_fragment_of_nodes(arena, fragments.as_slice(), |root, index, fragment| {
+            let first = lines.partition_point(|line| line.start_offset < fragment.dom_start_offset_in_node());
+            let end = fragment.dom_end_offset_with_trailing_whitespace();
+            let starts_in_fragment = |(_, line): &(usize, &TextLine)| line.start_offset <= end;
+            for (line_index, line) in lines.iter().enumerate().skip(first).take_while(starts_in_fragment) {
+                if direct[line_index].is_some() {
+                    continue;
+                }
+                match text_fragment::caret_match(fragment, line.start_offset, true) {
+                    CaretMatch::None => {}
+                    CaretMatch::SoftWrapFallback if !arena.text_precedes_writing_suggestion(fragment.layout_node) => {
+                        fallback[line_index] = fallback[line_index].or(Some((root, index)));
+                    }
+                    CaretMatch::SoftWrapFallback | CaretMatch::Direct => direct[line_index] = Some((root, index)),
+                }
+            }
+            true
+        });
+        let rect_in = |line: &TextLine, (root, index): (NodeSlotId, u32)| {
+            let side = arena.committed_side_data(root);
+            let fragment = &side.fragments()[index as usize];
+            let caret = self.caret_rect_in_fragment(root, fragment, line.start_offset, true);
+            caret.rect
+        };
+        (lines.iter().zip(direct).zip(fallback))
+            .map(|((line, direct), fallback)| direct.or(fallback).map(|fragment| rect_in(line, fragment)))
+            .collect()
+    }
+
     /// The caret at `offset` in the DOM text of the text fragment `fragment` of the line root `root`.
     pub(crate) fn caret_rect_in_fragment(
         &self,
@@ -381,7 +434,7 @@ impl<'a, A: PaintRead> InlineCursor<'a, A> {
         if last.is_atomic_inline {
             return self.caret_rect_beside_atomic_inline(last.layout_node, true);
         }
-        Some(self.caret_rect_in_fragment(line.root, last, last.dom_end_offset_with_trailing_whitespace, false))
+        Some(self.caret_rect_in_fragment(line.root, last, last.dom_end_offset_with_trailing_whitespace(), false))
     }
 
     fn caret_rect_at_start_of_box(&self, node: NodeSlotId) -> Option<CaretRect> {
@@ -497,6 +550,109 @@ impl<'a, A: PaintRead> InlineCursor<'a, A> {
         });
         side.fragments()[range].iter().filter(move |fragment| {
             !fragment.is_block_ellipsis && !fragment.is_text_overflow_ellipsis && accepts(fragment)
+        })
+    }
+
+    pub(crate) fn opposite_run(
+        &self,
+        position: LinePosition,
+        offset: usize,
+        rtl: bool,
+        forward: bool,
+    ) -> Option<OppositeRun> {
+        let side = self.arena.committed_side_data(position.line.root);
+        let index = position.line.index as usize;
+        let line = &side.lines()[index];
+        let first = line.first_fragment as usize;
+        let fragments = &side.fragments()[first..first + line.fragment_count as usize];
+        let mut caret = (position.fragment? as usize - first, offset);
+        let origin = fragments[caret.0].layout_node;
+        let editable = |node| {
+            self.arena
+                .node_has_dom_paint_fact(node, DomPaintFact::EditableOrEditingHost)
+        };
+        let run_at = |(i, offset): (usize, usize)| {
+            let fragment = &fragments[i];
+            let node = fragment.layout_node;
+            if fragment.is_block_ellipsis
+                || fragment.is_text_overflow_ellipsis
+                || (node != origin && (!self.arena.node_is_dom_backed(node) || editable(node) != editable(origin)))
+            {
+                return None;
+            }
+            let offsets = text_fragment::selection_offsets_for_dom_range(self.arena, fragment, offset, offset)?;
+            let range = fragment
+                .glyph_run
+                .as_ref()?
+                .cluster_geometry()
+                .opposite_run_at(offsets.start, rtl)?;
+            let dom_offset = |offset| {
+                self.arena.dom_offset_for_rendered_text_offset(
+                    node,
+                    fragment.start() + offset,
+                    RenderedTextBoundary::Start,
+                )
+            };
+            Some(dom_offset(range.start)..dom_offset(range.end))
+        };
+        let edge = |i: usize, end: bool| {
+            let fragment = &fragments[i];
+            (
+                i,
+                if end {
+                    fragment.dom_end_offset_with_trailing_whitespace()
+                } else {
+                    fragment.dom_start_offset_in_node()
+                },
+            )
+        };
+        let adjacent = |(i, offset), end| {
+            if (i, offset) != edge(i, end) {
+                return None;
+            }
+            let next = if end { i + 1 } else { i.checked_sub(1)? };
+            (next < fragments.len()).then(|| edge(next, !end))
+        };
+        let run = run_at(caret).or_else(|| {
+            caret = adjacent(caret, forward)?;
+            run_at(caret)
+        })?;
+        let current = caret.0;
+        let mut extend = |end: bool| {
+            let mut boundary = (current, if end { run.end } else { run.start });
+            while let Some(next) = adjacent(boundary, end)
+                && let Some(piece) = run_at(next)
+            {
+                if caret == boundary && end != forward {
+                    caret = next;
+                }
+                boundary = (next.0, if end { piece.end } else { piece.start });
+            }
+            boundary
+        };
+        let start = extend(false);
+        let end = extend(true);
+        let (entry, exit) = if forward { (start, end) } else { (end, start) };
+        let wraps = |line: &LineRecord| line.has_break && !line.has_forced_break;
+        let starts_line = start == edge(0, false);
+        let ends_line = end == edge(fragments.len() - 1, true);
+        let extent = if !starts_line || !ends_line {
+            RunExtent::PartOfLine
+        } else if wraps(line) || (index > 0 && wraps(&side.lines()[index - 1])) {
+            RunExtent::Line
+        } else {
+            RunExtent::Paragraph {
+                block_rtl: self.arena.node_style_if_live(position.line.root)?.direction()
+                    == crate::css::css_enums::direction::RTL,
+            }
+        };
+        let point = |(i, offset): (usize, usize)| (fragments[i].layout_node, offset);
+        Some(OppositeRun {
+            entry: point(entry),
+            exit: point(exit),
+            exit_at_line_edge: if forward { ends_line } else { starts_line },
+            caret: point(caret),
+            extent,
         })
     }
 
@@ -793,9 +949,9 @@ impl<'a, A: PaintRead> InlineCursor<'a, A> {
                     white_space_collapse::COLLAPSE | white_space_collapse::PRESERVE_BREAKS
                 );
                 let offset = if collapsible {
-                    last.dom_end_offset_in_node
+                    last.dom_end_offset_in_node()
                 } else {
-                    last.dom_end_offset_with_trailing_whitespace
+                    last.dom_end_offset_with_trailing_whitespace()
                 };
                 return Some(self.text_position_in_fragment(last, offset));
             }
@@ -953,9 +1109,11 @@ impl<'a, A: PaintRead> InlineCursor<'a, A> {
                     downstream: !at_cluster_end,
                 });
             }
-            (LineEdge::End, _) if self.only_collapsible_whitespace_follows(fragment) => fragment.dom_end_offset_in_node,
-            (LineEdge::End, _) => fragment.dom_end_offset_with_trailing_whitespace,
-            _ => fragment.dom_start_offset_in_node,
+            (LineEdge::End, _) if self.only_collapsible_whitespace_follows(fragment) => {
+                fragment.dom_end_offset_in_node()
+            }
+            (LineEdge::End, _) => fragment.dom_end_offset_with_trailing_whitespace(),
+            _ => fragment.dom_start_offset_in_node(),
         };
         Some(self.text_position_in_fragment(fragment, offset))
     }
@@ -969,7 +1127,7 @@ impl<'a, A: PaintRead> InlineCursor<'a, A> {
         ) {
             return false;
         }
-        let end = fragment.start + fragment.length_in_code_units;
+        let end = fragment.start() + fragment.length_in_code_units();
         let is_space_or_tab = |unit: &u16| *unit == u16::from(b' ') || *unit == u16::from(b'\t');
         self.arena.rendered_text(fragment.layout_node).is_some_and(|rendered| {
             rendered
@@ -1062,33 +1220,64 @@ impl<'a, A: PaintRead> InlineCursor<'a, A> {
 
     /// The lines of the DOM text whose layout node is `text`, in DOM order.
     pub(crate) fn lines_of_text(&self, text: NodeSlotId) -> Vec<TextLine> {
+        let mut lines = Vec::new();
+        self.for_each_text_line(text, |line| lines.push(line));
+        lines.sort_by_key(|line| line.start_offset);
+        lines
+    }
+
+    pub(crate) fn text_line_bounds(&self, text: NodeSlotId) -> Option<std::ops::Range<usize>> {
+        let mut start = usize::MAX;
+        let mut last = None;
+        self.for_each_text_line(text, |line| {
+            start = start.min(line.start_offset);
+            // Equal starts keep their traversal order in the stable sort in lines_of_text().
+            if last
+                .as_ref()
+                .is_none_or(|previous: &TextLine| line.start_offset >= previous.start_offset)
+            {
+                last = Some(line);
+            }
+        });
+        Some(start..last?.end_offset)
+    }
+
+    fn for_each_text_line(&self, text: NodeSlotId, mut visit: impl FnMut(TextLine)) {
         let arena = self.arena;
         let fragments = arena.text_fragments(text);
         let nodes = fragments.as_slice();
-        let mut lines: Vec<TextLine> = Vec::new();
+        let mut current: Option<TextLine> = None;
         text_fragment::for_each_fragment_of_nodes(arena, nodes, |root, _, fragment| {
             let line = InlineLine {
                 root,
                 index: fragment.line_index,
             };
-            match lines.last_mut() {
-                Some(last) if last.has_fragments && last.line == line => {
-                    last.start_offset = last.start_offset.min(fragment.dom_start_offset_in_node);
-                    last.end_offset = last.end_offset.max(fragment.dom_end_offset_in_node);
+            match current.as_mut() {
+                Some(last) if last.line == line => {
+                    last.start_offset = last.start_offset.min(fragment.dom_start_offset_in_node());
+                    last.end_offset = last.end_offset.max(fragment.dom_end_offset_in_node());
                     last.end_offset_with_trailing_whitespace = last
                         .end_offset_with_trailing_whitespace
-                        .max(fragment.dom_end_offset_with_trailing_whitespace);
+                        .max(fragment.dom_end_offset_with_trailing_whitespace());
                 }
-                _ => lines.push(TextLine {
-                    line,
-                    start_offset: fragment.dom_start_offset_in_node,
-                    end_offset: fragment.dom_end_offset_in_node,
-                    end_offset_with_trailing_whitespace: fragment.dom_end_offset_with_trailing_whitespace,
-                    has_fragments: true,
-                }),
+                _ => {
+                    if let Some(previous) = current.take() {
+                        visit(previous);
+                    }
+                    current = Some(TextLine {
+                        line,
+                        start_offset: fragment.dom_start_offset_in_node(),
+                        end_offset: fragment.dom_end_offset_in_node(),
+                        end_offset_with_trailing_whitespace: fragment.dom_end_offset_with_trailing_whitespace(),
+                        has_fragments: true,
+                    });
+                }
             }
             true
         });
+        if let Some(line) = current {
+            visit(line);
+        }
         for &node in nodes {
             let Some(root) = text_fragment::containing_block_paintable_of_node(arena, node) else {
                 continue;
@@ -1103,7 +1292,7 @@ impl<'a, A: PaintRead> InlineCursor<'a, A> {
                     position.rendered_offset as usize,
                     RenderedTextBoundary::Start,
                 );
-                lines.push(TextLine {
+                visit(TextLine {
                     line: InlineLine { root, index },
                     start_offset: offset,
                     end_offset: offset,
@@ -1112,8 +1301,6 @@ impl<'a, A: PaintRead> InlineCursor<'a, A> {
                 });
             }
         }
-        lines.sort_by_key(|line| line.start_offset);
-        lines
     }
 }
 

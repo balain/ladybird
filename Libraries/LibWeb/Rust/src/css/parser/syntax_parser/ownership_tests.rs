@@ -85,7 +85,7 @@ fn style_rule_mutation_forks_current_selectors_and_declarations() {
     let shared = StyleRule::new(rule.selectors(), rule.declarations.data());
     let original_selectors = rule.selectors();
     assert!(original_selectors.is_same_list(&shared.selectors()));
-    let mut block = rule.declarations.clone();
+    let block = rule.declarations.clone();
     let retained_block = rule.declarations.clone();
     block.replace(&declarations("width: 31px; --色: 青"));
     assert_eq!(block.identity(), retained_block.identity());
@@ -120,7 +120,7 @@ fn style_rule_mutation_forks_current_selectors_and_declarations() {
 #[test]
 fn counter_style_mutation_preserves_names_and_descriptor_snapshots() {
     use crate::css::counter_style::*;
-    use crate::css::descriptor_block::{rust_descriptor_block_remove, rust_descriptor_block_set};
+    use crate::css::descriptor_block::rust_descriptor_block_set;
     let sheet = parse_shared_on_worker("@counter-style 初 { prefix: 'A'; } @counter-style 別 { prefix: 'B'; }");
     let rule = FfiCounterStyle::new(sheet.root(0).counter_style().cloned().unwrap());
     let other = FfiCounterStyle::new(sheet.root(1).counter_style().cloned().unwrap());
@@ -128,7 +128,7 @@ fn counter_style_mutation_preserves_names_and_descriptor_snapshots() {
     assert_eq!(rule.name().units(), utf16("初"));
     unsafe {
         let snapshot = |rule: &FfiCounterStyle| {
-            FfiCounterStyle::new(Arc::new(CounterStyleData {
+            FfiCounterStyle::new(crate::css::static_data::StaticArc::new(CounterStyleData {
                 name: rule.name(),
                 descriptors: rule.descriptors(),
             }))
@@ -155,11 +155,7 @@ fn counter_style_mutation_preserves_names_and_descriptor_snapshots() {
             serialize_style_value_to_utf16(&shared.descriptors().descriptors[0].value),
             utf16("\"A\"")
         );
-        assert!(rust_descriptor_block_remove(
-            &mut descriptors,
-            replacement.id,
-            replacement.name
-        ));
+        assert!(descriptors.remove(replacement.id, &replacement.name.to_utf16().unwrap()));
         assert!(retained.descriptors().descriptors.is_empty());
         assert_eq!(changed.descriptors().descriptors.len(), 1);
         assert!(counter_style_set_name(&rule, view(&utf16("名前 空白"))));
@@ -596,7 +592,7 @@ fn function_signatures_own_parameters_after_the_sheet_is_dropped() {
     assert_eq!(parameter.name.to_utf16().as_ref(), utf16("--名"));
     assert_eq!(
         serialize_style_value_to_utf16(parameter.default_value.as_ref().unwrap()),
-        utf16("\"雪\"")
+        utf16("'雪'")
     );
     assert_eq!(empty.name.units(), utf16("--空"));
     assert!(empty.parameters.is_empty());
@@ -1049,9 +1045,7 @@ fn declaration_image_traversal_skips_non_resource_values() {
 
 #[test]
 fn declaration_mutation_does_not_change_cached_or_nested_shared_blocks() {
-    use crate::css::declaration_block::{
-        DeclarationBlock, rust_declaration_block_remove_custom, rust_declaration_block_remove_expanding_shorthands,
-    };
+    use crate::css::declaration_block::{DeclarationBlock, rust_declaration_block_remove_expanding_shorthands};
     use crate::css::property_metadata::property_id;
     let source = utf16("a { margin: 13px; --色: green }");
     let context = super::tests::parse_context();
@@ -1069,7 +1063,7 @@ fn declaration_mutation_does_not_change_cached_or_nested_shared_blocks() {
         &mut changed,
         property_id::MARGIN_TOP
     ));
-    assert!(rust_declaration_block_remove_custom(&mut changed, view(&utf16("--色"))));
+    assert!(changed.remove_custom(&utf16("--色")));
     assert_eq!(independent.data().properties().len(), 4);
     assert_eq!(independent.data().custom_properties().len(), 1);
     let third = parse(&source, &context);
@@ -1172,7 +1166,7 @@ fn media_mutation_preserves_live_owners_and_shared_snapshots() {
 #[test]
 fn function_descriptor_blocks_retain_worker_parsed_values() {
     use crate::css::descriptor_block::FfiDescriptorBlock;
-    let (data, parsed_values) = std::thread::spawn(|| {
+    let (data, parsed_values, block) = std::thread::spawn(|| {
         let source = utf16("--色: 13px; result: var(--色)");
         let parse = super::parse_shared_block(
             TokenizerInput::Utf16(&source),
@@ -1185,16 +1179,12 @@ fn function_descriptor_blocks_retain_worker_parsed_values() {
             panic!()
         };
         let data = list.descriptor_block.clone().unwrap();
-        let block = unsafe { Box::from_raw(super::rust_css_syntax_parse_descriptor_block(&*parse)) };
+        let block = FfiDescriptorBlock::new(super::parse_descriptor_block_text(4, &source));
         assert_eq!(block.data().descriptors.len(), 2);
-        assert!(StyleValueArc::ptr_eq(
-            &data.descriptors[0].value,
-            &block.data().descriptors[0].value
-        ));
         drop(parse);
         assert_eq!(data.descriptors[0].name.units(), utf16("--色"));
         assert_eq!(crate::css::ffi_stats::THREAD_UNSAFE_CPP_CALLBACK_COUNT.get(), 0);
-        (data, block.data())
+        (data.clone(), data, block.data())
     })
     .join()
     .unwrap();
@@ -1206,6 +1196,11 @@ fn function_descriptor_blocks_retain_worker_parsed_values() {
     ));
     assert_eq!(
         serialize_style_value_to_utf16(&descriptors.data().descriptors[1].value),
+        utf16("var(--色)")
+    );
+    assert_eq!(block.descriptors[1].name.units(), utf16("result"));
+    assert_eq!(
+        serialize_style_value_to_utf16(&block.descriptors[1].value),
         utf16("var(--色)")
     );
 }

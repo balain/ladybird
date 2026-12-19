@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/NeverDestroyed.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/DocumentState.h>
@@ -38,6 +39,8 @@ struct ChangingNavigableContinuationState : public GC::Cell {
 
     GC::Ptr<PendingDocument> pending_document;
     HistoryEntryUpdates history_entry_updates;
+    // Whether the embedder holds the parser start of targetEntry's document, if it is new, until it releases it.
+    bool hold_parser_start { false };
     GC::Ptr<DOM::Document> target_document;
     // The document prepared by population and its remaining loading steps.
     GC::Ptr<PendingDocument> pending_target_document;
@@ -56,6 +59,28 @@ struct ChangingNavigableContinuationState : public GC::Cell {
 };
 
 GC_DEFINE_ALLOCATOR(ChangingNavigableContinuationState);
+
+// The dequeued continuations that hold the parser start of the document that they activate, by navigable, until they
+// activate it.
+static HashMap<CrossProcessId, GC::Weak<ChangingNavigableContinuationState>>& continuations_holding_parser_start()
+{
+    static NeverDestroyed<HashMap<CrossProcessId, GC::Weak<ChangingNavigableContinuationState>>> continuations;
+    return *continuations;
+}
+
+void HistoryExecutor::cancel_held_parser_start(CrossProcessId navigable_id, CrossProcessId document_id)
+{
+    auto continuation = continuations_holding_parser_start().get(navigable_id);
+    if (!continuation.has_value() || !*continuation)
+        return;
+    auto& state = **continuation;
+    auto document_matches = (state.target_document && state.target_document->id() == document_id)
+        || (state.pending_target_document && state.pending_target_document->id() == document_id);
+    if (!document_matches)
+        return;
+    state.hold_parser_start = false;
+    continuations_holding_parser_start().remove(navigable_id);
+}
 GC_DEFINE_ALLOCATOR(HistoryExecutor);
 
 static void discard_pending_document(ChangingNavigableContinuationState const& continuation)
@@ -195,7 +220,7 @@ void HistoryExecutor::traverse_the_history_by_delta(int delta, DOM::Document& so
         });
 }
 
-void HistoryExecutor::finalize_same_document_navigation(GC::Ref<LocalNavigable> target_navigable, NonnullRefPtr<SessionHistoryEntry> target_entry, RefPtr<SessionHistoryEntry> entry_to_replace, HistoryHandlingBehavior history_handling, UserNavigationInvolvement user_involvement, Optional<SessionHistoryEntryPersistedState> previous_entry_persisted_state)
+void HistoryExecutor::finalize_same_document_navigation(GC::Ref<LocalNavigable> target_navigable, NonnullRefPtr<SessionHistoryEntry> target_entry, RefPtr<SessionHistoryEntry> entry_to_replace, HistoryHandlingBehavior history_handling, UserNavigationInvolvement user_involvement, Optional<SessionHistoryEntryPersistedState> previous_entry_persisted_state, SameDocumentNavigationKind kind)
 {
     if (target_navigable->has_been_destroyed())
         return;
@@ -216,6 +241,7 @@ void HistoryExecutor::finalize_same_document_navigation(GC::Ref<LocalNavigable> 
         .previous_entry_persisted_state = move(previous_entry_persisted_state),
         .history_handling = history_handling,
         .user_involvement = user_involvement,
+        .kind = kind,
     };
 
     request_history_operation(
@@ -233,9 +259,14 @@ void HistoryExecutor::run_ui_beforeunload_check(Vector<CrossProcessId> navigable
 {
     GC::Ptr<LocalTraversableNavigable> traversable;
     RefPtr<SessionHistoryEntry> target_entry;
-    if (target_entry_descriptor.has_value()) {
-        traversable = as<LocalTraversableNavigable>(*m_page->local_traversable());
-        target_entry = traversable->resolve_local_session_history_entry(target_entry_descriptor.release_value());
+    // NB: The UI process asks for the traverse navigate event of the page it records as hosting the traversable. The
+    //     traversable can already be another process's here, a remote navigable, and then this page runs the check for
+    //     its own documents only.
+    if (target_entry_descriptor.has_value() && m_page->has_top_level_traversable()) {
+        if (auto* local_traversable = as_if<LocalTraversableNavigable>(*m_page->top_level_traversable())) {
+            traversable = local_traversable;
+            target_entry = traversable->resolve_local_session_history_entry(target_entry_descriptor.release_value());
+        }
     }
 
     Vector<GC::Root<LocalNavigable>> navigables;
@@ -449,11 +480,15 @@ void HistoryExecutor::run_ui_changing_navigable_history_job(CrossProcessId opera
             switch (navigation_type.value()) {
             case Bindings::NavigationType::Reload:
                 // - "reload": Assert: targetEntry's document state's reload pending is true.
-                VERIFY(target_entry->document_state()->reload_pending());
+                // AD-HOC: A reload applies the current step to every navigable, so one whose document does not show
+                //         its entry for that step yet, as when a traversal before the reload has not finished, changes
+                //         too, without reload pending.
                 break;
             case Bindings::NavigationType::Traverse:
                 // - "traverse": Assert: targetEntry's document state's ever populated is true.
-                VERIFY(target_entry->document_state()->ever_populated());
+                // AD-HOC: document.open() on an initial about:blank clears its is initial about:blank without
+                //         populating its entry, so the next navigation pushes a new entry rather than replacing it,
+                //         and traversing back reaches an entry that was never populated.
                 break;
             case Bindings::NavigationType::Replace:
                 // FIXME: Add ever populated check
@@ -562,7 +597,7 @@ void HistoryExecutor::clear_ui_changing_navigable_ongoing_traversal(CrossProcess
 
 // Steps 14.4 to 14.9 and step 14.12 of apply the history step, for the changing navigable continuation the UI process
 // dequeued.
-Optional<HistoryExecutor::DequeuedChangingNavigableContinuation> HistoryExecutor::dequeue_ui_changing_navigable_continuation(CrossProcessId operation_id, CrossProcessId navigable_id, SessionHistoryEntryIdentity target_entry_identity, HistoryObjectLengthAndIndex history_object_length_and_index, Vector<SessionHistoryEntryDescriptor> entry_descriptors_for_navigation_api, HistoryEntryUpdates updates, GC::Ref<OnChangingNavigableContinuationApplied> on_complete)
+Optional<HistoryExecutor::DequeuedChangingNavigableContinuation> HistoryExecutor::dequeue_ui_changing_navigable_continuation(CrossProcessId operation_id, CrossProcessId navigable_id, SessionHistoryEntryIdentity target_entry_identity, HistoryObjectLengthAndIndex history_object_length_and_index, Vector<SessionHistoryEntryDescriptor> entry_descriptors_for_navigation_api, HistoryEntryUpdates updates, bool hold_parser_start, GC::Ref<OnChangingNavigableContinuationApplied> on_complete)
 {
     auto* operation = find_history_operation(operation_id);
     VERIFY(operation);
@@ -611,8 +646,16 @@ Optional<HistoryExecutor::DequeuedChangingNavigableContinuation> HistoryExecutor
 
     // 12. In both cases, let afterPotentialUnloads be the following steps:
     continuation->history_entry_updates = move(updates);
+    continuation->hold_parser_start = hold_parser_start;
+    if (hold_parser_start) {
+        continuations_holding_parser_start().remove_all_matching([](auto const&, auto const& held) { return !held; });
+        continuations_holding_parser_start().set(navigable_id, continuation);
+    }
     bool const update_only = continuation->update_only;
     auto after_potential_unload = GC::create_function(heap(), GC::captures(navigable, update_only, target_entry, continuation, GC::Ref { *displayed_document }, script_history_length, script_history_index, move(entries_for_navigation_api), continuation->navigation_type, on_complete), [](auto& navigable, auto& update_only, auto& target_entry, auto& continuation, auto& displayed_document, auto& script_history_length, auto& script_history_index, auto& entries_for_navigation_api, auto& navigation_type, auto& on_complete) {
+        if (auto held = continuations_holding_parser_start().get(navigable->id()); held.has_value() && held->ptr().ptr() == continuation.ptr())
+            continuations_holding_parser_start().remove(navigable->id());
+
         // AD-HOC: A provisional navigable stands in for a navigable another process hosts, which is destroyed as soon
         //         as its container is removed, e.g. while displayedDocument unloads. The provisional navigable is only
         //         discarded once that navigable's subtree has unloaded, and has no container to take over until then.
@@ -696,26 +739,42 @@ Optional<HistoryExecutor::DequeuedChangingNavigableContinuation> HistoryExecutor
                 navigable->notify_navigation_observers_navigation_complete();
         });
 
+        auto target_entry_document_is_displayed_document = target_entry->document_state()->document_id() == displayed_document->unique_id();
+        auto target_entry_document_is_new = !resolved_document->latest_entry();
+
         // 4. If targetEntry's document is equal to displayedDocument, then perform updateDocument.
-        if (target_entry->document_state()->document_id() == displayed_document->unique_id()) {
+        if (target_entry_document_is_displayed_document) {
             update_document->function()();
         }
         // 5. Otherwise, queue a global task on the navigation and traversal task source given targetEntry's document's relevant global object to perform updateDocument
-        else {
-            queue_global_task(Task::Source::NavigationAndTraversal, relevant_global_object(*resolved_document), update_document);
+        // AD-HOC: For a new document, perform updateDocument in this task instead, below. The document is active from
+        //         here on, so script in another document, such as its parent's, can reach its navigation API, which has
+        //         entries and events enabled and has to have its entries by then. Its own scripts still wait for a task:
+        //         The parser starts in one.
+        //         Spec issue: https://github.com/whatwg/html/issues/13424
+        else if (!target_entry_document_is_new) {
+            queue_global_task(Task::Source::NavigationAndTraversal, relevant_settings_object(*resolved_document), update_document);
         }
 
         // 6. Increment completedChangeJobs.
         on_complete->function()(move(activated_navigable_state), move(previous_entry_persisted_state));
+
+        // NB: This follows step 6, which tells the UI process that this process hosts the navigable, so the UI process
+        //     accepts the events updateDocument reports for it.
+        if (!target_entry_document_is_displayed_document && target_entry_document_is_new) {
+            if (continuation->hold_parser_start)
+                resolved_document->hold_parser_start();
+            update_document->function()();
+        }
     });
 
     return DequeuedChangingNavigableContinuation { continuation, after_potential_unload };
 }
 
 // 10. If changingNavigableContinuation's update-only is true, or targetEntry's document is displayedDocument:
-void HistoryExecutor::apply_ui_changing_navigable_continuation(CrossProcessId operation_id, CrossProcessId navigable_id, SessionHistoryEntryIdentity target_entry_identity, HistoryObjectLengthAndIndex history_object_length_and_index, Vector<SessionHistoryEntryDescriptor> entries_for_navigation_api, HistoryEntryUpdates updates, GC::Ref<OnChangingNavigableContinuationApplied> on_complete)
+void HistoryExecutor::apply_ui_changing_navigable_continuation(CrossProcessId operation_id, CrossProcessId navigable_id, SessionHistoryEntryIdentity target_entry_identity, HistoryObjectLengthAndIndex history_object_length_and_index, Vector<SessionHistoryEntryDescriptor> entries_for_navigation_api, HistoryEntryUpdates updates, bool hold_parser_start, GC::Ref<OnChangingNavigableContinuationApplied> on_complete)
 {
-    auto dequeued = dequeue_ui_changing_navigable_continuation(operation_id, navigable_id, target_entry_identity, history_object_length_and_index, move(entries_for_navigation_api), move(updates), on_complete);
+    auto dequeued = dequeue_ui_changing_navigable_continuation(operation_id, navigable_id, target_entry_identity, history_object_length_and_index, move(entries_for_navigation_api), move(updates), hold_parser_start, on_complete);
     if (!dequeued.has_value()) {
         on_complete->function()({}, {});
         return;
@@ -735,9 +794,9 @@ void HistoryExecutor::apply_ui_changing_navigable_continuation(CrossProcessId op
 //     2. Deactivate displayedDocument, given userInvolvement, targetEntry, navigationType, and afterPotentialUnloads.
 // NB: The UI process has unloaded every descendant subtree of displayedDocument. This is the task that unload a document
 //     and its descendants queues last, for displayedDocument.
-void HistoryExecutor::unload_displayed_document_and_apply_ui_changing_navigable_continuation(CrossProcessId operation_id, CrossProcessId navigable_id, SessionHistoryEntryIdentity target_entry_identity, HistoryObjectLengthAndIndex history_object_length_and_index, Vector<SessionHistoryEntryDescriptor> entries_for_navigation_api, HistoryEntryUpdates updates, GC::Ref<OnChangingNavigableContinuationApplied> on_complete)
+void HistoryExecutor::unload_displayed_document_and_apply_ui_changing_navigable_continuation(CrossProcessId operation_id, CrossProcessId navigable_id, SessionHistoryEntryIdentity target_entry_identity, HistoryObjectLengthAndIndex history_object_length_and_index, Vector<SessionHistoryEntryDescriptor> entries_for_navigation_api, HistoryEntryUpdates updates, bool hold_parser_start, GC::Ref<OnChangingNavigableContinuationApplied> on_complete)
 {
-    auto dequeued = dequeue_ui_changing_navigable_continuation(operation_id, navigable_id, target_entry_identity, history_object_length_and_index, move(entries_for_navigation_api), move(updates), on_complete);
+    auto dequeued = dequeue_ui_changing_navigable_continuation(operation_id, navigable_id, target_entry_identity, history_object_length_and_index, move(entries_for_navigation_api), move(updates), hold_parser_start, on_complete);
     if (!dequeued.has_value()) {
         on_complete->function()({}, {});
         return;

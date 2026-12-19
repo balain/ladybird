@@ -10,12 +10,16 @@ use super::css_grouping_rule::CSSGroupingRule;
 use super::css_page_descriptors::CSSPageDescriptors;
 use super::css_rule::impl_rule_wrappable;
 use super::css_rule::{CSSRule, RuleText, serialized_rules};
+use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Inherits, Ref, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
 use libweb_rust::NativeRule;
 use std::rc::Rc;
+
+/// AtRuleID::Page.
+const PAGE_AT_RULE: u8 = 1;
 
 #[derive(Trace)]
 pub(crate) struct CSSPageRule {
@@ -46,12 +50,12 @@ impl CSSPageRule {
     }
 
     // https://drafts.csswg.org/cssom/#dom-csspagerule-selectortext
-    pub(crate) fn selector_text(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn selector_text(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.rule().native_rule().page_selector_text())
     }
 
     // https://drafts.csswg.org/cssom/#dom-csspagerule-selectortext
-    pub(crate) fn set_selector_text(&self, _: &mut CallContext, value: Utf16String) -> WebIdlResult<()> {
+    pub(crate) fn set_selector_text(&self, _: &BrandedCallContext<'_>, value: Utf16String) -> WebIdlResult<()> {
         // On setting the selectorText attribute these steps must be run:
         // 1. Run the parse a list of CSS page selectors algorithm on the given value.
         // 2. If the algorithm returns a non-null value replace the associated selector list with the returned value.
@@ -61,8 +65,10 @@ impl CSSPageRule {
     }
 
     // https://drafts.csswg.org/cssom/#dom-csspagerule-style
-    pub(crate) fn style(&self, cx: &mut CallContext) -> WebIdlResult<Ref<CSSPageDescriptors>> {
-        Ok(self.rule().declarations_object(cx))
+    pub(crate) fn style(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<CSSPageDescriptors>> {
+        Ok(self
+            .rule()
+            .descriptors_object(cx.vm(), |vm, rule| CSSPageDescriptors::create(vm, rule, PAGE_AT_RULE)))
     }
 
     // https://drafts.csswg.org/cssom/#ref-for-csspagerule
@@ -76,7 +82,7 @@ impl CSSPageRule {
         }
         text.push_str("{ ");
         if !self.rule().native_rule().has_no_declarations() {
-            text.push(&self.rule().serialized_declarations(vm));
+            text.push(&self.rule().native_rule().descriptors_serialized());
             text.push_str(" ");
         }
         for rule in serialized_rules(vm, self.grouping_rule.child_rules(vm)) {

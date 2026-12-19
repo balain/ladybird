@@ -9,8 +9,10 @@
 
 #include <AK/ByteString.h>
 #include <AK/Error.h>
+#include <AK/Function.h>
 #include <AK/LexicalPath.h>
 #include <AK/StringView.h>
+#include <AK/Time.h>
 #include <LibCore/File.h>
 
 namespace FileSystem {
@@ -51,7 +53,22 @@ ErrorOr<void> move_file(StringView destination_path, StringView source_path, Pre
 // destination when this succeeds, even if a source the copy could not remove is left behind.
 ErrorOr<void> rename_without_replacing(StringView destination_path, StringView source_path);
 ErrorOr<void> remove(StringView path, RecursionMode);
-ErrorOr<off_t> size_from_stat(StringView path);
+#if !defined(AK_OS_WINDOWS)
+// Calls back for each entry below a directory, children before their directory, with what lstat() tells of the entry.
+// Each directory is opened relative to its parent with O_NOFOLLOW and no path is resolved again, so a symbolic link is
+// passed on as a link and never entered, even one swapped in for a directory during the walk.
+// With UnreadableEntries::Skip, an entry below the directory that cannot be examined or opened is left out and the walk
+// goes on; errors from the callback still end it.
+using EntryCallback = Function<ErrorOr<void>(int parent_fd, StringView name, struct stat const&)>;
+enum class UnreadableEntries {
+    Fail,
+    Skip,
+};
+ErrorOr<void> for_each_entry_without_following_links(StringView directory_path, EntryCallback const&, UnreadableEntries = UnreadableEntries::Fail);
+#endif
+ErrorOr<void> remove_directory(StringView path);
+ErrorOr<u64> size_from_stat(StringView path);
+ErrorOr<void> set_modification_time(StringView path, UnixDateTime);
 
 struct DiskSpace {
     u64 free_bytes { 0 };

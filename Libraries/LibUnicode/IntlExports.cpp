@@ -281,10 +281,39 @@ extern "C" bool unicode_collator_ignore_punctuation(void const* collator)
     return static_cast<Unicode::Collator const*>(collator)->ignore_punctuation();
 }
 
+extern "C" size_t unicode_collator_memory_size(void const* collator)
+{
+    VERIFY(collator);
+    return static_cast<Unicode::Collator const*>(collator)->memory_size();
+}
+
 extern "C" void unicode_collator_destroy(void* collator)
 {
     VERIFY(collator);
     delete static_cast<Unicode::Collator*>(collator);
+}
+
+extern "C" void* unicode_collator_create_substring_searcher(void const* collator, UnicodeIntlText haystack, UnicodeIntlText needle)
+{
+    VERIFY(collator);
+    return static_cast<Unicode::Collator const*>(collator)->create_substring_searcher(text_view(haystack), text_view(needle)).leak_ptr();
+}
+
+extern "C" bool unicode_substring_searcher_find_from(void* searcher, size_t offset, size_t* start, size_t* end)
+{
+    VERIFY(searcher);
+    auto match = static_cast<Unicode::Collator::SubstringSearcher*>(searcher)->find_from(offset);
+    if (!match.has_value())
+        return false;
+    *start = match->start;
+    *end = match->end;
+    return true;
+}
+
+extern "C" void unicode_substring_searcher_destroy(void* searcher)
+{
+    VERIFY(searcher);
+    delete static_cast<Unicode::Collator::SubstringSearcher*>(searcher);
 }
 
 static Vector<Utf16String> string_list(UnicodeIntlText const* list, size_t list_size)
@@ -424,6 +453,12 @@ extern "C" bool unicode_segmenter_is_current_boundary_word_like(void const* segm
 {
     VERIFY(segmenter);
     return static_cast<Unicode::Segmenter const*>(segmenter)->is_current_boundary_word_like();
+}
+
+extern "C" size_t unicode_segmenter_memory_size(void const* segmenter)
+{
+    VERIFY(segmenter);
+    return static_cast<Unicode::Segmenter const*>(segmenter)->memory_size();
 }
 
 extern "C" void unicode_segmenter_destroy(void* segmenter)

@@ -30,6 +30,7 @@ define_class_ids! {
     Symbol,
     BigInt,
     Accessor,
+    NativeAccessor,
     Shape,
     WatchpointSet,
     SpecialPropertyCache,
@@ -160,7 +161,6 @@ define_class_ids! {
     ScriptObject,
     ReplObject,
     ReplConsoleClient,
-    TestRunnerGlobalObject,
     HeapFunction,
     JobQueues,
     JobCallback,
@@ -169,7 +169,6 @@ define_class_ids! {
     PromiseConstructor,
     PromiseCapability,
     ResolvingFunctions,
-    AwaitedCompletion,
     PromiseReaction,
     PromiseResolvingFunction,
     RemainingElements,
@@ -348,7 +347,6 @@ define_class_ids! {
     HostFunction,
     HostArray,
     HostModule,
-    HostConsoleClient,
     // The cells that hold values of an embedder's own types, which share this id and are told apart by their class.
     EmbedderCell,
 }

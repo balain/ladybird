@@ -15,36 +15,37 @@ block0:
   [  16] End value:reg5
 
 
-f$e608883e parameter-createvariable-order.js:2:9
+f$d1056351 parameter-createvariable-order.js:2:9
   Registers: 6
   Blocks:    1
   Locals:    inner~0
+  Function environment:
+    [0] `a` Mutable = <Empty>
+    [1] `b` Mutable = <Empty>
+    [2] `c` Mutable = <Empty>
   Constants:
     [0] = Undefined
 
 block0:
   [   0] Enter
-  [   1] CreateVariable `a`, is_immutable:false, is_global:false, is_strict:false
-  [   8] InitializeLexicalBinding `a`, src:arg0
-  [   f] CreateVariable `b`, is_immutable:false, is_global:false, is_strict:false
-  [  16] InitializeLexicalBinding `b`, src:arg1
-  [  1d] CreateVariable `c`, is_immutable:false, is_global:false, is_strict:false
-  [  24] InitializeLexicalBinding `c`, src:arg2
-  [  2b] Mov dst:inner~0, src:Undefined
-  [  2e] NewFunction dst:inner~0, shared_function_data_index:0 (inner)
-  [  35] Call call_feedback:0, dst:reg5, callee:inner~0, this_value:Undefined
-  [  3c] Return value:reg5
+  [   1] InitializeLexicalBinding `a`, src:arg0
+  [   6] InitializeLexicalBinding `b`, src:arg1
+  [   b] InitializeLexicalBinding `c`, src:arg2
+  [  10] Mov dst:inner~0, src:Undefined
+  [  13] NewFunction dst:inner~0, shared_function_data_index:0 (inner)
+  [  18] Call call_feedback:0, dst:reg5, callee:inner~0, this_value:Undefined
+  [  1f] Return value:reg5
 
 
-inner$b7faaecb parameter-createvariable-order.js:3:9
+inner$d6f13465 parameter-createvariable-order.js:3:9
   Registers: 7
   Blocks:    1
 
 block0:
   [   0] Enter
-  [   1] GetBinding value_feedback:0, dst:reg5, `a`
-  [   a] GetBinding value_feedback:1, dst:reg6, `b`
-  [  13] Add arith_feedback:0, dst:reg5, lhs:reg5, rhs:reg6
-  [  19] GetBinding value_feedback:2, dst:reg6, `c`
-  [  22] Add arith_feedback:1, dst:reg5, lhs:reg5, rhs:reg6
-  [  28] Return value:reg5
+  [   1] GetInitializedBinding value_feedback:0, dst:reg5, `a`
+  [   8] GetInitializedBinding value_feedback:1, dst:reg6, `b`
+  [   f] Add arith_feedback:0, dst:reg5, lhs:reg5, rhs:reg6
+  [  15] GetInitializedBinding value_feedback:2, dst:reg6, `c`
+  [  1c] Add arith_feedback:1, dst:reg5, lhs:reg5, rhs:reg6
+  [  22] Return value:reg5

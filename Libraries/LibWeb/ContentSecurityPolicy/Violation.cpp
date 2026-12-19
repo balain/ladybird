@@ -7,10 +7,8 @@
 #include <AK/ByteBuffer.h>
 #include <LibFetch/ContentSecurityPolicy/Directives/DirectiveOperations.h>
 #include <LibGC/Heap.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibURL/Parser.h>
 #include <LibURL/URL.h>
-#include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/ContentSecurityPolicy/SecurityPolicyViolationEvent.h>
 #include <LibWeb/ContentSecurityPolicy/Violation.h>
 #include <LibWeb/DOM/Document.h>
@@ -20,11 +18,17 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
+#include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Infra/JSON.h>
 #include <LibWebCommon/ContentSecurityPolicy/Directives/Names.h>
 #include <LibWebCommon/Fetch/Infrastructure/URL.h>
 
 namespace Web::ContentSecurityPolicy {
+
+extern "C" {
+// Defined in Bindings/Rust/src/html/exception_reporting.rs.
+bool web_html_innermost_source_location(FlatPtr* filename, u32* line, u32* column);
+}
 
 GC_DEFINE_ALLOCATOR(Violation);
 
@@ -35,23 +39,23 @@ Violation::Violation(GC::Ptr<DOM::EventTarget> global_scope, NonnullRefPtr<Polic
 {
 }
 
-static GC::Ptr<DOM::EventTarget> global_scope_from_global_object(GC::Ptr<JS::Object> global_object)
+static GC::Ptr<DOM::EventTarget> global_scope_from_settings_object(GC::Ptr<HTML::EnvironmentSettingsObject> settings_object)
 {
-    if (!global_object)
+    if (!settings_object)
         return nullptr;
 
-    auto* global_scope = HTML::window_or_worker_global_scope_from_global_object(*global_object);
+    auto* global_scope = HTML::global_window_or_worker_global_scope_if_any(*settings_object);
     if (!global_scope)
         return nullptr;
     return global_scope->this_impl();
 }
 
 // https://w3c.github.io/webappsec-csp/#create-violation-for-global
-GC::Ref<Violation> Violation::create_a_violation_object_for_global_policy_and_directive(GC::Ptr<JS::Object> global_object, NonnullRefPtr<Policy const> policy, String directive)
+GC::Ref<Violation> Violation::create_a_violation_object_for_global_policy_and_directive(GC::Ptr<HTML::EnvironmentSettingsObject> global_settings_object, NonnullRefPtr<Policy const> policy, String directive)
 {
     // 1. Let violation be a new violation whose global object is global, policy is policy, effective directive is
     //    directive, and resource is null.
-    auto violation = GC::Heap::the().allocate<Violation>(global_scope_from_global_object(global_object), policy, move(directive));
+    auto violation = GC::Heap::the().allocate<Violation>(global_scope_from_settings_object(global_settings_object), policy, move(directive));
 
     // 2. If the user agent is currently executing script, and can extract a source file’s URL, line number,
     //    and column number from the global, set violation’s source file, line number, and column number
@@ -60,17 +64,21 @@ GC::Ref<Violation> Violation::create_a_violation_object_for_global_policy_and_di
     // NOTE: User agents need to ensure that the source file is the URL requested by the page, pre-redirects. If that’s
     //       not possible, user agents need to strip the URL down to an origin to avoid unintentional leakage.
     // NB: We use the innermost stack frame that has a source location.
-    if (auto source_range = JS::VM::the().innermost_source_range(); source_range.has_value()) {
-        if (auto source_file = URL::Parser::basic_parse(source_range->filename().utf16_view()); source_file.has_value()) {
+    FlatPtr raw_filename = 0;
+    u32 line_number = 0;
+    u32 column_number = 0;
+    if (web_html_innermost_source_location(&raw_filename, &line_number, &column_number)) {
+        auto filename = Utf16String::adopt_raw(raw_filename);
+        if (auto source_file = URL::Parser::basic_parse(filename.utf16_view()); source_file.has_value()) {
             violation->m_source_file = source_file.release_value();
-            violation->m_line_number = source_range->start.line;
-            violation->m_column_number = source_range->start.column;
+            violation->m_line_number = line_number;
+            violation->m_column_number = column_number;
         }
     }
 
     // 3. If global is a Window object, set violation’s referrer to global’s document's referrer.
-    if (auto* global = global_object.ptr()) {
-        if (auto* window = HTML::window_from_global_object(*global))
+    if (global_settings_object) {
+        if (auto* window = as_if<HTML::Window>(global_settings_object->global_object_impl()))
             violation->m_referrer = URL::Parser::basic_parse(window->associated_document().referrer());
     }
 
@@ -169,7 +177,7 @@ String Violation::obtain_the_blocked_uri_of_resource() const
 }
 
 // https://w3c.github.io/webappsec-csp/#deprecated-serialize-violation
-ByteBuffer Violation::obtain_the_deprecated_serialization(JS::Realm& realm) const
+ByteBuffer Violation::obtain_the_deprecated_serialization(HTML::EnvironmentSettingsObject& settings_object) const
 {
     // 1. Let body be a map with its keys initialized as follows:
     Infra::JSONObject body;
@@ -245,11 +253,11 @@ ByteBuffer Violation::obtain_the_deprecated_serialization(JS::Realm& realm) cons
     Infra::JSONObject csp_report;
     csp_report.value.set("csp-report"_string, Infra::JSONObject { move(body) });
 
-    return Infra::serialize_an_infra_value_to_json_bytes(realm, move(csp_report));
+    return Infra::serialize_an_infra_value_to_json_bytes(settings_object, move(csp_report));
 }
 
 // https://w3c.github.io/webappsec-csp/#report-violation
-void Violation::report_a_violation(JS::Realm& realm)
+void Violation::report_a_violation(HTML::EnvironmentSettingsObject& settings_object)
 {
     dbgln("Content Security Policy violation{}: Refusing access to resource '{}' because it does not appear in the '{}' directive.",
         disposition() == Policy::Disposition::Report ? " (report only)"sv : ""sv,
@@ -265,7 +273,7 @@ void Violation::report_a_violation(JS::Realm& realm)
     // 3. Queue a task to run the following steps:
     // Spec Note: We "queue a task" here to ensure that the event targeting and dispatch happens after JavaScript
     //            completes execution of the task responsible for a given violation (which might manipulate the DOM).
-    HTML::queue_a_task(HTML::Task::Source::Unspecified, nullptr, nullptr, GC::create_function<void()>(GC::Heap::the(), GC::captures(*this, global_scope, target, realm), [](Violation& self, GC::Ptr<DOM::EventTarget>& global_scope, GC::Ptr<DOM::Element>& target, auto& realm) {
+    HTML::queue_a_task(HTML::Task::Source::Unspecified, nullptr, nullptr, GC::create_function<void()>(GC::Heap::the(), GC::captures(*this, global_scope, target, GC::Ref { settings_object }), [](Violation& self, GC::Ptr<DOM::EventTarget>& global_scope, GC::Ptr<DOM::Element>& target, auto& settings_object) {
         GC::Ptr<DOM::EventTarget> event_target = target;
 
         // 1. If target is not null, and global is a Window, and target’s shadow-including root is not global’s
@@ -363,7 +371,7 @@ void Violation::report_a_violation(JS::Realm& realm)
             //    violation's sample
             event_init.sample = self.m_sample;
 
-            auto event = create_security_policy_violation_event(realm, HTML::EventNames::securitypolicyviolation, event_init);
+            auto event = create_security_policy_violation_event(HighResolutionTime::current_high_resolution_time(*settings_object), HTML::EventNames::securitypolicyviolation, event_init);
             event_target->dispatch_event(event);
         }
 
@@ -394,8 +402,8 @@ void Violation::report_a_violation(JS::Realm& realm)
 
                         // origin
                         //    violation's global object's relevant settings object's origin
-                        // FIXME: File spec issue that global object can be null, so we use the realm to get the ESO instead.
-                        auto& environment_settings_object = Bindings::principal_host_defined_environment_settings_object(realm);
+                        // FIXME: File spec issue that global object can be null, so we use the settings object we report with instead.
+                        auto& environment_settings_object = *settings_object;
                         request->set_origin(environment_settings_object.origin());
 
                         // traversable for user prompts
@@ -432,14 +440,14 @@ void Violation::report_a_violation(JS::Realm& realm)
                         // body
                         //    The result of executing § 5.3 Obtain the deprecated serialization of violation on
                         //    violation
-                        request->set_body(self.obtain_the_deprecated_serialization(realm));
+                        request->set_body(self.obtain_the_deprecated_serialization(*settings_object));
 
                         // redirect mode
                         //    "error"
                         request->set_redirect_mode(Fetch::Infrastructure::Request::RedirectMode::Error);
 
                         // 4. Fetch request. The result will be ignored.
-                        (void)Fetch::Fetching::fetch(realm, request, Fetch::Infrastructure::FetchAlgorithms::create(Fetch::Infrastructure::FetchAlgorithms::Input { Fetch::Engine::BodyIntent::DrainAndDiscard }));
+                        (void)Fetch::Fetching::fetch(*settings_object, request, Fetch::Infrastructure::FetchAlgorithms::create(Fetch::Infrastructure::FetchAlgorithms::Input { Fetch::Engine::BodyIntent::DrainAndDiscard }));
                     }
                 }
             }

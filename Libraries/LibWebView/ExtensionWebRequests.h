@@ -1,0 +1,145 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+#include <AK/HashFunctions.h>
+#include <AK/Optional.h>
+#include <AK/RefPtr.h>
+#include <AK/String.h>
+#include <AK/Traits.h>
+#include <LibRequests/NetworkError.h>
+#include <LibRequests/RequestControlClient.h>
+#include <LibWebCommon/HTML/CrossProcessId.h>
+#include <LibWebView/Extension.h>
+#include <LibWebView/Forward.h>
+
+// The Hub's side of the webRequest API of extensions.
+//
+// RequestServer asks the Hub about each request that extensions may see before it starts the request, and waits for
+// the answer. The Hub sends the event to the documents of the extensions whose listeners the request matches, and
+// decides from what the blocking listeners answer: to cancel the request, to redirect it, or to let it go on. It waits
+// for them until they answer or cannot: their document went away, their extension unloaded, or their process stopped
+// responding.
+namespace WebView::ExtensionWebRequests {
+
+// The ID of a decision that a RequestServer awaits. Each RequestServer counts its own, so an ID names a decision only
+// together with its server. An ID of 0 names none.
+struct DecisionID {
+    u64 server_id { 0 };
+    u64 id { 0 };
+
+    bool operator==(DecisionID const&) const = default;
+};
+
+// The events of requests that the RequestServers of a session ask the Hub about: those that a page of an extension has a
+// webRequest listener for, and none in a private session.
+struct ObservedEvents {
+    bool before_request { false };
+    bool before_send_headers { false };
+    bool headers_received { false };
+    bool finished { false };
+    // The match patterns of the URLs of the requests whose body an onBeforeRequest listener reads, or of more URLs.
+    Vector<String> request_body_url_patterns;
+
+    bool operator==(ObservedEvents const&) const = default;
+};
+WEBVIEW_API ObservedEvents observed_events(IsPrivate);
+// The match patterns of the URLs whose requests a webRequest listener of an extension may see, whose responses the
+// processes of a session take from no memory cache. None in a private session.
+WEBVIEW_API ReadonlySpan<String> urls_that_extensions_observe(IsPrivate);
+// A page of an extension may have added or removed a webRequest listener, or registered or unregistered content scripts
+// with contentScripts, or gone away.
+void listeners_may_have_changed();
+// An extension may have stopped holding requests for the blocking listeners of its last session, or unloaded, so the
+// events that waited for it go on.
+void start_hold_may_have_ended();
+// Calls the callback once an event of a request is held for that, at once if one is.
+void when_request_held_for_testing(Function<void()>);
+void when_no_event_waits_for_testing(URL::URL, Function<void()>);
+// A document of an extension may have gone away, whose webRequest listeners, and content scripts that it registered
+// with contentScripts.register(), are forgotten once the current task ends.
+void documents_may_have_gone_away();
+
+// The URL of the document that a request of the RequestServer client is for, as far as the Hub knows it.
+Optional<URL::URL> document_url_of_request(int client_id, Optional<u64> page_id, Optional<u64> document_namespace_id, Optional<u64> document_local_id, Optional<URL::URL> document_url);
+
+// The frame of the tab that a request of the RequestServer client is for: that of the navigation that the Hub fetches
+// for its navigable, or of the document that the process of the client hosts. NB: The Hub takes neither from the
+// process that makes the request, but from where it placed the navigation or the document.
+struct RequestFrame {
+    u64 frame_id { 0 };
+    i64 parent_frame_id { -1 };
+};
+RequestFrame frame_of_request(int client_id, Optional<u64> page_id, Optional<u64> document_namespace_id, Optional<u64> document_local_id);
+
+// The frame of the tab that the document of the page is in.
+RequestFrame frame_of_document(WebContentPage const&, Web::HTML::CrossProcessId document_id);
+
+// Whether the request of the RequestServer client is of a document in the background page of an extension.
+bool is_request_of_background_page(int client_id, Optional<u64> page_id);
+Optional<u64> child_id_of_client(int client_id);
+// The extension whose pages or workers the process of the RequestServer client runs, if any.
+RefPtr<Extension> extension_of_client(int client_id);
+
+// A process of a session that is not private asks for the file of an extension that the request is for, which the
+// extension's own blocking listeners may cancel first. The requester is the page, worker or navigation that asks.
+void will_load_extension_resource(ExtensionWebRequest, ResourceRequesterID, Function<void(bool may_load)>);
+
+// The request of a RequestServer client of the session is about to start, and waits for the decision.
+void will_start_request(RefPtr<BrowsingSession> const&, int client_id, DecisionID, u64 web_request_chain_id, ExtensionWebRequest, Requests::RequestControlClient::DecideWebRequest);
+
+// The request, with the ID that the Hub gave it if it saw it before, is about to go out with its headers, and waits for
+// the decision.
+void will_send_headers(RefPtr<BrowsingSession> const&, DecisionID, ExtensionWebRequest, Requests::RequestControlClient::DecideWebRequest);
+
+// The headers of the response to the request, with the ID that the Hub gave it if it saw it before, arrived, and the
+// response waits for the decision. takes_supplied_credentials: whether RequestServer sends the request again with
+// credentials that listeners of onAuthRequired supply, which it decides by the rules of Fetch.
+void headers_received(RefPtr<BrowsingSession> const&, DecisionID, ExtensionWebRequest, bool takes_supplied_credentials, Requests::RequestControlClient::DecideWebRequest);
+
+// The request, with the ID that the Hub gave it if it saw it before, finished, failed with the error, or was stopped by
+// its client, while RequestServer waited for the decision with the ID, if any.
+enum class WasStopped : u8 {
+    No,
+    Yes,
+};
+void request_did_finish(RefPtr<BrowsingSession> const&, ExtensionWebRequest, Optional<Requests::NetworkError>, WasStopped, DecisionID awaited);
+
+// The documents of the page answer none of the events they got, and the page waits for no resource load.
+void page_did_close(WebContentPage&);
+
+// The page, worker or navigation waits for no resource load any more.
+void requester_did_close(ResourceRequesterID);
+
+// The extension unloads, so the requests that wait for its blocking listeners go on as if it had none, and what it
+// answered no longer counts. listeners_may_have_changed() is for once it is gone.
+void extension_did_unload(Extension const&);
+// Waits no longer for the answers that the extension may no longer give, as its permissions changed, and the requests
+// that wait for none any more go on. An answer that comes later is ignored.
+void extension_permissions_did_change(Extension const&);
+
+// A command of a filter of webRequest.filterResponseData() of the document of the page, with the ID that the document
+// gave it, see web_extensions/response_filters.rs: 0 attaches it to the request with the ID that the argument is, for
+// which the document has a blocking delivery that it did not answer yet.
+void did_control_response_filter(WebContentPage&, Web::HTML::CrossProcessId document_id, u64 filter_id, u8 command, u64 argument, ReadonlyBytes data);
+
+// The RequestServer with the ID started, whose response body filters the Hub reaches through its control client, or
+// went away.
+void request_server_did_start(u64 server_id, Requests::RequestControlClient&);
+void request_server_went_away(u64 server_id);
+
+// The document of the page answered an event with the token. Returns false if the token is not that of a webRequest
+// event.
+
+bool did_reply_to_event(WebContentPage&, Web::HTML::CrossProcessId document_id, u64 token, bool has_response, Optional<String> const& response_json);
+
+}
+
+template<>
+struct AK::Traits<WebView::ExtensionWebRequests::DecisionID> : public AK::DefaultTraits<WebView::ExtensionWebRequests::DecisionID> {
+    static unsigned hash(WebView::ExtensionWebRequests::DecisionID const& id) { return pair_int_hash(u64_hash(id.server_id), u64_hash(id.id)); }
+};

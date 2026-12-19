@@ -10,10 +10,7 @@
 #include <AK/Error.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/Platform.h>
-#include <LibGfx/Forward.h>
 #include <LibGfx/Size.h>
-#include <LibIPC/Forward.h>
-#include <LibMediaCodecs/Color/CodingIndependentCodePoints.h>
 #include <LibMediaCodecs/Export.h>
 #include <LibMediaCodecs/Subsampling.h>
 
@@ -46,11 +43,10 @@ public:
     u64 id() const { return m_id; }
     Gfx::IntSize size() const;
     Subsampling subsampling() const;
+    bool has_alpha() const;
+
     // Names the kind of surface and how its pixels lay out, for people diagnosing playback.
     String describe_format() const;
-
-    // Reads the pixels back into memory, which works only where the platform lets this process map the surface.
-    ErrorOr<NonnullRefPtr<Gfx::Bitmap>> read_back_bitmap(CodingIndependentCodePoints const&) const;
 
 #ifdef AK_OS_MACOS
     static ErrorOr<NonnullRefPtr<VideoSurface>> create(Core::IOSurfaceHandle);
@@ -114,15 +110,5 @@ private:
 
     u64 m_id { 0 };
 };
-
-}
-
-namespace IPC {
-
-template<>
-MEDIACODECS_API ErrorOr<void> encode(Encoder&, NonnullRefPtr<Media::VideoSurface> const&);
-
-template<>
-MEDIACODECS_API ErrorOr<NonnullRefPtr<Media::VideoSurface>> decode(Decoder&);
 
 }

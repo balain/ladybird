@@ -5,8 +5,8 @@
  */
 
 use super::rendered_text::{RenderedTextBoundary, RenderedTextEdit, rendered_text_offset_for_dom_offset};
-use super::text_chunker::{code_point_at, code_unit_length_for_code_point};
 use crate::css::css_enums::{text_security, text_transform, white_space_collapse};
+use ak::unicode_utils::{code_point_at, code_point_to_utf16, code_unit_length_for_code_point};
 use std::ffi::c_void;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,9 +15,12 @@ pub(super) struct TextRenderingOptions {
     pub text_security: u8,
     pub white_space_collapse: u8,
     pub is_password_input: bool,
-    pub dom_start_offset: usize,
-    pub dom_length_in_code_units: usize,
+    // NB: UTF-16 offsets into a text node, whose length is a u32; every text node's rendering key keeps these.
+    pub dom_start_offset: u32,
+    pub dom_length_in_code_units: u32,
 }
+
+const _: () = assert!(size_of::<TextRenderingOptions>() == 12);
 
 #[derive(Default)]
 pub(super) struct TransformedText {
@@ -187,17 +190,31 @@ fn unicode_mapping(source: &[u16], transform: u8, locale: Option<&[u16]>) -> Tra
     result
 }
 
-pub(super) fn may_require_bidi_processing(text: &[u16]) -> bool {
-    // NB: No code point below U+0590 (Hebrew) or in U+2010..=U+2027 (general punctuation: dashes,
-    //     curly quotes, bullets, ellipsis) has a right-to-left or explicit bidi formatting class.
-    if text
-        .iter()
-        .all(|&unit| unit < 0x0590 || (0x2010..=0x2027).contains(&unit))
-    {
-        return false;
+/// Facts about the rendered text used when preparing a paragraph for layout.
+#[derive(Default, PartialEq, Eq)]
+pub(super) struct TextFeatures {
+    pub(super) may_require_bidi_processing: bool,
+    pub(super) has_soft_hyphen: bool,
+}
+
+impl TextFeatures {
+    pub(super) fn of(text: &[u16]) -> Self {
+        // NB: No code point below U+0590 (Hebrew) or in U+2010..=U+2027 (general punctuation: dashes,
+        //     curly quotes, bullets, ellipsis) has a right-to-left or explicit bidi formatting class.
+        let mut check_bidi = false;
+        let mut has_soft_hyphen = false;
+        for &unit in text {
+            check_bidi |= unit >= 0x0590 && !(0x2010..=0x2027).contains(&unit);
+            has_soft_hyphen |= unit == super::text_chunker::SOFT_HYPHEN;
+        }
+        // SAFETY: The Unicode lookup only reads this borrowed text during the call.
+        let may_require_bidi_processing =
+            check_bidi && unsafe { unicode_text_may_require_bidi_processing(text.as_ptr(), text.len()) };
+        Self {
+            may_require_bidi_processing,
+            has_soft_hyphen,
+        }
     }
-    // SAFETY: The Unicode lookup only reads this borrowed text during the call.
-    unsafe { unicode_text_may_require_bidi_processing(text.as_ptr(), text.len()) }
 }
 
 fn map_code_points(source: &[u16], mapping: impl Fn(u32) -> u32) -> TransformedText {
@@ -216,14 +233,7 @@ fn map_code_points(source: &[u16], mapping: impl Fn(u32) -> u32) -> TransformedT
             result.text.len(),
             code_unit_length_for_code_point(mapped),
         );
-        if mapped < 0x10000 {
-            // Preserve lone surrogates, as AK::Utf16View does.
-            result.text.push(mapped as u16);
-        } else {
-            let value = mapped - 0x10000;
-            result.text.push(0xd800 + (value >> 10) as u16);
-            result.text.push(0xdc00 + (value & 0x3ff) as u16);
-        }
+        code_point_to_utf16(mapped, |code_unit| result.text.push(code_unit));
         offset += source_length;
     }
     result
@@ -286,10 +296,18 @@ pub(super) fn render_text(
     options: TextRenderingOptions,
 ) -> TransformedText {
     let source_length = source.len();
-    assert!(options.dom_start_offset <= source_length);
-    assert!(options.dom_length_in_code_units <= source_length - options.dom_start_offset);
+    let (dom_start_offset, dom_length_in_code_units) = (
+        options.dom_start_offset as usize,
+        options.dom_length_in_code_units as usize,
+    );
+    assert!(dom_start_offset <= source_length);
+    assert!(dom_length_in_code_units <= source_length - dom_start_offset);
     let mut result = if options.is_password_input {
-        map_code_points(&source, |_| 0x2022)
+        // NB: A password is masked as it was typed, as a transform can change how many grapheme clusters it has.
+        TransformedText {
+            text: source,
+            edits: Vec::new(),
+        }
     } else {
         match options.text_transform {
             // https://w3c.github.io/mathml-core/#math-auto-transform
@@ -325,21 +343,20 @@ pub(super) fn render_text(
             _ => unreachable!("invalid text-transform value"),
         }
     };
-    if !options.is_password_input {
-        let mark = match options.text_security {
-            text_security::DISC => Some(0x2022),
-            text_security::CIRCLE => Some(0x25e6),
-            text_security::SQUARE => Some(0x25a0),
-            _ => None,
-        };
-        if let Some(mark) = mark {
-            result = mask_graphemes(result, mark, source_length);
-        }
+    let mark = match options.text_security {
+        _ if options.is_password_input => Some(0x2022),
+        text_security::DISC => Some(0x2022),
+        text_security::CIRCLE => Some(0x25e6),
+        text_security::SQUARE => Some(0x25a0),
+        _ => None,
+    };
+    if let Some(mark) = mark {
+        result = mask_graphemes(result, mark, source_length);
     }
     // Transform the full source before slicing so contextual casing sees the
     // same surrounding text for both ::first-letter and the remainder.
-    if options.dom_start_offset != 0 || options.dom_length_in_code_units != source_length {
-        result.slice(options.dom_start_offset, options.dom_length_in_code_units);
+    if dom_start_offset != 0 || dom_length_in_code_units != source_length {
+        result.slice(dom_start_offset, dom_length_in_code_units);
     }
     normalize_whitespace(&mut result.text, options.white_space_collapse);
     result
@@ -469,9 +486,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn password_masking_counts_code_points_and_preserves_dom_spans() {
-        let source = [0x61, 0xd83d, 0xde00, 0xd800, 0x62];
-        let masked = map_code_points(&source, |_| 0x2022);
+    fn soft_hyphens_in_rendered_text_need_no_bidi_lookup() {
+        let mut text = vec![u16::from(b'a'); 128];
+        assert!(!TextFeatures::of(&text).has_soft_hyphen);
+        for at in 0..text.len() {
+            text[at] = super::super::text_chunker::SOFT_HYPHEN;
+            let features = TextFeatures::of(&text);
+            assert!(features.has_soft_hyphen);
+            assert!(!features.may_require_bidi_processing);
+            text[at] = u16::from(b'a');
+        }
+    }
+
+    #[test]
+    fn password_masking_counts_grapheme_clusters_and_preserves_dom_spans() {
+        // CR LF is the one cluster of several code points that is found without the Unicode library.
+        let source = "a\r\n b".encode_utf16().collect::<Vec<_>>();
+        let length = source.len();
+        let masked = render_text(
+            source,
+            None,
+            TextRenderingOptions {
+                text_transform: text_transform::UPPERCASE,
+                text_security: text_security::SQUARE,
+                white_space_collapse: white_space_collapse::PRESERVE,
+                is_password_input: true,
+                dom_start_offset: 0,
+                dom_length_in_code_units: length as u32,
+            },
+        );
         assert_eq!(masked.text, [0x2022; 4]);
         assert_eq!(
             masked.edits,

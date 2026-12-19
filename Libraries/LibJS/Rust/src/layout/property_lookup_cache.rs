@@ -44,14 +44,13 @@ pub struct PropertyLookupCacheEntry {
     pub prototype: Cell<Option<Gc<Object>>>,
     pub prototype_chain_validity: Cell<Option<Gc<WatchpointSet>>>,
     /// The encoded string or symbol Value whose property this entry describes, for the caches of keyed accesses like
-    /// GetByValue, or 0 for the caches of named accesses like GetById, whose instruction determines the property. Like
-    /// the cells above, the key is not kept alive by the cache.
+    /// GetByValue, the encoded private environment for the caches of private accesses like GetPrivateById, or 0 for
+    /// the caches of named accesses like GetById, whose instruction determines the property. Like the cells above, the
+    /// key is not kept alive by the cache.
     pub key: Cell<u64>,
-    /// For entries of named accesses that get an accessor property, a getter the interpreter called through the entry.
-    /// For an own property, it is the last one, for JIT code to speculate on. A DirectGetterFunction is only recorded
-    /// once it returned for an object of the entry's shape. Not kept alive either, and forgotten when it dies. It also
-    /// makes entries 64 bytes, so that JIT code finds an entry in the megamorphic tables by masking bits of its hash
-    /// (see megamorphic_hash() of the bytecode executable).
+    /// For an own accessor property, the getter the interpreter last saw, for JIT code to speculate on.
+    /// Not kept alive either, and forgotten when it dies. It also makes entries 64 bytes, so that JIT code finds
+    /// an entry in the megamorphic tables by masking bits of its hash (see megamorphic_hash() of the executable).
     pub getter: Cell<Option<Gc<FunctionObject>>>,
 }
 
@@ -116,6 +115,7 @@ pub struct ObjectPropertyIteratorCacheData {
     pub shape_is_dictionary: Cell<bool>,
     pub fast_path: Cell<ObjectPropertyIteratorFastPath>,
     pub receiver_has_magical_length: Cell<bool>,
+    pub prototype_chain_needs_enumeration_check: bool,
     pub indexed_property_count: Cell<u32>,
     pub shape_dictionary_generation: Cell<u32>,
     pub shape: NullableMember<Shape>,

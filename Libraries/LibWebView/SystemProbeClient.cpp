@@ -4,15 +4,20 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Enumerate.h>
 #include <LibCore/File.h>
 #include <LibCore/Notifier.h>
 #include <LibCore/Process.h>
 #include <LibCore/System.h>
 #include <LibCore/Timer.h>
 #include <LibFileSystem/FileSystem.h>
-#include <LibWebCommon/WebView/Utilities.h>
+#include <LibWebView/Application.h>
 #include <LibWebView/Process.h>
 #include <LibWebView/SystemProbeClient.h>
+
+#if defined(AK_OS_WINDOWS)
+#    include <AK/Windows.h>
+#endif
 
 namespace WebView {
 
@@ -28,14 +33,23 @@ static ErrorOr<Core::Process> spawn_probe(Optional<Gfx::GpuDeviceIdentity> const
     options.arguments = arguments;
     options.standard_output = Core::StandardStream::handle(output);
 
-    for (auto const& path : TRY(get_paths_for_helper_process("ladybird-probe"sv))) {
-        if (!FileSystem::exists(path))
+    auto candidates = TRY(Application::the().helper_process_paths(options.name));
+    auto last_error = Error::from_string_literal("The SystemProbe helper was not found");
+    for (auto [i, path] : enumerate(candidates.paths)) {
+        auto executable_fd = candidates.executable_fd_for(i);
+        if (!executable_fd.has_value() && !FileSystem::exists(path))
             continue;
+#if defined(AK_OS_LINUX)
+        options.executable_fd = executable_fd;
+#endif
         options.executable = path;
         // The probe loads the driver as the Compositor will, so it sees the same environment.
-        return Process::spawn_without_transport(ProcessType::Compositor, options);
+        auto process = Process::spawn_without_transport(ProcessType::Compositor, options);
+        if (!process.is_error())
+            return process.release_value();
+        last_error = process.release_error();
     }
-    return Error::from_string_literal("The SystemProbe helper was not found");
+    return last_error;
 }
 
 NonnullOwnPtr<SystemProbeClient> SystemProbeClient::launch(Optional<Gfx::GpuDeviceIdentity> const& presentation_device, Function<void(PlatformFeatures::SystemFacts const&)> on_finish)
@@ -64,15 +78,27 @@ NonnullOwnPtr<SystemProbeClient> SystemProbeClient::launch(Optional<Gfx::GpuDevi
     }
 
     client.m_process = process.release_value();
-    client.m_notifier = Core::Notifier::construct(Core::Notifier::Kind::Pipe, client.m_output->handle(), Core::Notifier::Type::Read);
-    client.m_notifier->on_activation = [&client] {
-        client.read_available_output();
-    };
-    client.m_timeout_timer = Core::Timer::create_single_shot(timeout, [&client] {
-        client.fail("It did not report in time"sv);
-    });
-    client.m_timeout_timer->start();
+    client.start_reading();
     return client_owner;
+}
+
+void SystemProbeClient::start_reading()
+{
+#if !defined(AK_OS_WINDOWS)
+    if (m_output->set_blocking(false).is_error()) {
+        fail("Its report could not be read"sv);
+        return;
+    }
+#endif
+    m_notifier = Core::Notifier::construct(Core::Notifier::Kind::Pipe, m_output->handle(), Core::Notifier::Type::Read);
+    m_notifier->on_activation = [this] {
+        read_available_output();
+    };
+    m_timeout_timer = Core::Timer::create_single_shot(timeout, [this] {
+        if (read_available_output() == ReadResult::Pending)
+            fail("It did not report in time"sv);
+    });
+    m_timeout_timer->start();
 }
 
 SystemProbeClient::~SystemProbeClient()
@@ -81,26 +107,34 @@ SystemProbeClient::~SystemProbeClient()
         terminate_probe();
 }
 
-void SystemProbeClient::read_available_output()
+SystemProbeClient::ReadResult SystemProbeClient::read_available_output()
 {
     Array<u8, 4 * KiB> buffer;
-    auto result = m_output->read_some(buffer);
-    if (result.is_error()) {
-        if (result.error().is_errno() && (result.error().code() == EINTR || result.error().code() == EAGAIN))
-            return;
-        fail("Its report could not be read"sv);
-        return;
+    for (;;) {
+#if defined(AK_OS_WINDOWS)
+        DWORD available = 0;
+        if (PeekNamedPipe(m_output->handle().native(), nullptr, 0, nullptr, &available, nullptr) && available == 0)
+            return ReadResult::Pending;
+#endif
+        auto result = m_output->read_some(buffer);
+        if (result.is_error()) {
+            if (result.error().is_errno() && result.error().code() == EINTR)
+                continue;
+            if (result.error().is_errno() && result.error().code() == EAGAIN)
+                return ReadResult::Pending;
+            fail("Its report could not be read"sv);
+            return ReadResult::Finished;
+        }
+        if (result.value().is_empty()) {
+            finish_with_report();
+            return ReadResult::Finished;
+        }
+        if (m_report.size() + result.value().size() > maximum_report_size) {
+            fail("Its report was too large"sv);
+            return ReadResult::Finished;
+        }
+        m_report.append(result.value());
     }
-    auto bytes_read = result.value().size();
-    if (bytes_read == 0) {
-        finish_with_report();
-        return;
-    }
-    if (m_report.size() + bytes_read > maximum_report_size) {
-        fail("Its report was too large"sv);
-        return;
-    }
-    m_report.append(result.value());
 }
 
 void SystemProbeClient::finish_with_report()

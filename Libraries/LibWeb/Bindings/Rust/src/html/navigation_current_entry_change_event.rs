@@ -8,16 +8,15 @@
 //! NavigationCurrentEntryChangeEvent,
 //! https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-navigationcurrententrychangeevent-interface
 
-use core::ffi::c_void;
-use core::ptr::NonNull;
+use core::mem::offset_of;
 
 use ak::Utf16String;
 use libjs_rust::api::{Gc, Realm, Trace, Vm};
 
-use crate::bindings::event_target::CppEvent;
-use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
-use crate::dom::event::EventInit;
+use crate::bindings::WebIdlResult;
+use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::world::BrandedCallContext;
+use crate::dom::event::{Event, EventInit};
 use crate::html::navigation_history_entry::NavigationHistoryEntry;
 use crate::html::navigation_type::NavigationType;
 
@@ -30,18 +29,23 @@ pub(crate) struct NavigationCurrentEntryChangeEventInit {
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#navigationcurrententrychangeevent
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct NavigationCurrentEntryChangeEvent {
-    event: CppEvent,
+    event: Event,
     #[gc(untraced)]
     navigation_type: Option<NavigationType>,
     from: Ref<NavigationHistoryEntry>,
 }
 
-impl Wrappable for NavigationCurrentEntryChangeEvent {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.event.as_cpp_parent()
+impl Inherits<Event> for NavigationCurrentEntryChangeEvent {
+    const PARENT_IS_AT_START: bool = offset_of!(Self, event) == 0;
+
+    fn parent(&self) -> &Event {
+        &self.event
     }
 }
+
+impl Wrappable for NavigationCurrentEntryChangeEvent {}
 
 impl NavigationCurrentEntryChangeEvent {
     pub(crate) fn create(
@@ -52,24 +56,16 @@ impl NavigationCurrentEntryChangeEvent {
         navigation_type: Option<NavigationType>,
         from: Ref<NavigationHistoryEntry>,
     ) -> Ref<NavigationCurrentEntryChangeEvent> {
-        let event = CppEvent::create_for_owner(
-            realm,
-            event_name,
-            event_init.bubbles,
-            event_init.cancelable,
-            event_init.composed,
-        );
-        let object = allocate(vm, |_| NavigationCurrentEntryChangeEvent {
+        let event = Event::new::<NavigationCurrentEntryChangeEvent>(realm, event_name, event_init);
+        allocate(vm, |_| NavigationCurrentEntryChangeEvent {
             event,
             navigation_type,
             from,
-        });
-        object.event.set_owner(object);
-        object
+        })
     }
 
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: NavigationCurrentEntryChangeEventInit,
     ) -> WebIdlResult<Ref<NavigationCurrentEntryChangeEvent>> {
@@ -83,17 +79,13 @@ impl NavigationCurrentEntryChangeEvent {
         ))
     }
 
-    pub(crate) fn event(&self) -> &CppEvent {
-        &self.event
-    }
-
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-navigationcurrententrychangeevent-navigationtype
-    pub(crate) fn navigation_type(&self, _: &mut CallContext) -> WebIdlResult<Option<NavigationType>> {
+    pub(crate) fn navigation_type(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<NavigationType>> {
         Ok(self.navigation_type)
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-navigationcurrententrychangeevent-from
-    pub(crate) fn from(&self, _: &mut CallContext) -> WebIdlResult<Ref<NavigationHistoryEntry>> {
+    pub(crate) fn from(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<NavigationHistoryEntry>> {
         Ok(self.from)
     }
 }

@@ -13,11 +13,16 @@
 //!
 //! Whether an element is editable or an editing host is C++'s, which the spellcheck getter reaches through a hook.
 
+use core::ffi::c_void;
+use core::ptr::NonNull;
+
 use ak::Utf16StringUnits;
 
 use crate::dom::attributes::remove_an_attribute_by_name;
 use crate::dom::attributes::set_an_attribute_value;
-use crate::dom::element::Element;
+use crate::dom::cssom_view::document_element;
+use crate::dom::editability;
+use crate::dom::element::as_element;
 use crate::dom::element_core::INPUT_TYPE_STATE_EMAIL;
 use crate::dom::element_core::INPUT_TYPE_STATE_PASSWORD;
 use crate::dom::element_core::INPUT_TYPE_STATE_URL;
@@ -31,6 +36,7 @@ use crate::dom::prefix::CONTENT_EDITABLE_STATE_FALSE;
 use crate::dom::prefix::CONTENT_EDITABLE_STATE_INHERIT;
 use crate::dom::prefix::CONTENT_EDITABLE_STATE_PLAINTEXT_ONLY;
 use crate::dom::prefix::CONTENT_EDITABLE_STATE_TRUE;
+use crate::dom::rare_extras::rare_extras;
 use crate::dom::strings::BorrowedString;
 use crate::dom::strings::units_equal_ascii;
 use crate::html::form_controls::is_disabled_form_control;
@@ -44,7 +50,6 @@ use crate::stage::MainThread;
 crate::stage::main_thread_ffi_entries!(without_host);
 
 /// The IDL attributes of HTMLElement of type boolean that are implemented here.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HTMLElementBooleanMember {
     /// https://html.spec.whatwg.org/multipage/dom.html#dom-translate
@@ -87,9 +92,8 @@ pub enum HiddenValue {
 
 /// The translation mode of an element.
 /// https://html.spec.whatwg.org/multipage/dom.html#translation-mode
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TranslationMode {
+pub(crate) enum TranslationMode {
     TranslateEnabled,
     NoTranslate,
 }
@@ -114,35 +118,24 @@ pub enum AutocorrectionState {
     Off,
 }
 
-#[inline(always)]
-fn as_element<'a>(main_thread: &'a MainThread<'_>, element: NodeRef) -> Element<'a> {
-    element.read(main_thread).as_element().expect("the node is an element")
-}
-
 /// The value of the attribute of `element` whose qualified name is `name`, as its code units.
-fn attribute_units<'a>(main_thread: &'a MainThread<'_>, element: NodeRef, name: &str) -> Option<Utf16StringUnits<'a>> {
+fn attribute_units<'a>(main_thread: &'a MainThread<'_>, element: NodeRef, name: usize) -> Option<Utf16StringUnits<'a>> {
     attribute(as_element(main_thread, element), name).map(|value| value.units())
 }
 
-fn is_empty(value: Utf16StringUnits<'_>) -> bool {
-    match value {
-        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => units.is_empty(),
-        Utf16StringUnits::Utf16(units) => units.is_empty(),
-    }
-}
-
-/// Sets the attribute of `element` whose local name is `name` to `value`.
-fn set_attribute_value(main_thread: &mut MainThread<'_>, element: NodeRef, name: &str, value: ak::Utf16String) {
-    let local_name = ak::Utf16FlyString::from_utf8(name);
-    set_an_attribute_value(main_thread, element, local_name.raw_identity(), value, 0, 0);
+/// Sets the attribute of `element` whose local name is `name`, the raw word of an interned name, to `value`.
+pub(crate) fn set_attribute_value(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    name: usize,
+    value: ak::Utf16String,
+) {
+    set_an_attribute_value(main_thread, element, name, value, 0, 0);
 }
 
 /// Removes the attribute of `element` whose qualified name is `name`.
-fn remove_attribute(main_thread: &mut MainThread<'_>, element: NodeRef, name: &str) {
-    let qualified_name = ak::Utf16FlyString::from_utf8(name);
-    // SAFETY: The interned name lives for the call.
-    let qualified_name = unsafe { BorrowedString::from_raw(qualified_name.raw_identity()) };
-    remove_an_attribute_by_name(main_thread, element, qualified_name);
+pub(crate) fn remove_attribute(main_thread: &mut MainThread<'_>, element: NodeRef, name: &ak::Utf16FlyString) {
+    remove_an_attribute_by_name(main_thread, element, BorrowedString::of(name));
 }
 
 /// The nearest ancestor of `element` that is an HTML element, as first_ancestor_of_type<HTMLElement>() finds it.
@@ -175,9 +168,9 @@ pub(crate) fn translation_mode(main_thread: &MainThread<'_>, element: NodeRef) -
         // translate-enabled state;
         // NOTE: The attribute is in the Yes state if the attribute is present and its value is the empty string or is a
         //       ASCII-case-insensitive match for "yes".
-        let translate = attribute_units(main_thread, current, "translate");
+        let translate = attribute_units(main_thread, current, ak::fly_string_raw!("translate"));
         if let Some(translate) = translate {
-            if is_empty(translate) || equals_ignoring_case(translate, "yes") {
+            if translate.is_empty() || equals_ignoring_case(translate, "yes") {
                 return TranslationMode::TranslateEnabled;
             }
 
@@ -211,7 +204,7 @@ fn dir(main_thread: &MainThread<'_>, this: NodeRef) -> &'static str {
     // FIXME: This should probably be `Reflect` in the IDL.
     // The dir IDL attribute on an element must reflect the dir content attribute of that element, limited to only
     // known values.
-    let Some(dir) = attribute_units(main_thread, this, "dir") else {
+    let Some(dir) = attribute_units(main_thread, this, ak::fly_string_raw!("dir")) else {
         return "";
     };
     ["ltr", "rtl", "auto"]
@@ -222,11 +215,9 @@ fn dir(main_thread: &MainThread<'_>, this: NodeRef) -> &'static str {
 
 /// The html element of `document`.
 /// https://html.spec.whatwg.org/multipage/dom.html#the-html-element-2
-fn the_html_element(document: NodeRef) -> Option<NodeRef> {
+pub(crate) fn the_html_element(document: NodeRef) -> Option<NodeRef> {
     // The html element of a document is its document element, if it's an html element, and null otherwise.
-    core::iter::successors(document.first_child(), |child| child.next_sibling())
-        .find(|child| child.is_element())
-        .filter(|element| element.class_id().is_a(NodeClassId::HTMLHtmlElement))
+    document_element(document).filter(|element| element.class_id().is_a(NodeClassId::HTMLHtmlElement))
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#dom-document-dir
@@ -240,13 +231,13 @@ pub(crate) fn document_dir(main_thread: &MainThread<'_>, document: NodeRef) -> &
 /// https://html.spec.whatwg.org/multipage/dom.html#dom-document-dir
 pub(crate) fn set_document_dir(main_thread: &mut MainThread<'_>, document: NodeRef, value: ak::Utf16String) {
     if let Some(html) = the_html_element(document) {
-        set_attribute_value(main_thread, html, "dir", value);
+        set_attribute_value(main_thread, html, ak::fly_string_raw!("dir"), value);
     }
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#dom-hidden
 pub(crate) fn hidden(main_thread: &MainThread<'_>, this: NodeRef) -> Hidden {
-    let hidden = attribute_units(main_thread, this, "hidden");
+    let hidden = attribute_units(main_thread, this, ak::fly_string_raw!("hidden"));
     // 1. If the hidden attribute is in the hidden until found state, then return "until-found".
     if hidden.is_some_and(|hidden| equals_ignoring_case(hidden, "until-found")) {
         return Hidden::UntilFound;
@@ -263,18 +254,23 @@ pub(crate) fn set_hidden(main_thread: &mut MainThread<'_>, this: NodeRef, given_
             // 1. If the given value is a string that is an ASCII case-insensitive match for "until-found", then set the
             //    hidden attribute to "until-found".
             if equals_ignoring_case(string.as_units(), "until-found") {
-                set_attribute_value(main_thread, this, "hidden", ak::Utf16String::from_ascii(b"until-found"));
+                set_attribute_value(
+                    main_thread,
+                    this,
+                    ak::fly_string_raw!("hidden"),
+                    ak::Utf16String::from_ascii(b"until-found"),
+                );
                 return;
             }
             // 3. Otherwise, if the given value is the empty string, then remove the hidden attribute.
-            if is_empty(string.as_units()) {
-                remove_attribute(main_thread, this, "hidden");
+            if string.as_units().is_empty() {
+                remove_attribute(main_thread, this, &ak::fly_string!("hidden"));
                 return;
             }
         }
         // 2. Otherwise, if the given value is false, then remove the hidden attribute.
         HiddenValue::Boolean(false) => {
-            remove_attribute(main_thread, this, "hidden");
+            remove_attribute(main_thread, this, &ak::fly_string!("hidden"));
             return;
         }
         HiddenValue::Boolean(true) => {}
@@ -282,23 +278,28 @@ pub(crate) fn set_hidden(main_thread: &mut MainThread<'_>, this: NodeRef, given_
         // 6. Otherwise, if the given value is NaN, then remove the hidden attribute.
         HiddenValue::Double(value) => {
             if value == 0.0 || value.is_nan() {
-                remove_attribute(main_thread, this, "hidden");
+                remove_attribute(main_thread, this, &ak::fly_string!("hidden"));
                 return;
             }
         }
         // 4. Otherwise, if the given value is null, then remove the hidden attribute.
         HiddenValue::Null => {
-            remove_attribute(main_thread, this, "hidden");
+            remove_attribute(main_thread, this, &ak::fly_string!("hidden"));
             return;
         }
     }
     // 7. Otherwise, set the hidden attribute to the empty string.
-    set_attribute_value(main_thread, this, "hidden", ak::Utf16String::default());
+    set_attribute_value(
+        main_thread,
+        this,
+        ak::fly_string_raw!("hidden"),
+        ak::Utf16String::default(),
+    );
 }
 
 /// https://html.spec.whatwg.org/multipage/dnd.html#dom-draggable
-fn draggable(main_thread: &MainThread<'_>, this: NodeRef) -> bool {
-    let draggable = attribute_units(main_thread, this, "draggable");
+pub(crate) fn draggable(main_thread: &MainThread<'_>, this: NodeRef) -> bool {
+    let draggable = attribute_units(main_thread, this, ak::fly_string_raw!("draggable"));
 
     // If an element's draggable content attribute has the state True, the draggable IDL attribute must return true.
     if draggable.is_some_and(|value| equals_ignoring_case(value, "true")) {
@@ -320,13 +321,16 @@ fn draggable(main_thread: &MainThread<'_>, this: NodeRef) -> bool {
 
     // If the element is an object element that represents an image, the draggable IDL attribute must return true.
     if class_id.is_a(NodeClassId::HTMLObjectElement)
-        && attribute_units(main_thread, this, "type").is_some_and(|value| equals_ignoring_case(value, "image"))
+        && attribute_units(main_thread, this, ak::fly_string_raw!("type"))
+            .is_some_and(|value| equals_ignoring_case(value, "image"))
     {
         return true;
     }
 
     // If the element is an a element with an href content attribute, the draggable IDL attribute must return true.
-    if class_id.is_a(NodeClassId::HTMLAnchorElement) && attribute_units(main_thread, this, "href").is_some() {
+    if class_id.is_a(NodeClassId::HTMLAnchorElement)
+        && attribute_units(main_thread, this, ak::fly_string_raw!("href")).is_some()
+    {
         return true;
     }
 
@@ -363,11 +367,11 @@ pub(crate) fn spellcheck(main_thread: &mut MainThread<'_>, this: NodeRef) -> boo
     //     elements "false-by-default" for root elements, and "inherit-by-default" for other elements.
     let mut current = this;
     loop {
-        let spellcheck = attribute_units(main_thread, current, "spellcheck");
+        let spellcheck = attribute_units(main_thread, current, ak::fly_string_raw!("spellcheck"));
 
         // The spellcheck IDL attribute, on getting, must return true if the element's spellcheck content attribute is
         // in the True state,
-        if spellcheck.is_some_and(|value| equals_ignoring_case(value, "true") || is_empty(value)) {
+        if spellcheck.is_some_and(|value| equals_ignoring_case(value, "true") || value.is_empty()) {
             return true;
         }
 
@@ -377,7 +381,7 @@ pub(crate) fn spellcheck(main_thread: &mut MainThread<'_>, this: NodeRef) -> boo
 
         // or if the element's spellcheck content attribute is in the Default state and the element's default behavior
         // is true-by-default,
-        if hooks::is_editable_or_editing_host(main_thread, current)
+        if editability::is_editable_or_editing_host(main_thread, current)
             || current.class_id().is_a(NodeClassId::HTMLInputElement)
             || current.class_id().is_a(NodeClassId::HTMLTextAreaElement)
         {
@@ -410,7 +414,7 @@ pub(crate) fn writing_suggestions(main_thread: &MainThread<'_>, this: NodeRef) -
     let mut current = this;
     loop {
         // 1. If element's writingsuggestions content attribute is in the False state, return "false".
-        let writing_suggestions = attribute_units(main_thread, current, "writingsuggestions");
+        let writing_suggestions = attribute_units(main_thread, current, ak::fly_string_raw!("writingsuggestions"));
         if writing_suggestions.is_some_and(|value| equals_ignoring_case(value, "false")) {
             return "false";
         }
@@ -450,7 +454,9 @@ fn own_autocapitalization_hint(main_thread: &MainThread<'_>, element: NodeRef) -
     // To compute the own autocapitalization hint of an element element, run the following steps:
     // 1. If the autocapitalize content attribute is present on element, and its value is not the empty string, return
     //    the state of the attribute.
-    if let Some(value) = attribute_units(main_thread, element, "autocapitalize").filter(|value| !is_empty(*value)) {
+    if let Some(value) =
+        attribute_units(main_thread, element, ak::fly_string_raw!("autocapitalize")).filter(|value| !value.is_empty())
+    {
         if equals_ignoring_case(value, "off") || equals_ignoring_case(value, "none") {
             return AutocapitalizationHint::None;
         }
@@ -527,7 +533,7 @@ pub(crate) fn used_autocorrection_state(main_thread: &MainThread<'_>, element: N
     }
 
     // 2. If the autocorrect content attribute is present on element, then return the state of the attribute.
-    if let Some(value) = attribute_units(main_thread, element, "autocorrect") {
+    if let Some(value) = attribute_units(main_thread, element, ak::fly_string_raw!("autocorrect")) {
         return autocorrect_attribute_state(Some(value));
     }
 
@@ -536,7 +542,7 @@ pub(crate) fn used_autocorrection_state(main_thread: &MainThread<'_>, element: N
     if is_autocapitalize_and_autocorrect_inheriting(element)
         && let Some(form) = form_owner(element)
     {
-        return autocorrect_attribute_state(attribute_units(main_thread, form, "autocorrect"));
+        return autocorrect_attribute_state(attribute_units(main_thread, form, ak::fly_string_raw!("autocorrect")));
     }
 
     // 4. Return On.
@@ -573,16 +579,18 @@ pub(crate) fn set_boolean_member(
         // https://html.spec.whatwg.org/multipage/dom.html#dom-translate
         // On setting, it must set the content attribute's value to "yes" if the new value is true, and set the content
         // attribute's value to "no" otherwise.
-        HTMLElementBooleanMember::Translate => ("translate", if value { "yes" } else { "no" }),
-        HTMLElementBooleanMember::Draggable => ("draggable", if value { "true" } else { "false" }),
+        HTMLElementBooleanMember::Translate => (ak::fly_string_raw!("translate"), if value { "yes" } else { "no" }),
+        HTMLElementBooleanMember::Draggable => (ak::fly_string_raw!("draggable"), if value { "true" } else { "false" }),
         // https://html.spec.whatwg.org/multipage/interaction.html#dom-spellcheck
         // On setting, if the new value is true, then the element's spellcheck content attribute must be set to "true",
         // otherwise it must be set to "false".
-        HTMLElementBooleanMember::Spellcheck => ("spellcheck", if value { "true" } else { "false" }),
+        HTMLElementBooleanMember::Spellcheck => {
+            (ak::fly_string_raw!("spellcheck"), if value { "true" } else { "false" })
+        }
         // https://html.spec.whatwg.org/multipage/interaction.html#dom-autocorrect
         // The setter steps are: if the given value is true, then the element's autocorrect attribute must be set to
         // "on"; otherwise it must be set to "off".
-        HTMLElementBooleanMember::Autocorrect => ("autocorrect", if value { "on" } else { "off" }),
+        HTMLElementBooleanMember::Autocorrect => (ak::fly_string_raw!("autocorrect"), if value { "on" } else { "off" }),
     };
     set_attribute_value(main_thread, this, name, ak::Utf16String::from_ascii(keyword.as_bytes()));
 }
@@ -608,13 +616,13 @@ pub(crate) fn set_string_member(
     value: ak::Utf16String,
 ) {
     let name = match member {
-        HTMLElementStringMember::Dir => "dir",
+        HTMLElementStringMember::Dir => ak::fly_string_raw!("dir"),
         // https://html.spec.whatwg.org/multipage/interaction.html#dom-writingsuggestions
         // 1. Set this's writingsuggestions content attribute to the given value.
-        HTMLElementStringMember::WritingSuggestions => "writingsuggestions",
+        HTMLElementStringMember::WritingSuggestions => ak::fly_string_raw!("writingsuggestions"),
         // https://html.spec.whatwg.org/multipage/interaction.html#attr-autocapitalize
         // The autocapitalize setter steps are to set the autocapitalize content attribute to the given value.
-        HTMLElementStringMember::Autocapitalize => "autocapitalize",
+        HTMLElementStringMember::Autocapitalize => ak::fly_string_raw!("autocapitalize"),
     };
     set_attribute_value(main_thread, this, name, value);
 }
@@ -625,7 +633,7 @@ pub(crate) fn content_editable(this: NodeRef) -> &'static str {
     // the True state, "plaintext-only" if the content attribute is set to the Plaintext-Only state, "false" if the
     // content attribute is set to the False state, and "inherit" otherwise.
     let prefix = this.html_element_prefix().expect("the node is an HTML element");
-    match prefix.content_editable_state.get() {
+    match prefix.content_editable_state() {
         CONTENT_EDITABLE_STATE_TRUE => "true",
         CONTENT_EDITABLE_STATE_PLAINTEXT_ONLY => "plaintext-only",
         CONTENT_EDITABLE_STATE_FALSE => "false",
@@ -682,7 +690,7 @@ pub(crate) fn set_content_editable(
     // "false", and otherwise the attribute setter must throw a "SyntaxError" DOMException.
     let units = value.as_units();
     if equals_ignoring_case(units, "inherit") {
-        remove_attribute(main_thread, this, "contenteditable");
+        remove_attribute(main_thread, this, &ak::fly_string!("contenteditable"));
         return Ok(());
     }
     let Some(keyword) = ["true", "plaintext-only", "false"]
@@ -694,7 +702,7 @@ pub(crate) fn set_content_editable(
     set_attribute_value(
         main_thread,
         this,
-        "contenteditable",
+        ak::fly_string_raw!("contenteditable"),
         ak::Utf16String::from_ascii(keyword.as_bytes()),
     );
     Ok(())
@@ -704,7 +712,7 @@ pub(crate) fn set_content_editable(
 pub(crate) fn is_content_editable(main_thread: &mut MainThread<'_>, this: NodeRef) -> bool {
     // The isContentEditable IDL attribute, on getting, must return true if the element is either an editing host or
     // editable, and false otherwise.
-    hooks::is_editable_or_editing_host(main_thread, this)
+    editability::is_editable_or_editing_host(main_thread, this)
 }
 
 /// Whether `units` are more than one code point long, as AK's length_in_code_points() counts them.
@@ -728,7 +736,7 @@ pub(crate) fn access_key_label(main_thread: &MainThread<'_>, this: NodeRef) -> a
     // https://html.spec.whatwg.org/multipage/interaction.html#assigned-access-key
 
     // 1. If the element has no accesskey attribute, then skip to the fallback step below.
-    let Some(access_key) = attribute(as_element(main_thread, this), "accesskey") else {
+    let Some(access_key) = attribute(as_element(main_thread, this), ak::fly_string_raw!("accesskey")) else {
         return ak::Utf16String::default();
     };
     if access_key.is_empty() {
@@ -777,12 +785,12 @@ pub(crate) fn click(main_thread: &mut MainThread<'_>, this: NodeRef) {
 
     // 2. If this element's click in progress flag is set, then return.
     let prefix = this.html_element_prefix().expect("the node is an HTML element");
-    if prefix.click_in_progress.get() {
+    if prefix.click_in_progress() {
         return;
     }
 
     // 3. Set this element's click in progress flag.
-    prefix.click_in_progress.set(true);
+    prefix.set_click_in_progress(true);
 
     // 4. Fire a synthetic pointer event named click at this element, with the not trusted flag set.
     hooks::fire_an_untrusted_synthetic_click_event(main_thread, this);
@@ -790,8 +798,7 @@ pub(crate) fn click(main_thread: &mut MainThread<'_>, this: NodeRef) {
     // 5. Unset this element's click in progress flag.
     this.html_element_prefix()
         .expect("the node is an HTML element")
-        .click_in_progress
-        .set(false);
+        .set_click_in_progress(false);
 }
 
 /// https://html.spec.whatwg.org/multipage/sections.html#get-an-element's-computed-heading-level
@@ -839,7 +846,7 @@ pub(crate) fn computed_heading_offset(main_thread: &MainThread<'_>, element: Nod
         //    If the result of parsing the value is not an error, then set nextOffset to that value.
         let is_html_element = ancestor.class_id().is_a(NodeClassId::HTMLElement);
         if is_html_element
-            && let Some(heading_offset) = attribute_units(main_thread, ancestor, "headingoffset")
+            && let Some(heading_offset) = attribute_units(main_thread, ancestor, ak::fly_string_raw!("headingoffset"))
             && let Some(heading_offset) = parse_non_negative_integer_units(heading_offset)
         {
             next_offset = heading_offset;
@@ -850,7 +857,7 @@ pub(crate) fn computed_heading_offset(main_thread: &MainThread<'_>, element: Nod
         offset = offset.wrapping_add(next_offset);
 
         // 4. If inclusiveAncestor is an HTML element and has a headingreset attribute, then return offset.
-        if is_html_element && attribute_units(main_thread, ancestor, "headingreset").is_some() {
+        if is_html_element && attribute_units(main_thread, ancestor, ak::fly_string_raw!("headingreset")).is_some() {
             return offset;
         }
 
@@ -876,9 +883,7 @@ pub(crate) fn computed_heading_offset(main_thread: &MainThread<'_>, element: Nod
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_element_click(element: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     click(&mut main_thread, element);
 }
 
@@ -891,40 +896,8 @@ pub unsafe extern "C" fn rust_html_element_click(element: &NodeCell) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_computed_heading_level(element: &NodeCell) -> u32 {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (main_thread, element) = unsafe { main_thread_and_node(element) };
     computed_heading_level(&main_thread, element)
-}
-
-/// The translation mode of `element`.
-/// https://html.spec.whatwg.org/multipage/dom.html#translation-mode
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_translation_mode(element: &NodeCell) -> TranslationMode {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
-    translation_mode(&main_thread, element)
-}
-
-/// Whether the draggable IDL attribute of `element`, an HTML element, would return true.
-/// https://html.spec.whatwg.org/multipage/dnd.html#dom-draggable
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_draggable(element: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
-    draggable(&main_thread, element)
 }
 
 /// Whether the spellcheck IDL attribute of `element`, an HTML element, would return true.
@@ -936,25 +909,8 @@ pub unsafe extern "C" fn rust_html_draggable(element: &NodeCell) -> bool {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_spellcheck(element: &NodeCell) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     spellcheck(&mut main_thread, element)
-}
-
-/// Whether the computed writing suggestions value of `element`, an HTML element, is "false".
-/// https://html.spec.whatwg.org/multipage/interaction.html#dom-writingsuggestions
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_writing_suggestions_are_false(element: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
-    writing_suggestions(&main_thread, element) == "false"
 }
 
 /// The used autocorrection state of `element`, an HTML element.
@@ -966,8 +922,21 @@ pub unsafe extern "C" fn rust_html_writing_suggestions_are_false(element: &NodeC
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_used_autocorrection_state(element: &NodeCell) -> AutocorrectionState {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (main_thread, element) = unsafe { main_thread_and_node(element) };
     used_autocorrection_state(&main_thread, element)
+}
+
+/// https://html.spec.whatwg.org/multipage/custom-elements.html#attached-internals
+pub(crate) fn attached_internals(element: NodeRef) -> Option<NonNull<c_void>> {
+    rare_extras(element)?.rarer()?.attached_internals.get()
+}
+
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_attached_internals(element: &NodeCell) -> *mut c_void {
+    // SAFETY: Guaranteed by the caller.
+    let (_, element) = unsafe { main_thread_and_node(element) };
+    attached_internals(element).map_or(core::ptr::null_mut(), NonNull::as_ptr)
 }

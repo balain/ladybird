@@ -49,6 +49,14 @@ impl<'a> BoxNodeWriter<'a> {
         self.events.take().unwrap_or_default()
     }
 
+    pub(crate) fn set_background_contexts(&mut self, contexts: BackgroundContexts) {
+        if contexts != self.existing.backgrounds {
+            self.outcome.shape_changed = true;
+            self.delta.requires_display_list_recording = true;
+        }
+        self.handles.backgrounds = contexts;
+    }
+
     pub(crate) fn begin_descendants(&mut self) {
         debug_assert!(!self.building_descendants);
         self.building_descendants = true;
@@ -59,7 +67,7 @@ impl<'a> BoxNodeWriter<'a> {
         data: EffectNodeData,
         parent: EffectNodeIndex,
         spatial: SpatialNodeIndex,
-        local_clip: ClipNodeIndex,
+        output_clip: ClipNodeIndex,
     ) -> EffectNodeIndex {
         debug_assert!(!self.building_descendants, "descendant contexts add no effects");
         debug_assert!(self.tree.spatial_is_live(spatial));
@@ -68,7 +76,7 @@ impl<'a> BoxNodeWriter<'a> {
             self.tree,
             &self.existing.effects,
             &mut self.handles.effects,
-            EffectNode::new(data, parent, spatial, local_clip),
+            EffectNode::new(data, parent, spatial, output_clip),
             self.delta,
             &mut self.outcome,
             &mut self.events,
@@ -139,6 +147,9 @@ impl VisualContextNodeSink for BoxNodeWriter<'_> {
         } else {
             (&self.existing.chain_clips, &mut self.handles.chain_clips)
         };
+        if let Some(existing) = existing.get(handles.len()) {
+            self.outcome.clip_reparented |= self.tree.clip_nodes[existing.0 as usize].parent != parent;
+        }
         write_node(
             self.tree,
             existing,
@@ -162,6 +173,7 @@ impl VisualContextNodeSink for BoxNodeWriter<'_> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ReconcileOutcome {
     pub shape_changed: bool,
+    pub clip_reparented: bool,
 }
 
 /// What a walk did to one node of a box.
@@ -476,6 +488,7 @@ mod tests {
             chain_clips: vec![BOX_A_CHAIN_CLIP, BOX_A_PATCHED_CHAIN_CLIP],
             descendant_clips: vec![BOX_A_DESCENDANT_CLIP],
             effects: vec![BOX_A_EFFECT],
+            ..Default::default()
         }
     }
 
@@ -622,7 +635,7 @@ mod tests {
         );
         assert_eq!(tree.clip_nodes[4].parent, BOX_A_PATCHED_CHAIN_CLIP);
         assert_eq!(tree.clip_nodes[4].spatial, SpatialNodeIndex(4));
-        assert_eq!(tree.effect_nodes[BOX_A_EFFECT.0 as usize].local_clip, ClipNodeIndex(4));
+        assert_eq!(tree.effect_nodes[BOX_A_EFFECT.0 as usize].output_clip, ClipNodeIndex(4));
         assert_eq!(tree.effect_nodes[BOX_A_EFFECT.0 as usize].spatial, SpatialNodeIndex(4));
         assert!(!tree.clip_is_live(BOX_A_DESCENDANT_CLIP));
         assert_eq!(tree.quarantined_slot_count(), 1);
@@ -677,7 +690,7 @@ mod tests {
     }
 
     #[test]
-    fn changing_an_effects_local_clip_invalidates_its_shape() {
+    fn changing_an_effects_output_clip_invalidates_its_shape() {
         let mut tree = tree_with_box_a_followed_by_box_b();
         let existing = BoxVisualContextNodeHandles {
             effects: vec![BOX_A_EFFECT],
@@ -688,14 +701,14 @@ mod tests {
         let effect = writer.append_effect_node(effects(), ROOT_ISOLATION_EFFECT, BOX_A_SPATIAL, BOX_A_CHAIN_CLIP);
         let (_, outcome) = writer.finish();
         assert_eq!(effect, BOX_A_EFFECT);
-        assert_eq!(tree.effect_nodes[effect.0 as usize].local_clip, BOX_A_CHAIN_CLIP);
+        assert_eq!(tree.effect_nodes[effect.0 as usize].output_clip, BOX_A_CHAIN_CLIP);
         assert!(outcome.shape_changed);
         assert!(delta.structural_epoch_changed);
         assert!(delta.requires_display_list_recording);
     }
 
     #[test]
-    fn new_and_recycled_effects_have_valid_local_clips() {
+    fn new_and_recycled_effects_have_valid_output_clips() {
         let mut tree = tree_with_box_a_followed_by_box_b();
         for recycled in [false, true] {
             let mut delta = VisualContextTreeDelta::default();
@@ -825,7 +838,7 @@ mod tests {
         assert_eq!(handles.descendant_clips, existing.descendant_clips);
         assert_eq!(handles.effects, existing.effects);
         assert_eq!(tree.effect_nodes[BOX_A_EFFECT.0 as usize].parent, ROOT_ISOLATION_EFFECT);
-        assert_eq!(tree.effect_nodes[BOX_A_EFFECT.0 as usize].local_clip, own_context.clip);
+        assert_eq!(tree.effect_nodes[BOX_A_EFFECT.0 as usize].output_clip, own_context.clip);
         assert_eq!(tree.effect_nodes[BOX_A_EFFECT.0 as usize].spatial, transformed.spatial);
         tree.debug_assert_slot_accounting();
     }

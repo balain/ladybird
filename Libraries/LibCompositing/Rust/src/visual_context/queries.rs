@@ -8,7 +8,8 @@ use super::world_transforms::MINIMUM_PROJECTION_W;
 use super::{
     ClipData, ClipMode, ClipNode, ClipNodeData, ClipNodeIndex, ContextRef, EffectNodeData, EffectNodeIndex,
     IncludeVisualViewportTransform, SpatialData, SpatialNodeIndex, SpatialNodeTransforms, StickyData,
-    TransformDataRole, VISUAL_VIEWPORT_NODE_INDEX, VisualContextTree, WorldTransforms, device_offset_for_index,
+    TransformDataRole, VISUAL_VIEWPORT_NODE_INDEX, VisualContextNodeSink, VisualContextTree, WorldTransforms,
+    device_offset_for_index,
 };
 use libgfx_rust::{CompositingAndBlendingOperator, FloatMatrix4x4, FloatPoint, FloatRect, IntPoint, IntRect};
 
@@ -288,7 +289,8 @@ impl VisualContextTree {
     }
 
     /// Whether the node's scroll translations and the origins drawn in its space round to whole device pixels: no
-    /// transform but identities lies above it. A table of world transforms answers the same for every node at once.
+    /// transform but translations by whole device pixels lies above it. A table of world transforms answers the same
+    /// for every node at once.
     pub fn translations_snap_to_device_pixels(&self, node: SpatialNodeIndex) -> bool {
         let mut index = node;
         loop {
@@ -301,8 +303,7 @@ impl VisualContextTree {
             if index == VISUAL_VIEWPORT_NODE_INDEX {
                 return true;
             }
-            let local = self.local_transform(index, &[]);
-            if local.is_transform_or_perspective() && local.matrix != FloatMatrix4x4::identity() {
+            if !self.local_transform(index, &[]).keeps_content_on_whole_device_pixels() {
                 return false;
             }
             index = spatial_node.parent;
@@ -381,10 +382,15 @@ impl VisualContextTree {
             //     offsets on the spatial chain move the box, though the scrollport still gives its size and insets.
             // NB: A non-scrolling scroll container moves with the sticky ancestors outside it, so only the sticky
             //     ancestors inside it move the box within its scrollport.
+            // NB: The containing block only moves with the sticky boxes that hold it, which are the containing block's
+            //     sticky box and the ones above it on the chain.
             let mut parent_sticky_offset = FloatPoint::default();
+            let mut containing_block_offset = FloatPoint::default();
+            let mut containing_block_moves = false;
             let mut ancestor = node.parent;
             while ancestor != sticky.scroller && ancestor != VISUAL_VIEWPORT_NODE_INDEX {
                 let ancestor_node = &self.spatial_nodes[ancestor.0 as usize];
+                containing_block_moves |= sticky.containing_block_sticky == Some(ancestor);
                 if let SpatialData::Sticky(ancestor_sticky) = &ancestor_node.data
                     && (!scrollport_is_static
                         || ancestor_sticky.non_scrolling_scroll_container == sticky.non_scrolling_scroll_container)
@@ -392,6 +398,10 @@ impl VisualContextTree {
                     let entry = device_offset_for_index(offsets, ancestor);
                     parent_sticky_offset.x += entry.x;
                     parent_sticky_offset.y += entry.y;
+                    if containing_block_moves {
+                        containing_block_offset.x += entry.x;
+                        containing_block_offset.y += entry.y;
+                    }
                 }
                 ancestor = ancestor_node.parent;
             }
@@ -405,11 +415,9 @@ impl VisualContextTree {
                 x: sticky.position_relative_to_scroller.x + parent_sticky_offset.x,
                 y: sticky.position_relative_to_scroller.y + parent_sticky_offset.y,
             };
-            let mut containing_block_region = sticky.containing_block_region;
-            if sticky.needs_parent_offset_adjustment {
-                containing_block_region =
-                    containing_block_region.translated(parent_sticky_offset.x, parent_sticky_offset.y);
-            }
+            let containing_block_region = sticky
+                .containing_block_region
+                .translated(containing_block_offset.x, containing_block_offset.y);
             let min_offset_within_containing_block = containing_block_region.top_left();
             let max_offset_within_containing_block = FloatPoint {
                 x: containing_block_region.right() - sticky.border_box_size.width,
@@ -553,7 +561,14 @@ impl VisualContextTree {
             matches!(data, EffectNodeData::Effects(effects)
                 if effects.blend_mode != CompositingAndBlendingOperator::Normal || effects.backdrop_filter.is_some())
         };
-        if !self.effect_nodes.iter().any(|node| reads_backdrop(&node.data)) {
+        // A blend directly inside an isolated group, such as the holes in the find-in-page overlay, only reads that
+        // group. Avoid building the ancestry tables when all readers have such a parent.
+        if !self.effect_nodes.iter().any(|node| {
+            reads_backdrop(&node.data)
+                && (node.parent.is_none()
+                    || self.root_isolation_effect == Some(node.parent)
+                    || !matches!(&self.effect_nodes[node.parent.0 as usize].data, EffectNodeData::Effects(parent) if parent.needs_layer()))
+        }) {
             return false;
         }
         let reader_by_effect_index = self.nodes_reading_the_backdrops_of_effects();
@@ -641,10 +656,6 @@ impl<'a> NestingOfLiveEffects<'a> {
             }
             _ => false,
         }
-    }
-
-    pub(crate) fn is_strictly_inside(&self, effect: EffectNodeIndex, ancestor: EffectNodeIndex) -> bool {
-        effect != ancestor && self.is_or_is_inside(effect, ancestor)
     }
 }
 
@@ -738,14 +749,19 @@ impl VisualContextTree {
         }
     }
 
+    pub fn effect_output_clip(&self, effect: EffectNodeIndex) -> ClipNodeIndex {
+        if effect.is_none() {
+            ClipNodeIndex::NONE
+        } else {
+            self.effect_nodes[effect.0 as usize].output_clip
+        }
+    }
+
     pub fn context_is_valid(&self, context: ContextRef) -> bool {
-        // A recorded context may escape its effect's starting clip. Replay resolves
-        // the shared output boundary once all of the list's contexts are available.
         self.spatial_is_live(context.spatial)
             && self.clip_is_none_or_live(context.clip)
             && self.effect_is_none_or_live(context.effect)
-            && (context.effect.is_none()
-                || self.clip_is_none_or_live(self.effect_nodes[context.effect.0 as usize].local_clip))
+            && self.clip_is_ancestor_or_self(self.effect_output_clip(context.effect), context.clip)
     }
 
     /// Visits the id of every image frame that a filter or backdrop filter of an effect node draws.
@@ -764,7 +780,7 @@ impl VisualContextTree {
         }
     }
 
-    pub fn display_list_references_only_live_nodes<'a>(
+    pub fn display_list_contexts_are_valid<'a>(
         &self,
         command_runs: impl IntoIterator<Item = &'a crate::display_list::commands::DisplayListCommandRun>,
     ) -> bool {
@@ -887,13 +903,48 @@ mod tests {
     }
 
     #[test]
-    fn translations_snap_under_identities_as_the_world_transforms_table_says() {
+    fn translations_snap_under_whole_pixel_translations_as_the_world_transforms_table_says() {
         let mut tree = identity_tree();
         let scroller = tree.append_spatial(scroll(), VISUAL_VIEWPORT_NODE_INDEX);
         let identity = tree.append_spatial(SpatialData::Transform(transform(FloatMatrix4x4::identity())), scroller);
         let scroller_under_identity = tree.append_spatial(scroll(), identity);
         let scaled = tree.append_spatial(SpatialData::Transform(transform(scale_matrix(2.0, 2.0, 1.0))), scroller);
         let scroller_under_scale = tree.append_spatial(scroll(), scaled);
+        let mut append_scroller_translated_by = |x: f32, y: f32| {
+            let translated = tree.append_spatial(
+                SpatialData::Transform(transform(translation_matrix(x, y, 0.0))),
+                scroller,
+            );
+            tree.append_spatial(scroll(), translated)
+        };
+        let scroller_under_whole_pixel_translation = append_scroller_translated_by(-150.0, 20.0);
+        let scroller_under_half_pixel_translation = append_scroller_translated_by(-150.5, 20.0);
+        let scroller_translated_out_of_plane = {
+            let translated = tree.append_spatial(
+                SpatialData::Transform(transform(translation_matrix(0.0, 0.0, 10.0))),
+                scroller,
+            );
+            tree.append_spatial(scroll(), translated)
+        };
+        let scroller_under_whole_pixel_translation_around_fractional_origin = {
+            let translated = tree.append_spatial(
+                SpatialData::Transform(TransformData {
+                    origin: FloatPoint { x: 100.3, y: 0.7 },
+                    ..transform(translation_matrix(200.0, 20.0, 0.0))
+                }),
+                scroller,
+            );
+            tree.append_spatial(scroll(), translated)
+        };
+        let scroller_under_many_translations_by_part_of_a_pixel = {
+            let innermost_translation = (0..32).fold(scroller, |parent, _| {
+                tree.append_spatial(
+                    SpatialData::Transform(transform(translation_matrix(0.0, 1.0 / 64.0, 0.0))),
+                    parent,
+                )
+            });
+            tree.append_spatial(scroll(), innermost_translation)
+        };
         let removed = tree.append_spatial(scroll(), VISUAL_VIEWPORT_NODE_INDEX);
         assert!(tree.tombstone_spatial_slot(removed));
 
@@ -905,6 +956,11 @@ mod tests {
             (scroller_under_identity, true),
             (scaled, false),
             (scroller_under_scale, false),
+            (scroller_under_whole_pixel_translation, true),
+            (scroller_under_half_pixel_translation, false),
+            (scroller_under_whole_pixel_translation_around_fractional_origin, true),
+            (scroller_under_many_translations_by_part_of_a_pixel, false),
+            (scroller_translated_out_of_plane, false),
             (removed, false),
             (SpatialNodeIndex(tree.spatial_nodes.len() as u32), false),
         ];
@@ -962,7 +1018,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_contexts_validate_indices_and_allow_clip_escapes() {
+    fn direct_contexts_validate_indices_and_the_effect_output_clip() {
         let mut tree = identity_tree();
         let outer = tree.append_clip(
             clip(FloatRect::new(0.0, 0.0, 20.0, 20.0), ClipMode::Intersect),
@@ -994,8 +1050,8 @@ mod tests {
             effect: EffectNodeIndex(50),
             ..context
         }));
-        assert!(tree.context_is_valid(ContextRef { clip: outer, ..context }));
-        assert!(tree.context_is_valid(ContextRef {
+        assert!(!tree.context_is_valid(ContextRef { clip: outer, ..context }));
+        assert!(!tree.context_is_valid(ContextRef {
             clip: ClipNodeIndex::NONE,
             ..context
         }));
@@ -1260,7 +1316,6 @@ mod tests {
                 border_box_size: size(800.0, 50.0),
                 scrollport_size: size(800.0, 600.0),
                 containing_block_region: FloatRect::new(0.0, 0.0, 800.0, 2000.0),
-                needs_parent_offset_adjustment: true,
                 inset_top: Some(0.0),
                 ..StickyData::unconstrained(viewport_scroll_node, None, NO_SCROLL_STATE_SLOT, NodeSlotId::INVALID)
             }),
@@ -1273,7 +1328,7 @@ mod tests {
                 border_box_size: size(800.0, 10.0),
                 scrollport_size: size(800.0, 600.0),
                 containing_block_region: FloatRect::new(0.0, 100.0, 800.0, 50.0),
-                needs_parent_offset_adjustment: true,
+                containing_block_sticky: Some(header_node),
                 inset_top: Some(20.0),
                 ..StickyData::unconstrained(
                     viewport_scroll_node,
@@ -1305,6 +1360,48 @@ mod tests {
         assert_eq!(
             resolve(50.0),
             vec![(header_node, point(0.0, 0.0)), (bar_node, point(0.0, 0.0))]
+        );
+    }
+
+    #[test]
+    fn sticky_containing_block_outside_the_parent_sticky_does_not_move_with_it() {
+        let mut tree = identity_tree();
+        let viewport_scroll_node = tree.append_spatial(scroll(), VISUAL_VIEWPORT_NODE_INDEX);
+        // A 50px table header 100px down the document, within a 200px table.
+        let header_node = tree.append_spatial(
+            SpatialData::Sticky(StickyData {
+                position_relative_to_scroller: point(0.0, 100.0),
+                border_box_size: size(50.0, 50.0),
+                scrollport_size: size(100.0, 200.0),
+                containing_block_region: FloatRect::new(0.0, 100.0, 50.0, 200.0),
+                inset_top: Some(25.0),
+                ..StickyData::unconstrained(viewport_scroll_node, None, NO_SCROLL_STATE_SLOT, NodeSlotId::INVALID)
+            }),
+            viewport_scroll_node,
+        );
+        // A cell in the header, whose containing block is the same table rather than the header.
+        let cell_node = tree.append_spatial(
+            SpatialData::Sticky(StickyData {
+                position_relative_to_scroller: point(0.0, 100.0),
+                border_box_size: size(50.0, 50.0),
+                scrollport_size: size(100.0, 200.0),
+                containing_block_region: FloatRect::new(0.0, 100.0, 50.0, 200.0),
+                inset_top: Some(25.0),
+                ..StickyData::unconstrained(
+                    viewport_scroll_node,
+                    Some(header_node),
+                    NO_SCROLL_STATE_SLOT,
+                    NodeSlotId::INVALID,
+                )
+            }),
+            header_node,
+        );
+
+        // The header pins to the table's bottom edge, and the cell must not move past it.
+        let scroll_offsets = [FloatPoint::default(), point(0.0, -250.0)];
+        assert_eq!(
+            tree.resolve_sticky_offsets(&scroll_offsets),
+            vec![(header_node, point(0.0, 150.0)), (cell_node, point(0.0, 0.0))]
         );
     }
 
@@ -1552,12 +1649,10 @@ mod tests {
             context,
             ..DisplayListCommandRun::default()
         };
-        assert!(tree.display_list_references_only_live_nodes(&[run(context_of(live_spatial, live_context))]));
-        assert!(tree.display_list_references_only_live_nodes(&[run(ContextRef::spatial_only(live_spatial))]));
-        assert!(!tree.display_list_references_only_live_nodes(&[run(ContextRef::spatial_only(dead_spatial))]));
-        assert!(
-            !tree.display_list_references_only_live_nodes(&[run(context_of(live_spatial, context_of_dead_effect))])
-        );
+        assert!(tree.display_list_contexts_are_valid(&[run(context_of(live_spatial, live_context))]));
+        assert!(tree.display_list_contexts_are_valid(&[run(ContextRef::spatial_only(live_spatial))]));
+        assert!(!tree.display_list_contexts_are_valid(&[run(ContextRef::spatial_only(dead_spatial))]));
+        assert!(!tree.display_list_contexts_are_valid(&[run(context_of(live_spatial, context_of_dead_effect))]));
     }
 
     #[test]

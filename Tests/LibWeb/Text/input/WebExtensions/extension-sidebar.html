@@ -1,0 +1,31 @@
+<!doctype html>
+<script src="../include.js"></script>
+<script src="message-queue.js"></script>
+<script>
+    promiseTest(async () => {
+        const { id, uuid } = JSON.parse(await internals.loadTestExtension("sidebar"));
+        try {
+            const { nextMessage } = messageQueue();
+            const iframe = document.createElement("iframe");
+            iframe.src = `moz-extension://${uuid}/war/sidebar.html`;
+            document.body.appendChild(iframe);
+            const owner = await nextMessage(message => message.ready);
+            const action = JSON.parse(await internals.extensionActionState(id));
+            println(`Sidebar title: ${action?.title}`);
+            const error = await internals.clickExtensionAction(id);
+            if (error) throw new Error(error);
+            const { windowId, ...panel } = await nextMessage(message => message.panel);
+            println(JSON.stringify(panel));
+            println(`Panel shares the tab's window: ${windowId === owner.windowId}`);
+            iframe.contentWindow.postMessage("open-link", "*");
+            const { target } = await nextMessage(message => "target" in message);
+            const closeError = await internals.clickExtensionAction(id);
+            if (closeError) throw new Error(closeError);
+            iframe.contentWindow.postMessage({ target }, "*");
+            const { survived } = await nextMessage(message => "survived" in message);
+            println(`Link opened in a tab that outlives the sidebar: ${survived}`);
+        } finally {
+            await internals.unloadExtension(id);
+        }
+    });
+</script>

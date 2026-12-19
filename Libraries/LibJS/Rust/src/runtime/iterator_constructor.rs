@@ -18,6 +18,7 @@ use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{call_function_object, get_options_object, ordinary_create_from_constructor};
 use crate::runtime::array::Array;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Completion, Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -63,13 +64,13 @@ impl IteratorConstructor {
                 Self::CLASS,
                 realm,
                 realm.function_prototype(),
-                Some(vm.names.Iterator.as_string().clone()),
+                Some(NAMES.Iterator.as_string().clone()),
             ),
         })
     }
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 27.1.3.2.3 Iterator.prototype Iterator.prototype, https://tc39.es/ecma262/#sec-iterator.prototype
         object.define_direct_property(
@@ -152,7 +153,7 @@ impl IteratorConstructor {
 
         // 4. Let gen be CreateIteratorFromClosure(closure, "Iterator Helper", %IteratorHelperPrototype%, « [[UnderlyingIterators]] »).
         // 5. Set gen.[[UnderlyingIterators]] to a new empty List.
-        let gen_ = IteratorHelper::create(vm, realm, &MarkedVec::new(vm), closure);
+        let gen_ = IteratorHelper::create(vm, realm, closure);
 
         // 6. Return gen.
         Ok(Value::from_object(gen_))
@@ -263,7 +264,7 @@ impl IteratorConstructor {
         }
 
         // 13. Let iterCount be the number of elements in iters.
-        let iterator_count = zip_iterator.open_iterator_count();
+        let iterator_count = zip_iterator.open_iterator_count.get();
 
         // 14. If mode is "longest", then
         if mode == ZipMode::Longest {
@@ -415,7 +416,7 @@ impl IteratorConstructor {
         }
 
         // 13. Let iterCount be the number of elements in iters.
-        let iterator_count = zip_iterator.open_iterator_count();
+        let iterator_count = zip_iterator.open_iterator_count.get();
 
         // 14. If mode is "longest", then
         if mode == ZipMode::Longest {
@@ -592,7 +593,7 @@ pub struct ZipIterator {
     #[gc(untraced)]
     mode: ZipMode,
     iterators: GcRefCell<Vec<Option<Gc<IteratorRecord>>>>,
-    open_iterators: GcRefCell<Vec<Gc<IteratorRecord>>>,
+    open_iterator_count: Cell<usize>,
     keys: GcRefCell<Vec<PropertyKey>>,
     padding: GcRefCell<Vec<Value>>,
     finish_results: Cell<Option<ZipFinishResults>>,
@@ -603,7 +604,6 @@ define_cell!(ZipIterator, Other, finalize: finalize);
 impl Finalize for ZipIterator {
     fn finalize(&self) {
         drop(self.iterators.replace(Vec::new()));
-        drop(self.open_iterators.replace(Vec::new()));
         drop(self.keys.replace(Vec::new()));
         drop(self.padding.replace(Vec::new()));
     }
@@ -616,7 +616,7 @@ impl ZipIterator {
             realm,
             mode,
             iterators: GcRefCell::new(Vec::new()),
-            open_iterators: GcRefCell::new(Vec::new()),
+            open_iterator_count: Cell::new(0),
             keys: GcRefCell::new(Vec::new()),
             padding: GcRefCell::new(Vec::new()),
             finish_results: Cell::new(None),
@@ -637,7 +637,7 @@ impl ZipIterator {
         let results = MarkedVec::new(vm);
 
         // ii. Assert: openIters is not empty.
-        assert!(self.open_iterator_count() != 0);
+        assert!(self.open_iterator_count.get() != 0);
 
         // iii. For each integer i such that 0 ≤ i < iterCount, in ascending order, do
         for i in 0..iterator_count {
@@ -664,7 +664,7 @@ impl ZipIterator {
                     let step_value = match step_value_result {
                         Err(throw) => {
                             // i. Remove iter from openIters.
-                            self.remove_iterator_from_open_iterators(vm, iterator);
+                            self.finish_iterator(vm, i);
 
                             // ii. Return ? IteratorCloseAll(openIters, result).
                             return self.close_all_open_iterators(vm, throw.into());
@@ -678,7 +678,7 @@ impl ZipIterator {
                         Some(step_value) => result = step_value,
                         None => {
                             // i. Remove iter from openIters.
-                            self.remove_iterator_from_open_iterators(vm, iterator);
+                            self.finish_iterator(vm, i);
 
                             match self.mode {
                                 // ii. If mode is "shortest", then
@@ -713,7 +713,7 @@ impl ZipIterator {
                                         let open = match step_result {
                                             Err(throw) => {
                                                 // i. Remove iters[k] from openIters.
-                                                self.remove_iterator_from_open_iterators(vm, iterator_k);
+                                                self.finish_iterator(vm, k);
 
                                                 // ii. Return ? IteratorCloseAll(openIters, open).
                                                 return self.close_all_open_iterators(vm, throw.into());
@@ -725,7 +725,7 @@ impl ZipIterator {
                                         // v. If open is DONE, then
                                         if matches!(open, IterationResult::Done) {
                                             // i. Remove iters[k] from openIters.
-                                            self.remove_iterator_from_open_iterators(vm, iterator_k);
+                                            self.finish_iterator(vm, k);
                                         }
                                         // vi. Else,
                                         else {
@@ -747,13 +747,12 @@ impl ZipIterator {
                                 ZipMode::Longest => {
                                     // 1. Assert: mode is "longest".
                                     // 2. If openIters is empty, return ReturnCompletion(undefined).
-                                    if self.open_iterator_count() == 0 {
+                                    if self.open_iterator_count.get() == 0 {
                                         return Ok(HelperIterationResult::new(Value::UNDEFINED, true));
                                     }
 
                                     // 3. Set iters[i] to null.
-                                    self.iterators.borrow_mut(vm)[i] = None;
-
+                                    // OPTIMIZATION: Clearing the slot in step i also removes it from openIters.
                                     // 4. Set result to padding[i].
                                     result = self.padding.borrow()[i];
                                 }
@@ -771,25 +770,18 @@ impl ZipIterator {
         let results_array = self.finish_results(vm, &results);
 
         // v. Let completion be Completion(Yield(results)).
-        Ok(HelperIterationResult::new(results_array, false))
-    }
-
-    pub fn on_abrupt_completion(&self, vm: &Vm, completion: Completion) -> ThrowCompletionOr<Value> {
         // vi. IfAbruptCloseIterators(completion, openIters).
-        iterator_close_all(vm, &self.open_iterators(vm), completion).into_throw_completion_or()
+        // NB: IteratorHelper handles the abrupt completion when it resumes the closure.
+        Ok(HelperIterationResult::new(results_array, false))
     }
 
     /// A copy of openIters, which stays alive while iterators are closed.
     pub fn open_iterators<'vm>(&self, vm: &'vm Vm) -> MarkedVec<'vm, Gc<IteratorRecord>> {
         let open_iterators = MarkedVec::new(vm);
-        for iterator_record in self.open_iterators.borrow().iter() {
+        for iterator_record in self.iterators.borrow().iter().flatten() {
             open_iterators.push(*iterator_record);
         }
         open_iterators
-    }
-
-    fn open_iterator_count(&self) -> usize {
-        self.open_iterators.borrow().len()
     }
 
     fn key_count(&self) -> usize {
@@ -806,7 +798,7 @@ impl ZipIterator {
 
     fn append_iterator(&self, vm: &Vm, iterator: Gc<IteratorRecord>) {
         self.iterators.borrow_mut(vm).push(Some(iterator));
-        self.open_iterators.borrow_mut(vm).push(iterator);
+        self.open_iterator_count.set(self.open_iterator_count.get() + 1);
     }
 
     fn append_key(&self, vm: &Vm, key: PropertyKey) {
@@ -817,11 +809,9 @@ impl ZipIterator {
         self.padding.borrow_mut(vm).push(padding);
     }
 
-    fn remove_iterator_from_open_iterators(&self, vm: &Vm, iterator: Gc<IteratorRecord>) {
-        let mut open_iterators = self.open_iterators.borrow_mut(vm);
-        if let Some(index) = open_iterators.iter().position(|candidate| *candidate == iterator) {
-            open_iterators.remove(index);
-        }
+    fn finish_iterator(&self, vm: &Vm, index: usize) {
+        self.iterators.borrow_mut(vm)[index] = None;
+        self.open_iterator_count.set(self.open_iterator_count.get() - 1);
     }
 
     fn close_all_open_iterators(&self, vm: &Vm, completion: Completion) -> ThrowCompletionOr<HelperIterationResult> {
@@ -862,6 +852,7 @@ impl ZipIterator {
 fn iterator_zip(vm: &Vm, realm: Gc<Realm>, zip_iterator: Gc<ZipIterator>) -> Gc<IteratorHelper> {
     // 1. Let iterCount be the number of elements in iters.
     // 2. Let openIters be a copy of iters.
+    // OPTIMIZATION: The occupied slots of iters represent openIters. Finishing an iterator clears its slot.
 
     // 3. Let closure be a new Abstract Closure with no parameters that captures iters, iterCount, openIters, mode,
     //    padding, and finishResults, and performs the following steps when called:
@@ -870,12 +861,12 @@ fn iterator_zip(vm: &Vm, realm: Gc<Realm>, zip_iterator: Gc<ZipIterator>) -> Gc<
     // 4. Let gen be CreateIteratorFromClosure(closure, "Iterator Helper", %IteratorHelperPrototype%, « [[UnderlyingIterators]] »).
     // 5. Set gen.[[UnderlyingIterators]] to openIters.
     // 6. Return gen.
-    IteratorHelper::create(vm, realm, &zip_iterator.open_iterators(vm), closure)
+    IteratorHelper::create(vm, realm, closure)
 }
 
 fn get_zip_mode(vm: &Vm, options: Gc<Object>) -> ThrowCompletionOr<ZipMode> {
     // 3. Let mode be ? Get(options, "mode").
-    let mode = options.get(vm, &vm.names.mode)?;
+    let mode = options.get(vm, &NAMES.mode)?;
 
     // 4. If mode is undefined, set mode to "shortest".
     if mode.is_undefined() {
@@ -901,7 +892,7 @@ fn get_zip_mode(vm: &Vm, options: Gc<Object>) -> ThrowCompletionOr<ZipMode> {
     vm.throw_completion(
         ErrorKind::TypeError,
         ErrorType::OptionIsNotValidValue,
-        &[&mode, &vm.names.mode],
+        &[&mode, &NAMES.mode],
     )
 }
 
@@ -912,7 +903,7 @@ fn get_padding_option(vm: &Vm, options: Gc<Object>, mode: ZipMode) -> ThrowCompl
     // 7. If mode is "longest", then
     if mode == ZipMode::Longest {
         // a. Set paddingOption to ? Get(options, "padding").
-        let padding_value = options.get(vm, &vm.names.padding)?;
+        let padding_value = options.get(vm, &NAMES.padding)?;
 
         // b. If paddingOption is not undefined and paddingOption is not an Object, throw a TypeError exception.
         if !padding_value.is_undefined() {
@@ -920,7 +911,7 @@ fn get_padding_option(vm: &Vm, options: Gc<Object>, mode: ZipMode) -> ThrowCompl
                 return vm.throw_completion(
                     ErrorKind::TypeError,
                     ErrorType::OptionIsNotValidValue,
-                    &[&padding_value, &vm.names.padding],
+                    &[&padding_value, &NAMES.padding],
                 );
             }
 

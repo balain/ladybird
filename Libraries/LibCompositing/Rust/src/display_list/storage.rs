@@ -7,31 +7,27 @@
 //! A display list as the chunks it is cut into, in paint order: chunks another process sent that passed validation, or
 //! the chunks of a recording this process made, with the visual context tree it was recorded against.
 
-use super::builder::{
-    COMMAND_ALIGNMENT, HEADER_SIZE, RecordedDisplayList, for_each_command, read_command, read_header,
-};
-use super::chunks::{
-    Chunk, ChunkId, DisplayListChunk, TopLevelRecordReachingOutsideRunContext, chunk_id, chunks_of,
-    top_level_records_reaching_outside_run_context,
-};
+use super::builder::{HEADER_SIZE, RecordedDisplayList, for_each_command, read_command, read_header};
+use super::chunks::{Chunk, ChunkId, DisplayListChunk, chunk_id, chunks_of};
 use super::commands::{
     ContextRef, DeclareMaskContent, DisplayListCommandHeader, DisplayListCommandRun, DisplayListCommandType,
     EffectNodeIndex,
 };
-use super::effect_clip_plan::EffectClipPlan;
 use super::ffi_bytes::FfiBytes;
 use super::nested_records::span_bytes;
-use super::placement::RunGroups;
+use super::placement::DepthSorting;
 use super::summary::{DisplayListSummary, summarize, summary_of_pieces};
 use super::tile_keys::{ChunkPlacedInRasterSpace, ContentHash, RecordTable};
 use super::validate::validate_tape;
 use crate::visual_context::VisualContextTree;
 use libipc_rust::wire::{Decode, Encode};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 // Room for the spaces a chunk shows in and those of a moment before, which a scroll that comes back needs again.
 const PLACEMENTS_CACHED_PER_CHUNK: usize = 4;
+type CachedPlacements = [Option<Arc<ChunkPlacedInRasterSpace>>; PLACEMENTS_CACHED_PER_CHUNK];
 
 // Backed by u64 words, as a Vec<u8> does not promise the alignment command structs need.
 struct AlignedBytes {
@@ -65,7 +61,7 @@ impl AlignedBytes {
 }
 
 /// The index of a chunk among the chunks of a list, in paint order.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Encode, Decode)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ChunkIndexInList(pub u32);
 
 /// The index of a run among the runs of a list, in paint order.
@@ -78,7 +74,7 @@ pub struct RunIndexInChunk(pub u32);
 
 /// Where a record is in a display list: the chunk that holds it and its offset in that chunk. Records are painted in
 /// the order of their positions.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Encode, Decode)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ListPosition {
     pub chunk_index: ChunkIndexInList,
     pub offset: u32,
@@ -92,25 +88,23 @@ impl ListPosition {
 
 /// The records of a display list from `begin` up to `end`, which can lie in a later chunk than `begin`. Every record of
 /// the chunks between the two is in the span.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ListSpan {
     pub begin: ListPosition,
     pub end: ListPosition,
 }
 
 impl ListSpan {
+    pub(super) fn of_run(chunk_index: ChunkIndexInList, run: &DisplayListCommandRun) -> Self {
+        Self {
+            begin: ListPosition::new(chunk_index, run.offset),
+            end: ListPosition::new(chunk_index, run.offset + run.size),
+        }
+    }
+
     pub fn contains(&self, position: ListPosition) -> bool {
         self.begin <= position && position < self.end
     }
-}
-
-enum RecordsAndRuns {
-    Copied {
-        records: AlignedBytes,
-        runs: Vec<DisplayListCommandRun>,
-    },
-    // Only where the records start on a boundary that every command struct may start on.
-    SharedWith(Arc<Chunk>),
 }
 
 /// A chunk that display lists hold, named by what it holds: its records in memory aligned for every command struct,
@@ -118,30 +112,23 @@ enum RecordsAndRuns {
 /// shares it, and what is known of the chunk alone is worked out once, for all of them.
 pub struct ListChunk {
     pub id: ChunkId,
-    records_and_runs: RecordsAndRuns,
-    records_reaching_outside_run_context: OnceLock<Vec<TopLevelRecordReachingOutsideRunContext>>,
+    records: AlignedBytes,
+    runs: Vec<DisplayListCommandRun>,
     summary: OnceLock<DisplayListSummary>,
     record_table: OnceLock<RecordTable>,
-    cached_placements_least_recently_used_first: Mutex<Vec<Arc<ChunkPlacedInRasterSpace>>>,
+    cached_placements_most_recently_used_first: Mutex<CachedPlacements>,
 }
 
 impl ListChunk {
-    fn new(id: ChunkId, records_and_runs: RecordsAndRuns) -> Self {
+    fn named_copy(records: AlignedBytes, runs: Vec<DisplayListCommandRun>) -> Self {
         Self {
-            id,
-            records_and_runs,
-            records_reaching_outside_run_context: OnceLock::new(),
+            id: chunk_id(records.as_slice(), &runs, 0),
+            records,
+            runs,
             summary: OnceLock::new(),
             record_table: OnceLock::new(),
-            cached_placements_least_recently_used_first: Mutex::new(Vec::new()),
+            cached_placements_most_recently_used_first: Mutex::default(),
         }
-    }
-
-    fn named_copy(records: AlignedBytes, runs: Vec<DisplayListCommandRun>) -> Self {
-        Self::new(
-            chunk_id(records.as_slice(), &runs, 0),
-            RecordsAndRuns::Copied { records, runs },
-        )
     }
 
     /// The chunk of a copy of `records`, which `runs` name by their offsets from `chunk_start`.
@@ -157,39 +144,12 @@ impl ListChunk {
         )
     }
 
-    /// The chunk of `chunk`, which this process made, with its id. It shares the records and runs of `chunk`, or holds
-    /// a copy of them where the records do not start on a boundary that every command struct may start on.
-    pub fn of_chunk_made_in_this_process(chunk: &Arc<Chunk>) -> Self {
-        if !chunk.records.as_ptr().addr().is_multiple_of(COMMAND_ALIGNMENT) {
-            return Self::new(
-                chunk.id,
-                RecordsAndRuns::Copied {
-                    records: AlignedBytes::copied(&chunk.records),
-                    runs: chunk.runs.clone(),
-                },
-            );
-        }
-        Self::new(chunk.id, RecordsAndRuns::SharedWith(chunk.clone()))
-    }
-
     pub fn records(&self) -> &[u8] {
-        match &self.records_and_runs {
-            RecordsAndRuns::Copied { records, .. } => records.as_slice(),
-            RecordsAndRuns::SharedWith(chunk) => &chunk.records,
-        }
+        self.records.as_slice()
     }
 
     pub fn runs(&self) -> &[DisplayListCommandRun] {
-        match &self.records_and_runs {
-            RecordsAndRuns::Copied { runs, .. } => runs,
-            RecordsAndRuns::SharedWith(chunk) => &chunk.runs,
-        }
-    }
-
-    pub fn run_starting_at(&self, offset: u32) -> Option<&DisplayListCommandRun> {
-        let runs = self.runs();
-        runs.get(runs.partition_point(|run| run.offset < offset))
-            .filter(|run| run.offset == offset)
+        &self.runs
     }
 
     /// The index of the first run whose records end past `offset`, which is the run that holds the record at `offset`
@@ -199,18 +159,17 @@ impl ListChunk {
             .partition_point(|run| run.offset.saturating_add(run.size) <= offset)
     }
 
-    pub fn records_reaching_outside_run_context(&self) -> &[TopLevelRecordReachingOutsideRunContext] {
-        self.records_reaching_outside_run_context
-            .get_or_init(|| top_level_records_reaching_outside_run_context(self.records(), self.runs()))
-    }
-
     pub fn summary(&self) -> &DisplayListSummary {
         self.summary.get_or_init(|| summarize(self.records(), self.runs()))
     }
 
     pub fn record_table(&self) -> &RecordTable {
-        self.record_table
-            .get_or_init(|| RecordTable::new(self.records(), self.runs()))
+        if let Some(table) = self.record_table.get() {
+            return table;
+        }
+        // A synchronous replay can read the chunk while a worker thread keys its tiles.
+        let table = RecordTable::new(self.records(), self.runs());
+        self.record_table.get_or_init(|| table)
     }
 
     /// The cached placement of the chunk's records whose inputs hash to `placement_inputs_hash`, or else the one
@@ -220,23 +179,34 @@ impl ListChunk {
         placement_inputs_hash: ContentHash,
         place: impl FnOnce() -> ChunkPlacedInRasterSpace,
     ) -> (Arc<ChunkPlacedInRasterSpace>, bool) {
-        let mut placements = self
-            .cached_placements_least_recently_used_first
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(index) = placements
-            .iter()
-            .position(|placement| placement.placement_inputs_hash() == placement_inputs_hash)
-        {
-            let placement = placements.remove(index);
-            placements.push(placement.clone());
+        let lock_placements = || {
+            self.cached_placements_most_recently_used_first
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        let find_cached = |placements: &mut CachedPlacements| {
+            let index = placements.iter().position(|slot| {
+                slot.as_ref()
+                    .is_some_and(|placement| placement.placement_inputs_hash() == placement_inputs_hash)
+            })?;
+            if index != 0 {
+                placements[..=index].rotate_right(1);
+            }
+            placements[0].clone()
+        };
+        if let Some(placement) = find_cached(&mut lock_placements()) {
             return (placement, false);
         }
+        // A synchronous frame can place the same chunk independently of a keying job.
         let placement = Arc::new(place());
-        if placements.len() == PLACEMENTS_CACHED_PER_CHUNK {
-            placements.remove(0);
+        let mut placements = lock_placements();
+        if let Some(placement) = find_cached(&mut placements) {
+            return (placement, false);
         }
-        placements.push(placement.clone());
+        placements.rotate_right(1);
+        let evicted = placements[0].replace(placement.clone());
+        drop(placements);
+        drop(evicted);
         (placement, true)
     }
 
@@ -257,13 +227,8 @@ pub struct DisplayListStorage {
     chunks_in_paint_order: Vec<Arc<ListChunk>>,
     first_run_index_of_each_chunk_then_run_count: Vec<u32>,
     tree_if_recorded_in_this_process: Option<Arc<VisualContextTree>>,
-    // Lists replay against trees of one structural epoch only, so one plan serves every replay.
-    effect_clip_plan: OnceLock<EffectClipPlan>,
-    // One epoch fixes the tree structure run groups follow, but transforms decide which 3D sorting contexts sort their
-    // planes by depth. The samples of a tree sort the same contexts unless a transform animation animates a plane of
-    // one, so the groups are kept with the copy of the tree without the samples of the compositor's animations that
-    // they were found to hold for, and found to hold again only for the samples of such an animation.
-    cached_run_groups: Mutex<Option<(u64, Arc<RunGroups>)>>,
+    // A transform animation can change which 3D contexts sort their planes by depth between samples.
+    cached_depth_sorting: Mutex<Option<(u64, Arc<DepthSorting>)>>,
     summary: OnceLock<DisplayListSummary>,
     declaration_of_mask_content_by_mask_effect: OnceLock<HashMap<EffectNodeIndex, ListPosition>>,
 }
@@ -284,8 +249,7 @@ impl DisplayListStorage {
             chunks_in_paint_order,
             first_run_index_of_each_chunk_then_run_count,
             tree_if_recorded_in_this_process,
-            effect_clip_plan: OnceLock::new(),
-            cached_run_groups: Mutex::new(None),
+            cached_depth_sorting: Mutex::new(None),
             summary: OnceLock::new(),
             declaration_of_mask_content_by_mask_effect: OnceLock::new(),
         })
@@ -312,6 +276,21 @@ impl DisplayListStorage {
     pub fn recorded(recorded: &RecordedDisplayList, visual_context_tree: Arc<VisualContextTree>) -> Arc<Self> {
         Self::new(
             chunks_of_recording(&recorded.bytes, &recorded.command_runs, &recorded.chunks),
+            Some(visual_context_tree),
+        )
+    }
+
+    /// The list of a recording this process made of `chunks`, one after another, against `visual_context_tree`: the
+    /// list `recorded` makes of the tape of those chunks, without putting the tape together first.
+    pub fn recorded_chunks<'a>(
+        chunks: impl Iterator<Item = &'a Chunk>,
+        visual_context_tree: Arc<VisualContextTree>,
+    ) -> Arc<Self> {
+        Self::new(
+            chunks
+                .filter(|chunk| !chunk.runs.is_empty())
+                .map(|chunk| Arc::new(ListChunk::copied(&chunk.records, &chunk.runs, 0)))
+                .collect(),
             Some(visual_context_tree),
         )
     }
@@ -390,6 +369,34 @@ impl DisplayListStorage {
         )
     }
 
+    /// Split a range of list runs into the nonempty ranges it holds in successive chunks.
+    pub(super) fn parts_of_run_range(
+        &self,
+        runs: Range<usize>,
+    ) -> impl Iterator<Item = (ChunkIndexInList, Range<u32>)> + '_ {
+        let (first_chunk, _) = self.chunk_of_run(runs.start);
+        self.first_run_index_of_each_chunk_then_run_count
+            .windows(2)
+            .enumerate()
+            .skip(first_chunk.0 as usize)
+            .take_while(move |(_, bounds)| (bounds[0] as usize) < runs.end)
+            .filter_map(move |(index, bounds)| {
+                let start = (runs.start as u32).saturating_sub(bounds[0]);
+                let end = (runs.end as u32).min(bounds[1]) - bounds[0];
+                (start < end).then_some((ChunkIndexInList(index as u32), start..end))
+            })
+    }
+
+    /// Locate a run whose chunk is already known from its record.
+    pub(super) fn run_in_known_chunk(
+        &self,
+        chunk: ChunkIndexInList,
+        run: RunIndexInList,
+    ) -> (&ListChunk, RunIndexInChunk) {
+        let run = RunIndexInChunk(run.0 - self.first_run_of_chunk(chunk) as u32);
+        (self.chunk(chunk), run)
+    }
+
     pub fn run(&self, run_index: usize) -> &DisplayListCommandRun {
         let (chunk_index, run_index_in_chunk) = self.chunk_of_run(run_index);
         &self.chunk(chunk_index).runs()[run_index_in_chunk]
@@ -399,10 +406,7 @@ impl DisplayListStorage {
     pub fn span_of_run(&self, run_index: usize) -> ListSpan {
         let (chunk_index, run_index_in_chunk) = self.chunk_of_run(run_index);
         let run = &self.chunk(chunk_index).runs()[run_index_in_chunk];
-        ListSpan {
-            begin: ListPosition::new(chunk_index, run.offset),
-            end: ListPosition::new(chunk_index, run.offset + run.size),
-        }
+        ListSpan::of_run(chunk_index, run)
     }
 
     /// The span of every record of the list.
@@ -460,16 +464,17 @@ impl DisplayListStorage {
     /// Where the list declares the content of the mask `mask_effect`, if it does. A mask composites the content of
     /// its last declaration, wherever in the list that is.
     pub fn declaration_of_mask_content(&self, mask_effect: EffectNodeIndex) -> Option<ListPosition> {
-        self.declaration_of_mask_content_by_mask_effect
-            .get_or_init(|| {
-                self.summary()
-                    .mask_declarations
-                    .iter()
-                    .map(|declaration| (declaration.mask_effect, declaration.record.position))
-                    .collect()
-            })
-            .get(&mask_effect)
-            .copied()
+        let declarations = &self.declaration_of_mask_content_by_mask_effect;
+        if let Some(declarations) = declarations.get() {
+            return declarations.get(&mask_effect).copied();
+        }
+        let by_effect = self
+            .summary()
+            .mask_declarations
+            .iter()
+            .map(|declaration| (declaration.mask_effect, declaration.record.position))
+            .collect();
+        declarations.get_or_init(|| by_effect).get(&mask_effect).copied()
     }
 
     /// The records the mask `mask_effect` composites as its content, if the list declares any.
@@ -478,40 +483,37 @@ impl DisplayListStorage {
         Some(span_bytes(payload, read_command::<DeclareMaskContent>(payload).content))
     }
 
-    pub fn effect_clip_plan(&self, tree: &VisualContextTree) -> &EffectClipPlan {
-        self.effect_clip_plan.get_or_init(|| {
-            EffectClipPlan::new(tree, self.runs()).expect("a display list's runs name live nodes of its tree")
-        })
-    }
-
-    /// Whether `tree` can take the place of the tree the list was paired with: the plan of the clips of its effects
-    /// that the list keeps, if it keeps one yet, is the plan of the list under `tree` too. A tree from another process
-    /// can claim the structural epoch of the list and still nest its effects otherwise.
-    pub fn effect_clip_plan_holds_under(&self, tree: &VisualContextTree) -> bool {
-        let Some(kept_plan) = self.effect_clip_plan.get() else {
-            return true;
-        };
-        EffectClipPlan::new(tree, self.runs()).is_some_and(|plan| plan.places_effects_as(kept_plan))
-    }
-
-    pub fn run_groups(&self, tree: &VisualContextTree) -> Arc<RunGroups> {
-        let mut cached_run_groups = self.cached_run_groups.lock().unwrap_or_else(PoisonError::into_inner);
-        let tree_copy_without_animation_samples = tree.copy_without_animation_samples();
-        if let Some((tree_copy, run_groups)) = cached_run_groups.as_mut()
-            && ((*tree_copy == tree_copy_without_animation_samples
-                && !tree.transform_animation_animates_plane_of_sorting_context())
-                || run_groups.match_depth_sorting_roots(&tree.roots_of_contexts_sorting_planes_by_depth()))
-        {
-            *tree_copy = tree_copy_without_animation_samples;
-            return run_groups.clone();
+    /// The effects that replay enters, including the root group even for an empty list.
+    pub fn effects_entered(&self, tree: &VisualContextTree) -> Vec<bool> {
+        let mut entered = vec![false; tree.effect_nodes.len()];
+        for &effect in tree.root_isolation_effect.iter().chain(&self.summary().effects_of_runs) {
+            for ancestor in tree.effect_chain_from(effect) {
+                if std::mem::replace(&mut entered[ancestor.0 as usize], true) {
+                    break;
+                }
+            }
         }
-        cached_run_groups
-            .insert((
-                tree_copy_without_animation_samples,
-                Arc::new(RunGroups::new(tree, self.runs())),
-            ))
-            .1
-            .clone()
+        entered
+    }
+
+    pub fn depth_sorting(&self, tree: &VisualContextTree) -> Arc<DepthSorting> {
+        let lock_depth_sorting = || self.cached_depth_sorting.lock().unwrap_or_else(PoisonError::into_inner);
+        let cached = lock_depth_sorting().clone();
+        let tree_copy_without_animation_samples = tree.copy_without_animation_samples();
+        if let Some((tree_copy, depth_sorting)) = &cached
+            && *tree_copy == tree_copy_without_animation_samples
+            && !tree.transform_animation_animates_plane_of_sorting_context()
+        {
+            return depth_sorting.clone();
+        }
+        let current = DepthSorting::new(tree);
+        let depth_sorting = cached
+            .map(|(_, depth_sorting)| depth_sorting)
+            .filter(|depth_sorting| **depth_sorting == current)
+            .unwrap_or_else(|| Arc::new(current));
+        let replaced = lock_depth_sorting().replace((tree_copy_without_animation_samples, depth_sorting.clone()));
+        drop(replaced);
+        depth_sorting
     }
 
     /// Visits the compositor metadata commands of the runs that hold any, with the context of their run and their
@@ -707,8 +709,28 @@ mod tests {
     }
 
     #[test]
+    fn an_unused_effect_keeps_its_output_clip_without_being_entered_by_replay() {
+        use super::super::test_fixtures::{chunk_of, effects, tree_with_root_isolation_effect};
+        use crate::visual_context::{ClipNodeData, VisualContextNodeSink};
+        use libgfx_rust::{CompositingAndBlendingOperator, FloatRect};
+
+        let (mut tree, root) = tree_with_root_isolation_effect(1.0);
+        let clipped = tree.append_clip_node_under(root, ClipNodeData::rect_clip(FloatRect::new(0.0, 0.0, 8.0, 8.0)));
+        let group = effects(0.5, CompositingAndBlendingOperator::Normal);
+        let outer = tree.append_effect_node_under(clipped, group.clone());
+        let nested = tree.append_effect_node_under(outer, group.clone());
+        let unused = tree.append_effect_node_under(clipped, group);
+        let list = DisplayListStorage::of_chunks(vec![chunk_of(fill_rect(0), nested)]).unwrap();
+        let entered = list.effects_entered(&tree);
+        assert!(entered[root.effect.0 as usize]);
+        assert!(entered[outer.effect.0 as usize]);
+        assert!(entered[nested.effect.0 as usize]);
+        assert!(!entered[unused.effect.0 as usize]);
+        assert_eq!(tree.effect_output_clip(unused.effect), clipped.clip);
+    }
+
+    #[test]
     fn chunks_packed_for_transport_come_back_as_the_chunks_of_the_list_they_make() {
-        use crate::display_list::chunks::ReachOutsideRunContext;
         use crate::display_list::commands::{CanvasId, ClipNodeIndex, DrawCanvas, SpatialNodeIndex};
         use libgfx_rust::ScalingMode;
         let context = |spatial| ContextRef {
@@ -740,7 +762,6 @@ mod tests {
             &[],
             context(2),
         );
-        let scrollbar_offset_in_second_chunk = builder.byte_size() as u32;
         builder.append(
             &scroll_bar(SpatialNodeIndex(3), IntRect::new(90, 0, 10, 100)),
             &[],
@@ -781,44 +802,9 @@ mod tests {
             ListPosition::new(ChunkIndexInList(1), canvas_offset_in_second_chunk)
         );
         assert_eq!(list.summary().live_content_records[1].record.run_index, 4);
-        assert!(
-            list.chunk(ChunkIndexInList(0))
-                .records_reaching_outside_run_context()
-                .is_empty()
-        );
-        assert_eq!(
-            list.chunk(ChunkIndexInList(1)).records_reaching_outside_run_context(),
-            [TopLevelRecordReachingOutsideRunContext {
-                record_offset: scrollbar_offset_in_second_chunk,
-                run_index: 3,
-                reach_outside_run_context: ReachOutsideRunContext::ScrollbarThumbFollowsScrollOffsetOf(
-                    SpatialNodeIndex(3)
-                ),
-            }]
-        );
-
         // Sizes that leave bytes over or claim more than the buffer holds are refused.
         assert!(receive_packed_chunks(&packed, &sizes[..1]).is_err());
         assert!(receive_packed_chunks(&packed[..packed.len() - 8], &sizes).is_err());
-    }
-
-    #[test]
-    fn a_chunk_made_in_this_process_keeps_its_id_and_its_records_stay_aligned() {
-        let mut builder = DisplayListBuilder::new();
-        builder.append(&fill_rect(0), &[], ContextRef::default());
-        builder.append(&fill_rect(10), &[], ContextRef::default());
-        let chunk = Arc::new(builder.take_chunk());
-        let list_chunk = ListChunk::of_chunk_made_in_this_process(&chunk);
-        let copy = ListChunk::copied(&chunk.records, &chunk.runs, 0);
-        assert_eq!(list_chunk.id, copy.id);
-        assert_eq!(list_chunk.records(), copy.records());
-        assert_eq!(list_chunk.runs(), copy.runs());
-        assert_eq!(list_chunk.summary(), copy.summary());
-        assert!(list_chunk.records().as_ptr().addr().is_multiple_of(COMMAND_ALIGNMENT));
-        // Records that start where every command struct may are shared, not copied.
-        if chunk.records.as_ptr().addr().is_multiple_of(COMMAND_ALIGNMENT) {
-            assert_eq!(list_chunk.records().as_ptr(), chunk.records.as_ptr());
-        }
     }
 
     #[test]
@@ -845,9 +831,15 @@ mod tests {
     #[test]
     fn a_plane_the_tree_turns_out_of_its_context_is_sorted_by_depth_in_a_sample_its_planar_animation_leaves_alone() {
         use crate::animation_timing::TimeValue;
-        use crate::display_list::test_fixtures::{
-            GREEN, ListOfOneChunk, fill, transform, transform_animation_of, tree_with_root_isolation_effect,
+        use crate::display_list::layers::{LayerStack, LayeringObstacles};
+        use crate::display_list::placement::{
+            RasterSpaceGeometry, RasterSpaceIndex, RasterSpaces, WhatEverySpaceOfTreeShares,
         };
+        use crate::display_list::test_fixtures::{
+            GREEN, ListOfOneChunk, NO_FRAME_STATE, VIEWPORT, fill, transform, transform_animation_of,
+            tree_with_root_isolation_effect,
+        };
+        use crate::display_list::tile_keys::{TileKeyingOfList, TileKeyingOfRasterSpace};
         use crate::host::FfiVisualAnimationTransformOperationKind;
         use crate::visual_context::{SpatialData, TransformData};
 
@@ -890,10 +882,36 @@ mod tests {
 
         let sliding = tree.with_visual_animation_samples(450_000_000);
         assert!(!sliding.sorts_planes_by_depth());
-        assert!(!storage.run_groups(&sliding).run_is_sorted_by_depth(1));
+        assert!(!storage.depth_sorting(&sliding).run_is_sorted_by_depth(storage.run(1)));
 
         let before_the_slide = tree.with_visual_animation_samples(0);
         assert!(before_the_slide.sorts_planes_by_depth());
-        assert!(storage.run_groups(&before_the_slide).run_is_sorted_by_depth(1));
+        assert!(
+            storage
+                .depth_sorting(&before_the_slide)
+                .run_is_sorted_by_depth(storage.run(1))
+        );
+
+        let stack = LayerStack::one_layer_replaying_whole_list(
+            VIEWPORT,
+            storage.run_count(),
+            None,
+            LayeringObstacles::default(),
+        );
+        let spaces = RasterSpaces::of_spaces(&sliding, stack.spaces.clone());
+        let geometry = RasterSpaceGeometry::new(
+            &sliding,
+            &spaces,
+            RasterSpaceIndex::VIEWPORT,
+            Arc::default(),
+            &WhatEverySpaceOfTreeShares::of(&sliding),
+        );
+        let list = TileKeyingOfList::new(&storage, &sliding, &stack, NO_FRAME_STATE);
+        let binding = TileKeyingOfRasterSpace::new(&list, &geometry).bind_layer(&stack, stack.base_layer);
+        assert!(!binding.binding_reads_same_depth_sorting(
+            &storage,
+            &storage.depth_sorting(&sliding),
+            &storage.depth_sorting(&before_the_slide),
+        ));
     }
 }

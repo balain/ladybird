@@ -1419,6 +1419,15 @@ def write_cpp_enum_codec(out: TextIO, declaration: Declaration) -> None:
     name = declaration.name
     underlying_type = declaration.underlying_type
 
+    existing_checks = ""
+    if declaration.is_existing_cpp():
+        existing_checks = f"    static_assert(sizeof(UnderlyingType<{name}>) == sizeof({underlying_type}));\n"
+        if not declaration.gives_values():
+            existing_checks += "".join(
+                f"    static_assert(to_underlying({name}::{member.name}) == {index});\n"
+                for index, member in enumerate(declaration.members)
+            )
+
     if declaration.gives_values():
         # NB: Rust takes the numbers from the declaration, so they must be the ones C++ has.
         number_format = "#x" if declaration.is_flags() else "d"
@@ -1447,7 +1456,7 @@ ErrorOr<{name}> decode(Decoder& decoder)
 template<>
 ErrorOr<void> encode(Encoder& encoder, {name} const& value)
 {{
-{checks}    switch (value) {{
+{existing_checks}{checks}    switch (value) {{
 """)
         for member in declaration.members:
             out.write(f"    case {name}::{member.name}:\n")
@@ -1470,12 +1479,12 @@ ErrorOr<{name}> decode(Decoder& decoder)
 """)
         return
 
-    # NB: An enum goes as the position of its value in the declaration, which C++ need not number the same way.
+    # NB: An enum goes as the position of its value in the declaration.
     out.write(f"""
 template<>
 ErrorOr<void> encode(Encoder& encoder, {name} const& value)
 {{
-    switch (value) {{
+{existing_checks}    switch (value) {{
 """)
     for index, member in enumerate(declaration.members):
         out.write(f"    case {name}::{member.name}:\n        return encoder.encode<{underlying_type}>({index});\n")
@@ -1722,8 +1731,9 @@ RUST_BUILTIN_TYPES = {
     "ByteBuffer": "::std::vec::Vec<u8>",
     "Empty": "()",
     "IPC::File": "::libipc_rust::wire::File",
-    # NB: The crate supplies this type, as it does the namespaced ones.
-    "UnixDateTime": "crate::ipc_types::UnixDateTime",
+    "AK::Duration": "::ak::time::Duration",
+    "MonotonicTime": "::ak::time::MonotonicTime",
+    "UnixDateTime": "::ak::time::UnixDateTime",
 }
 
 RUST_KEYWORDS = {
@@ -1846,19 +1856,15 @@ def write_rust_message_struct(out: TextIO, name: str, message_id: int, parameter
     impl ::libipc_rust::wire::EndpointMessage for {pascal_name} {{
         const ENDPOINT_MAGIC: u32 = super::ENDPOINT_MAGIC;
         const MESSAGE_ID: i32 = {message_id};
+        type Endpoint = super::Endpoint;
     }}
 """)
 
 
-def write_rust_stub(out: TextIO, endpoint: Endpoint) -> None:
-    # The receiver of the messages that Rust decodes, as the C++ stub of the endpoint is of the others: one method
-    # for each message, which takes the message and answers with the response of a synchronous one.
-    received = [message for message in endpoint.messages if message.is_received_in_rust()]
-    if not received:
-        return
-
+def write_rust_receiver_trait(out: TextIO, name: str, received: List[Message], provided_methods: str = "") -> None:
+    # One method for each message, which takes the message and answers with the response of a synchronous one.
     result = "::std::result::Result"
-    out.write("\n    pub trait Stub {\n")
+    out.write(f"\n    pub trait {name} {{\n")
     for message in received:
         message_type = f"messages::{rust_field_name(pascal_case(message.name))}"
         response_type = "()"
@@ -1868,7 +1874,18 @@ def write_rust_stub(out: TextIO, endpoint: Endpoint) -> None:
             f"        fn {rust_field_name(message.name)}(&mut self, message: {message_type}) -> "
             f"{result}<{response_type}, ::libipc_rust::wire::Misbehavior>;\n"
         )
+    out.write(provided_methods)
     out.write("    }\n")
+
+
+def write_rust_stub(out: TextIO, endpoint: Endpoint) -> None:
+    # The receiver of the messages that Rust decodes, as the C++ stub of the endpoint is of the others.
+    received = [message for message in endpoint.messages if message.is_received_in_rust()]
+    if not received:
+        return
+
+    result = "::std::result::Result"
+    write_rust_receiver_trait(out, "Stub", received)
 
     out.write(f"""
     /// Decodes a message of this endpoint, allowing unused bytes and attachments as C++ does, hands it to the stub, and
@@ -1901,11 +1918,78 @@ def write_rust_stub(out: TextIO, endpoint: Endpoint) -> None:
 """)
 
 
+def write_rust_handler(out: TextIO, endpoint: Endpoint) -> None:
+    # The receiver of an endpoint that Rust alone speaks, which a libipc_rust::Dispatcher hands decoded messages to.
+    if any(message.name == "peer_disconnected" for message in endpoint.messages):
+        raise RuntimeError(f"{endpoint.name}::peer_disconnected would shadow the method of the Rust handler")
+
+    result = "::std::result::Result"
+    write_rust_receiver_trait(
+        out,
+        "Handler",
+        endpoint.messages,
+        "        /// Called once, after the last message of the connection.\n        fn peer_disconnected(&mut self) {}\n",
+    )
+    handler = "handler" if endpoint.messages else "_handler"
+    out.write(f"""
+    /// Hands a message to the handler, and answers with the encoded response of a synchronous message.
+    pub fn handle<H: Handler + ?Sized>({handler}: &mut H, message: Message) -> {result}<::std::option::Option<::libipc_rust::wire::EncodedMessage>, ::libipc_rust::wire::DispatchError> {{
+        match message {{
+""")
+    for message in endpoint.messages:
+        variant = rust_field_name(pascal_case(message.name))
+        method = rust_field_name(message.name)
+        out.write(f"            Message::{variant}(message) => {{\n")
+        if message.is_synchronous:
+            out.write(f"                let response = handler.{method}(message)?;\n")
+            out.write(
+                f"                {result}::Ok(::std::option::Option::Some("
+                "::libipc_rust::wire::EndpointMessage::encode_message(response)?))\n"
+            )
+        else:
+            out.write(f"                handler.{method}(message)?;\n")
+            out.write(f"                {result}::Ok(::std::option::Option::None)\n")
+        out.write("            }\n")
+    responses = [
+        f"Message::{rust_field_name(pascal_case(message.response_name()))}(_)"
+        for message in endpoint.messages
+        if message.is_synchronous
+    ]
+    if responses:
+        out.write(
+            f"            {' | '.join(responses)} => "
+            f'{result}::Err(::libipc_rust::wire::Misbehavior("a response sent as a request").into()),\n'
+        )
+    out.write("""        }
+    }
+
+    impl ::libipc_rust::Endpoint for Endpoint {
+        const MAGIC: u32 = ENDPOINT_MAGIC;
+        type Message = Message;
+        type Handler = dyn Handler;
+
+        fn decode(bytes: &[u8], attachments: ::std::vec::Vec<::libipc_rust::Attachment>) -> ::std::result::Result<Message, ::libipc_rust::wire::DecodeError> {
+            Message::decode(bytes, attachments)
+        }
+
+        fn handle(handler: &mut Self::Handler, message: Message) -> ::std::result::Result<::std::option::Option<::libipc_rust::wire::EncodedMessage>, ::libipc_rust::wire::DispatchError> {
+            handle(handler, message)
+        }
+
+        fn peer_disconnected(handler: &mut Self::Handler) {
+            handler.peer_disconnected();
+        }
+    }
+""")
+
+
 def write_rust_endpoint(out: TextIO, endpoint: Endpoint) -> None:
     out.write(f"""
 #[allow(clippy::all, dead_code)]
 pub mod {rust_field_name(snake_case(endpoint.name))} {{
     pub const ENDPOINT_MAGIC: u32 = {endpoint.magic};
+
+    pub struct Endpoint;
 """)
 
     out.write("\n    pub mod messages {\n")
@@ -1927,7 +2011,7 @@ pub mod {rust_field_name(snake_case(endpoint.name))} {{
             write_rust_message_struct(message_output, message.response_name(), message_id, message.outputs)
             if not only_messages_naming_rust:
                 variants.append(rust_field_name(pascal_case(message.response_name())))
-            if message.is_sent_from_rust():
+            if message.is_sent_from_rust() or not only_messages_naming_rust:
                 request_type = rust_field_name(pascal_case(message.name))
                 response_type = rust_field_name(pascal_case(message.response_name()))
                 message_output.write(f"""
@@ -1942,13 +2026,26 @@ pub mod {rust_field_name(snake_case(endpoint.name))} {{
         write_rust_stub(out, endpoint)
         out.write("}\n")
         return
-    if not variants:
-        out.write("}\n")
-        return
     out.write("\n    pub enum Message {\n")
     for variant in variants:
         out.write(f"        {variant}(messages::{variant}),\n")
     out.write("    }\n")
+    if not variants:
+        out.write("""
+    impl Message {
+        pub fn decode(bytes: &[u8], attachments: ::std::vec::Vec<::libipc_rust::Attachment>) -> ::std::result::Result<Self, ::libipc_rust::wire::DecodeError> {
+            let mut decoder = ::libipc_rust::wire::Decoder::new(bytes, attachments);
+            let (magic, _) = ::libipc_rust::wire::decode_message_header(&mut decoder)?;
+            if magic != ENDPOINT_MAGIC {
+                return Err(::libipc_rust::wire::DecodeError::InvalidValue("endpoint magic"));
+            }
+            Err(::libipc_rust::wire::DecodeError::InvalidValue("message ID"))
+        }
+    }
+""")
+        write_rust_handler(out, endpoint)
+        out.write("}\n")
+        return
     out.write("""
     impl Message {
         /// Decodes a message of this endpoint, allowing unused bytes and attachments as C++ does.
@@ -1969,7 +2066,9 @@ pub mod {rust_field_name(snake_case(endpoint.name))} {{
             ::std::result::Result::Ok(message)
         }
 """)
-    out.write("    }\n}\n")
+    out.write("    }\n")
+    write_rust_handler(out, endpoint)
+    out.write("}\n")
 
 
 def rust_field_refusals(member: Parameter, value: str) -> List[FieldRefusal]:

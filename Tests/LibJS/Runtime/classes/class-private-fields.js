@@ -108,6 +108,22 @@ test("private identifier not followed by 'in' throws", () => {
     expect(`class A { #field = 2; method() { return #field in 1; }}`).toEval();
 });
 
+test("a private brand check takes its operand from a conditional expression", () => {
+    class C {
+        #field;
+
+        static check(value, replace) {
+            return [value, #field in (replace ? (value = {}) : value)];
+        }
+    }
+    const instance = new C();
+    for (const replace of [false, true]) {
+        const [original, result] = C.check(instance, replace);
+        expect(original).toBe(instance);
+        expect(result).toBe(!replace);
+    }
+});
+
 test("private identifier followed by 'in' with invalid grammar throws", () => {
     expect(`
 class C {
@@ -148,6 +164,14 @@ class C {
   }
 }
     `).not.toEval();
+});
+
+test("private identifier as the right operand of a binary operator throws", () => {
+    for (const operator of ["**", "*", "+", "<<", "<", "in"]) {
+        expect(`class C { #field; f(o) { return 2 ${operator} #field in o; } }`).not.toEval();
+    }
+    expect(`class C { #field; f(o) { return 2 ** 3 ** #field in o; } }`).not.toEval();
+    expect(`class C { #field; f(o) { return 2 ** (#field in o); } }`).toEval();
 });
 
 test("private identifier followed by 'in' with parenthesized yield is valid", () => {

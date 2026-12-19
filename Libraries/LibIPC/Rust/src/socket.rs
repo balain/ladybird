@@ -13,7 +13,7 @@
 #![allow(unsafe_code)]
 
 use crate::receive_queue::PayloadBytes;
-use crate::shared_memory::create_anonymous_file;
+use libcore_rust::system::create_anonymous_file;
 
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
@@ -307,7 +307,7 @@ mod tests {
             );
         }
 
-        let sparse = std::fs::File::from(crate::shared_memory::create_anonymous_file().unwrap());
+        let sparse = std::fs::File::from(create_anonymous_file().unwrap());
         sparse.set_len(7).unwrap();
         crate::shared_memory::seal(&sparse).unwrap();
         assert_eq!(
@@ -322,6 +322,40 @@ mod tests {
                 io::ErrorKind::InvalidData
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn large_payload_files_are_mapped_unless_in_hugetlbfs() {
+        // NB: Where shared memory is in transparent huge pages, a file this large reports blocks of 2 MiB.
+        let bytes = vec![7; 3 * 1024 * 1024];
+        let file = copy_payload_to_file(&bytes).unwrap();
+        assert_eq!(payload_from_file(file.into(), bytes.len()).unwrap().bytes(), bytes);
+
+        // NB: memfd_create() returns a new descriptor for a NUL-terminated name.
+        let fd = unsafe {
+            libc::memfd_create(
+                c"".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING | libc::MFD_HUGETLB,
+            )
+        };
+        if fd < 0 {
+            return;
+        }
+        // NB: The descriptor is new and nothing else owns it.
+        let huge = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let huge_page_size = std::os::unix::fs::MetadataExt::blksize(&huge.metadata().unwrap());
+        if huge.set_len(huge_page_size).is_err() {
+            return;
+        }
+        crate::shared_memory::seal(&huge).unwrap();
+        assert_eq!(
+            payload_from_file(huge.into(), huge_page_size as usize)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]

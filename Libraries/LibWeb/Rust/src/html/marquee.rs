@@ -7,15 +7,18 @@
 //! The marquee element, https://html.spec.whatwg.org/multipage/obsolete.html#the-marquee-element-2
 //!
 //! A marquee element keeps whether it's turned on, its loop index, and where its contents are in its payload, and takes
-//! each frame of its animation here. C++ builds its internal shadow tree, measures it, moves its contents, and runs the
-//! timer that calls the next frame, which the steps here reach through hooks.
+//! each frame of its animation here, where it also builds its internal shadow tree and moves its contents. C++ runs the
+//! rendering updates that call the next frame, which the steps here reach through hooks.
 
 use core::cell::Cell;
 
 use libgc_api::Trace;
 
 use crate::dom::attributes::set_an_attribute_value;
-use crate::dom::element::Element;
+use crate::dom::cssom_view::{LayoutMetric, offset_size};
+use crate::dom::element::as_element;
+use crate::dom::element_factory;
+use crate::dom::element_factory::CreatedElementName;
 use crate::dom::element_objects::PayloadClass;
 use crate::dom::element_objects::RustPayload;
 use crate::dom::element_objects::payload_class;
@@ -24,15 +27,18 @@ use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::hooks::MarqueeStep;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
+use crate::dom::node_objects::create_text;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::strings::BorrowedString;
-use crate::dom::strings::units_equal_ascii;
+use crate::html::html_element::remove_attribute;
+use crate::html::html_element::set_attribute_value;
 use crate::html::microsyntaxes::code_units;
 use crate::html::microsyntaxes::parse_integer;
 use crate::html::microsyntaxes::parse_non_negative_integer;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::has_attribute;
+use crate::html::select_rendering::append;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -100,13 +106,6 @@ fn marquee_core(marquee: &NodeRef) -> &MarqueeCore {
     unsafe { marquee.payload::<MarqueeCore>() }
 }
 
-fn as_element<'a>(main_thread: &'a MainThread<'_>, marquee: NodeRef) -> Element<'a> {
-    marquee
-        .read(main_thread)
-        .as_element()
-        .expect("a marquee element is an element")
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Behavior {
     Scroll,
@@ -138,7 +137,7 @@ impl Direction {
 fn enumerated_attribute<T: Copy>(
     main_thread: &MainThread<'_>,
     marquee: NodeRef,
-    name: &str,
+    name: usize,
     keywords: &[(&str, T)],
     default: T,
 ) -> T {
@@ -163,7 +162,7 @@ fn behavior(main_thread: &MainThread<'_>, marquee: NodeRef) -> Behavior {
     enumerated_attribute(
         main_thread,
         marquee,
-        "behavior",
+        ak::fly_string_raw!("behavior"),
         &[
             ("scroll", Behavior::Scroll),
             ("slide", Behavior::Slide),
@@ -178,7 +177,7 @@ fn direction(main_thread: &MainThread<'_>, marquee: NodeRef) -> Direction {
     enumerated_attribute(
         main_thread,
         marquee,
-        "direction",
+        ak::fly_string_raw!("direction"),
         &[
             ("left", Direction::Left),
             ("right", Direction::Right),
@@ -191,7 +190,7 @@ fn direction(main_thread: &MainThread<'_>, marquee: NodeRef) -> Direction {
 
 /// The value of the attribute `name` of `marquee` parsed with the rules for parsing non-negative integers, where it has
 /// the attribute and parsing it doesn't return an error.
-fn non_negative_integer_attribute(main_thread: &MainThread<'_>, marquee: NodeRef, name: &str) -> Option<u32> {
+fn non_negative_integer_attribute(main_thread: &MainThread<'_>, marquee: NodeRef, name: usize) -> Option<u32> {
     attribute(as_element(main_thread, marquee), name)
         .and_then(|value| parse_non_negative_integer(&code_units(value.units())))
 }
@@ -200,11 +199,11 @@ fn non_negative_integer_attribute(main_thread: &MainThread<'_>, marquee: NodeRef
 fn scroll_interval(main_thread: &MainThread<'_>, marquee: NodeRef) -> u32 {
     // 1. If the element has a scrolldelay attribute, and parsing its value using the rules for parsing non-negative
     //    integers does not return an error, then let delay be the parsed value. Otherwise, let delay be 85.
-    let delay = non_negative_integer_attribute(main_thread, marquee, "scrolldelay").unwrap_or(85);
+    let delay = non_negative_integer_attribute(main_thread, marquee, ak::fly_string_raw!("scrolldelay")).unwrap_or(85);
 
     // 2. If the element does not have a truespeed attribute, and the delay value is less than 60, then let delay be 60
     //    instead.
-    if !has_attribute(as_element(main_thread, marquee), "truespeed") && delay < 60 {
+    if !has_attribute(as_element(main_thread, marquee), ak::fly_string_raw!("truespeed")) && delay < 60 {
         return 60;
     }
 
@@ -214,12 +213,12 @@ fn scroll_interval(main_thread: &MainThread<'_>, marquee: NodeRef) -> u32 {
 
 /// https://html.spec.whatwg.org/multipage/obsolete.html#marquee-scroll-distance
 fn scroll_distance(main_thread: &MainThread<'_>, marquee: NodeRef) -> u32 {
-    non_negative_integer_attribute(main_thread, marquee, "scrollamount").unwrap_or(6)
+    non_negative_integer_attribute(main_thread, marquee, ak::fly_string_raw!("scrollamount")).unwrap_or(6)
 }
 
 /// https://html.spec.whatwg.org/multipage/obsolete.html#marquee-loop-count
 pub(crate) fn loop_count(main_thread: &MainThread<'_>, marquee: NodeRef) -> i32 {
-    attribute(as_element(main_thread, marquee), "loop")
+    attribute(as_element(main_thread, marquee), ak::fly_string_raw!("loop"))
         .and_then(|value| parse_integer(&code_units(value.units())))
         .filter(|&count| count >= 1)
         .unwrap_or(-1)
@@ -233,11 +232,10 @@ pub(crate) fn set_loop(main_thread: &mut MainThread<'_>, marquee: NodeRef, value
     if value == loop_count(main_thread, marquee) || (value <= 0 && value != -1) {
         return;
     }
-    const LOOP: usize = ak::utf16_short_string_raw("loop").expect("loop is a short string");
     set_an_attribute_value(
         main_thread,
         marquee,
-        LOOP,
+        ak::fly_string_raw!("loop"),
         ak::Utf16String::from_utf8(&value.to_string()),
         0,
         0,
@@ -264,7 +262,7 @@ fn cancel_pending_frame(main_thread: &mut MainThread<'_>, marquee: NodeRef) {
     let core = marquee_core(&marquee);
     core.frame_generation.set(core.frame_generation.get().wrapping_add(1));
     if core.frame_pending.replace(false) {
-        hooks::marquee_step(main_thread, marquee, MarqueeStep::CancelFrame, 0.0, 0);
+        hooks::marquee_step(main_thread, marquee, MarqueeStep::CancelFrame, 0);
     }
 }
 
@@ -277,13 +275,65 @@ fn schedule_frame_if_needed(main_thread: &mut MainThread<'_>, marquee: NodeRef) 
     }
     core.frame_pending.set(true);
     let generation = core.frame_generation.get();
-    hooks::marquee_step(main_thread, marquee, MarqueeStep::ScheduleFrame, 0.0, generation);
+    hooks::marquee_step(main_thread, marquee, MarqueeStep::ScheduleFrame, generation);
+}
+
+/// The style element of the internal shadow tree of a marquee element. The container fills the content area, and a mover
+/// that runs horizontally is as wide as its contents laid out on one line.
+const SHADOW_TREE_STYLE: &str = r#"
+        :host > div {
+            width: 100%;
+            height: 100%;
+        }
+        :host(:not([direction="up" i], [direction="down" i])) > div {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr);
+        }
+        :host(:not([direction="up" i], [direction="down" i])) > div > div {
+            width: max-content;
+        }
+    "#;
+
+/// Gives `marquee` its internal shadow tree, which it does not have yet: its style, then a container that fills its
+/// content box, holding the mover, which holds a slot for its children.
+fn create_shadow_tree(main_thread: &mut MainThread<'_>, marquee: NodeRef) {
+    let document = marquee.document();
+    let shadow_root = hooks::create_user_agent_shadow_root(main_thread, marquee, false);
+
+    let style = element_factory::create_html_element(main_thread, document, CreatedElementName::Style);
+    let style_text = create_text(
+        main_thread,
+        marquee,
+        ak::Utf16String::from_ascii(SHADOW_TREE_STYLE.as_bytes()),
+    );
+    append(main_thread, style, style_text);
+    append(main_thread, shadow_root, style);
+
+    let container = element_factory::create_html_element(main_thread, document, CreatedElementName::Div);
+    let mover = element_factory::create_html_element(main_thread, document, CreatedElementName::Div);
+    let slot = element_factory::create_html_element(main_thread, document, CreatedElementName::Slot);
+    append(main_thread, mover, slot);
+    append(main_thread, container, mover);
+    append(main_thread, shadow_root, container);
+}
+
+/// The mover of the internal shadow tree of `marquee`, which holds the slot for its children. The tree holds its style,
+/// then the container, which holds the mover.
+fn mover(marquee: NodeRef) -> NodeRef {
+    marquee
+        .shadow_root()
+        .and_then(|shadow_root| shadow_root.first_child())
+        .and_then(|style| style.next_sibling())
+        .and_then(|container| container.first_child())
+        .expect("the internal shadow tree of a marquee element holds the mover")
 }
 
 /// The insertion steps of marquee elements.
 pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: NodeRef) {
-    if inserted_node.shadow_root().is_none() {
-        hooks::marquee_step(main_thread, inserted_node, MarqueeStep::CreateShadowTree, 0.0, 0);
+    // OPTIMIZATION: Only a connected element is rendered and runs its animation, so the internal shadow tree is made as
+    //               the element connects, which runs these steps again.
+    if inserted_node.shadow_root().is_none() && inserted_node.is_connected() {
+        create_shadow_tree(main_thread, inserted_node);
     }
     schedule_frame_if_needed(main_thread, inserted_node);
 }
@@ -311,20 +361,23 @@ pub(crate) fn attribute_change_steps(
     if name.namespace().is_some() || !value_changed {
         return;
     }
-    let local_name = name.local_name().units();
+    let local_name = name.local_name().raw_identity();
     // A new behavior or direction starts the animation over.
-    if units_equal_ascii(local_name, "behavior") || units_equal_ascii(local_name, "direction") {
+    if local_name == ak::fly_string_raw!("behavior") || local_name == ak::fly_string_raw!("direction") {
         let core = marquee_core(&element);
         core.position.set(None);
         core.moved_from.set(None);
         core.extents.set(None);
         core.runs_forward.set(true);
-        hooks::marquee_step(main_thread, element, MarqueeStep::ResetPosition, 0.0, 0);
+        // Puts the mover back where its contents lay it out.
+        if element.shadow_root().is_some() {
+            remove_attribute(main_thread, mover(element), &ak::fly_string!("style"));
+        }
     }
     // A new speed moves the contents on from where they are.
-    else if units_equal_ascii(local_name, "scrollamount")
-        || units_equal_ascii(local_name, "scrolldelay")
-        || units_equal_ascii(local_name, "truespeed")
+    else if local_name == ak::fly_string_raw!("scrollamount")
+        || local_name == ak::fly_string_raw!("scrolldelay")
+        || local_name == ak::fly_string_raw!("truespeed")
     {
         marquee_core(&element).moved_from.set(None);
     }
@@ -363,17 +416,23 @@ pub(crate) fn run_frame(main_thread: &mut MainThread<'_>, marquee: NodeRef, gene
     let (container_extent, mover_extent) = match core.extents.get() {
         Some(extents) => extents,
         None => {
-            let extents = if direction.is_vertical() {
-                (
-                    hooks::marquee_step(main_thread, marquee, MarqueeStep::ContainerHeight, 0.0, 0),
-                    hooks::marquee_step(main_thread, marquee, MarqueeStep::MoverHeight, 0.0, 0),
-                )
-            } else {
-                (
-                    hooks::marquee_step(main_thread, marquee, MarqueeStep::ContainerWidth, 0.0, 0),
-                    hooks::marquee_step(main_thread, marquee, MarqueeStep::MoverWidth, 0.0, 0),
-                )
+            // The internal shadow tree holds its style, then the container, which holds the mover. The sizes leave out
+            // transforms, as the translation of the mover does.
+            let container = || {
+                marquee
+                    .shadow_root()
+                    .and_then(|shadow_root| shadow_root.first_child())
+                    .and_then(|style| style.next_sibling())
+                    .expect("a marquee that runs has its internal shadow tree")
             };
+            let mover = || container().first_child().expect("the container holds the mover");
+            let metric = if direction.is_vertical() {
+                LayoutMetric::OffsetHeight
+            } else {
+                LayoutMetric::OffsetWidth
+            };
+            let container_extent = f64::from(offset_size(main_thread, container(), metric));
+            let extents = (container_extent, f64::from(offset_size(main_thread, mover(), metric)));
             core.extents.set(Some(extents));
             extents
         }
@@ -433,12 +492,18 @@ pub(crate) fn run_frame(main_thread: &mut MainThread<'_>, marquee: NodeRef, gene
         }
     };
     core.position.set(Some(position));
-    let move_step = if direction.is_vertical() {
-        MarqueeStep::MoveVertically
+    let position_text = ak::float_format::format_f64(position);
+    let style = if direction.is_vertical() {
+        format!("translate: 0 {position_text}px")
     } else {
-        MarqueeStep::MoveHorizontally
+        format!("translate: {position_text}px")
     };
-    hooks::marquee_step(main_thread, marquee, move_step, position, 0);
+    set_attribute_value(
+        main_thread,
+        mover(marquee),
+        ak::fly_string_raw!("style"),
+        ak::Utf16String::from_ascii(style.as_bytes()),
+    );
 
     if position == end {
         // Once the animation has ended, the user agent is expected to increment the marquee current loop index.
@@ -472,9 +537,7 @@ pub(crate) fn run_frame(main_thread: &mut MainThread<'_>, marquee: NodeRef, gene
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_marquee_run_frame(marquee: &NodeCell, generation: u64, now: f64) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let marquee = unsafe { NodeRef::from_cell(marquee, &main_thread) };
+    let (mut main_thread, marquee) = unsafe { main_thread_and_node(marquee) };
     run_frame(&mut main_thread, marquee, generation, now);
 }
 

@@ -10,8 +10,8 @@
 //! its own index space in `ExecutableFeedback`. Instructions with a property lookup cache record their value feedback
 //! in the slot of their cache instead, which spares them an index.
 //!
-//! Slot indices are encoded as u16. An executable with more sites of one kind than fit in a u16 shares the last slot
-//! between the remaining sites, which only merges their feedback (see `generator::MAX_FEEDBACK_SLOT_COUNT`).
+//! Slot indices are encoded as u16. An executable with more sites of one kind than there are slots shares the last slot
+//! between the remaining sites, which only merges their feedback (see `operand::UNCACHED_SITE`).
 
 use core::cell::{Cell, OnceCell};
 use core::ptr::NonNull;
@@ -28,10 +28,10 @@ use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
 /// How many feedback slots of each kind an executable's bytecode indexes into.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct FeedbackSlotCounts {
-    pub arith: u32,
-    pub value: u32,
-    pub call: u32,
-    pub keyed: u32,
+    pub arith: u16,
+    pub value: u16,
+    pub call: u16,
+    pub keyed: u16,
 }
 
 /// The `count` elements of type T at `offset` in `storage`.
@@ -79,7 +79,7 @@ pub struct ExecutableFeedback {
     call_caches: Box<[CallCache]>,
 }
 
-const _: () = assert!(size_of::<ExecutableFeedback>() == 120);
+const _: () = assert!(size_of::<ExecutableFeedback>() == 112);
 
 impl ExecutableFeedback {
     /// Where the call feedback starts in the storage.
@@ -329,17 +329,19 @@ impl CallFeedback {
             self.forwarded_argument_count.set(argument_count);
             return;
         };
-        if self.forwarding.get() != forwarding as u8 || self.forwarded_argument_count.get() != argument_count {
-            self.flags
-                .set(self.flags.get() | call_feedback_flags::FORWARDED_POLYMORPHIC);
+        let flag = if self.forwarding.get() != forwarding as u8 || self.forwarded_argument_count.get() != argument_count
+        {
+            call_feedback_flags::FORWARDED_POLYMORPHIC
         } else if forwarded_target != target {
-            let flag = if are_closures_of_one_function(forwarded_target, target) {
+            if are_closures_of_one_function(forwarded_target, target) {
                 call_feedback_flags::FORWARDED_CLOSURES
             } else {
                 call_feedback_flags::FORWARDED_POLYMORPHIC
-            };
-            self.flags.set(self.flags.get() | flag);
-        }
+            }
+        } else {
+            return;
+        };
+        self.flags.set(self.flags.get() | flag);
     }
 }
 

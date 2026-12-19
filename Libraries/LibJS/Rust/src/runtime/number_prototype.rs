@@ -12,6 +12,7 @@ use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::construct;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -65,13 +66,13 @@ fn number_to_string_value(vm: &Vm, number_value: Value) -> Value {
 
 impl NumberPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<NumberPrototype> {
-        realm.create_object(vm, |_| NumberPrototype {
+        realm.create_prototype_object(vm, |_| NumberPrototype {
             base: NumberObject::new(vm, realm, Self::CLASS, 0.0, realm.object_prototype()),
         })
     }
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
         let attr = PropertyAttributes::new(Attribute::CONFIGURABLE | Attribute::WRITABLE);
         object.define_native_function(
             vm,

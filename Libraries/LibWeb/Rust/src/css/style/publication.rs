@@ -123,7 +123,7 @@ impl RetainedState {
     ) -> Option<DeclarationScope> {
         self.computed_group_sets
             .holds_an_installed_record(computed::ComputedStyleTarget::new(node, pseudo_kind))
-            .then(|| record.rare().animation_name_scope)
+            .then(|| record.rare().declaration_scopes.animation_name())
     }
 
     /// Whether the host owes an element the engine settled the animation plan its record decides,
@@ -139,12 +139,19 @@ impl RetainedState {
     ) -> bool {
         // An element the host holds no record for, its style cleared under display:none and its
         // animations with it, starts the animations its record names as a first record does.
-        let old = if self.held_style_records.contains(node) { old } else { 0 };
-        self.record_owes_an_animation_plan(old, new, || self.record_declares_animations(new))
-            || (self.css_defined_animations.node_runs_a_css_animation(node)
-                && self
-                    .animation_plan_of_record(node, NO_PSEUDO_ELEMENT, new_record)
-                    .is_some())
+        let old = if old != 0 && self.held_style_records.contains(node) {
+            old
+        } else {
+            0
+        };
+        self.record_owes_an_animation_plan(old, new, || {
+            StyleRecordView::of_host_record(new_record)
+                .longhands()
+                .declares_css_animations()
+        }) || (self.css_defined_animations.node_runs_a_css_animation(node)
+            && self
+                .animation_plan_of_record(node, NO_PSEUDO_ELEMENT, new_record)
+                .is_some())
     }
 
     /// The animation plan `record` decides for an element, or for its pseudo-element `pseudo_kind`,
@@ -168,7 +175,9 @@ impl RetainedState {
             existing_animations,
             |name| {
                 self.animation_keyframes()
-                    .resolve(declaration_scope, element_tree_scope, name)
+                    .resolve(declaration_scope, element_tree_scope, name, |scope, layer| {
+                        self.rules.layer_index(scope, layer)
+                    })
             },
             &mut plan,
         );
@@ -354,6 +363,18 @@ impl RetainedState {
     #[must_use]
     pub(crate) fn holds_no_records_affecting_generated_content(&self) -> bool {
         self.computed_group_sets.holds_no_records_affecting_generated_content()
+    }
+
+    /// Whether no record that an element or a box holds opens or closes quotes in `content`.
+    #[must_use]
+    pub(crate) fn holds_no_records_opening_or_closing_quotes(&self) -> bool {
+        self.computed_group_sets.holds_no_records_opening_or_closing_quotes()
+    }
+
+    /// Whether no node holds any pseudo-element record.
+    #[must_use]
+    pub(crate) fn has_no_pseudo_rows_anywhere(&self) -> bool {
+        self.computed_group_sets.has_no_pseudo_rows_anywhere()
     }
 
     /// What the node and its descendants, those in the shadow trees below it among them, do to the two pieces of
@@ -657,6 +678,12 @@ impl RetainedState {
         self.computed_group_sets.style_record_view(style_record)
     }
 
+    /// Whether the host holds a style for the element `node`: it clears the styles below an element it does not
+    /// display.
+    pub(crate) fn host_holds_style(&self, node: StyleNodeID) -> bool {
+        self.held_style_records.contains(node)
+    }
+
     /// The record the host holds for the live record `style_record`.
     pub(crate) fn host_record(&self, style_record: u64) -> Option<&std::sync::Arc<super::pipeline::Record>> {
         self.computed_group_sets.host_record(style_record)
@@ -706,13 +733,6 @@ impl RetainedState {
 
     pub(crate) fn unpin_style_record(&mut self, style_record: u64) {
         self.computed_group_sets.unpin_style_record(style_record);
-    }
-
-    pub(crate) fn current_color_dependent_group_mask(longhands: ViewLonghands<'_>) -> Option<u32> {
-        let dependencies = computed::ComputedGroupSets::current_color_dependency_mask(longhands);
-        let caret_color_group = computed_group_output_mask(crate::css::property_metadata::property_id::CARET_COLOR)?;
-        let accent_color_group = computed_group_output_mask(crate::css::property_metadata::property_id::ACCENT_COLOR)?;
-        Some(dependencies | caret_color_group | accent_color_group)
     }
 
     pub(crate) fn remove_computed_pseudo(
@@ -930,6 +950,15 @@ pub(super) mod pseudo_kind {
             kind,
             SEARCH_TEXT | SEARCH_TEXT_CURRENT | SELECTION | SPELLING_ERROR | HIGHLIGHT
         )
+    }
+
+    /// https://drafts.csswg.org/css-view-transitions-1/#named-view-transition-pseudo
+    pub(in crate::css::style) const fn is_named_view_transition(kind: u8) -> bool {
+        use crate::css::selector::PseudoElementType;
+        kind == PseudoElementType::ViewTransitionGroup as u8
+            || kind == PseudoElementType::ViewTransitionImagePair as u8
+            || kind == PseudoElementType::ViewTransitionOld as u8
+            || kind == PseudoElementType::ViewTransitionNew as u8
     }
 }
 

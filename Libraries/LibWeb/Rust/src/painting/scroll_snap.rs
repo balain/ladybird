@@ -14,13 +14,11 @@ use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::css_enums::{
     scroll_snap_align, scroll_snap_axis, scroll_snap_stop, scroll_snap_strictness, writing_mode,
 };
-use crate::css::css_pixels::{CssPixelRect, CssPixels};
+use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels};
 use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::layout::node_facts;
 use crate::painting::chrome_geometry::{maximum_scroll_offset, minimum_scroll_offset};
-use crate::painting::host::{
-    FfiSnapAreaGeometry, FfiSnapAreaIdentity, FfiSnapAxes, FfiSnapContainerGeometry, FfiSnapSelectionStrategy,
-};
+use crate::painting::host::{FfiSnapAreaGeometry, FfiSnapAreaIdentity, FfiSnapAxes, FfiSnapContainerGeometry};
 use crate::painting::paint_read::PaintRead;
 use crate::painting::paintable_geometry;
 use crate::painting::style_queries;
@@ -28,7 +26,7 @@ use crate::painting::visual_context::node_values::compute_transform;
 use libcompositing_rust::display_list::commands::UniqueNodeId;
 use libcompositing_rust::scrolling::SnapAreaIdentity;
 use libcompositing_rust::scrolling::scroll_snap_selection::{
-    SnapAlign, SnapAreaGeometry, SnapAxes, SnapContainerGeometry, SnapSelectionStrategy, SnapStrictness,
+    SnapAlign, SnapAreaGeometry, SnapAxes, SnapContainerGeometry, SnapStrictness,
 };
 use libgfx_rust::{FloatMatrix4x4, FloatPoint, FloatRect};
 
@@ -103,19 +101,6 @@ impl From<FfiSnapAreaGeometry> for SnapAreaGeometry {
     }
 }
 
-impl From<&FfiSnapSelectionStrategy> for SnapSelectionStrategy {
-    fn from(strategy: &FfiSnapSelectionStrategy) -> Self {
-        Self {
-            r#type: strategy.r#type,
-            start_offset: strategy.has_start_offset.then(|| strategy.start_offset.into()),
-            displacement: strategy.displacement.into(),
-            starting_positions_boundary: strategy
-                .has_starting_positions_boundary
-                .then(|| strategy.starting_positions_boundary.into()),
-        }
-    }
-}
-
 /// The box whose style the snap properties of a scroll container come from. The properties
 /// specified on the root element apply to the viewport rather than to its own box.
 fn snap_style_source(arena: &impl PaintRead, snap_container: NodeSlotId) -> Option<NodeSlotId> {
@@ -128,6 +113,38 @@ fn snap_style_source(arena: &impl PaintRead, snap_container: NodeSlotId) -> Opti
 
 fn snap_style(arena: &impl PaintRead, snap_container: NodeSlotId) -> Option<ComputedValuesView<'_>> {
     arena.node_style_if_live(snap_style_source(arena, snap_container)?)
+}
+
+// https://drafts.csswg.org/css-scroll-snap-1/#scroll-snap-container
+/// Whether the box in `snap_container` is a scroll snap container: a scroll container with a snap axis. The viewport
+/// takes its snap type from the root element, whose style `root_element_snaps` says has a scroll snap type.
+pub(crate) fn is_scroll_snap_container(
+    arena: &impl PaintRead,
+    snap_container: NodeSlotId,
+    root_element_snaps: bool,
+) -> bool {
+    use crate::layout::node_facts::NodeShape;
+    use crate::painting::paint_read::PaintRow;
+    let Some(row) = arena.node(snap_container) else {
+        return false;
+    };
+    let kind = row.kind();
+    if node_facts::kind_is_text(kind) || !node_facts::kind_and_style_make_scroll_container(kind, row.style()) {
+        return false;
+    }
+    // OPTIMIZATION: Only the viewport takes its snap type from another box's style, the root element's, so any other
+    //               box without one snaps nothing, and nor does the viewport where the root element has none.
+    let snaps = if kind == NodeKind::Viewport {
+        root_element_snaps
+    } else {
+        row.style()
+            .is_some_and(|style| style.misc_interaction().scroll_snap_strictness != scroll_snap_strictness::NONE)
+    };
+    if !snaps {
+        return false;
+    }
+    let axes = snap_axes_of_scroll_container(arena, snap_container);
+    axes.x || axes.y
 }
 
 // https://drafts.csswg.org/css-scroll-snap-1/#snap-axis
@@ -169,6 +186,23 @@ pub(crate) fn scroll_snapport_rect(
         return scrollport;
     };
     shrink_by_scroll_padding(scrollport, &style.misc_interaction().scroll_padding)
+}
+
+// https://drafts.csswg.org/css-scroll-snap-1/#scroll-padding
+pub(crate) fn page_scroll_step(
+    arena: &impl PaintRead,
+    scroller: NodeSlotId,
+    scrollport: CssPixelRect,
+) -> CssPixelPoint {
+    let region = scroll_snapport_rect(arena, scroller, scrollport);
+    CssPixelPoint::new(page_step_for_length(region.width), page_step_for_length(region.height))
+}
+
+pub(crate) fn page_step_for_length(length: CssPixels) -> CssPixels {
+    length
+        .scaled(0.875)
+        .max(length - CssPixels::from_integer(40))
+        .max(CssPixels::from_integer(1))
 }
 
 fn shrink_by_scroll_padding(scrollport: CssPixelRect, scroll_padding: &ComputedLengthBox) -> CssPixelRect {

@@ -6,9 +6,10 @@
 
 //! https://html.spec.whatwg.org/multipage/canvas.html#canvasrenderingcontext2d
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
-use crate::bindings::{CallContext, WebIdlResult};
-use crate::canvas_2d::context::{CanvasKind, OnScreen, RenderingContext2D};
+use crate::bindings::world::BrandedCallContext;
+use crate::canvas_2d::context::{OnScreen, RenderingContext2D};
 
 pub(crate) type CanvasRenderingContext2D = RenderingContext2D<OnScreen>;
 
@@ -65,10 +66,9 @@ pub(crate) enum CanvasDirection {
     Inherit,
 }
 
-impl<K: CanvasKind> RenderingContext2D<K> {
+impl RenderingContext2D<OnScreen> {
     /// https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-canvas
-    /// https://html.spec.whatwg.org/multipage/canvas.html#offscreencontext2d-canvas
-    pub(crate) fn canvas(&self, cx: &mut CallContext) -> WebIdlResult<CppInterface> {
-        Ok(self.canvas_handle().wrapper(cx.realm()))
+    pub(crate) fn canvas(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
+        Ok(self.canvas_handle().element_wrapper(cx.realm()))
     }
 }

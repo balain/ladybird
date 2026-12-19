@@ -1,0 +1,66 @@
+// Copyright (c) 2026-present, the Ladybird developers.
+//
+// SPDX-License-Identifier: BSD-2-Clause
+
+#include <LibWebCommon/WebExtensions/ContentScripts.h>
+
+[ExistingCpp]
+enum Web::WebExtensions::ContentScriptWorld : u8 {
+    Isolated,
+    Main,
+    UserScript,
+}
+
+[ExistingCpp]
+struct Web::WebExtensions::ContentScriptFile {
+    String url;
+    String source;
+    Web::WebExtensions::ContentScriptWorld world;
+    u64 user_script_number;
+    String user_script_metadata_json;
+}
+
+[ExistingCpp]
+struct Web::WebExtensions::ContentScriptsOfExtension {
+    String extension_uuid;
+    u64 extension_load_serial;
+    String api_bootstrap_json;
+    Vector<Web::WebExtensions::ContentScriptFile> style_sheets;
+    Vector<Web::WebExtensions::ContentScriptFile> user_style_sheets;
+    Vector<Web::WebExtensions::ContentScriptFile> document_start_scripts;
+    Vector<Web::WebExtensions::ContentScriptFile> document_end_scripts;
+    Vector<Web::WebExtensions::ContentScriptFile> document_idle_scripts;
+    Optional<Web::WebExtensions::ContentScriptFile> user_script_api_script;
+}
+
+[ExistingCpp]
+enum Web::WebExtensions::ContentInjectionKind : u8 {
+    Script,
+    InsertStyleSheet,
+    RemoveStyleSheet,
+}
+
+[ExistingCpp]
+enum Web::WebExtensions::ContentInjectionTime : u8 {
+    DocumentStart,
+    DocumentEnd,
+    DocumentIdle,
+}
+
+[ExistingCpp]
+enum Web::WebExtensions::ContentInjectionOutcome : u8 {
+    Done,
+    Threw,
+    DocumentWentAway,
+}
+
+[ExistingCpp]
+struct Web::WebExtensions::ContentInjection {
+    Web::WebExtensions::ContentInjectionKind kind;
+    String extension_uuid;
+    u64 extension_load_serial;
+    String api_bootstrap_json;
+    Vector<Web::WebExtensions::ContentScriptFile> files;
+    Web::WebExtensions::ContentInjectionTime run_at;
+    bool is_user_style_sheet;
+}

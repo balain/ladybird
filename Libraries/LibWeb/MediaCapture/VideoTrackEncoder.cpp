@@ -9,7 +9,7 @@
 #include <AK/OwnPtr.h>
 #include <LibCore/EventLoop.h>
 #include <LibGfx/Size.h>
-#include <LibMedia/FFmpeg/FFmpegVideoEncoder.h>
+#include <LibMediaCodecs/FFmpeg/FFmpegVideoEncoder.h>
 #include <LibThreading/Thread.h>
 #include <LibWeb/MediaCapture/VideoTrackEncoder.h>
 
@@ -25,6 +25,16 @@ static constexpr Array SUPPORTED_CODECS { Media::CodecID::VP8 };
 ReadonlySpan<Media::CodecID> VideoTrackEncoder::supported_codecs()
 {
     return SUPPORTED_CODECS;
+}
+
+extern "C" {
+// Called by Bindings/Rust/src/web_rtc/rtc_rtp_capabilities.rs.
+void web_video_track_encoder_supported_codecs(ReadonlySpan<Media::CodecID>* codecs);
+}
+
+void web_video_track_encoder_supported_codecs(ReadonlySpan<Media::CodecID>* codecs)
+{
+    *codecs = VideoTrackEncoder::supported_codecs();
 }
 
 // Roughly what other browsers spend on a camera of the same size: 0.7 Mbit/s at 640x360, 2.5 Mbit/s at 1280x720.

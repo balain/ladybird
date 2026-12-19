@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use super::executable::{Executable, append_double_formatted_like_ak, append_value_formatted_like_ak};
+use libjs_abi::{ArgumentsKind, GetIteratorMode};
+
+use super::executable::{Executable, append_constant, append_double_formatted_like_ak, append_value_formatted_like_ak};
 use super::executable_data::ExceptionHandler;
 use super::instruction::dump_instruction_from_bytes;
 use super::instruction::instruction_is_terminator_from_opcode;
@@ -12,11 +14,8 @@ use super::instruction::instruction_length_from_bytes;
 use super::instruction::instruction_name_from_opcode;
 use super::instruction::visit_labels_from_bytes;
 use super::native_disassembler::disassemble;
-use super::operand::Operand;
-use super::operand::read_u32;
-use crate::bytecode::encoded_value::EncodedValue;
-use crate::bytecode::encoded_value::EncodedValueKind;
-use crate::interpreter::run::should_dump_interpreter_assembly;
+use super::operand::{IdentifierTableIndex, Operand, StringTableIndex};
+use crate::bytecode::dump_options::should_dump_interpreter_assembly;
 use crate::layout::value::Value;
 use crate::utf16::Utf16View;
 
@@ -71,6 +70,7 @@ pub struct BytecodeDumper<'a> {
     executable: &'a Executable,
     basic_block_start_offsets: &'a [u32],
     first_piece: bool,
+    binding_names: core::slice::Iter<'a, IdentifierTableIndex>,
 }
 
 fn append_native_code(dumper: &mut BytecodeDumper<'_>, code: &[u8]) {
@@ -175,7 +175,7 @@ impl BytecodeDumper<'_> {
             self.append("\x1b[0m");
         } else if raw < self.executable.argument_index_base() {
             let index = raw - self.executable.registers_and_locals_count();
-            self.append_value(self.executable.constants()[index as usize].0);
+            append_constant(self.output, self.executable.constants()[index as usize]);
         } else {
             let index = raw - self.executable.argument_index_base();
             self.append("\x1b[34marg");
@@ -184,55 +184,11 @@ impl BytecodeDumper<'_> {
         }
     }
 
-    fn append_value(&mut self, encoded: u64) {
-        match EncodedValue::from_encoded(encoded).kind() {
-            EncodedValueKind::Empty => self.append("<Empty>"),
-            EncodedValueKind::Boolean(value) => {
-                self.append("Bool(");
-                self.append(if value { "true" } else { "false" });
-                self.append(")");
-            }
-            EncodedValueKind::Int32(value) => {
-                self.append("Int32(");
-                self.append(&value.to_string());
-                self.append(")");
-            }
-            EncodedValueKind::Double(value) => {
-                self.append("Double(");
-                self.append_double(value);
-                self.append(")");
-            }
-            EncodedValueKind::BigInt => {
-                self.append("BigInt(");
-                self.append_bigint(encoded);
-                self.append(")");
-            }
-            EncodedValueKind::String => {
-                self.append("String(\"");
-                self.append_string_value(encoded);
-                self.append("\")");
-            }
-            EncodedValueKind::Undefined => self.append("Undefined"),
-            EncodedValueKind::Null => self.append("Null"),
-            EncodedValueKind::Other => {
-                self.append("Value(");
-                self.append_value_fallback(encoded);
-                self.append(")");
-            }
-        }
-    }
-
-    fn append_value_without_side_effects(&mut self, encoded: u64) {
-        match EncodedValue::from_encoded(encoded).kind() {
-            EncodedValueKind::Empty => self.append("<empty>"),
-            EncodedValueKind::Boolean(value) => self.append(if value { "true" } else { "false" }),
-            EncodedValueKind::Int32(value) => self.append(&value.to_string()),
-            EncodedValueKind::Double(value) => self.append_double(value),
-            EncodedValueKind::BigInt => self.append_bigint(encoded),
-            EncodedValueKind::String => self.append_string_value(encoded),
-            EncodedValueKind::Undefined => self.append("undefined"),
-            EncodedValueKind::Null => self.append("null"),
-            EncodedValueKind::Other => self.append_value_fallback(encoded),
+    fn append_value_without_side_effects(&mut self, value: Value) {
+        if value.is_double() {
+            append_double_formatted_like_ak(self.output, value.as_f64());
+        } else {
+            append_value_formatted_like_ak(self.output, value);
         }
     }
 
@@ -253,22 +209,6 @@ impl BytecodeDumper<'_> {
         }
     }
 
-    fn append_double(&mut self, value: f64) {
-        append_double_formatted_like_ak(self.output, value);
-    }
-
-    fn append_bigint(&mut self, encoded: u64) {
-        Utf16View::of_string(&Value::from_bits(encoded).as_bigint().to_utf16_string()).append_as_wtf8_to(self.output);
-    }
-
-    fn append_string_value(&mut self, encoded: u64) {
-        Utf16View::of_string(&Value::from_bits(encoded).as_string().utf16_string()).append_as_wtf8_to(self.output);
-    }
-
-    fn append_value_fallback(&mut self, encoded: u64) {
-        append_value_formatted_like_ak(self.output, Value::from_bits(encoded));
-    }
-
     fn append_quoted(&mut self, text: Utf16View<'_>) {
         self.append("\x1b[36m`");
         text.append_as_wtf8_to(self.output);
@@ -281,19 +221,31 @@ impl BytecodeDumper<'_> {
         ));
     }
 
+    /// The name of the binding that the instruction addresses by coordinate or import index.
+    pub fn append_binding_name_quoted(&mut self) {
+        let name = self.binding_names.next().expect("a name per binding");
+        self.append_identifier_quoted(name.0);
+    }
+
     pub fn append_identifier_plain(&mut self, index: u32) {
         Utf16View::of_fly_string(&self.executable.identifier_table()[index as usize]).append_as_wtf8_to(self.output);
+    }
+
+    /// The name of the function at `index` among the executable's functions, if it has one.
+    pub fn append_function_name(&mut self, index: impl Into<u32>) {
+        let name = self.executable.shared_function_data(index.into()).name();
+        if name.is_empty() {
+            return;
+        }
+        self.append(" \u{1b}[37;1m(");
+        Utf16View::of_fly_string(&name).append_as_wtf8_to(self.output);
+        self.append(")\u{1b}[0m");
     }
 
     /// A PropertyKey is the text it was made from, since only canonical index strings become numbers.
     pub fn append_property_key_quoted(&mut self, index: u32) {
         let key = self.executable.property_key(index as usize).to_utf16_string();
         self.append_quoted(Utf16View::of_string(&key));
-    }
-
-    pub fn append_property_key_plain(&mut self, index: u32) {
-        let key = self.executable.property_key(index as usize).to_utf16_string();
-        Utf16View::of_string(&key).append_as_wtf8_to(self.output);
     }
 
     pub fn append_string(&mut self, index: u32) {
@@ -324,6 +276,54 @@ impl BytecodeDumper<'_> {
         self.append(name);
         self.append(":");
         self.append(kind);
+    }
+
+    pub fn append_arguments_kind(&mut self, name: &str, value: u8) {
+        let kind = match value {
+            kind if kind == ArgumentsKind::Mapped as u8 => "Mapped",
+            kind if kind == ArgumentsKind::Unmapped as u8 => "Unmapped",
+            _ => unreachable!("invalid ArgumentsKind"),
+        };
+        self.append(name);
+        self.append(":");
+        self.append(kind);
+    }
+
+    pub fn append_get_iterator_mode(&mut self, name: &str, value: u8) {
+        let mode = match value {
+            mode if mode == GetIteratorMode::Sync as u8 => "Sync",
+            mode if mode == GetIteratorMode::SyncAllowFastArray as u8 => "SyncAllowFastArray",
+            mode if mode == GetIteratorMode::Async as u8 => "Async",
+            _ => unreachable!("invalid GetIteratorMode"),
+        };
+        self.append(name);
+        self.append(":");
+        self.append(mode);
+    }
+
+    pub fn append_template_strings(&mut self, site: u32) {
+        let strings = &self.executable.code().template_strings()[site as usize];
+        self.append("cooked:");
+        self.append_template_parts(strings.iter().map(|part| part.cooked));
+        self.append(", raw:");
+        self.append_template_parts(strings.iter().map(|part| Some(part.raw)));
+    }
+
+    fn append_template_parts(&mut self, parts: impl Iterator<Item = Option<StringTableIndex>>) {
+        self.append("[");
+        for (i, part) in parts.enumerate() {
+            if i != 0 {
+                self.append(", ");
+            }
+            if let Some(index) = part {
+                self.append("\"");
+                self.append_string(index.0);
+                self.append("\"");
+            } else {
+                self.append("Undefined");
+            }
+        }
+        self.append("]");
     }
 
     pub fn append_operand_list(&mut self, name: &str, bytes: &[u8], offset: usize, count: usize) {
@@ -358,36 +358,6 @@ impl BytecodeDumper<'_> {
         self.append("]");
     }
 
-    pub fn append_label_list(&mut self, name: &str, bytes: &[u8], offset: usize, count: usize) {
-        self.append(name);
-        self.append(":[");
-        for i in 0..count {
-            if i != 0 {
-                self.append(", ");
-            }
-            self.append_label("", read_u32(bytes, offset + i * 4));
-        }
-        self.append("]");
-    }
-
-    pub fn append_optional_label_list(&mut self, name: &str, bytes: &[u8], offset: usize, count: usize) {
-        self.append(name);
-        self.append(":[");
-        let mut first_elem = true;
-        for i in 0..count {
-            let element_offset = offset + i * 5;
-            if bytes[element_offset + 4] == 0 {
-                continue;
-            }
-            if !first_elem {
-                self.append(", ");
-            }
-            first_elem = false;
-            self.append_label("", read_u32(bytes, element_offset));
-        }
-        self.append("]");
-    }
-
     pub fn append_value_list(&mut self, name: &str, bytes: &[u8], offset: usize, count: usize) {
         if !name.is_empty() {
             self.append("\x1b[32m");
@@ -399,7 +369,7 @@ impl BytecodeDumper<'_> {
                 self.append(", ");
             }
             let value = u64::from_ne_bytes(bytes[offset + i * 8..offset + (i + 1) * 8].try_into().unwrap());
-            self.append_value_without_side_effects(value);
+            self.append_value_without_side_effects(Value::from_bits(value));
         }
         self.append("]");
     }
@@ -422,20 +392,8 @@ impl BytecodeDumper<'_> {
     }
 }
 
-fn collect_basic_block_start_offsets(bytecode: &[u8], exception_handlers: &[ExceptionHandler]) -> Vec<u32> {
+pub(super) fn collect_basic_block_start_offsets(bytecode: &[u8], exception_handlers: &[ExceptionHandler]) -> Vec<u32> {
     let mut offsets = vec![0];
-    let append_offset = |offsets: &mut Vec<u32>, offset: usize| {
-        let offset = u32::try_from(offset).expect("bytecode offset exceeds u32::MAX");
-        if !offsets.contains(&offset) {
-            offsets.push(offset);
-        }
-    };
-    let append_instruction_offset = |offsets: &mut Vec<u32>, offset: u32| {
-        if (offset as usize) < bytecode.len() {
-            append_offset(offsets, offset as usize);
-        }
-    };
-
     let mut at = 0;
     while at < bytecode.len() {
         let opcode = bytecode[at];
@@ -443,44 +401,39 @@ fn collect_basic_block_start_offsets(bytecode: &[u8], exception_handlers: &[Exce
             .expect("generated bytecode has valid instruction lengths");
         let next_offset = at + length;
 
-        visit_labels_from_bytes(opcode, bytecode, at, &mut |address| {
-            append_offset(&mut offsets, address as usize);
-        });
+        visit_labels_from_bytes(opcode, bytecode, at, &mut |address| offsets.push(address));
 
         if instruction_is_terminator_from_opcode(opcode) && next_offset < bytecode.len() {
-            append_offset(&mut offsets, next_offset);
+            offsets.push(u32::try_from(next_offset).expect("bytecode offset exceeds u32::MAX"));
         }
 
         at = next_offset;
     }
 
     for handler in exception_handlers {
-        append_instruction_offset(&mut offsets, handler.start_offset);
-        append_instruction_offset(&mut offsets, handler.end_offset);
-        append_instruction_offset(&mut offsets, handler.handler_offset);
+        for offset in [handler.start_offset, handler.end_offset, handler.handler_offset] {
+            if (offset as usize) < bytecode.len() {
+                offsets.push(offset);
+            }
+        }
     }
 
     offsets.sort_unstable();
+    offsets.dedup();
     offsets
-}
-
-/// Count basic blocks in a bytecode instruction stream.
-pub fn count_basic_blocks(executable: &Executable) -> usize {
-    collect_basic_block_start_offsets(executable.bytecode(), executable.exception_handlers()).len()
 }
 
 /// Dump the bytecode of an executable, and with LADYBIRD_JS_INTERPRETER_DUMP set, the native code of the
 /// interpreter handler of each instruction.
-pub fn dump_bytecode(output: &mut Vec<u8>, executable: &Executable) {
+pub(super) fn dump_bytecode(output: &mut Vec<u8>, executable: &Executable, basic_block_start_offsets: &[u32]) {
     let bytecode = executable.bytecode();
-    let exception_handlers = executable.exception_handlers();
     let dump_interpreter = should_dump_interpreter_assembly();
-    let basic_block_start_offsets = collect_basic_block_start_offsets(bytecode, exception_handlers);
     let mut dumper = BytecodeDumper {
         output,
         executable,
-        basic_block_start_offsets: &basic_block_start_offsets,
+        basic_block_start_offsets,
         first_piece: true,
+        binding_names: executable.binding_names().iter(),
     };
     let mut basic_block_offset_index = 0;
     let mut cold_code_ranges = Vec::new();
@@ -519,6 +472,6 @@ pub fn dump_bytecode(output: &mut Vec<u8>, executable: &Executable) {
             .expect("generated bytecode has valid instruction lengths");
     }
 
-    dumper.append_exception_handlers(exception_handlers);
+    dumper.append_exception_handlers(executable.exception_handlers());
     append_cold_code_ranges(&mut dumper, &cold_code_ranges);
 }

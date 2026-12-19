@@ -5,289 +5,76 @@
  */
 
 #include <LibGC/Heap.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/ModuleRequest.h>
-#include <LibJS/ScriptCompilation.h>
+#include <LibWeb/CSS/CSSStyleSheet.h>
 #include <LibWeb/CSS/StyleSheetState.h>
+#include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/Fetching.h>
 #include <LibWeb/HTML/Scripting/ModuleScript.h>
-#include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
-#include <LibWeb/WebAssembly/WebAssembly.h>
-#include <LibWeb/WebIDL/ExceptionOr.h>
-#include <LibWeb/WebIDL/ExceptionOrUtils.h>
 
 namespace Web::HTML {
 
 extern "C" {
 // Defined in Libraries/LibWeb/Bindings/Rust/src/html/running_scripts.rs.
-void web_html_run_a_module_script(ModuleScript&, bool prevent_error_reporting);
+WebIDL::Promise* web_html_run_a_module_script(ModuleScript&, bool prevent_error_reporting);
 
 // Called by Libraries/LibWeb/Bindings/Rust/src/html/running_scripts.rs.
-bool web_html_module_script_for_running(ModuleScript&, EnvironmentSettingsObject** settings_object, JSValue* error_to_rethrow, void** record);
+bool web_html_module_script_for_running(ModuleScript&, bool bypass_disabled_scripting, EnvironmentSettingsObject** settings_object);
+
+// Called by Libraries/LibWeb/Bindings/Rust/src/html/scripts.rs.
+ModuleScript* web_html_allocate_a_module_script(EnvironmentSettingsObject&, URL::FFI::RustUrl const* base_url, FlatPtr filename);
+CSS::CSSStyleSheet* web_html_create_css_module_script_style_sheet(EnvironmentSettingsObject&, FlatPtr source);
 }
 
 GC_DEFINE_ALLOCATOR(ModuleScript);
 
-static void register_source(ModuleScript& script, ScriptRegistry::IsInlineSource is_inline_source, size_t source_line_number)
-{
-    auto record = script.record();
-    auto* module_record = record.get_pointer<GC::Ref<JS::SourceTextModule>>();
-    if (!module_record)
-        return;
-
-    auto source_code = JS::top_level_source_code(**module_record);
-    if (!source_code)
-        return;
-
-    register_javascript_source(script, source_code.release_nonnull(), ScriptRegistry::JavaScriptSource::Type::Module, is_inline_source, source_line_number);
-}
-
 ModuleScript::~ModuleScript() = default;
 
-ModuleScript::ModuleScript(Optional<URL::URL> base_url, ByteString filename, EnvironmentSettingsObject& settings)
+ModuleScript::ModuleScript(Optional<URL::URL> base_url, Utf16String filename, EnvironmentSettingsObject& settings)
     : Script(move(base_url), move(filename), settings)
 {
 }
 
-GC::Ref<ModuleScript> ModuleScript::create_internal(Optional<URL::URL> base_url, ByteString const& filename, EnvironmentSettingsObject& settings)
+ModuleScript* web_html_allocate_a_module_script(EnvironmentSettingsObject& settings, URL::FFI::RustUrl const* rust_base_url, FlatPtr filename)
 {
-    return settings.realm().create<ModuleScript>(move(base_url), filename, settings);
-}
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#creating-a-javascript-module-script
-WebIDL::ExceptionOr<GC::Ptr<ModuleScript>> ModuleScript::create_a_javascript_module_script(ByteString const& filename, Utf16View source, EnvironmentSettingsObject& settings, URL::URL base_url, size_t source_line_number, ScriptRegistry::IsInlineSource is_inline_source)
-{
-    auto& realm = settings.realm();
-
-    // 1. If scripting is disabled for settings, then set source to the empty string.
-    if (HTML::is_scripting_disabled(settings))
-        source = {};
-
-    // 2. Let script be a new module script that this algorithm will subsequently initialize.
-    // 3. Set script's settings object to settings.
-    // 4. Set script's base URL to baseURL.
-    auto script = create_internal(move(base_url), filename, settings);
-
-    // 5. Set script's fetch options to options.
-    // NB: Callers set the script's fetch options once it has been created.
-
-    // 6. Set script's parse error and error to rethrow to null.
-    // NB: A new script starts with both set to null.
-
-    // 7. Let result be ParseModule(source, realm, script).
-    auto result = JS::SourceTextModule::parse(source, realm, script->filename(), script->display_filename(), script.ptr(), source_line_number);
-
-    // 8. If result is a list of errors, then:
-    if (result.is_error()) {
-        auto& parse_error = result.error().first();
-        dbgln("JavaScriptModuleScript: Failed to parse: {}", parse_error.to_utf16_string());
-
-        // 1. Set script's parse error to result[0].
-        script->set_parse_error(JS::SyntaxError::create(realm, parse_error.to_utf16_string()), parse_error.position);
-
-        // 2. Return script.
-        return script;
+    Optional<URL::URL> base_url;
+    if (rust_base_url) {
+        base_url = URL::URL {};
+        base_url->set_from_rust(*rust_base_url);
     }
-
-    // 9. Set script's record to result.
-    script->m_record = result.value();
-    register_source(*script, is_inline_source, source_line_number);
-
-    // 10. Return script.
-    return script;
+    return GC::Heap::the().allocate<ModuleScript>(move(base_url), Utf16String::from_raw(filename), settings).ptr();
 }
 
-WebIDL::ExceptionOr<GC::Ptr<ModuleScript>> ModuleScript::create_from_pre_parsed(ByteString const& filename, NonnullRefPtr<JS::SourceCode const> source_code, EnvironmentSettingsObject& settings, URL::URL base_url, JS::ParsedProgram parsed)
+// Steps 5 and 6 of https://html.spec.whatwg.org/multipage/webappapis.html#creating-a-css-module-script, given
+// settings and source, which the caller lends.
+CSS::CSSStyleSheet* web_html_create_css_module_script_style_sheet(EnvironmentSettingsObject& settings, FlatPtr source)
 {
-    auto& realm = settings.realm();
-    auto script = create_internal(move(base_url), filename, settings);
-
-    auto result = JS::create_module(move(parsed), move(source_code), realm, script->filename(), script.ptr());
-
-    if (result.is_error()) {
-        auto& parse_error = result.error().first();
-        dbgln("JavaScriptModuleScript: Failed to parse: {}", parse_error.to_utf16_string());
-        script->set_parse_error(JS::SyntaxError::create(realm, parse_error.to_utf16_string()), parse_error.position);
-        return script;
-    }
-
-    script->m_record = result.value();
-    register_source(*script, ScriptRegistry::IsInlineSource::No, 1);
-    return script;
-}
-
-WebIDL::ExceptionOr<GC::Ptr<ModuleScript>> ModuleScript::create_from_pre_compiled(ByteString const& filename, NonnullRefPtr<JS::SourceCode const> source_code, EnvironmentSettingsObject& settings, URL::URL base_url, JS::CompiledProgram compiled)
-{
-    auto& realm = settings.realm();
-    auto script = create_internal(move(base_url), filename, settings);
-
-    auto result = JS::create_module(move(compiled), move(source_code), realm, script->filename(), script.ptr());
-
-    if (result.is_error()) {
-        auto& parse_error = result.error().first();
-        dbgln("JavaScriptModuleScript: Failed to materialize: {}", parse_error.to_utf16_string());
-        script->set_parse_error(JS::SyntaxError::create(realm, parse_error.to_utf16_string()), parse_error.position);
-        return script;
-    }
-
-    script->m_record = result.value();
-    register_source(*script, ScriptRegistry::IsInlineSource::No, 1);
-    return script;
-}
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#creating-a-css-module-script
-WebIDL::ExceptionOr<GC::Ptr<ModuleScript>> ModuleScript::create_a_css_module_script(ByteString const& filename, Utf16View source, EnvironmentSettingsObject& settings)
-{
-    auto& realm = settings.realm();
-
-    // 1. Let script be a new module script that this algorithm will subsequently initialize.
-    // 2. Set script's settings object to settings.
-    // 3. Set script's base URL and fetch options to null.
-    auto script = create_internal(Optional<URL::URL> {}, filename, settings);
-
-    // 4. Set script's parse error and error to rethrow to null.
-    // NB: A new script starts with both set to null.
-
     // 5. Let sheet be the result of running the steps to create a constructed CSSStyleSheet with an empty dictionary as
     //    the argument.
-    auto sheet = TRY(CSS::StyleSheetState::create_constructed(*settings.responsible_document()));
+    auto sheet = CSS::StyleSheetState::create_constructed(*settings.responsible_document()).release_value_but_fixme_should_propagate_errors();
 
     // 6. Run the steps to synchronously replace the rules of a CSSStyleSheet on sheet given source.
     //    If this throws an exception, catch it, and set script's parse error to that exception, and return script.
     // NB: A new constructed sheet has the constructed flag and not the disallow modification flag, so this cannot throw.
-    sheet->replace_rules(source);
+    auto source_text = Utf16String::from_raw(source);
+    sheet->replace_rules(source_text.utf16_view());
 
-    // 7. Set script's record to the result of CreateDefaultExportSyntheticModule(sheet).
-    script->m_record = CSS::create_css_style_sheet_default_export_module(realm, sheet, filename.view());
-
-    // 8. Return script.
-    return script;
-}
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#creating-a-json-module-script
-WebIDL::ExceptionOr<GC::Ptr<ModuleScript>> ModuleScript::create_a_json_module_script(ByteString const& filename, Utf16View source, EnvironmentSettingsObject& settings)
-{
-    auto& realm = settings.realm();
-
-    // 1. Let script be a new module script that this algorithm will subsequently initialize.
-    // 2. Set script's settings object to settings.
-    // 3. Set script's base URL and fetch options to null.
-    //    FIXME: Set options.
-    auto script = create_internal(Optional<URL::URL> {}, filename, settings);
-
-    // 4. Set script's parse error and error to rethrow to null.
-    // NB: A new script starts with both set to null.
-
-    // 5. Let result be ParseJSONModule(source).
-    //    If this throws an exception, catch it, and set script's parse error to that exception, and return script.
-    TemporaryExecutionContext execution_context { realm };
-    auto result = JS::parse_json_module(realm, source, filename);
-    if (result.is_error()) {
-        script->set_parse_error(result.error().value());
-        return script;
-    }
-
-    // 6. Set script's record to result.
-    script->m_record = result.value();
-
-    // 7. Return script.
-    return script;
-}
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#creating-a-text-module-script
-WebIDL::ExceptionOr<GC::Ptr<ModuleScript>> ModuleScript::create_a_text_module_script(ByteString const& filename, Utf16View text, EnvironmentSettingsObject& settings)
-{
-    auto& realm = settings.realm();
-
-    // 1. Let script be a new module script that this algorithm will subsequently initialize.
-    // 2. Set script's settings object to settings.
-    // 3. Set script's base URL and fetch options to null.
-    auto script = create_internal(Optional<URL::URL> {}, filename, settings);
-
-    // 4. Set script's parse error and error to rethrow to null.
-    // NB: A new script starts with both set to null.
-
-    // 5. Let result be CreateTextModule(text).
-    auto result = JS::create_text_module(realm, text, filename);
-
-    // 6. Set script's record to result.
-    script->m_record = result;
-
-    // 7. Return script.
-    return script;
-}
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#creating-a-webassembly-module-script
-WebIDL::ExceptionOr<GC::Ptr<ModuleScript>> ModuleScript::create_a_webassembly_module_script(ByteString const& filename, ByteBuffer body_bytes, EnvironmentSettingsObject& settings, URL::URL base_url)
-{
-    auto& realm = settings.realm();
-
-    // 1. If scripting is disabled for settings, then set bodyBytes to the byte sequence 0x00 0x61 0x73 0x6D 0x01 0x00 0x00 0x00.
-    // NOTE: This byte sequence corresponds to an empty WebAssembly module with only the magic bytes and version number provided.
-    if (HTML::is_scripting_disabled(settings)) {
-        auto byte_sequence = "\x00\x61\x73\x6d\x01\x00\x00\x00"sv.bytes();
-        body_bytes = MUST(ByteBuffer::create_uninitialized(byte_sequence.size()));
-        byte_sequence.copy_to(body_bytes);
-    }
-
-    // 2. Let script be a new module script that this algorithm will subsequently initialize.
-    // 3. Set script's settings object to settings.
-    // 4. Set script's base URL to baseURL.
-    // 5. Set script's fetch options to options.
-    // NB: Callers set the script's fetch options once it has been created.
-    auto script = create_internal(move(base_url), filename, settings);
-
-    // 6. Set script's parse error and error to rethrow to null.
-    // NB: A new script starts with both set to null.
-
-    // 7. Let result be the result of parsing a web assembly module given bodyBytes, realm, and script.
-    // NOTE: Passing script as the last parameter here ensures result.[[HostDefined]] will be script.
-    TemporaryExecutionContext execution_context { realm };
-    auto result = WebAssembly::parse_a_webassembly_module(body_bytes, realm, filename, script.ptr());
-
-    // 8. If the previous step threw an error error, then:
-    if (result.is_error()) {
-        // 1. Set script's parse error to error.
-        script->set_parse_error(result.error().value());
-
-        // 2. Return script.
-        return script;
-    }
-
-    // 9. Set script's record to result.
-    script->m_record = result.value();
-
-    // 10. Return script.
-    return script;
+    return &sheet->cssom_sheet();
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
 // NB: The Rust bindings run the script, in Libraries/LibWeb/Bindings/Rust/src/html/running_scripts.rs.
-void ModuleScript::run(PreventErrorReporting prevent_error_reporting)
+GC::Ref<WebIDL::Promise> ModuleScript::run(PreventErrorReporting prevent_error_reporting)
 {
-    web_html_run_a_module_script(*this, prevent_error_reporting == PreventErrorReporting::Yes);
+    return *web_html_run_a_module_script(*this, prevent_error_reporting == PreventErrorReporting::Yes);
 }
 
 // Step 2 of https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script, which checks if we can run
 // script with the script's settings object, and what running the script reads of it.
-bool web_html_module_script_for_running(ModuleScript& script, EnvironmentSettingsObject** settings_object, JSValue* error_to_rethrow, void** record)
+bool web_html_module_script_for_running(ModuleScript& script, bool bypass_disabled_scripting, EnvironmentSettingsObject** settings_object)
 {
     auto& settings = script.settings_object();
     *settings_object = &settings;
-    if (can_run_script(settings) == RunScriptDecision::DoNotRun)
-        return false;
-    *error_to_rethrow = JS::HostABI::value_to_abi(script.error_to_rethrow());
-    *record = script.record().visit(
-        [](Empty) -> void* { return nullptr; },
-        [](auto& module) -> void* { return module.ptr(); });
-    return true;
-}
-
-void ModuleScript::visit_edges(Cell::Visitor& visitor)
-{
-    Base::visit_edges(visitor);
-    visitor.visit(m_record);
+    return can_run_script(settings, bypass_disabled_scripting ? BypassDisabledScripting::Yes : BypassDisabledScripting::No) != RunScriptDecision::DoNotRun;
 }
 
 }

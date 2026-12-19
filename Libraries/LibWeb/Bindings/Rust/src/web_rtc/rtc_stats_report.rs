@@ -10,14 +10,15 @@ use core::ffi::c_void;
 
 use ak::Utf16String;
 use libjs_rust::api::{
-    Gc, JSONObject, Map, MarkedVec, Must, Object, PropertyKey, PropertyKind, Realm, ThrowCompletionOr, Trace,
-    Utf16View, Value, Vm,
+    Gc, JSONObject, Map, MarkedVec, Must, PropertyKey, PropertyKind, ThrowCompletionOr, Trace, Utf16View, Value, Vm,
 };
 
-use crate::bindings::CallContext;
 use crate::bindings::conversions::{ToJs, to_dom_string};
-use crate::bindings::interface::{SecurityCheckType, Wrappable, allocate, this_implementation, wrap};
+use crate::bindings::interface::{Interface, SecurityCheckType, Wrappable, allocate, implementation_of, this_object};
 use crate::bindings::maplike::Maplike;
+use crate::bindings::promise::promise_from_abi;
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::{StoredPromise, StoredValue};
 
 // https://w3c.github.io/webrtc-stats/#dom-rtcstats
 #[cfg_attr(
@@ -38,7 +39,7 @@ pub(crate) struct RTCStats {
 //     WebRTC helper reported.
 #[derive(Trace)]
 pub(crate) struct RTCStatsReport {
-    entries: Vec<(Utf16String, Gc<Object>)>,
+    entries: Vec<(Utf16String, StoredValue)>,
 }
 
 impl Wrappable for RTCStatsReport {}
@@ -47,7 +48,8 @@ impl Maplike for RTCStatsReport {
     // https://webidl.spec.whatwg.org/#js-map-has
     fn has(vm: &Vm) -> ThrowCompletionOr<Value> {
         // 1. Let O be the this value, implementation-checked against A with identifier "has" and type "method".
-        let (_, implementation, _cx) = this_implementation::<Self>(vm, "has", SecurityCheckType::Method)?;
+        let (wrapper, _) = this_object(vm, Self::wrapper_class(), Self::NAME, "has", SecurityCheckType::Method)?;
+        let implementation = implementation_of::<Self>(wrapper);
 
         // 2. Let map be the map entries of the IDL value that represents a reference to O.
         let map = &implementation.entries;
@@ -62,35 +64,47 @@ impl Maplike for RTCStatsReport {
         Ok(Value::from_bool(map.iter().any(|entry| entry.0 == key)))
     }
 
-    fn map_entries(&self, cx: &CallContext) -> Gc<Map> {
+    fn map_entries(&self, cx: &BrandedCallContext<'_>) -> Gc<Map> {
         let map_entries = Map::create(cx.vm(), cx.realm());
         for (key, value) in &self.entries {
             let key = key.clone().to_js(cx).expect("a string converts to a JS value");
-            map_entries.map_set(cx.vm(), key, Value::from_object(*value));
+            // NB: The objects of the statistics are of the realm of the report, which script of another world sees as
+            //     clones in its own realm.
+            map_entries.map_set(cx.vm(), key, value.load(cx).raw());
         }
         map_entries
     }
 
-    fn map_value(&self, _: &CallContext, key: &Utf16String) -> Option<Value> {
+    fn map_value(&self, _: &BrandedCallContext<'_>, key: &Utf16String) -> Option<Value> {
         let entry = self.entries.iter().find(|entry| &entry.0 == key)?;
-        Some(Value::from_object(entry.1))
+        Some(entry.1.raw())
     }
 }
 
-/// The wrapper in the realm of a new RTCStatsReport of the statistics that the WebRTC helper reported, as the UTF-8
-/// JSON text of an object whose properties are the statistics, or null where the text is not such an object.
+/// Resolves the promise with the wrapper, in the realm of the promise, of a new RTCStatsReport of the statistics that
+/// the WebRTC helper reported, as the UTF-8 JSON text of an object whose properties are the statistics. Returns false,
+/// and leaves the promise alone, where the text is not such an object.
+///
+/// # Safety
+///
+/// The promise must be live.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_rtc_stats_report_create(
-    vm: &Vm,
-    realm: Gc<Realm>,
+pub unsafe extern "C" fn web_rust_rtc_stats_report_resolve_promise(
+    promise: *mut c_void,
     reports: ak::Span<'_, u8>,
-) -> *mut c_void {
-    let reports = Utf16String::from_utf8(&String::from_utf8_lossy(reports.as_slice()));
+) -> bool {
+    let vm = Vm::of_this_thread();
+    // SAFETY: The caller passes a live promise.
+    let promise = unsafe { promise_from_abi(promise) };
+    let Ok(reports) = core::str::from_utf8(reports.as_slice()) else {
+        return false;
+    };
+    let reports = Utf16String::from_utf8(reports);
     let Ok(parsed) = JSONObject::parse_json(vm, Utf16View::of_string(&reports), None) else {
-        return core::ptr::null_mut();
+        return false;
     };
     if !parsed.is_object() {
-        return core::ptr::null_mut();
+        return false;
     }
     let object = parsed.as_object();
     let keys = object.enumerable_own_property_names(vm, PropertyKind::Key).must();
@@ -99,11 +113,16 @@ pub extern "C" fn web_rust_rtc_stats_report_create(
         let name = key.to_utf16_string(vm).must();
         let entry = object.get(vm, &PropertyKey::from_value(vm, key).must()).must();
         if entry.is_object() {
-            entries.push((name, entry.as_object()));
+            entries.push((name, entry));
         }
     }
     let report = allocate(vm, |_| RTCStatsReport {
-        entries: entries.to_vec(),
+        entries: entries
+            .to_vec()
+            .into_iter()
+            .map(|(name, entry)| (name, StoredValue::from(entry)))
+            .collect(),
     });
-    wrap(&CallContext::new(vm, realm), report).as_ptr().cast()
+    StoredPromise::from(promise).resolve(vm, report);
+    true
 }

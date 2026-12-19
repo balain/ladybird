@@ -9,16 +9,16 @@
 
 use core::cell::RefCell;
 use core::ffi::c_void;
-use core::ptr::NonNull;
 
 use libjs_rust::api::{
-    ArrayBuffer, DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, NO_DESCRIPTOR, RawDescriptor,
-    SharedStorePin, Trace, Vm, into_raw_descriptor, lifeline_into_raw_descriptor,
+    DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, NO_DESCRIPTOR, RawDescriptor, SharedStorePin,
+    Trace, Vm, into_raw_descriptor, lifeline_into_raw_descriptor,
 };
 
-use super::cpp::{OwnedSerializedTransferRecord, SerializedTransferRecord, objects_into_abi};
+use super::cpp::{OwnedSerializedTransferRecord, SerializedTransferRecord, SharedArrayBufferSideTable};
 use super::message_record::{MessageRecord, SharedMemory};
 use super::transfer_data_holder::TransferPayload;
+use crate::file_api::blob::SharedBytes;
 use libipc_rust::wire::File;
 use libipc_rust::{DecodeError, Decoder, EncodeError, Encoder};
 use libjs_rust::api::{AsSharedMemory, lifeline_from_raw_descriptor, owned_from_raw_descriptor, raw_descriptor};
@@ -27,8 +27,7 @@ unsafe extern "C" {
     fn web_structured_serialize_validate_shared_memory(descriptor: RawDescriptor, size: usize) -> bool;
     fn web_structured_serialize_transfer_record_create(
         bytes: ak::Span<'_, u8>,
-        array_buffers: *const *mut c_void,
-        array_buffer_count: usize,
+        side_table: *mut c_void,
         descriptors: *const RawDescriptor,
         sizes: *const usize,
         shared_memory_count: usize,
@@ -36,20 +35,21 @@ unsafe extern "C" {
         holders: *const *mut c_void,
         holder_count: usize,
     ) -> *mut c_void;
+    fn web_structured_serialize_transfer_record_append_shared_blob_bytes(record: *mut c_void, owner: *mut c_void);
     fn web_structured_serialize_transfer_record_take(
         record: *mut c_void,
         context: *mut c_void,
         receive: unsafe extern "C" fn(
             *mut c_void,
             ak::Span<'_, u8>,
-            *const *mut c_void,
-            usize,
+            *const c_void,
             *const RawDescriptor,
             *const usize,
             usize,
             RawDescriptor,
         ),
         append_holder: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        append_shared_bytes: unsafe extern "C" fn(*mut c_void, *mut c_void),
     );
 }
 
@@ -82,12 +82,13 @@ impl EmbedderValue for TransferRecord {
 pub(crate) type TransferRecordRef = Gc<EmbedderCell<TransferRecord>>;
 
 /// A record on its way to a MessagePort, which is plain data that any thread can own: the bytes, the data holders, the
-/// shared memory of ImageBitmap pixels, and the pin of the stores that the bytes name.
+/// shared memory of ImageBitmap pixels, the immutable bytes of Blobs, and the pin of the stores that the bytes name.
 #[derive(Default)]
 pub(crate) struct PortMessage {
     bytes: Vec<u8>,
     data_holders: Vec<TransferPayload>,
     shared_memory: Vec<SharedMemory>,
+    shared_bytes: Vec<SharedBytes>,
     shared_store_pin: Option<SharedStorePin>,
 }
 
@@ -100,6 +101,10 @@ impl PortMessage {
             encoder.encode(&true)?;
             encoder.encode(&(memory.size as u64))?;
             encoder.encode_owned(file_from_raw_descriptor(into_raw_descriptor(memory.descriptor)))?;
+        }
+        encoder.encode_size(self.shared_bytes.len())?;
+        for bytes in &self.shared_bytes {
+            encoder.encode(bytes.as_slice())?;
         }
         let shared_store_lifeline = self.shared_store_pin.take().and_then(SharedStorePin::into_lifeline);
         encoder.encode(&shared_store_lifeline.is_some())?;
@@ -147,6 +152,16 @@ impl PortMessage {
                 shared_memory.push(memory);
             }
         }
+        let shared_bytes_count = decoder.decode_size()?;
+        let mut shared_bytes = Vec::new();
+        for _ in 0..shared_bytes_count {
+            let size = decoder.decode_size()?;
+            let bytes = decoder.read_bytes(size)?;
+            shared_bytes.push(
+                SharedBytes::copy_of(bytes)
+                    .ok_or(DecodeError::InvalidValue("the bytes of a Blob cannot be allocated"))?,
+            );
+        }
         let shared_store_pin = decoder
             .decode::<bool>()?
             .then(|| decoder.decode::<File>())
@@ -163,6 +178,7 @@ impl PortMessage {
             bytes,
             data_holders,
             shared_memory,
+            shared_bytes,
             shared_store_pin,
         })
     }
@@ -196,7 +212,7 @@ impl TransferRecord {
     pub(crate) fn into_cpp(record: TransferRecordRef, vm: &Vm) -> OwnedSerializedTransferRecord {
         DeferGc::scope(vm, |_defer_gc| {
             let mut message = record.serialized.replace(None).expect("a record is handed over once");
-            let buffers = objects_into_abi(&message.shared_array_buffers);
+            let side_table = SharedArrayBufferSideTable::into_raw(&message.shared_array_buffers);
             let (descriptors, sizes): (Vec<_>, Vec<_>) = core::mem::take(&mut message.shared_memory)
                 .into_iter()
                 .map(|memory| (into_raw_descriptor(memory.descriptor), memory.size))
@@ -212,21 +228,27 @@ impl TransferRecord {
                 .drain(..)
                 .map(TransferPayload::into_cpp)
                 .collect();
-            // SAFETY: The call borrows bytes and live buffers, and takes every descriptor and holder. GC remains
-            //         deferred until the C++ carrier roots the buffer aliases.
-            unsafe {
-                OwnedSerializedTransferRecord::from_raw(web_structured_serialize_transfer_record_create(
+            // SAFETY: The call borrows the bytes, and takes the side table and every descriptor and holder.
+            let cpp_record = unsafe {
+                web_structured_serialize_transfer_record_create(
                     ak::Span::new(&message.bytes),
-                    buffers.as_ptr(),
-                    buffers.len(),
+                    side_table,
                     descriptors.as_ptr(),
                     sizes.as_ptr(),
                     descriptors.len(),
                     shared_store_lifeline,
                     holders.as_ptr(),
                     holders.len(),
-                ))
+                )
+            };
+            for bytes in core::mem::take(&mut message.shared_bytes) {
+                // SAFETY: The record is live, and the call takes the owner over.
+                unsafe {
+                    web_structured_serialize_transfer_record_append_shared_blob_bytes(cpp_record, bytes.into_owner());
+                }
             }
+            // SAFETY: C++ hands the record over.
+            unsafe { OwnedSerializedTransferRecord::from_raw(cpp_record) }
         })
     }
 
@@ -244,6 +266,7 @@ impl TransferRecord {
                 bytes: core::mem::take(&mut message.bytes),
                 data_holders: core::mem::take(&mut *record.data_holders.borrow_mut()),
                 shared_memory: core::mem::take(&mut message.shared_memory),
+                shared_bytes: core::mem::take(&mut message.shared_bytes),
                 shared_store_pin: message.shared_store_pin.take(),
             }
         })
@@ -258,6 +281,7 @@ impl TransferRecord {
                 bytes: core::mem::take(&mut message.bytes),
                 shared_array_buffers: Vec::new(),
                 shared_memory: core::mem::take(&mut message.shared_memory),
+                shared_bytes: core::mem::take(&mut message.shared_bytes),
                 shared_store_pin: message.shared_store_pin.take(),
             },
             holders,
@@ -278,8 +302,7 @@ impl TransferRecord {
         unsafe extern "C" fn receive(
             context: *mut c_void,
             bytes: ak::Span<'_, u8>,
-            buffers: *const *mut c_void,
-            buffer_count: usize,
+            side_table: *const c_void,
             descriptors: *const RawDescriptor,
             sizes: *const usize,
             shared_memory_count: usize,
@@ -300,15 +323,10 @@ impl TransferRecord {
                     shared_store_lifeline,
                 )
             };
-            message.shared_array_buffers = unsafe { ak::slice_from_raw_parts(buffers, buffer_count) }
-                .iter()
-                .map(|&buffer| {
-                    // SAFETY: C++ lends live ArrayBuffers while the collector is deferred.
-                    unsafe {
-                        Gc::from_non_null(NonNull::new(buffer.cast::<ArrayBuffer>()).expect("C++ lends a buffer"))
-                    }
-                })
-                .collect();
+            // SAFETY: C++ lends the side table of the record, which keeps its buffers alive.
+            if let Some(side_table) = unsafe { SharedArrayBufferSideTable::from_raw(side_table) } {
+                message.shared_array_buffers = side_table.buffers().collect();
+            }
             received.message = Some(message);
         }
 
@@ -319,6 +337,19 @@ impl TransferRecord {
                     .holders
                     .push(TransferPayload::from_cpp(holder));
             };
+        }
+
+        unsafe extern "C" fn append_shared_bytes(context: *mut c_void, owner: *mut c_void) {
+            // SAFETY: from_cpp() lends the state.
+            let received = unsafe { &mut *context.cast::<Received<'_>>() };
+            // SAFETY: C++ hands over the owner of immutable bytes.
+            let bytes = unsafe { SharedBytes::from_owner(owner) };
+            received
+                .message
+                .as_mut()
+                .expect("C++ hands the record over before its shared bytes")
+                .shared_bytes
+                .push(bytes);
         }
 
         TRANSFER_RECORD_CLASS.allocate(vm, |defer_gc| {
@@ -334,6 +365,7 @@ impl TransferRecord {
                     (&raw mut received).cast(),
                     receive,
                     append,
+                    append_shared_bytes,
                 );
             };
             Self {

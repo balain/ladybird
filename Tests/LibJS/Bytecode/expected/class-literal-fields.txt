@@ -28,40 +28,45 @@ block0:
   [  8f] End value:reg5
 
 
-test$31bd1e55 class-literal-fields.js:2:5
+test$75320ba9 class-literal-fields.js:2:5
   Registers: 7
   Blocks:    1
   Locals:    A~0
-  Constants:
-    [0] = String("x")
-    [1] = String("y")
-    [2] = String("z")
-    [3] = String("w")
-    [4] = String("s")
-    [5] = String("computed")
+  Environment layout 0:
+    [0] `A` StrictImmutable = <Empty>
 
 block0:
   [   0] Enter
   [   1] GetLexicalEnvironment dst:reg4
-  [   3] CreateLexicalEnvironment dst:reg6, parent:reg4, capacity:1, is_catch_environment:false
-  [   f] CreateVariable `A`, is_immutable:true, is_global:false, is_strict:true
-  [  16] SetLexicalEnvironment environment:reg4
-  [  18] NewClass dst:reg5, class_environment:reg6, class_blueprint_index:0, element_keys_are_in_array:false, element_keys:[element_keys:String("x"), element_keys:String("y"), element_keys:String("z"), element_keys:String("w"), element_keys:String("s"), element_keys:String("computed")]
-  [  2c] Mov dst:A~0, src:reg5
-  [  2f] ThrowIfTDZ src:A~0
-  [  31] CallConstruct call_feedback:0, dst:reg5, callee:A~0
-  [  37] Return value:reg5
+  [   3] CreateLexicalEnvironment dst:reg6, parent:reg4, layout:0
+  [   a] SetLexicalEnvironment environment:reg4
+  [   c] NewClass dst:reg5, class_environment:reg6, class_blueprint_index:0, element_keys_are_in_array:false
+  [  1a] Mov dst:A~0, src:reg5
+  [  1d] CallConstruct call_feedback:0, dst:reg5, callee:A~0
+  [  23] Return value:reg5
 
 
-A$5e284e97
-  Registers: 5
+A$7a4adf45 class-literal-fields.js:2:5
+  Registers: 6
   Blocks:    1
   Constants:
-    [0] = Undefined
+    [0] = Int32(42)
+    [1] = Int32(-1)
+    [2] = Bool(true)
+    [3] = Null
+    [4] = String("hi")
+    [5] = Undefined
 
 block0:
   [   0] Enter
-  [   1] End value:Undefined
+  [   1] DefineField object:this, index:0, value:Int32(42), has_fixed_name:true
+  [   b] DefineField object:this, index:1, value:Int32(-1), has_fixed_name:true
+  [  15] DefineField object:this, index:2, value:Bool(true), has_fixed_name:true
+  [  1f] DefineField object:this, index:3, value:Null, has_fixed_name:true
+  [  29] DefineField object:this, index:4, value:String("hi"), has_fixed_name:true
+  [  33] CallFieldInitializer dst:reg5, object:this, index:5
+  [  3a] DefineField object:this, index:5, value:reg5, has_fixed_name:true
+  [  44] End value:Undefined
 
 
 field$a1a4da9a class-literal-fields.js:8:22

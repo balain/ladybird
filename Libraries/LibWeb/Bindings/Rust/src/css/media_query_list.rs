@@ -16,17 +16,28 @@ use ak::Utf16String;
 use libjs_rust::api::{Gc, Realm, Trace, Vm};
 use libweb_rust::NativeMediaList;
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::callback::CallbackInterface;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::css::media_query_list_event::{MediaQueryListEvent, MediaQueryListEventInit};
 use crate::dom::event::EventInit;
 
 unsafe extern "C" {
-    fn web_css_media_query_list_evaluate(document: *mut c_void, media: *const c_void) -> bool;
+    fn web_css_media_query_list_evaluate(
+        document: *mut c_void,
+        media: *const c_void,
+        is_media_query_list: bool,
+    ) -> bool;
     fn web_css_media_query_list_update_container_layout(document: *mut c_void) -> bool;
+}
+
+/// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#matches-the-environment
+pub(crate) fn matches_the_environment(media: &NativeMediaList, document: *mut c_void) -> bool {
+    // SAFETY: The callers pass a live document, and the media query list is lent for the call.
+    unsafe { web_css_media_query_list_evaluate(document, core::ptr::from_ref(media).cast(), false) }
 }
 
 const CHANGE: &str = "change";
@@ -76,8 +87,10 @@ impl MediaQueryList {
     }
 
     fn evaluate(&self) -> bool {
-        // SAFETY: The document is live, and the media query list is lent for the call.
-        unsafe { web_css_media_query_list_evaluate(self.document.as_ptr(), (&raw const self.media).cast()) }
+        // SAFETY: The list keeps its document alive and lends its media for the call.
+        unsafe {
+            web_css_media_query_list_evaluate(self.document.as_ptr(), core::ptr::from_ref(&self.media).cast(), true)
+        }
     }
 
     fn current_matches(&self) -> bool {
@@ -124,22 +137,26 @@ impl MediaQueryList {
             };
             let event =
                 MediaQueryListEvent::create(vm, self.realm, &Utf16String::from_ascii(CHANGE.as_bytes()), event_init);
-            self.event_target.dispatch_event(event.event());
+            self.event_target.dispatch_event(event);
         }
     }
 
     // https://drafts.csswg.org/cssom-view/#dom-mediaquerylist-media
-    pub(crate) fn media(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn media(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.media.media_text())
     }
 
     // https://drafts.csswg.org/cssom-view/#dom-mediaquerylist-matches
-    pub(crate) fn matches(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn matches(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.current_matches())
     }
 
     // https://www.w3.org/TR/cssom-view/#dom-mediaquerylist-addlistener
-    pub(crate) fn add_listener(&self, _: &mut CallContext, callback: Option<CallbackInterface>) -> WebIdlResult<()> {
+    pub(crate) fn add_listener(
+        &self,
+        _: &BrandedCallContext<'_>,
+        callback: Option<CallbackInterface>,
+    ) -> WebIdlResult<()> {
         // 1. If listener is null, terminate these steps.
         let Some(callback) = callback else {
             return Ok(());
@@ -154,7 +171,11 @@ impl MediaQueryList {
     }
 
     // https://www.w3.org/TR/cssom-view/#dom-mediaquerylist-removelistener
-    pub(crate) fn remove_listener(&self, _: &mut CallContext, callback: Option<CallbackInterface>) -> WebIdlResult<()> {
+    pub(crate) fn remove_listener(
+        &self,
+        _: &BrandedCallContext<'_>,
+        callback: Option<CallbackInterface>,
+    ) -> WebIdlResult<()> {
         // 1. Remove an event listener from the associated list of event listeners, whose type is change, callback is
         //    listener, and capture is false.
         // NB: While the spec doesn't technically use remove_event_listener and instead manipulates the list directly,

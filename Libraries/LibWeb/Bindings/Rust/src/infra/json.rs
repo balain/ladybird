@@ -11,6 +11,8 @@ use core::ffi::c_void;
 use ak::{Span, Utf16FlyString, Utf16String};
 use libjs_rust::api::{Array, Gc, Object, PrimitiveString, PropertyKey, Realm, Value, Vm, call, utf16_from_wtf8};
 
+use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::with_temporary_execution_context;
 use crate::bindings::{Exception, WebIdlResult};
 
@@ -74,7 +76,8 @@ pub struct InfraJSONNode<'a> {
     string: Span<'a, u8>,
 }
 
-fn utf16_string_of_utf8(bytes: Span<'_, u8>) -> Utf16String {
+/// The string whose bytes an AK string of C++ holds, which are UTF-8 with lone surrogates.
+pub(crate) fn utf16_string_of_utf8(bytes: Span<'_, u8>) -> Utf16String {
     let bytes = bytes.as_slice();
     match core::str::from_utf8(bytes) {
         Ok(string) => Utf16String::from_utf8(string),
@@ -177,16 +180,16 @@ fn serialize_an_infra_value_to_a_json_string(vm: &Vm, realm: Gc<Realm>, nodes: &
 
 /// https://infra.spec.whatwg.org/#serialize-an-infra-value-to-json-bytes, for C++, which lends the value as its nodes
 /// in preorder, and gets the bytes when this calls the copy steps with them and the context. The steps run while an
-/// execution context of the realm is on the stack.
+/// execution context of the realm of the settings object is on the stack.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_infra_serialize_an_infra_value_to_json_bytes(
-    realm: Gc<Realm>,
+    settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
     nodes: Span<'_, InfraJSONNode<'_>>,
     context: *mut c_void,
     copy: unsafe extern "C" fn(*mut c_void, Span<'_, u8>),
 ) {
-    // SAFETY: The caller passes a live realm.
-    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
+    let vm = settings_object.vm();
+    let realm = CppEnvironmentSettingsObject::from_lent(settings_object).realm();
     with_temporary_execution_context(realm, || {
         // 1. Let string be the result of serializing an Infra value to a JSON string, given value.
         let string = serialize_an_infra_value_to_a_json_string(vm, realm, nodes.as_slice());

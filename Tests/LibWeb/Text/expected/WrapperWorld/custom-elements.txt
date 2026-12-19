@@ -1,0 +1,16 @@
+window.customElements: null
+get(): undefined
+whenDefined(): undefined
+define(): NotSupportedError, true
+getName() of an own class: null
+createElement(): an element of this world: true
+createElement(): with the prototype of the definition: false
+appended: true
+main whenDefined("x-pending"): a promise of this world: true
+main whenDefined("x-pending") resolves with its constructor: true
+whenDefined() before the main world defines: undefined
+upgrade(): the element of the other world is of its world: true
+main get("x-later"): undefined
+constructor: this is of the world of main
+connectedCallback: this is of the world of main
+upgrade constructor: this is of the world of main

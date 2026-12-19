@@ -13,17 +13,18 @@ use core::ptr::NonNull;
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Value, Vm};
+use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::callback::CallbackFunction;
-use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
 use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::{
-    InterfaceCell, Ref, Wrappable, allocate, cell_from_abi, cell_into_abi, with_temporary_execution_context, wrap,
+    InterfaceCell, Ref, Wrappable, allocate, cell_from_abi, cell_into_abi, with_temporary_execution_context,
 };
 use crate::bindings::promise::{TaskSource, deferred_invoke, queue_a_task};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::dom::document::{CppDocument, WeakCppDocument};
 use crate::geolocation::geolocation_coordinates::{CoordinatesData, GeolocationCoordinates};
 use crate::geolocation::geolocation_position::GeolocationPosition;
@@ -173,15 +174,11 @@ fn timeout_milliseconds(timeout: u32) -> u64 {
 }
 
 fn invoke_position_callback(vm: &Vm, callback: &CallbackFunction, position: Ref<GeolocationPosition>) {
-    let callback_realm = callback.callback_realm();
-    let position = wrap(&CallContext::new(vm, callback_realm), position);
-    callback.invoke_and_report(vm, &[Value::from_object(position)]);
+    callback.invoke_and_report(vm, (), (position,));
 }
 
 fn invoke_position_error_callback(vm: &Vm, callback: &CallbackFunction, error: Ref<GeolocationPositionError>) {
-    let callback_realm = callback.callback_realm();
-    let error = wrap(&CallContext::new(vm, callback_realm), error);
-    callback.invoke_and_report(vm, &[Value::from_object(error)]);
+    callback.invoke_and_report(vm, (), (error,));
 }
 
 impl Geolocation {
@@ -227,7 +224,7 @@ impl Geolocation {
     // https://w3c.github.io/geolocation/#dom-geolocation-getcurrentposition
     pub(crate) fn get_current_position(
         this: &Ref<Self>,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         success_callback: CallbackFunction,
         error_callback: Option<CallbackFunction>,
         options: PositionOptions,
@@ -260,7 +257,7 @@ impl Geolocation {
     // https://w3c.github.io/geolocation/#watchposition-method
     pub(crate) fn watch_position(
         this: &Ref<Self>,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         success_callback: CallbackFunction,
         error_callback: Option<CallbackFunction>,
         options: PositionOptions,
@@ -313,7 +310,7 @@ impl Geolocation {
     }
 
     // https://w3c.github.io/geolocation/#clearwatch-method
-    pub(crate) fn clear_watch(&self, cx: &mut CallContext, watch_id: i32) -> WebIdlResult<()> {
+    pub(crate) fn clear_watch(&self, cx: &BrandedCallContext<'_>, watch_id: i32) -> WebIdlResult<()> {
         let watch_id = watch_id.cast_unsigned();
 
         // 1. Remove watchId from this's [[watchIDs]].
@@ -1025,21 +1022,20 @@ impl VisibilityWait {
     }
 }
 
-/// A new Geolocation of the window.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_geolocation_create_geolocation(window: &LentCppCell<cpp_class::Window>) -> *mut c_void {
-    let vm = window.vm();
-    let window = CppWindow::from_lent(window);
-    cell_into_abi(allocate(vm, |_| Geolocation {
-        window,
-        watch_ids: RefCell::new(HashSet::new()),
-        watch_position_data: GcRefCell::new(HashMap::new()),
-        pending_watch_position_requests: GcRefCell::new(HashMap::new()),
-        cached_position: GcRefCell::new(None),
-        timeout_timers: GcRefCell::new(Vec::new()),
-        visibility_waits: GcRefCell::new(Vec::new()),
-        next_timeout_timer: Cell::new(0),
-    }))
+impl Geolocation {
+    /// A new Geolocation of the window.
+    pub(crate) fn create(vm: &Vm, window: CppWindow) -> Ref<Self> {
+        allocate(vm, |_| Geolocation {
+            window,
+            watch_ids: RefCell::new(HashSet::new()),
+            watch_position_data: GcRefCell::new(HashMap::new()),
+            pending_watch_position_requests: GcRefCell::new(HashMap::new()),
+            cached_position: GcRefCell::new(None),
+            timeout_timers: GcRefCell::new(Vec::new()),
+            visibility_waits: GcRefCell::new(Vec::new()),
+            next_timeout_timer: Cell::new(0),
+        })
+    }
 }
 
 /// The page's answer to a request for a position.

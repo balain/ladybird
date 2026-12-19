@@ -35,7 +35,7 @@ use crate::target::registers::{
     PhysicalRegister,
     aarch64::{X9, X21, X22, X23, X24, X25, X26, XZR},
 };
-use crate::{Architecture, CompileError, CompileStage, Target};
+use crate::{Architecture, CompileError, CompileStage, ObjectFormat, Target};
 
 fn machine_instruction(opcode: Opcode, operands: Vec<MachineOperand>) -> MachineInstruction {
     MachineInstruction {
@@ -992,6 +992,48 @@ fn call_with_scalar_values(
     Ok(())
 }
 
+fn store_call_output(
+    emit: &mut Emit<'_>,
+    field: &crate::metadata::SlowPathField,
+    values_offset: i64,
+    skip: Label,
+) -> Result<(), CompileError> {
+    use super::Condition;
+    use crate::metadata::NO_OPERAND;
+    use crate::target::registers::aarch64::{SP, X11, X12, X13, X27};
+
+    call_values_load(
+        emit,
+        MemoryWidth::Byte,
+        X12,
+        MachineMemoryAddress::offset(X21, field.instruction_offset as i64),
+    )?;
+    if field.optional {
+        move_immediate(emit, X13, NO_OPERAND, IntegerWidth::U32);
+        emit!(emit.output, Aarch64;
+            Opcode::CompareRegister(IntegerWidth::U32) => [register X12, register X13];
+            Opcode::BranchCondition(Condition::Equal) => [label skip.clone()];
+        );
+    }
+    call_values_load(
+        emit,
+        MemoryWidth::DoubleWord,
+        X11,
+        MachineMemoryAddress::offset(SP, values_offset + field.value_offset as i64),
+    )?;
+    call_values_store(
+        emit,
+        MemoryWidth::DoubleWord,
+        MachineMemoryAddress {
+            scale: Some(8),
+            ..MachineMemoryAddress::indexed(X27, X12)
+        },
+        X11,
+    )?;
+    emit!(emit.output, Aarch64; Opcode::Label => [label skip];);
+    Ok(())
+}
+
 fn call_with_values(
     emit: &mut Emit<'_>,
     function: crate::low_ir::Relocation,
@@ -1245,35 +1287,7 @@ fn call_with_values(
                 continue;
             }
             let skip = emit.unique_label("skip_output_value");
-            call_values_load(
-                emit,
-                MemoryWidth::Byte,
-                X12,
-                MachineMemoryAddress::offset(X21, field.instruction_offset as i64),
-            )?;
-            if field.optional {
-                move_immediate(emit, X13, NO_OPERAND, IntegerWidth::U32);
-                emit!(emit.output, Aarch64;
-                    Opcode::CompareRegister(IntegerWidth::U32) => [register X12, register X13];
-                    Opcode::BranchCondition(Condition::Equal) => [label skip.clone()];
-                );
-            }
-            call_values_load(
-                emit,
-                MemoryWidth::DoubleWord,
-                X11,
-                MachineMemoryAddress::offset(SP, values_offset + field.value_offset as i64),
-            )?;
-            call_values_store(
-                emit,
-                MemoryWidth::DoubleWord,
-                MachineMemoryAddress {
-                    scale: Some(8),
-                    ..MachineMemoryAddress::indexed(X27, X12)
-                },
-                X11,
-            )?;
-            emit!(emit.output, Aarch64; Opcode::Label => [label skip];);
+            store_call_output(emit, field, values_offset, skip)?;
         }
         if kind == crate::target::backend::HelperCallKind::SlowPath {
             if layout.array.is_some() {
@@ -1306,35 +1320,7 @@ fn call_with_values(
         }
         for field in layout.fields.iter().filter(|field| field.mode == ParameterMode::InOut) {
             let skip = emit.unique_label("skip_exceptional_output");
-            call_values_load(
-                emit,
-                MemoryWidth::Byte,
-                X12,
-                MachineMemoryAddress::offset(X21, field.instruction_offset as i64),
-            )?;
-            if field.optional {
-                move_immediate(emit, X13, NO_OPERAND, IntegerWidth::U32);
-                emit!(emit.output, Aarch64;
-                    Opcode::CompareRegister(IntegerWidth::U32) => [register X12, register X13];
-                    Opcode::BranchCondition(Condition::Equal) => [label skip.clone()];
-                );
-            }
-            call_values_load(
-                emit,
-                MemoryWidth::DoubleWord,
-                X11,
-                MachineMemoryAddress::offset(SP, values_offset + field.value_offset as i64),
-            )?;
-            call_values_store(
-                emit,
-                MemoryWidth::DoubleWord,
-                MachineMemoryAddress {
-                    scale: Some(8),
-                    ..MachineMemoryAddress::indexed(X27, X12)
-                },
-                X11,
-            )?;
-            emit!(emit.output, Aarch64; Opcode::Label => [label skip];);
+            store_call_output(emit, field, values_offset, skip)?;
         }
     }
     emit!(emit.output, Aarch64; Opcode::Label => [label restore];);
@@ -2201,6 +2187,44 @@ impl Backend for Aarch64Backend {
 
         let destination = operands.physical_register(0);
         emit!(emit.output, Aarch64; Opcode::MoveRegister(IntegerWidth::U64) => [register destination, register X20];);
+    }
+
+    fn finalize_cage_offset_mask(&self, emit: &mut Emit<'_>, operands: &[AllocatedOperand]) {
+        use super::Slot;
+
+        let destination = operands.physical_register(0);
+        let (page, page_offset) = match emit.object_format {
+            ObjectFormat::MachO => (
+                "asm_cage_offset_mask@PAGE",
+                Slot::Register("[x", ", asm_cage_offset_mask@PAGEOFF]"),
+            ),
+            ObjectFormat::Elf | ObjectFormat::Coff => (
+                "asm_cage_offset_mask",
+                Slot::Register("[x", ", :lo12:asm_cage_offset_mask]"),
+            ),
+        };
+        let generic = |mnemonic, slots, operands| machine_instruction(Opcode::Generic(mnemonic, slots), operands);
+        let x = || Some(Slot::Register("x", ""));
+        let scratch = MachineOperand::PhysicalRegister(X9);
+        emit.output.push(generic(
+            "adrp",
+            [x(), Some(Slot::Literal(page)), None, None],
+            vec![scratch.clone()],
+        ));
+        emit.output.push(generic(
+            "ldr",
+            [x(), Some(page_offset), None, None],
+            vec![scratch.clone(), scratch.clone()],
+        ));
+        emit.output.push(generic(
+            "and",
+            [x(), x(), x(), None],
+            vec![
+                MachineOperand::PhysicalRegister(destination),
+                MachineOperand::PhysicalRegister(destination),
+                scratch,
+            ],
+        ));
     }
 
     fn finalize_program_counter_load(&self, emit: &mut Emit<'_>, operands: &[AllocatedOperand]) {

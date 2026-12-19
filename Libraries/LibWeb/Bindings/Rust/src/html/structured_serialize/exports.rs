@@ -4,43 +4,26 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The entry points through which LibWeb's C++ code runs structured serialization: the functions of
-//! Libraries/LibWeb/HTML/StructuredSerialize.h, which keep their C++ signatures for the C++ code that calls them.
+//! The entry points through which the rest of the Rust bindings, and LibWeb's C++ code, run structured serialization.
 
 use core::ffi::c_void;
-use core::ptr::NonNull;
 
-use libjs_rust::api::{Gc, MarkedVec, Object, RawNativeFunctionResult, Realm, ThrowCompletionOr, Value, Vm};
+use libjs_rust::api::{Value, Vm};
 use libwebcommon_rust::html::serialization_records::SerializationType;
 
-use crate::bindings::{CallContext, WebIdlResult};
-use crate::html::structured_serialize::cpp::{
-    IPCSerializationRecord, ReceivedIPCSerializationRecord, SerializedTransferRecord, StorageSerializationRecord,
-    TransferredValues,
-};
+use crate::bindings::WebIdlResult;
+use crate::bindings::world::BrandedCallContext;
+use crate::html::structured_serialize::cpp::ReceivedIPCSerializationRecord;
 use crate::html::structured_serialize::memory::{DeserializationMemory, SerializationMemory};
 use crate::html::structured_serialize::reader::StructuredSerializeReader;
-use crate::html::structured_serialize::transfer_record::TransferRecord;
 use crate::html::structured_serialize::writer::StructuredSerializeWriter;
 use crate::html::structured_serialize::{
-    AllowSharedArrayBuffers, structured_deserialize_internal, structured_deserialize_with_transfer,
-    structured_serialize_internal, structured_serialize_with_transfer,
+    AllowSharedArrayBuffers, structured_deserialize_internal, structured_serialize_internal,
 };
 
-/// The completion of an algorithm, as the entry points return it to C++.
-fn completion(cx: &CallContext, result: WebIdlResult<Value>) -> RawNativeFunctionResult {
-    let result: ThrowCompletionOr<Value> = result.map_err(|exception| exception.throw(cx));
-    RawNativeFunctionResult::from_completion(result)
-}
-
-/// StructuredSerializeInternal(value, forStorage) in the current realm, with a new memory.
-fn structured_serialize_in_current_realm<'vm>(
-    vm: &'vm Vm,
-    serialized: &StructuredSerializeWriter<'vm>,
-    value: Value,
-    for_storage: bool,
-    allow_shared_array_buffers: AllowSharedArrayBuffers,
-) -> Result<(), RawNativeFunctionResult> {
+/// StructuredSerialize, which runs in the current realm, into a writer whose IPC record the caller sets.
+pub(crate) fn structured_serialize_to_ipc_writer(vm: &Vm, value: Value) -> WebIdlResult<StructuredSerializeWriter<'_>> {
+    let serialized = StructuredSerializeWriter::new(vm, SerializationType::Ipc);
     let memory = SerializationMemory::new(vm);
     // NB: Code outside of any script serializes values too, with no current realm. An object's exception is created in
     //     its realm then; a Symbol throws too, but only script serializes one.
@@ -50,177 +33,38 @@ fn structured_serialize_in_current_realm<'vm>(
     structured_serialize_internal(
         vm,
         realm,
-        serialized,
-        value,
-        for_storage,
-        &memory,
-        allow_shared_array_buffers,
-    )
-    .map_err(|exception| {
-        let cx = CallContext::new(vm, realm.expect("what throws has a realm"));
-        completion(&cx, Err(exception))
-    })
-}
-
-/// StructuredSerialize, which runs in the current realm, and sets the record.
-///
-/// # Safety
-///
-/// The pointer must be a record that C++ lends. The value must be live.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_structured_serialize(
-    value: Value,
-    allow_shared_array_buffers: u8,
-    record: *mut c_void,
-) -> RawNativeFunctionResult {
-    let vm = Vm::of_this_thread();
-    // SAFETY: The caller passes a live value, and lends the record.
-    let record = unsafe { IPCSerializationRecord::from_raw(record) };
-    let serialized = StructuredSerializeWriter::new(vm, SerializationType::Ipc);
-    if let Err(result) = structured_serialize_in_current_realm(
-        vm,
         &serialized,
         value,
         false,
-        AllowSharedArrayBuffers::from_abi(allow_shared_array_buffers),
-    ) {
-        return result;
-    }
-    serialized.finish_ipc_record(record);
-    RawNativeFunctionResult::from_completion(Ok(Value::UNDEFINED))
-}
-
-/// StructuredSerializeForStorage, which runs in the current realm, and sets the record.
-///
-/// # Safety
-///
-/// The pointer must be a record that C++ lends. The value must be live.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_structured_serialize_for_storage(
-    value: Value,
-    record: *mut c_void,
-) -> RawNativeFunctionResult {
-    let vm = Vm::of_this_thread();
-    // SAFETY: The caller passes a live value, and lends the record.
-    let record = unsafe { StorageSerializationRecord::from_raw(record) };
-    let serialized = StructuredSerializeWriter::new(vm, SerializationType::Storage);
-    if let Err(result) = structured_serialize_in_current_realm(
-        vm,
-        &serialized,
-        value,
-        true,
+        &memory,
         AllowSharedArrayBuffers::CrossOriginIsolatedOnly,
-    ) {
-        return result;
-    }
-    serialized.finish_storage_record(record);
-    RawNativeFunctionResult::from_completion(Ok(Value::UNDEFINED))
+    )?;
+    Ok(serialized)
 }
 
-/// StructuredDeserialize of the IPC record in the realm.
+/// StructuredDeserialize of the IPC record in the realm of the call context. The caller runs it in an execution
+/// context of the realm.
 ///
 /// # Safety
 ///
-/// The pointers must be a live realm and a record that C++ lends.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_structured_deserialize(
-    target_realm: Gc<Realm>,
+/// `record` must be an HTML::IPCSerializationRecord that stays live for the call.
+pub(crate) unsafe fn structured_deserialize_ipc_record(
+    cx: &BrandedCallContext<'_>,
     record: *const c_void,
-) -> RawNativeFunctionResult {
-    // SAFETY: The caller passes a live realm.
-    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(target_realm.as_ptr().cast()) };
-    let cx = CallContext::new(vm, target_realm);
-    // SAFETY: The caller lends the record.
+) -> WebIdlResult<Value> {
+    // SAFETY: Guaranteed by the caller.
     let record = unsafe { ReceivedIPCSerializationRecord::from_raw(record) };
-    let serialized = StructuredSerializeReader::new_ipc(target_realm, record);
-    let memory = DeserializationMemory::new(vm);
-    completion(&cx, structured_deserialize_internal(&cx, &serialized, &memory, false))
+    let serialized = StructuredSerializeReader::new_ipc(cx.realm(), record);
+    let memory = DeserializationMemory::new(cx.vm());
+    structured_deserialize_internal(cx, &serialized, &memory, false)
 }
 
-/// StructuredDeserialize of the bytes of the storage record in the realm, which throws a "DataCloneError" DOMException
-/// for bytes after its value.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_structured_deserialize_for_storage(
-    target_realm: Gc<Realm>,
-    data: ak::Span<'_, u8>,
-) -> RawNativeFunctionResult {
-    // SAFETY: The caller passes a live realm.
-    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(target_realm.as_ptr().cast()) };
-    let cx = CallContext::new(vm, target_realm);
-    let result = StructuredSerializeReader::new_storage(target_realm, data.as_slice()).and_then(|serialized| {
-        let memory = DeserializationMemory::new(vm);
-        structured_deserialize_internal(&cx, &serialized, &memory, true)
-    });
-    completion(&cx, result)
-}
-
-/// StructuredSerializeWithTransfer in the realm, whose record the caller owns.
-///
-/// # Safety
-///
-/// The pointers must be a live realm and `count` live objects. The value must be live.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_structured_serialize_with_transfer(
-    realm: Gc<Realm>,
-    value: Value,
-    transfer_list: *const *mut c_void,
-    count: usize,
-    out_record: &mut *mut c_void,
-) -> RawNativeFunctionResult {
-    // SAFETY: The caller passes a live realm.
-    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
-    let cx = CallContext::new(vm, realm);
-    let transfer_list_values = MarkedVec::with_capacity(vm, count);
-    for index in 0..count {
-        // SAFETY: The caller passes `count` live objects.
-        transfer_list_values.push(unsafe {
-            Gc::from_non_null(NonNull::new((*transfer_list.add(index)).cast::<Object>()).expect("C++ passes objects"))
-        });
-    }
-    let result = structured_serialize_with_transfer(&cx, value, &transfer_list_values.values());
-    completion(
-        &cx,
-        result.map(|record| {
-            *out_record = TransferRecord::into_cpp(record, vm).into_raw();
-            Value::UNDEFINED
-        }),
-    )
-}
-
-/// StructuredDeserializeWithTransfer in the realm, which returns [[Deserialized]], and appends [[TransferredValues]] to
-/// the list.
-///
-/// # Safety
-///
-/// The pointers must be a live realm, and a record and a list that C++ lends.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_structured_deserialize_with_transfer(
-    target_realm: Gc<Realm>,
-    record: *mut c_void,
-    transferred_values: *mut c_void,
-) -> RawNativeFunctionResult {
-    // SAFETY: The caller passes a live realm.
-    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(target_realm.as_ptr().cast()) };
-    let cx = CallContext::new(vm, target_realm);
-    // SAFETY: The caller lends the record and the list.
-    let (record, transferred_values) = unsafe {
-        (
-            SerializedTransferRecord::from_raw(record),
-            TransferredValues::from_raw(transferred_values),
-        )
-    };
-    let record = TransferRecord::from_cpp(vm, record);
-    let result = structured_deserialize_with_transfer(&cx, record);
-    TransferRecord::discard(record);
-    completion(
-        &cx,
-        result.map(|deserialize_record| {
-            for value in deserialize_record.transferred_values.values().iter() {
-                transferred_values.append(*value);
-            }
-            deserialize_record.deserialized
-        }),
-    )
+/// StructuredDeserialize of the bytes of a storage record in the realm of the call context, which throws a
+/// "DataCloneError" DOMException for bytes after its value. The caller runs it in an execution context of the realm.
+pub(crate) fn structured_deserialize_storage_bytes(cx: &BrandedCallContext<'_>, data: &[u8]) -> WebIdlResult<Value> {
+    let serialized = StructuredSerializeReader::new_storage(cx.realm(), data)?;
+    let memory = DeserializationMemory::new(cx.vm());
+    structured_deserialize_internal(cx, &serialized, &memory, true)
 }
 
 /// # Safety

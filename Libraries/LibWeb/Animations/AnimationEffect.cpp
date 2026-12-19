@@ -5,11 +5,9 @@
  */
 
 #include <LibGC/RootVector.h>
-#include <LibJS/HostClassBuilder.h>
 #include <LibWeb/Animations/AnimationEffect.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
-#include <LibWeb/CSS/ComputedStyleWorkingSet.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/PropertyID.h>
@@ -30,7 +28,7 @@ namespace Web::Animations {
 
 AnimationUpdateContext::ElementData::ElementData() = default;
 
-AnimationUpdateContext::ElementData::ElementData(CSS::InstalledStyle style_before_update, RefPtr<CSS::ComputedStyleWorkingSet> target_style)
+AnimationUpdateContext::ElementData::ElementData(CSS::InstalledStyle style_before_update, CSS::AnimationWorkingSet target_style)
     : style_before_update(move(style_before_update))
     , target_style(move(target_style))
 {
@@ -55,8 +53,7 @@ void AnimationUpdateContext::add_effect(DOM::AbstractElement abstract_element, E
         auto const& style = abstract_element.installed_style();
         if (!style)
             return ElementData {};
-        auto computed_properties = style_computer.reconstruct_computed_properties_for_animation(style);
-        return ElementData { style, move(computed_properties) };
+        return ElementData { style, style_computer.create_animation_working_set(style) };
     });
 
     if (!element_data.target_style)
@@ -68,13 +65,8 @@ AnimationUpdateContext::AnimationUpdateContext() = default;
 
 extern "C" {
 
-// Declared in Bindings/Rust/src/animations/animation_effect.rs and keyframe_effect.rs, and in
-// Bindings/Rust/src/dom/document.rs.
+// Declared in Bindings/Rust/src/animations/animation_effect.rs.
 void web_animation_effect_visit_host_cells(RustFFI::AnimationEffectCell const*, void* visitor);
-void web_animation_effect_set_target(RustFFI::AnimationEffectCell const*, DOM::Element*, bool update);
-void web_animation_effect_set_keyframe_set(RustFFI::AnimationEffectCell const*, RustFFI::KeyframeSet const*);
-DOM::Element* web_animation_element_of_wrapper(JSObject*);
-JSObject* web_animation_wrap_element(void* realm, DOM::Element*);
 }
 
 void EffectRef::visit_edges(GC::Cell::Visitor& visitor) const
@@ -95,54 +87,6 @@ void web_animation_effect_visit_host_cells(RustFFI::AnimationEffectCell const* r
     cell_visitor.visit(effect.target());
 }
 
-// Sets the target element, and where `update`, notes what the keyframes read of it and invalidates the style the effect
-// produces.
-void web_animation_effect_set_target(RustFFI::AnimationEffectCell const* record, DOM::Element* target, bool update)
-{
-    EffectRef effect { *record };
-    // NB: The record associates the associated animation with the new target rather than the old.
-    RustFFI::animations_effect_set_target_element(record, target, web_animation_perform_host_effect);
-    if (!update)
-        return;
-
-    if (target)
-        CSS::record_attr_names_read_by_keyframes(*target, effect.keyframe_set());
-    effect.invalidate();
-    // FIXME: We don't remove the animated style from the old target element as part of normal animated style update and
-    //        it will remain "stuck" until its style is fully invalidated for some other reason.
-}
-
-// Sets the keyframes the effect runs, invalidating the style it produces where they change.
-void web_animation_effect_set_keyframe_set(RustFFI::AnimationEffectCell const* record, RustFFI::KeyframeSet const* keyframe_set_pointer)
-{
-    EffectRef effect { *record };
-    auto keyframe_set = KeyframeSetHandle::adopt(keyframe_set_pointer);
-    if (effect.keyframe_set() == keyframe_set)
-        return;
-
-    RustFFI::animations_effect_set_keyframe_set(record, keyframe_set.ptr());
-    if (auto* target = effect.target())
-        CSS::record_attr_names_read_by_keyframes(*target, effect.keyframe_set());
-    effect.invalidate();
-}
-
-DOM::Element* web_animation_element_of_wrapper(JSObject* wrapper)
-{
-    return Bindings::impl_from<DOM::Element>(JS::HostABI::object_from_abi(wrapper));
-}
-
-static JSObject* wrap_in_realm(void* realm, GC::Ref<Bindings::Wrappable> object)
-{
-    auto& js_realm = *static_cast<JS::Realm*>(realm);
-    auto wrapper = Bindings::wrap(Bindings::host_defined_wrapper_world(js_realm), js_realm, object);
-    return JS::HostABI::object_to_abi(wrapper.ptr());
-}
-
-JSObject* web_animation_wrap_element(void* realm, DOM::Element* element)
-{
-    return wrap_in_realm(realm, *element);
-}
-
 AnimationUpdateContext::~AnimationUpdateContext()
 {
     publish();
@@ -150,11 +94,15 @@ AnimationUpdateContext::~AnimationUpdateContext()
 
 void AnimationUpdateContext::publish()
 {
-    // Each element's effects, sampled over the style it holds.
+    if (elements.is_empty())
+        return;
+
+    // Installing a style or detaching an effect publishes one element at a time.
+    // Keep the first sample, effect and publication inline for these updates.
     struct Sample {
         DOM::AbstractElement element;
-        ElementData const& data;
-        Vector<EffectRef> effects;
+        ElementData& data;
+        Vector<EffectRef, 1> effects;
 
         void visit_edges(GC::Cell::Visitor& visitor)
         {
@@ -163,7 +111,7 @@ void AnimationUpdateContext::publish()
                 effect.visit_edges(visitor);
         }
     };
-    GC::RootVector<Sample> samples;
+    GC::RootVector<Sample, 1> samples;
     for (auto& it : elements) {
         if (!it.value.target_style)
             continue;
@@ -186,7 +134,7 @@ void AnimationUpdateContext::publish()
         // never among the collected effects, but their values are already part of the published
         // style. Collect them first, in composite order below every associated effect, or this
         // update would rebuild the style without them.
-        Vector<EffectRef> effects_to_collect;
+        Vector<EffectRef, 1> effects_to_collect;
         RustFFI::FfiOwningElement owner {
             .element = target.ptr(),
             .pseudo_element = element.pseudo_element().has_value() ? to_underlying(*element.pseudo_element()) : u8 { 0 },
@@ -221,9 +169,9 @@ void AnimationUpdateContext::publish()
         Sample& sample;
         bool may_record_baseline { false };
     };
-    Vector<Publication> publications;
-    GC::RootVector<CSS::StyleComputer::SampledAnimationOverlay> overlays;
-    Vector<CSS::StyleEngineFFI::FfiAnimationOverlayPublication> published;
+    Vector<Publication, 1> publications;
+    GC::RootVector<CSS::StyleComputer::SampledAnimationOverlay, 1> overlays;
+    Vector<CSS::StyleEngineFFI::FfiAnimationOverlayPublication, 1> published;
 
     // The render owner samples every element of a document in one call, and publishes what it sampled in another,
     // before any of their styles is installed.
@@ -231,7 +179,7 @@ void AnimationUpdateContext::publish()
         auto& document = samples[first].element.document();
         auto& style_computer = document.style_computer();
         Layout::ForcedReadScope read { document };
-        GC::RootVector<CSS::StyleComputer::AnimationRefreshRequest> requests;
+        GC::RootVector<CSS::StyleComputer::AnimationRefreshRequest, 1> requests;
         size_t end = first;
         for (; end < samples.size() && &samples[end].element.document() == &document; ++end) {
             auto& sample = samples[end];
@@ -242,7 +190,7 @@ void AnimationUpdateContext::publish()
             if (sample.effects.is_empty())
                 style_computer.stop_publishing_animated_custom_properties(sample.element);
             else
-                requests.append({ sample.element, sample.effects.span(), *sample.data.target_style });
+                requests.append({ sample.element, sample.effects.span(), sample.data.target_style.ptr() });
         }
         // A timeline script observed ahead of its current time in this task is sampled at that time, as an update of the
         // effects needing it is, or the style installed here and the one that update sampled would keep disagreeing about
@@ -254,19 +202,21 @@ void AnimationUpdateContext::publish()
         publications.clear_with_capacity();
         overlays.clear_with_capacity();
         for (auto& sample : samples.span().slice(first, end - first)) {
-            auto const& style = *sample.data.target_style;
-            if (sample.element.installed_style() != sample.data.style_before_update
-                || !sample.element.installed_style().animation_overlay_changed(style.animated_overlay()))
+            auto* working_set = sample.data.target_style.ptr();
+            if (sample.element.installed_style() != sample.data.style_before_update)
                 continue;
-            bool const may_record_baseline = style.animated_overlay() && !CSS::ComputedValuesFFI::rust_animated_overlay_is_empty(style.animated_overlay())
+            auto const installed_view = sample.element.installed_style().view();
+            if (!CSS::StyleEngineFFI::rust_animation_working_set_changes_installed_style(working_set, &installed_view))
+                continue;
+            bool const may_record_baseline = CSS::ComputedValuesFFI::rust_animation_working_set_animates(working_set)
                 && document.is_in_style_stabilization_epoch();
             publications.append({ sample, may_record_baseline });
-            overlays.append({ sample.element, style });
+            overlays.append({ sample.element, move(sample.data.target_style) });
         }
         published.resize(overlays.size());
         style_computer.publish_sampled_animation_overlays(read, overlays, published);
         // NB: Each publication hands over a reference to the style it published, which a later one can retire.
-        Vector<CSS::InstalledStyle> published_styles;
+        Vector<CSS::InstalledStyle, 1> published_styles;
         published_styles.ensure_capacity(published.size());
         for (auto const& publication : published)
             published_styles.unchecked_append(CSS::InstalledStyle::adopt(publication.record));
@@ -299,21 +249,9 @@ void AnimationUpdateContext::publish()
             // NB: Publishing the composition had the style engine restyle the element's pseudo-elements and the
             //     children that compute from what the composition moved, in its next pass.
 
-            // NB: refresh_computed_style() already publishes the new record to the layout node, unless the node shows a
-            //     style the arena derived from the old one. Only that, inherited values and image resources require
-            //     the additional C++ style side effects.
-            auto apply_layout_node_style_side_effects = [&](Layout::NodeWithStyle& layout_node, CSS::StyleRecordID style_record) {
-                if (animated_property_invalidation.requires_layout_node_style_application || layout_node.has_layout_derived_style())
-                    layout_node.apply_style(style_record);
-                else if (animated_property_invalidation.requires_style_resource_update)
-                    layout_node.attach_style_resources();
-            };
-            if (!element.pseudo_element().has_value()) {
-                if (auto* layout_node = target->unsafe_layout_node(read))
-                    apply_layout_node_style_side_effects(*layout_node, target->style_record_identity());
-            } else if (auto pseudo_element_node = target->pseudo_element_unsafe_layout_node(read, element.pseudo_element().value())) {
-                apply_layout_node_style_side_effects(*pseudo_element_node, target->style_record_identity(element.pseudo_element()));
-            }
+            auto pseudo_element = element.pseudo_element();
+            if (auto* layout_node = pseudo_element.has_value() ? target->pseudo_element_unsafe_layout_node(read, *pseudo_element) : target->unsafe_layout_node(read))
+                layout_node->apply_animated_style(target->style_record_identity(pseudo_element), animated_property_invalidation);
 
             if (invalidation.needs_relayout())
                 target->set_needs_layout_update(DOM::SetNeedsLayoutReason::KeyframeEffect);

@@ -37,7 +37,7 @@ use crate::css::style_value::{
 use crate::css::style_value_arc::StyleValueArc;
 use crate::css::table_group_builder::group_index;
 use crate::css::transform_functions::multiply_transform_functions;
-use crate::css::value_codes::{COLOR_SYNTAX_MODERN, COLOR_TYPE_RGB};
+use crate::css::value_codes::{COLOR_SYNTAX_LEGACY, COLOR_SYNTAX_MODERN, COLOR_TYPE_RGB};
 use crate::layout::node_data::NodeSlotId;
 use crate::layout::script_entries::FfiAnchorSizedProperty;
 use crate::painting::ffi::FfiBoxModelMetrics;
@@ -113,7 +113,9 @@ fn resolve_color_style_value(
         }
 
         // NB: A computed color-mix() is still a mix only where it reads currentcolor, which the used value resolves.
-        if matches!(&**value, StyleValueData::ColorMix(_))
+        //     A mix of legacy colors that an interpolation made resolves to a legacy color, the used color below.
+        if let StyleValueData::ColorMix(payload) = &**value
+            && payload.color_base.color_syntax != COLOR_SYNTAX_LEGACY
             && let Some(resolved) = resolve_color_mix(value, style)
         {
             return StyleValueArc::new(resolved);
@@ -211,6 +213,13 @@ fn resolve_svg_color_style_value(value: &StyleValueArc, style: &ColorResolutionI
             separator: *separator,
             collapsible: *collapsible,
         });
+    }
+
+    // https://drafts.csswg.org/css-color-5/#funcdef-light-dark
+    // NB: Only the branch for the color scheme is the color, so the other one has no say in how it resolves.
+    if let StyleValueData::LightDark(payload) = &**value {
+        let branch = if style.dark() { &payload.dark } else { &payload.light };
+        return resolve_svg_color_style_value(&branch.clone().into_arc(), style);
     }
 
     match to_color(value, style) {
@@ -731,9 +740,15 @@ impl ResolvedValueBox<'_> {
 
         // NB: The used value of a fixed length is the length itself. Taking it from the computed value keeps
         //     the precision that layout units would lose. Layout saturates lengths beyond the range of layout
-        //     units, so those are reported as saturated.
+        //     units, so those are reported as saturated. A box laid out with one of its position-try-fallbacks entries
+        //     has the insets of that position option instead.
         let value = handle_value(&side.value).filter(|_| !side.is_auto);
-        if let Some(pixels) = value.and_then(absolute_length_px) {
+        let uses_position_try_fallback =
+            || crate::layout::script_entries::layout_script_uses_position_try_fallback(self.host, self.principal_node);
+        if let Some(pixels) = value
+            .and_then(absolute_length_px)
+            .filter(|_| !uses_position_try_fallback())
+        {
             if pixels >= f64::from(MIN_INTEGER_VALUE) && pixels <= f64::from(MAX_INTEGER_VALUE) {
                 return computed_value();
             }
@@ -1093,6 +1108,7 @@ pub struct FfiResolvedValueStyle {
     pub writing_mode: u8,
     pub direction: u8,
     pub generates_no_box: bool,
+    pub is_before_or_after: bool,
     pub computed_value_context: *mut c_void,
     /// The computed value of a longhand of the style, as one strong reference.
     pub computed_value: unsafe extern "C" fn(context: *mut c_void, property: u16) -> *const StyleValueData,
@@ -1152,6 +1168,33 @@ fn resolve_animation_duration_values(
         separator: *separator,
         collapsible: *collapsible,
     })
+}
+
+/// The resolved value of a custom property whose computed value is `value`. A registered custom property keeps
+/// currentcolor in the colors of its computed value, so that it inherits as currentcolor. Its resolved value gives
+/// them their used value, against the element's color and color scheme, which `style` gives.
+/// Returns one strong reference to the new value, or null when the resolved value is the computed value.
+///
+/// # Safety
+/// `style` must point at an `FfiColorResolutionStyle` whose group payloads are live for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_custom_property_resolved_value(
+    value: &StyleValueData,
+    style: *const crate::css::color_resolution::FfiColorResolutionStyle,
+) -> *const StyleValueData {
+    // NB: A value that attr() substituted into stays wrapped as unresolved, carrying what it computed to.
+    let value = match value {
+        StyleValueData::Unresolved(payload) if payload.contains_attr_tainted_values => {
+            payload.parsed_value.optional_data().unwrap_or(value)
+        }
+        _ => value,
+    };
+    if !value_depends_on_current_color(value) {
+        return core::ptr::null();
+    }
+    // SAFETY: Guaranteed by the caller.
+    let color_input = unsafe { ColorResolutionInput::for_ffi_style(style) };
+    StyleValueArc::into_raw(resolve_svg_color_style_value(&retained(value), &color_input))
 }
 
 /// The resolved value of the longhand `property` of a style with no box behind it, as one strong reference.
@@ -1267,6 +1310,16 @@ pub unsafe extern "C" fn rust_resolved_value_of_style(
                     Some(length) => length_value(length),
                     None => length_value(font.line_height_used().to_double()),
                 },
+            }
+        }
+        // https://drafts.csswg.org/css-content-3/#valdef-content-normal
+        // For ::before and ::after, this computes to none.
+        // NB: Their styles keep normal, which keeps them out of the box tree just as none does.
+        property_id::CONTENT if query.is_before_or_after => {
+            let content = computed();
+            match &*content {
+                StyleValueData::Keyword { keyword } if *keyword == keyword::NORMAL => keyword_value(keyword::NONE),
+                _ => content,
             }
         }
         property_id::TOUCH_ACTION => resolve_touch_action_style_value(&computed()),

@@ -15,10 +15,11 @@ use libwebcommon_rust::indexed_db::backend::store::{GENERATED_KEY_PLACEHOLDER, I
 use libwebcommon_rust::indexed_db::backend::{IndexKeyEntry, OperationResult, Retrieve};
 use libwebcommon_rust::indexed_db::key_range::KeyRange;
 
-use crate::bindings::CallContext;
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::ToJs;
 use crate::bindings::interface::with_temporary_execution_context_and_callbacks;
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::with_call_context;
 use crate::indexed_db::idb_cursor::{AnyIDBCursor, IDBCursorDirection, IteratedRecord};
 use crate::indexed_db::idb_key_range::IDBKeyRange;
 use crate::indexed_db::idb_object_store::idb_cursor_result;
@@ -74,7 +75,7 @@ pub(crate) fn backend_retrieve(kind: RecordKind) -> Retrieve {
 // https://w3c.github.io/IndexedDB/#store-a-record-into-an-object-store
 // NB: The backend generates keys, checks constraints and stores records in steps 1 to 4 and 5.3 to 6.
 pub(crate) fn index_keys_of(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     store: ObjectStoreRef,
     value: Value,
     key_is_generated: bool,
@@ -194,7 +195,11 @@ fn injection_reached_elsewhere(
 }
 
 /// Deserializes the value and injects a generated key, which the backend can't put into the serialized value.
-pub(crate) fn read_record_value(cx: &CallContext, store: ObjectStoreRef, record: &FoundRecord) -> WebIdlResult<Value> {
+pub(crate) fn read_record_value(
+    cx: &BrandedCallContext<'_>,
+    store: ObjectStoreRef,
+    record: &FoundRecord,
+) -> WebIdlResult<Value> {
     let serialized: StorageSerializationRecord = Rc::from(record.value.as_deref().unwrap_or_default());
     let value = deserialize_a_stored_record(cx, &serialized)?;
     if store.uses_inline_keys()
@@ -208,7 +213,7 @@ pub(crate) fn read_record_value(cx: &CallContext, store: ObjectStoreRef, record:
 
 /// Gives the value of a record of an object store with a key generator and in-line keys the key the backend generated
 /// for it, unless it has a key at the key path already, which means it wasn't given a generated one.
-pub(crate) fn inject_a_generated_key(cx: &CallContext, value: Value, key_path: &KeyPath, primary_key: &Key) {
+pub(crate) fn inject_a_generated_key(cx: &BrandedCallContext<'_>, value: Value, key_path: &KeyPath, primary_key: &Key) {
     let has_key = matches!(
         extract_a_key_from_a_value_using_a_key_path(cx, value, key_path, false),
         Ok(Ok(key)) if !key.is_invalid()
@@ -221,8 +226,8 @@ pub(crate) fn inject_a_generated_key(cx: &CallContext, value: Value, key_path: &
     }
 }
 
-fn in_realm<R>(vm: &Vm, realm: Gc<Realm>, steps: impl FnOnce(&CallContext) -> R) -> R {
-    with_temporary_execution_context_and_callbacks(realm, || steps(&CallContext::new(vm, realm)))
+fn in_realm<R>(vm: &Vm, realm: Gc<Realm>, steps: impl FnOnce(&BrandedCallContext<'_>) -> R) -> R {
+    with_temporary_execution_context_and_callbacks(realm, || with_call_context(vm, realm, |cx| steps(cx)))
 }
 
 // https://w3c.github.io/IndexedDB/#delete-records-from-an-object-store
@@ -340,13 +345,15 @@ pub(crate) fn records_conversion(
                             // https://w3c.github.io/IndexedDB/#retrieve-multiple-items-from-an-index
                             // 5.5 ("record"): Let recordSnapshot be a new record snapshot with its key set to index
                             //                 key, value set to value, and primary key set to key.
-                            IDBRecord::create(
-                                vm,
-                                Rc::new(record.key.clone()),
-                                value,
-                                Rc::new(record.primary_key.clone()),
-                            )
-                            .to_js(cx)?
+                            cx.with_brand(|cx| {
+                                IDBRecord::create(
+                                    vm,
+                                    Rc::new(record.key.clone()),
+                                    value.into(),
+                                    Rc::new(record.primary_key.clone()),
+                                )
+                                .to_js(cx)
+                            })?
                         }
                     };
                     // https://w3c.github.io/IndexedDB/#retrieve-multiple-items-from-an-object-store
@@ -414,7 +421,12 @@ pub(crate) fn cursor_conversion(vm: &Vm, realm: Gc<Realm>, cursor: AnyIDBCursor)
 pub(crate) struct IndexKeyEntryOf;
 
 impl IndexKeyEntryOf {
-    pub(crate) fn entry(cx: &CallContext, index: IndexRef, value: Value, primary_key: &Key) -> IndexKeyEntry {
+    pub(crate) fn entry(
+        cx: &BrandedCallContext<'_>,
+        index: IndexRef,
+        value: Value,
+        primary_key: &Key,
+    ) -> IndexKeyEntry {
         let keys = match extract_a_key_from_a_value_using_a_key_path(cx, value, index.key_path(), index.multi_entry()) {
             Ok(Ok(key)) if !key.is_invalid() => {
                 if index.multi_entry() && key.r#type() == KeyType::Array {

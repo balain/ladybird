@@ -6,13 +6,12 @@
 
 //! PerformancePaintTiming, https://w3c.github.io/paint-timing/#sec-PerformancePaintTiming
 
-use core::ffi::c_void;
-
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
 
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, cell_into_abi};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::WebIdlResult;
+use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::world::BrandedCallContext;
 use crate::paint_timing::paint_timing_mixin::{PaintTimingInfo, PaintTimingMixin, default_paint_timestamp};
 use crate::performance_timeline::performance_entry::{AnyPerformanceEntry, PerformanceEntry};
 
@@ -53,25 +52,11 @@ impl PerformancePaintTiming {
         new_entry
     }
 
-    pub(crate) fn paint_time(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn paint_time(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.paint_timing_mixin.paint_time())
     }
 
-    pub(crate) fn presentation_time(&self, _: &mut CallContext) -> WebIdlResult<Option<f64>> {
+    pub(crate) fn presentation_time(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<f64>> {
         Ok(self.paint_timing_mixin.presentation_time())
     }
-}
-
-/// https://w3c.github.io/paint-timing/#report-paint-timing
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_paint_timing_create_performance_paint_timing(
-    paint_type: Utf16String,
-    rendering_update_end_time: f64,
-    has_presentation_time: bool,
-    presentation_time: f64,
-) -> *mut c_void {
-    let vm = Vm::of_this_thread();
-    let paint_timing_info =
-        PaintTimingInfo::from_abi(rendering_update_end_time, has_presentation_time, presentation_time);
-    cell_into_abi(PerformancePaintTiming::create(vm, paint_type, paint_timing_info))
 }

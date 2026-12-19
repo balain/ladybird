@@ -45,7 +45,6 @@
 //! of the callee, so closures that would be one escape at those too.
 
 use super::edit;
-use super::edit::Constants;
 use super::edit::Replacements;
 use crate::code::ExitKind;
 use crate::code::Repr;
@@ -86,7 +85,7 @@ struct Analysis<'w> {
     closures: ZoneSet<'w, NodeId>,
     /// For every value that is a candidate or stands for one (a candidate
     /// with empty values made undefined, or its cell address): the candidate.
-    roots: ZoneMap<'w, NodeId, NodeId>,
+    roots: &'w [Option<NodeId>],
     escaped: ZoneBitSet<'w>,
     /// Whether an object that does not escape is stored into another one.
     has_nested_objects: bool,
@@ -94,7 +93,8 @@ struct Analysis<'w> {
 
 impl Analysis<'_> {
     fn root(&self, value: NodeId) -> Option<NodeId> {
-        self.roots.get(&value).copied()
+        // Replacement can introduce nodes after the analysis.
+        self.roots.get(value.index()).copied().flatten()
     }
 }
 
@@ -105,7 +105,7 @@ fn placed_nodes<'w>(graph: &Graph, work: &'w Zone) -> ZoneVec<'w, NodeId> {
 fn analyze<'w>(graph: &Graph, work: &'w Zone, placed: &[NodeId], escaping: &[NodeId]) -> Analysis<'w> {
     let mut candidates = ZoneSet::new_in(work);
     let mut closures = ZoneSet::new_in(work);
-    let mut roots = ZoneMap::new_in(work);
+    let roots = work.alloc_slice_fill(graph.nodes.len(), None);
     for node in placed {
         match graph.node(*node).op {
             Op::AllocateObject { .. } => {}
@@ -115,7 +115,7 @@ fn analyze<'w>(graph: &Graph, work: &'w Zone, placed: &[NodeId], escaping: &[Nod
             _ => continue,
         }
         candidates.insert(*node);
-        roots.insert(*node, *node);
+        roots[node.index()] = Some(*node);
     }
     let mut escaped = ZoneBitSet::new_in(graph.nodes.len(), work);
     for object in escaping {
@@ -140,11 +140,11 @@ fn analyze<'w>(graph: &Graph, work: &'w Zone, placed: &[NodeId], escaping: &[Nod
             let data = graph.node(*node);
             let stands_for_input = matches!(data.op, Op::EmptyToUndefined | Op::CellAddress)
                 || data.op.refined_input() == Some(0) && data.repr.is_some();
-            if !stands_for_input || roots.contains_key(node) {
+            if !stands_for_input || roots[node.index()].is_some() {
                 continue;
             }
-            if let Some(root) = roots.get(&data.inputs[0]).copied() {
-                roots.insert(*node, root);
+            if let Some(root) = roots[data.inputs[0].index()] {
+                roots[node.index()] = Some(root);
                 changed = true;
             }
         }
@@ -175,13 +175,13 @@ fn analyze<'w>(graph: &Graph, work: &'w Zone, placed: &[NodeId], escaping: &[Nod
             !guarded.contains(node) || read_before.contains(&(frame_state.executable, frame_state.pc))
         };
         for value in graph.legacy_argument_values_read_by(*node, allocated_in) {
-            if let Some(root) = roots.get(&value) {
+            if let Some(root) = roots[value.index()] {
                 escaped.insert(root.index());
             }
         }
     }
 
-    let shapes_before = shapes_before_uses(graph, work, &candidates, &roots, &mut escaped);
+    let shapes_before = shapes_before_uses(graph, work, &candidates, roots, &mut escaped);
 
     // NB: Only closures escape from frame states.
     for node in placed.iter().filter(|_| !closures.is_empty()) {
@@ -192,14 +192,16 @@ fn analyze<'w>(graph: &Graph, work: &'w Zone, placed: &[NodeId], escaping: &[Nod
         let is_published = graph.frame_state(frame_state).parent.is_some() && lowering_info(data).publishes_frames;
         let is_call_without_frames = matches!(
             data.op,
-            Op::CallDirect { inlined_frame_bytes, .. } | Op::CallNative { inlined_frame_bytes, .. }
+            Op::CallDirect { inlined_frame_bytes, .. }
+                | Op::CallNative { inlined_frame_bytes, .. }
+                | Op::CallNativeAccessor { inlined_frame_bytes, .. }
                 if inlined_frame_bytes != 0
         );
         if !is_published && !is_call_without_frames {
             continue;
         }
         for value in frame_state_values(graph, frame_state) {
-            let Some(root) = roots.get(&value).copied().filter(|root| closures.contains(root)) else {
+            let Some(root) = roots[value.index()].filter(|root| closures.contains(root)) else {
                 continue;
             };
             let legacy_caller = matches!(
@@ -220,7 +222,7 @@ fn analyze<'w>(graph: &Graph, work: &'w Zone, placed: &[NodeId], escaping: &[Nod
     for node in placed {
         let data = graph.node(*node);
         for (index, input) in data.inputs.iter().enumerate() {
-            let Some(root) = roots.get(input).copied() else {
+            let Some(root) = roots[input.index()] else {
                 continue;
             };
             // NB: Every use of a candidate is where it has a known shape.
@@ -244,7 +246,7 @@ fn analyze<'w>(graph: &Graph, work: &'w Zone, placed: &[NodeId], escaping: &[Nod
                 Op::InitializeNamed { offset } | Op::StoreNamed { offset, .. } if index != 1 => *offset < count,
                 Op::AddNamed { offset, .. } if index != 1 => *offset == count,
                 Op::InitializeNamed { offset } | Op::StoreNamed { offset, .. } | Op::AddNamed { offset, .. } => {
-                    stored_into.push((root, roots.get(&data.inputs[0]).copied(), *offset));
+                    stored_into.push((root, roots[data.inputs[0].index()], *offset));
                     true
                 }
                 _ => false,
@@ -257,7 +259,7 @@ fn analyze<'w>(graph: &Graph, work: &'w Zone, placed: &[NodeId], escaping: &[Nod
         // so it escapes where that shape isn't known: at a loop header that only a back edge reaches, e.g.
         if let Some(frame_state) = data.frame_state {
             for value in frame_state_values(graph, frame_state) {
-                if let Some(root) = roots.get(&value).copied()
+                if let Some(root) = roots[value.index()]
                     && !shapes_before.contains_key(&(*node, root))
                 {
                     escaped.insert(root.index());
@@ -268,7 +270,7 @@ fn analyze<'w>(graph: &Graph, work: &'w Zone, placed: &[NodeId], escaping: &[Nod
     // Loads of properties of candidates, as (candidate, offset).
     let loaded = ZoneVec::from_iter_in(
         placed.iter().filter_map(|node| match graph.node(*node).op {
-            Op::LoadNamed { offset, .. } => roots.get(&graph.node(*node).inputs[0]).map(|root| (*root, offset)),
+            Op::LoadNamed { offset, .. } => roots[graph.node(*node).inputs[0].index()].map(|root| (root, offset)),
             _ => None,
         }),
         work,
@@ -344,7 +346,7 @@ fn shapes_before_uses<'w>(
     graph: &Graph,
     work: &'w Zone,
     candidates: &ZoneSet<NodeId>,
-    roots: &ZoneMap<NodeId, NodeId>,
+    roots: &[Option<NodeId>],
     escaped: &mut ZoneBitSet,
 ) -> ZoneMap<'w, (NodeId, NodeId), (ObjectShape, u32)> {
     let mut before = ZoneMap::new_in(work);
@@ -366,10 +368,10 @@ fn shapes_before_uses<'w>(
                 .into_iter()
                 .flat_map(|frame_state| frame_state_values(graph, frame_state));
             for value in data.inputs.iter().copied().chain(referred) {
-                if let Some(root) = roots.get(&value)
-                    && let Some(shape) = shapes.get(root)
+                if let Some(root) = roots[value.index()]
+                    && let Some(shape) = shapes.get(&root)
                 {
-                    before.insert((node, *root), *shape);
+                    before.insert((node, root), *shape);
                 }
             }
             match data.op {
@@ -385,8 +387,8 @@ fn shapes_before_uses<'w>(
                 Op::AddNamed {
                     shape, property_count, ..
                 } => {
-                    if let Some(root) = roots.get(&data.inputs[0]) {
-                        shapes.insert(*root, (ObjectShape::Object(shape), property_count));
+                    if let Some(root) = roots[data.inputs[0].index()] {
+                        shapes.insert(root, (ObjectShape::Object(shape), property_count));
                     }
                 }
                 _ => {}
@@ -423,40 +425,62 @@ fn frame_state_values<'g>(graph: &'g Graph, frame_state: FrameStateId) -> impl I
 /// The value of each property of each replaced object at one point.
 type Properties<'w> = ZoneMap<'w, (NodeId, u32), NodeId>;
 
-pub fn run(graph: &mut Graph, work: &Zone, steps: &mut [Zone; 2]) {
-    let [step, _] = steps;
-    let placed = placed_nodes(graph, work);
-    let mut escaping = ZoneVec::new_in(work);
-    loop {
-        // NB: Each trial makes an analysis and a copy of the graph, which go when it ends.
-        let done = step.scope(|step| {
-            let analysis = analyze(graph, step, &placed, &escaping);
-            // NB: Only objects stored into others can be values of phis of
-            //     properties.
-            if !analysis.has_nested_objects {
-                replace_objects(graph, &analysis, step)
-                    .expect("objects not stored into others merge in no phi of properties");
-                return true;
-            }
-            // NB: A trial leaves the graph half edited where it fails, so it edits a copy, and the graph gets the
-            //     same edits where it works.
-            let mut copy = graph.clone_in(step);
-            match replace_objects(&mut copy, &analysis, step) {
-                Ok(()) => {
-                    replace_objects(graph, &analysis, step).expect("the edits of a copy of the graph worked");
-                    true
+/// Whether we replaced any objects or resolved any legacy arguments guards.
+pub fn run(graph: &mut Graph, work: &Zone, steps: &mut [Zone; 2]) -> bool {
+    let mut changed = !graph.legacy_arguments_guards.is_empty();
+    let has_allocations = graph.blocks.iter().any(|block| {
+        block.body.iter().any(|node| {
+            matches!(
+                graph.node(*node).op,
+                Op::AllocateObject { .. } | Op::AllocateFunction { .. }
+            )
+        })
+    });
+    if has_allocations {
+        let [step, _] = steps;
+        let placed = placed_nodes(graph, work);
+        let mut escaping = ZoneVec::new_in(work);
+        loop {
+            // NB: Each trial makes an analysis and a copy of the graph, which go when it ends.
+            let done = step.scope(|step| {
+                let analysis = analyze(graph, step, &placed, &escaping);
+                if analysis
+                    .candidates
+                    .iter()
+                    .all(|candidate| analysis.escaped.contains(candidate.index()))
+                {
+                    return true;
                 }
-                Err(objects) => {
-                    escaping.extend_from_slice(objects);
-                    false
+                // NB: Only objects stored into others can be values of phis of
+                //     properties.
+                if !analysis.has_nested_objects {
+                    replace_objects(graph, &analysis, step)
+                        .expect("objects not stored into others merge in no phi of properties");
+                    changed = true;
+                    return true;
                 }
+                // NB: A trial leaves the graph half edited where it fails, so it edits a copy, and the graph gets the
+                //     same edits where it works.
+                let mut copy = graph.clone_in(step);
+                match replace_objects(&mut copy, &analysis, step) {
+                    Ok(()) => {
+                        replace_objects(graph, &analysis, step).expect("the edits of a copy of the graph worked");
+                        changed = true;
+                        true
+                    }
+                    Err(objects) => {
+                        escaping.extend_from_slice(objects);
+                        false
+                    }
+                }
+            });
+            if done {
+                break;
             }
-        });
-        if done {
-            break;
         }
     }
     resolve_legacy_arguments_guards(graph, work);
+    changed
 }
 
 /// Makes the `AssumeLegacyArgumentsUnread` nodes after nodes whose code may
@@ -464,6 +488,9 @@ pub fn run(graph: &mut Graph, work: &Zone, steps: &mut [Zone; 2]) {
 /// `Graph::defers_legacy_argument_objects()`) `AssumeValid` nodes, and
 /// removes the others.
 fn resolve_legacy_arguments_guards(graph: &mut Graph, work: &Zone) {
+    if graph.legacy_arguments_guards.is_empty() {
+        return;
+    }
     let mut placed = ZoneBitSet::new_in(graph.nodes.len(), work);
     for node in placed_nodes(graph, work) {
         placed.insert(node.index());
@@ -479,7 +506,7 @@ fn resolve_legacy_arguments_guards(graph: &mut Graph, work: &Zone) {
             removed.insert(guard.index());
         }
     }
-    edit::remove_nodes(graph, &removed);
+    edit::remove_body_nodes(graph, &removed);
 }
 
 /// Lists that `virtualize_frame_state()` uses for each frame state, which it
@@ -498,21 +525,13 @@ struct Scratch<'w> {
 /// replaced objects that would be the values of phis of properties where
 /// paths merge, which must escape instead, leaving `graph` half edited.
 fn replace_objects<'w>(graph: &mut Graph, analysis: &Analysis, work: &'w Zone) -> Result<(), &'w [NodeId]> {
-    if analysis
-        .candidates
-        .iter()
-        .all(|candidate| analysis.escaped.contains(candidate.index()))
-    {
-        return Ok(());
-    }
     let is_replaced = |value: NodeId| {
         analysis
             .root(value)
             .is_some_and(|root| !analysis.escaped.contains(root.index()))
     };
 
-    let mut constants = Constants::new(graph, work);
-    let undefined = constants.get(graph, value::UNDEFINED);
+    let undefined = graph.constant(value::UNDEFINED);
     let mut replacements = Replacements::new(graph, work);
     let mut removed = ZoneBitSet::new_in(graph.nodes.len(), work);
     let block_count = graph.blocks.len();
@@ -587,7 +606,7 @@ fn replace_objects<'w>(graph: &mut Graph, analysis: &Analysis, work: &'w Zone) -
                         .filter(|value| is_replaced(*value))
                         .filter_map(|value| analysis.root(value)),
                 );
-                let phi = graph.add(Op::Phi, &values, Some(Repr::Tagged), 0);
+                let phi = graph.add(Op::Phi, &values, Some(Repr::Tagged));
                 graph.blocks[block_index].phis.push(phi);
                 if has_back_edges {
                     pending_phis.push((phi, block, key));
@@ -711,7 +730,7 @@ fn replace_objects<'w>(graph: &mut Graph, analysis: &Analysis, work: &'w Zone) -
         return Err(conflicts.into_slice());
     }
     replacements.apply(graph);
-    edit::remove_nodes(graph, &removed);
+    edit::remove_body_nodes(graph, &removed);
     edit::remove_trivial_phis(graph, work);
     Ok(())
 }
@@ -762,12 +781,7 @@ fn virtualize_frame_state(
             ObjectShape::Closure(sample_slot) => VirtualObjectKind::Closure { sample_slot },
             ObjectShape::Object(shape) => VirtualObjectKind::Object { shape },
         };
-        let object = graph.add(
-            Op::VirtualObject { kind, allocation: root },
-            &[],
-            Some(Repr::Tagged),
-            graph.node(root).pc,
-        );
+        let object = graph.add(Op::VirtualObject { kind, allocation: root }, &[], Some(Repr::Tagged));
         objects.insert(root, object);
         object
     };

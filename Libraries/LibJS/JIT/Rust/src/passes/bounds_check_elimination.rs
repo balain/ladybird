@@ -47,7 +47,6 @@ use ak::Zone;
 use ak::ZoneVec;
 
 use super::dominators::Dominators;
-use super::edit::Constants;
 use super::edit::Replacements;
 use crate::code::ExitKind;
 use crate::code::Repr;
@@ -113,9 +112,9 @@ impl Range {
     }
 }
 
-struct Ranges<'a> {
+struct Ranges<'a, 'd> {
     graph: &'a Graph<'a>,
-    dominators: &'a Dominators<'a>,
+    dominators: &'a Dominators<'d>,
     /// The block of each phi.
     phi_blocks: &'a ZoneMap<'a, NodeId, BlockId>,
     /// The ranges of entering counters that checks added where they enter
@@ -124,7 +123,7 @@ struct Ranges<'a> {
     known: ZoneMap<'a, NodeId, Option<Range>>,
 }
 
-impl Ranges<'_> {
+impl Ranges<'_, '_> {
     fn of(&mut self, value: NodeId) -> Option<Range> {
         if let Some(range) = self.assumed.get(&value) {
             return Some(*range);
@@ -527,7 +526,7 @@ fn entering_counters<'w>(
     entering
 }
 
-pub fn run(graph: &mut Graph, work: &Zone) {
+pub fn run(graph: &mut Graph, work: &Zone, dominators: &mut Dominators) {
     let mut phi_blocks = ZoneMap::new_in(work);
     let mut checks = ZoneVec::new_in(work);
     let mut shifts = ZoneVec::new_in(work);
@@ -582,7 +581,7 @@ pub fn run(graph: &mut Graph, work: &Zone) {
     if checks.is_empty() && shifts.is_empty() && arithmetic.is_empty() {
         return;
     }
-    let dominators = &Dominators::of(graph, work);
+    dominators.ensure_numbered(graph);
     let entering = entering_counters(graph, dominators, &phi_blocks, work);
     let mut ranges = Ranges {
         graph,
@@ -693,17 +692,15 @@ pub fn run(graph: &mut Graph, work: &Zone) {
         replacements.replace(check, graph.node(check).inputs[0]);
         removed.insert(check.index());
     }
-    let mut constants = Constants::new(graph, work);
     let mut guard_nodes = ZoneVec::new_in(work);
     for (value, bound) in guards.iter().copied() {
-        let count = constants.get_typed(graph, u64::from((bound as i32).cast_unsigned()), Repr::Int32);
-        let (frame_state, pc) = (graph.node(value).frame_state, graph.node(value).pc);
+        let count = graph.typed_constant(u64::from((bound as i32).cast_unsigned()), Repr::Int32);
+        let frame_state = graph.node(value).frame_state;
         let guard = graph.add_node(Node {
             op: Op::CheckBounds,
             inputs: graph.list(&[value, count]),
             repr: Some(Repr::Int32),
             frame_state,
-            pc,
         });
         let block = graph
             .blocks
@@ -723,12 +720,11 @@ pub fn run(graph: &mut Graph, work: &Zone) {
         let replacement = if offset == 0 {
             value
         } else {
-            let offset = constants.get_typed(graph, u64::from((offset as i32).cast_unsigned()), Repr::Int32);
+            let offset = graph.typed_constant(u64::from((offset as i32).cast_unsigned()), Repr::Int32);
             let sum = graph.add(
                 Op::Int32WrappingBinary { op: BinaryOp::Add },
                 &[value, offset],
                 Some(Repr::Int32),
-                graph.node(shift).pc,
             );
             let body = &mut graph.blocks[block.index()].body;
             let position = body
@@ -749,5 +745,5 @@ pub fn run(graph: &mut Graph, work: &Zone) {
     for (guard, value) in guard_nodes.iter().copied() {
         graph.nodes[guard.index()].inputs[0] = value;
     }
-    super::edit::remove_nodes(graph, &removed);
+    super::edit::remove_body_nodes(graph, &removed);
 }

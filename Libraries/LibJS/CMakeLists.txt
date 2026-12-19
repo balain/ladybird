@@ -30,67 +30,18 @@ if (ENABLE_JS_JIT)
 endif()
 
 set(SOURCES
-    Console.cpp
-    CyclicModule.cpp
-    Debugger.cpp
     Heap/Cell.cpp
-    Module.cpp
-    ParserError.cpp
-    Print.cpp
-    Runtime/AbstractOperations.cpp
-    Runtime/Agent.cpp
-    Runtime/Array.cpp
     Runtime/ArrayBuffer.cpp
-    Runtime/BigInt.cpp
-    Runtime/BigIntObject.cpp
-    Runtime/BooleanObject.cpp
     Runtime/Completion.cpp
-    Runtime/ConsoleObject.cpp
-    Runtime/DataView.cpp
-    Runtime/Date.cpp
-    Runtime/DeclarativeEnvironment.cpp
-    Runtime/Environment.cpp
-    Runtime/Error.cpp
-    Runtime/ErrorData.cpp
-    Runtime/ErrorTypes.cpp
     Runtime/ExecutionContext.cpp
-    Runtime/FunctionEnvironment.cpp
-    Runtime/FunctionObject.cpp
-    Runtime/GlobalEnvironment.cpp
-    Runtime/HostArray.cpp
-    Runtime/HostFunction.cpp
-    Runtime/HostModule.cpp
     Runtime/HostObject.cpp
-    Runtime/Intrinsics.cpp
-    Runtime/Iterator.cpp
     Runtime/JobCallback.cpp
-    Runtime/JSONObject.cpp
-    Runtime/Map.cpp
-    Runtime/MapIterator.cpp
     Runtime/NativeFunction.cpp
-    Runtime/NumberObject.cpp
     Runtime/Object.cpp
-    Runtime/ObjectEnvironment.cpp
-    Runtime/PrimitiveString.cpp
-    Runtime/Promise.cpp
-    Runtime/PromiseCapability.cpp
-    Runtime/PromiseJob.cpp
-    Runtime/PropertyDescriptor.cpp
     Runtime/Realm.cpp
-    Runtime/RegExpObject.cpp
-    Runtime/Set.cpp
-    Runtime/SetIterator.cpp
-    Runtime/StringObject.cpp
-    Runtime/Symbol.cpp
-    Runtime/TypedArray.cpp
     Runtime/Value.cpp
     Runtime/VM.cpp
     Script.cpp
-    ScriptCompilation.cpp
-    SourceCode.cpp
-    SourceTextModule.cpp
-    SyntaxHighlighter.cpp
-    SyntheticModule.cpp
     ToolEntryPoints.cpp
 )
 
@@ -161,3 +112,29 @@ else()
     add_library(LibJSStandalone INTERFACE)
     target_link_libraries(LibJSStandalone INTERFACE LibJS)
 endif()
+
+set_property(GLOBAL PROPERTY LIBJS_RUST_FEATURES ${LIBJS_RUST_FEATURES})
+
+# Imports a program crate that bundles the runtime; the program links <CRATE_NAME>_libraries.
+function(import_js_runtime_program_crate)
+    cmake_parse_arguments(PARSE_ARGV 0 ARG "" "MANIFEST_PATH;CRATE_NAME" "")
+    get_property(features GLOBAL PROPERTY LIBJS_RUST_FEATURES)
+    import_rust_crate(
+        MANIFEST_PATH ${ARG_MANIFEST_PATH}
+        CRATE_NAME ${ARG_CRATE_NAME}
+        NO_DEFAULT_FEATURES
+        FEATURES ${features}
+    )
+    target_link_libraries(${ARG_CRATE_NAME} INTERFACE LibGC LibUnicode)
+
+    add_library(${ARG_CRATE_NAME}_libraries INTERFACE)
+    target_link_libraries(${ARG_CRATE_NAME}_libraries INTERFACE
+        $<TARGET_OBJECTS:LibJSObjects>
+        LibJSHeaders ${ARG_CRATE_NAME} AK LibCore LibGC LibSyntax LibTextCodec
+    )
+    if ((LINUX OR BSD) AND BUILD_SHARED_LIBS)
+        target_link_options(${ARG_CRATE_NAME}_libraries INTERFACE
+            "LINKER:--exclude-libs,$<TARGET_FILE_NAME:${ARG_CRATE_NAME}>"
+        )
+    endif()
+endfunction()

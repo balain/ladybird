@@ -147,9 +147,9 @@ struct HeldCompound {
     /// testing the same facts alike, as [`Selector::own_tests`] says, under which answers of them
     /// are shared, or `NO_SHAPE`.
     shape: u32,
-    /// The number the part gives the compound with what is left of it, alike for every compound
-    /// of the part whose own tests and combinator are alike and whose left compound's number is
-    /// the same, under which answers from it leftwards are shared, or `NO_SHAPE`.
+    /// The number of the selector to the left of the compound, including the combinator.
+    /// Compounds with different tests of their own can share this answer. `NO_SHAPE` if
+    /// the chain cannot be shared or there is nothing to its left.
     chain: u32,
     /// Where the names the compound tests start in the part's `operand_names`, where it tests
     /// nothing else and they are more than one, or the one it tests, which an element's facts answer
@@ -921,6 +921,9 @@ pub(super) struct InvalidationPart {
 const PART_SHIFT: u32 = 22;
 const LOCAL_MASK: u32 = (1 << PART_SHIFT) - 1;
 
+/// The most segments of an index the map numbers parts for, besides its base part.
+pub(super) const MAX_SEGMENT_PARTS: usize = (1 << (32 - PART_SHIFT)) - 2;
+
 fn split(number: u32) -> (usize, u32) {
     ((number >> PART_SHIFT) as usize, number & LOCAL_MASK)
 }
@@ -1048,7 +1051,7 @@ impl InvalidationMap {
             "invalidation map space exhausted"
         );
         assert!(
-            self.segments.len() < (1 << (32 - PART_SHIFT)) - 1,
+            self.segments.len() <= MAX_SEGMENT_PARTS,
             "invalidation map parts exhausted"
         );
         let mut reads_positions = ReadPositions::default();
@@ -1157,26 +1160,25 @@ impl InvalidationMap {
         self.memo_slot_count as usize
     }
 
-    /// The memo slot of the compound of `dependency`.
-    pub(super) fn compound_memo_slot(&self, dependency: Dependency) -> u32 {
+    /// The slots for the compound's own tests and, if there is a combinator to the left,
+    /// for the rest of the selector. When matching depends on the shadow root,
+    /// keep both answers in the compound's own slot.
+    pub(super) fn memo_slots(&self, dependency: Dependency, share: bool) -> (u32, Option<u32>) {
         let (part, local) = split(dependency.compound.0);
-        self.memo_starts[part].0 + local
-    }
-
-    /// The memo slot of the own tests of the compound of `dependency`, which the compounds testing
-    /// the same facts alike share, where they share them.
-    pub(super) fn own_tests_memo_slot(&self, dependency: Dependency) -> Option<u32> {
-        let (part, _) = split(dependency.compound.0);
+        let (compounds, shapes, chains) = self.memo_starts[part];
+        let fallback = compounds + local;
         let (held, _) = self.held(dependency);
-        (held.shape != HeldCompound::NO_SHAPE).then(|| self.memo_starts[part].1 + held.shape)
-    }
-
-    /// The memo slot of the compound of `dependency` with what is left of it, which the
-    /// compounds whose chains are alike share, where they share it.
-    pub(super) fn chain_memo_slot(&self, dependency: Dependency) -> Option<u32> {
-        let (part, _) = split(dependency.compound.0);
-        let (held, _) = self.held(dependency);
-        (held.chain != HeldCompound::NO_SHAPE).then(|| self.memo_starts[part].2 + held.chain)
+        let own = if share && held.shape != HeldCompound::NO_SHAPE {
+            shapes + held.shape
+        } else {
+            fallback
+        };
+        let leftwards = if share && held.chain != HeldCompound::NO_SHAPE {
+            chains + held.chain
+        } else {
+            fallback
+        };
+        (own, (held.left != NO_COMPOUND).then_some(leftwards))
     }
 
     /// The names the compound of `dependency` tests, where it tests nothing else, or none.
@@ -1445,7 +1447,7 @@ fn rebased(dependency: &Dependency, part: usize, first_entry: u32) -> Dependency
 }
 
 /// The dispatch key the bucket of the name `trigger` is of has, where it is an id's or a class's.
-fn name_key_of(trigger: Trigger) -> Option<DispatchKey> {
+pub(super) fn name_key_of(trigger: Trigger) -> Option<DispatchKey> {
     match trigger {
         Trigger::Class(class) => Some(DispatchKey::Class(class)),
         Trigger::Id(id) => Some(DispatchKey::Id(id)),
@@ -1978,11 +1980,12 @@ struct PartBuilder<'a> {
     /// The number of each kind of own tests of the compounds the extension took: the kinds of one
     /// arena's compounds are no other arena's.
     shapes: HashMap<(crate::css::selector_arena::SelectorArenaSerial, u32), u32>,
-    /// The number of each chain the extension took, by the compound's kind of own tests, the
-    /// combinator left of it and the chain of its left compound.
-    chains: HashMap<(u32, ReachCombinator, u32), u32>,
+    /// Each chain is a step left, the tests of the compound it reaches and any further steps.
+    chains: HashMap<(ReachCombinator, u32, Option<u32>), u32>,
     /// The selector of the entry being collected, in the space of the part of the rule index holding it.
     collecting_entry_selector: Option<super::rules::SelectorRef>,
+    /// Nested selectors such as an nth-child() of-list match in the namespace context of the entry.
+    entry_escapes_namespace: bool,
     /// The selector being collected, from the compound it ends in, with whether its rule is inside
     /// `@scope`.
     collecting_selector: Option<(crate::css::selector::SelectorRef, bool)>,
@@ -2007,6 +2010,7 @@ impl<'a> PartBuilder<'a> {
             shapes: HashMap::default(),
             chains: HashMap::default(),
             collecting_entry_selector: None,
+            entry_escapes_namespace: false,
             collecting_selector: None,
             collecting_end: None,
             collecting_bound: None,
@@ -2028,6 +2032,8 @@ impl<'a> PartBuilder<'a> {
         let scoped = selector.scope().is_some();
         let selector_ref = selectors.selector_ref_at(selector.selector.offset());
         self.collecting_entry_selector = Some(in_space);
+        self.entry_escapes_namespace =
+            selector.selector.namespaces().default.is_some() && selector.selector.escapes_its_namespace();
         // https://drafts.csswg.org/css-cascade-6/#scope-atrule
         // Which elements are in the scope depends on what its roots and limits match, a change to
         // which restyles the subtree of the element matching them for the rule: a bound is followed
@@ -2148,28 +2154,25 @@ impl<'a> PartBuilder<'a> {
         self.part.by_trigger.push(trigger, held);
     }
 
-    /// Number the chain of the compound numbered `local`, from its left compound's.
+    /// Number the chain to the left of `local`. An unshareable step prevents sharing
+    /// the whole chain. The absence of a further step simply ends it.
     fn number_chain(&mut self, local: u32) -> u32 {
         let held = &self.part.compounds[local as usize];
         if held.chain != HeldCompound::CHAIN_PENDING {
             return held.chain;
         }
-        let (shape, combinator, left, scoped) =
-            (held.shape, held.combinator, held.left, held.has(HeldCompound::SCOPED));
-        let left_chain = match left {
-            NO_COMPOUND => NO_COMPOUND,
-            left => self.number_chain(left),
-        };
-        // NB: A compound with tests of its own selector, or of a rule inside `@scope`, shares
-        //     nothing, nor does one left of which a compound does.
-        let chain = match () {
-            _ if shape == HeldCompound::NO_SHAPE || scoped || left_chain == HeldCompound::NO_SHAPE => {
-                HeldCompound::NO_SHAPE
-            }
-            _ => *self.chains.entry((shape, combinator, left_chain)).or_insert_with(|| {
+        let combinator = held.combinator;
+        let left = held.left;
+        let first = &self.part.compounds[left as usize];
+        let shape = first.shape;
+        let rest = (first.left != NO_COMPOUND).then(|| self.number_chain(left));
+        let chain = if shape == HeldCompound::NO_SHAPE || rest == Some(HeldCompound::NO_SHAPE) {
+            HeldCompound::NO_SHAPE
+        } else {
+            *self.chains.entry((combinator, shape, rest)).or_insert_with(|| {
                 self.part.chain_count += 1;
                 self.part.chain_count - 1
-            }),
+            })
         };
         self.part.compounds[local as usize].chain = chain;
         chain
@@ -2206,12 +2209,18 @@ impl<'a> PartBuilder<'a> {
         let local = u32::try_from(self.part.compounds.len()).expect("invalidation map space exhausted");
         assert!(local <= LOCAL_MASK, "invalidation map space exhausted");
         let required_key = required_key(&first).filter(is_probed);
-        let shape = compound.own_tests().map_or(HeldCompound::NO_SHAPE, |own_tests| {
-            *self.shapes.entry(own_tests).or_insert_with(|| {
-                self.part.shape_count += 1;
-                self.part.shape_count - 1
+        // A selector with ::part() or ::slotted() can match an implied universal outside
+        // the default namespace. Keep its answers separate from ordinary selectors.
+        let shape = if self.entry_escapes_namespace {
+            HeldCompound::NO_SHAPE
+        } else {
+            compound.own_tests().map_or(HeldCompound::NO_SHAPE, |own_tests| {
+                *self.shapes.entry(own_tests).or_insert_with(|| {
+                    self.part.shape_count += 1;
+                    self.part.shape_count - 1
+                })
             })
-        });
+        };
         let names = OperandName::all_of(&first, compound.namespaces().default.is_some()).unwrap_or_default();
         let operand_name_count = u8::try_from(names.len()).expect("a compound holds few enough names");
         let operand_names = match names[..] {
@@ -2242,9 +2251,10 @@ impl<'a> PartBuilder<'a> {
             required_key,
             shape,
             // NB: The compounds of a `@scope` bound leave the interned ones before chains are numbered, and share none.
-            chain: match scoped {
-                true => HeldCompound::NO_SHAPE,
-                false => HeldCompound::CHAIN_PENDING,
+            chain: if scoped || self.entry_escapes_namespace || left.is_none() {
+                HeldCompound::NO_SHAPE
+            } else {
+                HeldCompound::CHAIN_PENDING
             },
             operand_names,
             operand_name_count,

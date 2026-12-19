@@ -292,11 +292,29 @@ fn emit_raw_bytes_dispatch_tables(out: &mut String, program: &MachineProgram) {
     w!(out);
 }
 
+/// The word that and_cage_offset_mask ANDs with, which the runtime stores before it runs any code.
+fn emit_cage_offset_mask(out: &mut String, program: &MachineProgram) {
+    match program.target.object_format {
+        ObjectFormat::MachO => w!(out, ".section __DATA,__data"),
+        ObjectFormat::Elf | ObjectFormat::Coff => w!(out, ".data"),
+    }
+    w!(out, ".p2align 3");
+    let cage_offset_mask = program.interpreter_symbol("cage_offset_mask");
+    w!(out, ".globl CSYM({cage_offset_mask})");
+    w!(out, "CSYM({cage_offset_mask}):");
+    w!(out, "asm_cage_offset_mask:");
+    w!(out, "    .quad 0");
+    w!(out);
+    w!(out, ".text");
+    w!(out);
+}
+
 pub(crate) fn emit_dispatch_tables(out: &mut String, program: &MachineProgram) {
     if program.profile.instruction_encoding() == crate::profile::InstructionEncoding::RawBytes {
         emit_raw_bytes_dispatch_tables(out, program);
         return;
     }
+    emit_cage_offset_mask(out, program);
     match program.target.object_format {
         ObjectFormat::MachO => w!(out, ".section __DATA,__const"),
         ObjectFormat::Elf => w!(out, ".section .data.rel.ro"),
@@ -440,10 +458,15 @@ pub(crate) fn emit_program(
         seh_indentation,
         &program.interpreter_symbol(""),
     );
+    let procedure_start = out.len();
     emit_entry(&mut out);
     emit_fallback(&mut out);
     emit_handler_bodies(&mut out);
     emit_exit(&mut out);
+    if program.has_alternate_entries() {
+        let procedure = out.split_off(procedure_start);
+        out.push_str(&mark_alternate_entries(&procedure));
+    }
     emit_proc_end(&mut out, program.target.object_format);
     if program.profile == crate::Profile::WebAssembly {
         // Runtimes recognize faults inside the interpreter by its code range. Mach-O does not allow global labels
@@ -451,9 +474,39 @@ pub(crate) fn emit_program(
         let end = program.interpreter_symbol("end");
         w!(out, ".globl CSYM({end})");
         w!(out, "CSYM({end}):");
+        // The interpreter's body is its code between its entry point and its exit, which runs with the entry frame
+        // set up. Runtimes get the addresses that it starts and ends at from a table, which leaves the code without
+        // symbols that a backtrace would name the handlers by.
+        emit_read_only_data_section(&mut out, program);
+        w!(out, ".p2align 3");
+        let body = program.interpreter_symbol("body");
+        w!(out, ".globl CSYM({body})");
+        w!(out, "CSYM({body}):");
+        w!(out, "    .quad .Lbody");
+        w!(out, "    .quad .Lexit");
+        w!(out);
     }
     emit_file_trailer(&mut out, program.target.object_format);
+    if program.has_alternate_entries() {
+        // A linker only heeds alternate entries in a file that says its symbols divide it.
+        w!(out, ".subsections_via_symbols");
+    }
     out
+}
+
+/// The assembly of a procedure, with each label in it that has a symbol marked as an alternate entry.
+fn mark_alternate_entries(procedure: &str) -> String {
+    let mut marked = String::with_capacity(procedure.len());
+    for line in procedure.lines() {
+        // A label that is a number has no symbol.
+        if let Some(label) = line.strip_suffix(':')
+            && !label.starts_with(|first: char| first.is_ascii_digit())
+        {
+            w!(marked, ".alt_entry {label}");
+        }
+        w!(marked, "{line}");
+    }
+    marked
 }
 
 pub(crate) fn emit_proc_start(out: &mut String, format: ObjectFormat, seh_indentation: &str, entry: &str) {
@@ -477,5 +530,20 @@ pub(crate) fn emit_proc_end(out: &mut String, format: ObjectFormat) {
 pub(crate) fn emit_file_trailer(out: &mut String, format: ObjectFormat) {
     if matches!(format, ObjectFormat::Elf) {
         w!(out, ".section .note.GNU-stack,\"\",@progbits");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mark_alternate_entries;
+
+    #[test]
+    fn marks_the_labels_that_have_symbols_as_alternate_entries() {
+        let procedure = "asm_handler_Nop:\n    tbz x0, #63, 1f\n    b .Lexit\n1:\n.Lasm_Nop.block_1:\n    ret\n";
+        assert_eq!(
+            mark_alternate_entries(procedure),
+            ".alt_entry asm_handler_Nop\nasm_handler_Nop:\n    tbz x0, #63, 1f\n    b .Lexit\n1:\n\
+             .alt_entry .Lasm_Nop.block_1\n.Lasm_Nop.block_1:\n    ret\n"
+        );
     }
 }

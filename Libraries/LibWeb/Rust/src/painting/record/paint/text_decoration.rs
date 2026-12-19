@@ -13,6 +13,7 @@ use crate::css::css_enums::{
 use crate::css::css_pixels::CssPixelRect;
 use crate::css::css_pixels::CssPixels;
 use crate::layout::node_data::NodeSlotId;
+use crate::painting::display_list::builder::PendingInlineClip;
 use crate::painting::display_list::recorder::{PaintStyleOrColor, StrokePathParams};
 use crate::painting::force_dark::ForceDarkRole;
 use crate::painting::record::PaintRecorder;
@@ -55,6 +56,31 @@ pub(crate) struct TextDecorationSet {
     /// text-underline-position: right asks for in vertical text.
     pub lines_swap_sides: bool,
     pub skip_ink: u8,
+    /// Whether text-orientation: sideways sets the decorating box's text in horizontal typographic mode.
+    pub text_is_sideways: bool,
+}
+
+impl TextDecorationSet {
+    pub(crate) fn lines_under_text(&self) -> Option<Self> {
+        self.with_lines_where(|line| line == text_decoration_line::UNDERLINE || line == text_decoration_line::OVERLINE)
+    }
+
+    pub(crate) fn lines_over_text(&self) -> Option<Self> {
+        self.with_lines_where(|line| line != text_decoration_line::UNDERLINE && line != text_decoration_line::OVERLINE)
+    }
+
+    fn with_lines_where(&self, keep: impl Fn(u8) -> bool) -> Option<Self> {
+        let mut set = *self;
+        set.lines = [text_decoration_line::NONE; 8];
+        set.line_count = 0;
+        for &line in &self.lines[..self.line_count as usize] {
+            if keep(line) {
+                set.lines[set.line_count as usize] = line;
+                set.line_count += 1;
+            }
+        }
+        (set.line_count > 0).then_some(set)
+    }
 }
 
 fn text_decoration_lines(style: crate::css::computed_value_views::ComputedValuesView<'_>) -> &[u8] {
@@ -84,12 +110,17 @@ fn resolve_text_decoration_thickness(
         return one;
     };
     let text_reset = style.text_reset();
-    // https://drafts.csswg.org/css-text-decor-4/#valdef-text-decoration-thickness-auto
-    // The UA chooses an appropriate thickness for text decoration lines; see below.
     // https://drafts.csswg.org/css-text-decor-4/#valdef-text-decoration-thickness-from-font
     // If the first available font has metrics indicating a preferred underline width, use that width,
     // otherwise behaves as auto.
-    // FIXME: Implement this properly.
+    if text_reset.text_decoration_thickness_kind == 1
+        && let Some(thickness) =
+            first_available_font(arena, basis_node).and_then(|font| font.math_data().underline_thickness())
+    {
+        return CssPixels::nearest_value_for_f32(thickness).max(one);
+    }
+    // https://drafts.csswg.org/css-text-decor-4/#valdef-text-decoration-thickness-auto
+    // The UA chooses an appropriate thickness for text decoration lines; see below.
     if text_reset.text_decoration_thickness_kind != 2 {
         return glyph_height.scaled(0.1).max(one);
     }
@@ -228,6 +259,9 @@ pub(crate) fn decoration_sets_for_span(
                 let source = crate::painting::text_fragment::style_source(arena, fragment);
                 first_available_font(arena, source).unwrap_or_else(|| decorating_font.clone())
             };
+            // NB: Like the position of the lines, the typographic mode they follow is that of the decorating box.
+            set.text_is_sideways =
+                decorating_style.text_orientation() == crate::css::css_enums::text_orientation::SIDEWAYS;
             set.decorating_font_pixel_size = decorating_font.facts().pixel_size;
             set.decorating_font_descent = decorating_font.facts().descent;
             set.decorating_font_point_size = decorating_font.facts().point_size as i32;
@@ -402,8 +436,8 @@ fn compute_skip_ink_segments<O: Observer>(
             .source
             .rendered_text(fragment.layout_node)
             .map(|rendered_text| {
-                let end = (fragment.start + fragment.length_in_code_units).min(rendered_text.text.len());
-                crate::layout::text_chunker::cjk_script_runs(&rendered_text.text[fragment.start.min(end)..end])
+                let end = (fragment.start() + fragment.length_in_code_units()).min(rendered_text.text.len());
+                crate::layout::text_chunker::cjk_script_runs(&rendered_text.text[fragment.start().min(end)..end])
             })
             .unwrap_or_default()
     } else {
@@ -453,82 +487,49 @@ fn compute_skip_ink_segments<O: Observer>(
     segments
 }
 
-fn build_triangle_wave_path(from: IntPoint, to: IntPoint, amplitude: f32) -> Path {
+// The wave alternates half-waves above and below the line, each made of two quadratic curves that meet at its peak, a
+// quarter of the wavelength away from the line. Every control point lies level with a peak, so the curves stay within
+// the wave's reach, and midway along its quarter, so x moves evenly with the curve's parameter and a quarter cut short
+// at the end is the curve split at that fraction.
+fn build_wave_path(from: IntPoint, to: IntPoint, amplitude: f32) -> Path {
     let mut path = Path::new();
-    if from.y != to.y {
+    if from.y != to.y || amplitude <= 0.0 {
         return path;
     }
-    path.move_to(FloatPoint {
-        x: from.x as f32,
-        y: from.y as f32,
-    });
-
-    let wavelength = amplitude * 2.0;
-    let half_wavelength = amplitude;
+    let y = from.y as f32;
     let quarter_wavelength = amplitude / 2.0;
+    let peak_height = amplitude / 2.0;
+    path.move_to(FloatPoint { x: from.x as f32, y });
 
-    let mut position_x = from.x as f32;
-    let position_y = from.y as f32;
-    let mut remaining = (to.x as f32 - position_x).abs();
-    while remaining > wavelength {
-        // Draw a whole wave
-        path.line_to(FloatPoint {
-            x: position_x + quarter_wavelength,
-            y: position_y - quarter_wavelength,
-        });
-        path.line_to(FloatPoint {
-            x: position_x + quarter_wavelength + half_wavelength,
-            y: position_y + quarter_wavelength,
-        });
-        path.line_to(FloatPoint {
-            x: position_x + wavelength,
-            y: position_y,
-        });
-        position_x += wavelength;
-        remaining = (to.x as f32 - position_x).abs();
-    }
-
-    // Up
-    if remaining > quarter_wavelength {
-        path.line_to(FloatPoint {
-            x: position_x + quarter_wavelength,
-            y: position_y - quarter_wavelength,
-        });
-        position_x += quarter_wavelength;
-        remaining = (to.x as f32 - position_x).abs();
-    } else if remaining >= 1.0 {
-        let fraction = remaining / quarter_wavelength;
-        path.line_to(FloatPoint {
-            x: position_x + (fraction * quarter_wavelength),
-            y: position_y - (fraction * quarter_wavelength),
-        });
-        remaining = 0.0;
-    }
-
-    // Down
-    if remaining > half_wavelength {
-        path.line_to(FloatPoint {
-            x: position_x + half_wavelength,
-            y: position_y + quarter_wavelength,
-        });
-        position_x += half_wavelength;
-        remaining = (to.x as f32 - position_x).abs();
-    } else if remaining >= 1.0 {
-        let fraction = remaining / half_wavelength;
-        path.line_to(FloatPoint {
-            x: position_x + (fraction * half_wavelength),
-            y: position_y - quarter_wavelength + (fraction * half_wavelength),
-        });
-        remaining = 0.0;
-    }
-
-    // Back to middle
-    if remaining >= 1.0 {
-        let fraction = remaining / quarter_wavelength;
-        path.line_to(FloatPoint {
-            x: position_x + (fraction * quarter_wavelength),
-            y: position_y + ((1.0 - fraction) * quarter_wavelength),
-        });
+    // NB: Each quarter's start is worked out from its index in f64: Far along the line, an f32 cursor that adds a
+    //     quarter wavelength at a time would stop moving.
+    let end_x = f64::from(to.x);
+    for index in 0u64.. {
+        let start_x = f64::from(from.x) + index as f64 * f64::from(quarter_wavelength);
+        if end_x - start_x < 0.5 {
+            break;
+        }
+        let x = start_x as f32;
+        let fraction = ((end_x - start_x) as f32 / quarter_wavelength).min(1.0);
+        // The wave rises first: Quarters 0 and 1 make the half-wave above the line, 2 and 3 the one below it.
+        let peak_y = if index % 4 < 2 {
+            y - peak_height
+        } else {
+            y + peak_height
+        };
+        let (start_y, end_y) = if index % 2 == 0 { (y, peak_y) } else { (peak_y, y) };
+        let control_y = peak_y;
+        let control = FloatPoint {
+            x: x + quarter_wavelength / 2.0 * fraction,
+            y: start_y + (control_y - start_y) * fraction,
+        };
+        let end = FloatPoint {
+            x: x + quarter_wavelength * fraction,
+            y: (1.0 - fraction) * (1.0 - fraction) * start_y
+                + 2.0 * fraction * (1.0 - fraction) * control_y
+                + fraction * fraction * end_y,
+        };
+        path.quadratic_bezier_curve_to(control, end);
     }
     path
 }
@@ -884,11 +885,13 @@ impl DecorationLayout {
         let mut box_in_frame = fragment_box;
         // https://drafts.csswg.org/css-text-decor-4/#text-underline-position-property
         // NB: left and right apply in vertical typographic modes only, where the glyphs of a sideways run are turned
-        //     clockwise, so the line-under side of the text is on the left.
-        let is_vertical_typographic_mode = matches!(
+        //     clockwise, so the line-under side of the text is on the left. text-orientation: sideways sets the text
+        //     of a vertical writing mode in horizontal typographic mode, as sideways-rl does.
+        let is_vertical_typographic_mode = (matches!(
             writing_mode,
             crate::css::css_enums::writing_mode::VERTICAL_RL | crate::css::css_enums::writing_mode::VERTICAL_LR
-        ) || is_upright;
+        ) || is_upright)
+            && !set.text_is_sideways;
         // NB: An underline of vertical text that's left to the user agent goes under the em box rather than at the
         //     alphabetic baseline, so that it lines up with the underline of upright glyphs in the same line.
         if is_vertical_typographic_mode {
@@ -1071,17 +1074,18 @@ pub(crate) fn paint_decoration_lines<O: Observer>(
                 set.skip_ink,
             )
         };
+        let line_rect = |segment: DecorationSegment, top: i32| {
+            shift_rect(frame.map_rect(IntRect::new(
+                segment.start_x,
+                top,
+                segment.end_x - segment.start_x,
+                thickness,
+            )))
+        };
         let fill_line = |recorder: &mut PaintRecorder<'_, O>, segment: DecorationSegment, top: i32| {
-            recorder.recorder.fill_rect(
-                shift_rect(frame.map_rect(IntRect {
-                    x: segment.start_x,
-                    y: top,
-                    width: segment.end_x - segment.start_x,
-                    height: thickness,
-                })),
-                line_color,
-                force_dark_role,
-            );
+            recorder
+                .recorder
+                .fill_rect(line_rect(segment, top), line_color, force_dark_role);
         };
         let stroke_line = |recorder: &mut PaintRecorder<'_, O>,
                            segment: DecorationSegment,
@@ -1093,12 +1097,18 @@ pub(crate) fn paint_decoration_lines<O: Observer>(
                 x: segment.start_x as f32,
                 y: center_y,
             });
+            // A round dot can reach into the segment even when its center lies past the end.
+            let overhang = if cap_style == CapStyle::Round {
+                thickness as f32 / 2.0
+            } else {
+                0.0
+            };
             path.line_to(FloatPoint {
-                x: segment.end_x as f32,
+                x: segment.end_x as f32 + overhang,
                 y: center_y,
             });
             let path = shift_path(frame.map_path(path));
-            recorder.recorder.stroke_path(StrokePathParams {
+            let stroke = StrokePathParams {
                 force_dark_role,
                 cap_style,
                 join_style: JoinStyle::Miter,
@@ -1110,7 +1120,19 @@ pub(crate) fn paint_decoration_lines<O: Observer>(
                 paint_style_or_color: PaintStyleOrColor::Color(line_color),
                 thickness: thickness as f32,
                 should_anti_alias: ShouldAntiAlias::Yes,
-            });
+            };
+            if cap_style == CapStyle::Round {
+                let rect = line_rect(segment, top_y);
+                let clip = match recorder.recorder.ambient_inline_transform() {
+                    Some(transform) => PendingInlineClip::intersecting_float_rect(transform.map_rect(rect.to_float())),
+                    None => PendingInlineClip::intersecting_device_rect(rect),
+                };
+                recorder
+                    .recorder
+                    .record_with_inline_clips(&[clip], |recorder| recorder.stroke_path(stroke));
+            } else {
+                recorder.recorder.stroke_path(stroke);
+            }
         };
 
         match geometry.stroke {
@@ -1156,7 +1178,7 @@ pub(crate) fn paint_decoration_lines<O: Observer>(
                         x: segment.end_x,
                         y: wave_y,
                     };
-                    let path = shift_path(frame.map_path(build_triangle_wave_path(from, to, amplitude as f32)));
+                    let path = shift_path(frame.map_path(build_wave_path(from, to, amplitude as f32)));
                     recorder.recorder.stroke_path(StrokePathParams {
                         force_dark_role,
                         cap_style: CapStyle::Round,

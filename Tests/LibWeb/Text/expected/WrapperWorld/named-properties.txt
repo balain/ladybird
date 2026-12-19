@@ -1,0 +1,6 @@
+window.namedFrame: true
+window.namedDiv: true
+window.sharedName: true
+document.namedFrame: true
+document.namedImage: true
+document.sharedName: true

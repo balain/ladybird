@@ -21,7 +21,8 @@ use crate::bindings::conversions::{FromJs, ToJs};
 use crate::bindings::environment_settings_object::current_settings_object;
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, wrap};
 use crate::bindings::realm_data::{WrapperWorld, wrapper_world_of};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::{self, BrandedCallContext, StoredValue, ToWorldValue};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::domurl::url_input;
 use crate::media_session::chapter_information::{ChapterInformation, ChapterInformationInit};
 use crate::media_session::media_session::MediaSession;
@@ -35,7 +36,7 @@ pub(crate) struct MediaImage {
 }
 
 impl MediaImage {
-    fn into_js(self, cx: &CallContext) -> ThrowCompletionOr<Value> {
+    fn into_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {
         // NB: The generated bindings convert the dictionary, which a build of the crate on its own leaves out.
         #[cfg(web_idl_bindings)]
         return ToJs::to_js(self, cx);
@@ -105,7 +106,11 @@ pub(crate) fn convert_artwork(vm: &Vm, input: &[MediaImage]) -> WebIdlResult<Vec
 }
 
 /// A frozen array of the images, converted to JavaScript objects, which are frozen too if `freeze_images`.
-pub(crate) fn frozen_array_of_images(cx: &CallContext, images: &[MediaImage], freeze_images: bool) -> Gc<Object> {
+pub(crate) fn frozen_array_of_images(
+    cx: &BrandedCallContext<'_>,
+    images: &[MediaImage],
+    freeze_images: bool,
+) -> Gc<Object> {
     let vm = cx.vm();
     let values = MarkedVec::with_capacity(vm, images.len());
     for image in images {
@@ -124,7 +129,8 @@ pub(crate) fn frozen_array_of_images(cx: &CallContext, images: &[MediaImage], fr
 struct WorldArray {
     #[gc(untraced)]
     world: WrapperWorld,
-    array: Gc<Object>,
+    /// NB: The array is of the wrapper world, which only reads it back as it is, with StoredValue::raw().
+    array: StoredValue,
 }
 
 /// The frozen array that an attribute returns, created once for each wrapper world that gets it, so that no world gets
@@ -137,8 +143,8 @@ impl WorldArrays {
     /// The array of the wrapper world of the call, which `create` makes if there is none.
     pub(crate) fn get_or_create(
         &self,
-        cx: &CallContext,
-        create: impl FnOnce(&CallContext) -> Gc<Object>,
+        cx: &BrandedCallContext<'_>,
+        create: impl FnOnce(&BrandedCallContext<'_>) -> Gc<Object>,
     ) -> Gc<Object> {
         let world = wrapper_world_of(cx.vm(), cx.realm());
         let existing = self
@@ -146,12 +152,15 @@ impl WorldArrays {
             .borrow()
             .iter()
             .find(|entry| entry.world == world)
-            .map(|entry| entry.array);
+            .map(|entry| entry.array.raw().as_object());
         if let Some(array) = existing {
             return array;
         }
         let array = create(cx);
-        self.0.borrow_mut(cx.vm()).push(WorldArray { world, array });
+        self.0.borrow_mut(cx.vm()).push(WorldArray {
+            world,
+            array: Value::from_object(array).into(),
+        });
         array
     }
 
@@ -187,7 +196,7 @@ impl Wrappable for MediaMetadata {}
 
 impl MediaMetadata {
     // https://w3c.github.io/mediasession/#dom-mediametadata-mediametadata
-    pub(crate) fn construct(cx: &mut CallContext, init: MediaMetadataInit) -> WebIdlResult<Ref<MediaMetadata>> {
+    pub(crate) fn construct(cx: &BrandedCallContext<'_>, init: MediaMetadataInit) -> WebIdlResult<Ref<MediaMetadata>> {
         let vm = cx.vm();
 
         // 1. Let metadata be a new MediaMetadata object.
@@ -227,11 +236,11 @@ impl MediaMetadata {
     }
 
     // https://w3c.github.io/mediasession/#dom-mediametadata-title
-    pub(crate) fn title(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn title(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.title.borrow().clone())
     }
 
-    pub(crate) fn set_title(&self, _: &mut CallContext, value: Utf16String) -> WebIdlResult<()> {
+    pub(crate) fn set_title(&self, _: &BrandedCallContext<'_>, value: Utf16String) -> WebIdlResult<()> {
         // On setting, it MUST set the MediaMetadata's title to the given value.
         *self.title.borrow_mut() = value;
         self.metadata_updated();
@@ -239,11 +248,11 @@ impl MediaMetadata {
     }
 
     // https://w3c.github.io/mediasession/#dom-mediametadata-artist
-    pub(crate) fn artist(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn artist(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.artist.borrow().clone())
     }
 
-    pub(crate) fn set_artist(&self, _: &mut CallContext, value: Utf16String) -> WebIdlResult<()> {
+    pub(crate) fn set_artist(&self, _: &BrandedCallContext<'_>, value: Utf16String) -> WebIdlResult<()> {
         // On setting, it MUST set the MediaMetadata's artist to the given value.
         *self.artist.borrow_mut() = value;
         self.metadata_updated();
@@ -251,11 +260,11 @@ impl MediaMetadata {
     }
 
     // https://w3c.github.io/mediasession/#dom-mediametadata-album
-    pub(crate) fn album(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn album(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.album.borrow().clone())
     }
 
-    pub(crate) fn set_album(&self, _: &mut CallContext, value: Utf16String) -> WebIdlResult<()> {
+    pub(crate) fn set_album(&self, _: &BrandedCallContext<'_>, value: Utf16String) -> WebIdlResult<()> {
         // On setting, it MUST set the MediaMetadata's album to the given value.
         *self.album.borrow_mut() = value;
         self.metadata_updated();
@@ -263,7 +272,7 @@ impl MediaMetadata {
     }
 
     // https://w3c.github.io/mediasession/#dom-mediametadata-artwork
-    pub(crate) fn artwork(&self, cx: &mut CallContext) -> WebIdlResult<Value> {
+    pub(crate) fn artwork<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Value<'w>> {
         // 1. If the MediaMetadata's converted artwork images is undefined, run the following steps:
         //    1. Let frozenArtwork be a JavaScript Array value.
         //    2. For each entry in the MediaMetadata's artwork images, perform the following steps:
@@ -276,16 +285,20 @@ impl MediaMetadata {
         let array = self
             .converted_artwork_images
             .get_or_create(cx, |cx| frozen_array_of_images(cx, &self.artwork_images.borrow(), true));
-        Ok(Value::from_object(array))
+        Ok(Value::from_object(array).to_world_value(cx))
     }
 
-    pub(crate) fn set_artwork(&self, cx: &mut CallContext, value: MarkedVec<'_, Gc<Object>>) -> WebIdlResult<()> {
+    pub(crate) fn set_artwork(
+        &self,
+        cx: &mut BrandedCallContext<'_>,
+        value: MarkedVec<'_, StoredValue>,
+    ) -> WebIdlResult<()> {
         let vm = cx.vm();
 
         // 1. Let convertedArtwork be the result of converting value to a sequence of type MediaImage.
         let mut converted_artwork = Vec::with_capacity(value.len());
         for entry in value.values().iter() {
-            converted_artwork.push(MediaImage::from_value(vm, Value::from_object(*entry))?);
+            converted_artwork.push(MediaImage::from_value(vm, entry.raw())?);
         }
 
         // 2. Run convert artwork algorithm with convertedArtwork, and set the MediaMetadata's artwork images as the
@@ -300,7 +313,7 @@ impl MediaMetadata {
     }
 
     // https://w3c.github.io/mediasession/#dom-mediametadata-chapterinfo
-    pub(crate) fn chapter_info(&self, cx: &mut CallContext) -> WebIdlResult<Value> {
+    pub(crate) fn chapter_info(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Value> {
         // On getting, it MUST return the MediaMetadata's chapter information.
         let array = self.chapter_information_arrays.get_or_create(cx, |cx| {
             let vm = cx.vm();

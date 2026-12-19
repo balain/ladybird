@@ -47,20 +47,19 @@ use crate::runtime::property_key::PropertyKey;
 use crate::runtime::source_text_module::SourceTextModule;
 use crate::utf16::Utf16View;
 
-/// The [[Job]] of a PromiseJob Record, which the embedder runs once with js_promise_job_run(). It is a LibGC cell,
-/// which the embedder keeps alive until then by visiting it from one of its cells or by rooting it.
+/// The [[Job]] of a PromiseJob Record, which runs once. It is a LibGC cell, which the embedder keeps alive
+/// until then by visiting it from one of its cells or by rooting it.
 // NB: Without repr(C), cbindgen declares the type without a definition, which is all C needs.
 pub struct JSPromiseJob {
     _opaque: [u8; 0],
 }
 
-/// A ModuleRequest Record. The runtime lends one to a hook for the duration of its call, and the embedder owns the
-/// ones that js_module_request_create() returns until it destroys them.
+/// A ModuleRequest Record. The runtime lends one to a hook for the duration of its call.
 pub struct JSModuleRequest {
     _opaque: [u8; 0],
 }
 
-/// The compilationType of HostEnsureCanCompileStrings, in the order of LibJS's JS::CompilationType.
+/// The compilationType of HostEnsureCanCompileStrings.
 pub const JS_COMPILATION_TYPE_DIRECT_EVAL: u8 = 0;
 pub const JS_COMPILATION_TYPE_INDIRECT_EVAL: u8 = 1;
 pub const JS_COMPILATION_TYPE_FUNCTION: u8 = 2;
@@ -125,29 +124,6 @@ pub struct JSImportMetaPropertySink {
     pub append: unsafe extern "C" fn(context: *mut c_void, key: JSPropertyKey, value: JSValue),
 }
 
-/// Whether the goal of a spin of the event loop is met, given the context that came with it.
-pub type JSGoalCondition = unsafe extern "C" fn(goal_context: *mut c_void) -> bool;
-
-/// The surrounding agent of the VM, which the embedder provides: a JS::Agent.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct JSAgent {
-    /// [[CanBlock]]: whether Atomics.wait() may block.
-    pub can_block: bool,
-    /// Agent::spin_event_loop_until(): runs the embedder's event loop, promise jobs included, until
-    /// goal_condition(goal_context) is true, which await in native code waits for its promise with. It receives `data`
-    /// and the VM, runs on the VM's thread, and may run any JavaScript, including another spin.
-    pub spin_event_loop_until: Option<
-        unsafe extern "C" fn(
-            data: *mut c_void,
-            vm: *mut JSVM,
-            goal_condition: JSGoalCondition,
-            goal_context: *mut c_void,
-        ),
-    >,
-    pub data: *mut c_void,
-}
-
 /// The embedder's table of host hooks, which the VM calls in place of its own host-defined behavior. A null hook keeps
 /// the runtime's own behavior, which js_vm_default_host_*() exports wherever it does more than return a fixed answer.
 /// Every hook receives the data pointer the embedder installed the table with and the VM, runs on the VM's thread, and
@@ -156,7 +132,8 @@ pub struct JSAgent {
 #[repr(C)]
 pub struct JSVmHostHooks {
     /// HostEnsureCanAddPrivateElement ( O ): a throw completion keeps the private element from being added to the object.
-    /// The runtime's own completes normally.
+    /// The runtime's own completes normally. Only objects of classes with JS_HOST_CLASS_IS_PLATFORM_OBJECT can be refused,
+    /// and always or never: the runtime may not ask for others.
     pub ensure_can_add_private_element:
         Option<unsafe extern "C" fn(data: *mut c_void, vm: *mut JSVM, object: *mut JSObject) -> JSCompletion>,
     /// HostEnsureCanCompileStrings: a throw completion keeps the strings from being compiled. The runtime's own
@@ -168,8 +145,8 @@ pub struct JSVmHostHooks {
             arguments: *const JSEnsureCanCompileStringsArguments,
         ) -> JSCompletion,
     >,
-    /// HostGetCodeForEval ( argument ): returns true and writes a String to `code` for an object that eval() is to run
-    /// the code of, and returns false for NO-CODE, as the runtime's own always does.
+    /// HostGetCodeForEval ( argument ): returns true and writes a String to `code` for an object that eval() or a
+    /// function constructor is to take the code of, and returns false for NO-CODE, as the runtime's own always does.
     pub get_code_for_eval: Option<
         unsafe extern "C" fn(data: *mut c_void, vm: *mut JSVM, argument: *mut JSObject, code: *mut JSValue) -> bool,
     >,
@@ -194,9 +171,8 @@ pub struct JSVmHostHooks {
     /// runtime's own queues it in the VM's own queue.
     pub enqueue_finalization_registry_cleanup_job:
         Option<unsafe extern "C" fn(data: *mut c_void, vm: *mut JSVM, finalization_registry: *mut JSObject)>,
-    /// HostEnqueuePromiseJob ( job, realm ), where the realm may be null. The embedder runs the job later with
-    /// js_promise_job_run(), and keeps it alive until then. js_vm_default_host_enqueue_promise_job() is the runtime's
-    /// own.
+    /// HostEnqueuePromiseJob ( job, realm ), where the realm may be null. The embedder keeps the job alive
+    /// until it runs. js_vm_default_host_enqueue_promise_job() is the runtime's own.
     pub enqueue_promise_job:
         Option<unsafe extern "C" fn(data: *mut c_void, vm: *mut JSVM, job: *mut JSPromiseJob, realm: *mut JSRealm)>,
     /// Whether the queue that enqueue_promise_job fills is empty, which an async function asks before it resumes
@@ -321,36 +297,6 @@ pub(crate) fn install_embedder(vm: &Vm, embedder: Option<Embedder>) {
     );
 }
 
-/// The event loop of the agent that an embedder provides.
-#[derive(Clone, Copy)]
-pub struct EmbedderAgent {
-    spin_event_loop_until: unsafe extern "C" fn(*mut c_void, *mut JSVM, JSGoalCondition, *mut c_void),
-    data: *mut c_void,
-}
-
-impl EmbedderAgent {
-    pub fn of(agent: &JSAgent) -> Self {
-        Self {
-            spin_event_loop_until: agent
-                .spin_event_loop_until
-                .expect("the agent of an embedder spins its event loop"),
-            data: agent.data,
-        }
-    }
-
-    /// Agent::spin_event_loop_until(goal_condition), which may run any JavaScript, including another spin.
-    pub fn spin_event_loop_until(&self, vm: &Vm, goal_condition: &dyn Fn() -> bool) {
-        unsafe extern "C" fn goal_condition_is_met(goal_condition: *mut c_void) -> bool {
-            // SAFETY: The goal context is the goal condition below, which outlives the spin.
-            let goal_condition = unsafe { &*goal_condition.cast::<&dyn Fn() -> bool>() };
-            goal_condition()
-        }
-        let goal_context = core::ptr::from_ref(&goal_condition).cast_mut().cast();
-        // SAFETY: The embedder's agent takes its data and the VM, and only calls the goal condition during the spin.
-        unsafe { (self.spin_event_loop_until)(self.data, vm_into_abi(vm), goal_condition_is_met, goal_context) };
-    }
-}
-
 /// Calls a hook of the embedder with its data, the VM and `arguments`. The VM holds a hook's thunk only while the
 /// embedder's table has the hook, and the caller holds no borrow of VM state, as the hook may run JavaScript.
 macro_rules! call_embedder_hook {
@@ -418,15 +364,6 @@ pub(crate) fn imported_module_payload_into_abi(payload: ImportedModulePayload) -
 
 pub(crate) fn module_request_into_abi(module_request: &ModuleRequest) -> *const JSModuleRequest {
     core::ptr::from_ref(module_request).cast()
-}
-
-/// # Safety
-///
-/// `module_request` must be one that the runtime lent to load_imported_module, for the duration of that call, or one
-/// that the embedder owns and keeps for `'a`.
-pub unsafe fn module_request_from_abi<'a>(module_request: *const JSModuleRequest) -> &'a ModuleRequest {
-    // SAFETY: The caller passes a module request that the runtime lent it.
-    unsafe { &*module_request.cast::<ModuleRequest>() }
 }
 
 fn handled_by_host_from_abi(completion: JSCompletion) -> ThrowCompletionOr<HandledByHost> {

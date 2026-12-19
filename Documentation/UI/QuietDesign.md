@@ -98,6 +98,7 @@ All sizes are in logical pixels.
 | End insets | Favicon 7 px from the left edge; × glyph 11 px from the right edge | Rule: each end item is as far from the tab's side as it is from the tab's top (the 16 px favicon sits 7 px down, the 8 px × glyph 11 px down). Padding: active 0 6 px 0 7 px; inactive 3 px inset + 0 3 px 0 4 px, so favicons and × never move when a tab becomes active. |
 | Favicon to title | 8 px | |
 | Close button | 18 px hover square, 7 px × (14 px glyph box); click area extends to the full tab height | The × is always visible on every tab except pinned tabs, in `muted`. On tabs that are neither active nor hovered it is dimmed as a whole, to 75% opacity in light and 55% in dark and private, and it is at full opacity on the active tab, on a hovered tab and with increased contrast. Its hover square appears on hover. Indicators like the speaker, the microphone and the camera sit to its left. |
+| Minimum tab width preset | Small (default), Medium, Large | Small uses the tab widths below. Medium lets tabs shrink to 112 px. Large keeps tabs at their uncrowded width of 232 px. Both wider presets are capped at the strip's available width. |
 | Tab width | 20 to 232 px | Tabs shrink until only the favicon is left, giving up their padding below 32 px, then the strip scrolls. A tab with a speaker, a microphone or a camera stops shrinking where its favicon still fits beside them and its ×: 75 px with a speaker, 72 px with the microphone or the camera, 89 px with a speaker and the microphone, 90 px with the microphone and the camera, 91 px with a speaker and the camera, and 107 px with all three. The other tabs share what is left. The active tab stops shrinking at 56 px, where its favicon and × still fit side by side. Any other tab too narrow for its favicon beside its × shows only the favicon. |
 | Pinned tab | 44 px wide | Favicon only, always first. While the tab plays audio or uses the microphone or the camera, those indicators take the favicon's place. With the camera and the speaker, the tab grows to 46 px to fit them, and with all three to 62 px. |
 | New tab (+) | 26 px button, 14 px glyph | Follows the last tab directly, 8 px after it (just clear of the active tab's foot), centered on the tab row; with few tabs it does not move to the end of the strip. Click area at least 32 px. |
@@ -116,11 +117,11 @@ All sizes are in logical pixels.
 
 | Property | Value |
 |---|---|
-| Size | 46 × 26 px, 7 px radius |
-| Content | 20 px logomark + 3 px gap + 10 px chevron, padding 0 6 px 0 7 px. Keep the chevron: it is the only thing that says this is the main menu (a bare logo reads as branding), and it tells the Ladybird button apart from the All tabs button next to it. The outline keeps it from reading as a pinned tab. |
-| Rest | No fill, 1 px inside hairline: black 14% in light, white 16% in dark and private, 45% in increased contrast. Never a gray fill at rest (it reads as stuck hover) and never a colored ring (it reads as focus). |
-| Hover | Hover fill (black 9% / white 12%) plus the hairline |
-| Menu open | Pressed fill (black 12% / white 16%) plus the hairline |
+| Size | 28 × 26 px, 6 px radius, the same as the all-tabs button |
+| Content | 20 px logomark, centered. No chevron and no outline: the button is one of the chrome's buttons, and the logomark's color is all that sets it apart. |
+| Rest | No fill and no outline |
+| Hover | The hover fill of the other buttons on the chrome. White 12% in a private window. |
+| Menu open | The pressed fill of the other buttons on the chrome. White 16% in a private window. |
 | Clear space | 24 px from the traffic lights to the button. Then 6 px to the all-tabs button, and 24 px from that to the first tab's straight left edge (the active tab's foot reaches 8 px closer). On Windows and Linux the button comes first, with the same 6 and 24 px after it. |
 | All-tabs button | 28 × 26 px, 16 px card-stack glyph (a wide rounded card with two shorter lines stacked above it, like a pile of pages; not overlapping squares, which read as Copy, and not a chevron, which would read as the Ladybird button's old dropdown) in the `icon` color, no outline. Not a magnifier: it sits next to the address field, which already means search; hover and pressed fills like other buttons. Always shown, in every tab layout, right after the Ladybird button. Opens the all-tabs panel (list with a filter field) directly below it, left-aligned to it (also ⇧⌘A). There is no separate overflow button at the end of the strip. |
 | Purpose | Opens the Ladybird menu. Belongs to the window, not to a tab, so it lives in the tab strip (or the sidebar header). It sits in the same place, right after the traffic lights, in horizontal tabs and in both sidebar modes, so it never jumps when the layout changes. |
@@ -274,7 +275,7 @@ toolbar's 7%, a hovered tab on the strip would land almost on the active tab, so
 is darker and its hover is 6%. That makes strip, hovered tab and active tab about
 17 / 31 / 47 in red: steps of 14 and 16, slightly wider than normal dark (20 / 34 / 46),
 because violet tones are harder to tell apart than neutral grays. The Ladybird button keeps
-its own hover and press fills everywhere.
+its own hover and press fills in a private window.
 
 The Ladybird button shows a filled domino mask (20 px, eye holes cut out) instead of the logomark. The window is titled
 "Ladybird (Private)" in the Window menu, app switcher and taskbar. There is no "Private"
@@ -305,8 +306,8 @@ text badge in the toolbar.
 |---|---|
 | 3 px | Favicon placeholders |
 | 4 to 5 px | Keycaps, small chips, buttons inside the field |
-| 6 px | Toolbar buttons, inactive tabs, list rows, menu items |
-| 7 px | Push buttons, address field, Ladybird button, text fields |
+| 6 px | Toolbar buttons, Ladybird button, inactive tabs, list rows, menu items |
+| 7 px | Push buttons, address field, text fields |
 | 8 px | Active tab top corners, large buttons, cards |
 | 10 px | Menus, selection cards, list groups |
 | 12 px | Panels and popovers |
@@ -813,6 +814,7 @@ address field → page. F6 moves between the chrome and the page.
 |---|---|---|
 | New tab | ⌘T | Ctrl+T |
 | Close tab | ⌘W | Ctrl+W, Ctrl+F4 |
+| Close window | ⇧⌘W | Ctrl+Shift+W |
 | Reopen closed tab | ⇧⌘T | Ctrl+Shift+T |
 | New window | ⌘N | Ctrl+N |
 | New private window | ⇧⌘N | Ctrl+Shift+N |

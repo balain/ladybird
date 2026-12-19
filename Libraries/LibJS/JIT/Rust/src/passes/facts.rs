@@ -23,6 +23,9 @@
 //! properties has seen yet keep their facts too: no other code can reach
 //! them.
 
+use core::cmp::Ordering;
+use core::ops::ControlFlow;
+
 use crate::code::Repr;
 use crate::ir::BranchCondition;
 use crate::ir::ElementsKind;
@@ -209,7 +212,12 @@ impl<'w, K: Ord + Copy, V: Copy> FactMap<'w, K, V> {
     }
 
     fn find(&self, key: &K) -> Result<usize, usize> {
-        self.as_slice().binary_search_by(|(known, _)| known.cmp(key))
+        let entries = self.as_slice();
+        // Definitions usually arrive in increasing node order.
+        if entries.last().is_none_or(|(last, _)| last < key) {
+            return Err(entries.len());
+        }
+        entries.binary_search_by(|(known, _)| known.cmp(key))
     }
 
     fn get(&self, key: &K) -> Option<&V> {
@@ -220,16 +228,14 @@ impl<'w, K: Ord + Copy, V: Copy> FactMap<'w, K, V> {
         self.get(key).is_some()
     }
 
-    fn insert(&mut self, zone: &'w Zone, key: K, value: V) {
-        let entries = self.0.make_mut(zone);
-        // Definitions usually arrive in increasing node order.
-        if entries.last().is_none_or(|(last, _)| *last < key) {
-            entries.push((key, value));
-            return;
-        }
-        match entries.binary_search_by(|(known, _)| known.cmp(&key)) {
-            Ok(index) => entries[index].1 = value,
-            Err(index) => entries.insert(index, (key, value)),
+    fn insert(&mut self, zone: &'w Zone, key: K, value: V)
+    where
+        V: PartialEq,
+    {
+        match self.find(&key) {
+            Ok(index) if self.as_slice()[index].1 == value => {}
+            Ok(index) => self.0.make_mut(zone)[index].1 = value,
+            Err(index) => self.0.make_mut(zone).insert(index, (key, value)),
         }
     }
 
@@ -237,6 +243,33 @@ impl<'w, K: Ord + Copy, V: Copy> FactMap<'w, K, V> {
         if let Ok(index) = self.find(key) {
             self.0.make_mut(zone).remove(index);
         }
+    }
+
+    /// Visit the two lists in key order together, keeping only the facts that hold on both paths.
+    fn merge(&mut self, zone: &'w Zone, other: &Self, mut combine: impl FnMut(&mut V, V) -> bool) {
+        let mut candidates = other.as_slice();
+        narrow_unless_shared(&mut self.0, &other.0, zone, |entries| {
+            entries.retain_mut(|(key, value)| {
+                while let Some(((other_key, other_value), rest)) = candidates.split_first() {
+                    match other_key.cmp(key) {
+                        Ordering::Less => candidates = rest,
+                        Ordering::Equal => {
+                            candidates = rest;
+                            return combine(value, *other_value);
+                        }
+                        Ordering::Greater => return false,
+                    }
+                }
+                false
+            });
+        });
+    }
+
+    fn intersect(&mut self, zone: &'w Zone, other: &Self)
+    where
+        V: PartialEq,
+    {
+        self.merge(zone, other, |a, b| *a == b);
     }
 
     fn keys(&self) -> impl Iterator<Item = &K> {
@@ -353,7 +386,6 @@ impl BranchKey {
             BranchCondition::Float64(comparison) => 2 << 32 | comparison as u64,
             BranchCondition::TaggedEquals { equal } => 3 << 32 | u64::from(equal),
             BranchCondition::Builtin(builtin) => 4 << 32 | u64::from(builtin),
-            BranchCondition::BindingMutable { index } => 5 << 32 | u64::from(index),
             _ => return None,
         };
         let input = |index: usize| match inputs.get(index) {
@@ -459,6 +491,13 @@ impl Kinds {
 pub(super) enum Location {
     /// The named property at `offset` of `object`.
     Named { object: NodeId, offset: u32 },
+    /// Two accesses to the same getter may use different snapshot lists. Use the checked function as the
+    /// key, since different getters can interpret the same bytes differently (e.g. two flags in a byte).
+    DirectGetter {
+        object: NodeId,
+        getter: CellId,
+        immutable: bool,
+    },
     /// Binding `index` of the global declarative environment `environment`.
     GlobalBinding { environment: CellId, index: u32 },
     /// Binding `index` of the declarative environment at `environment`, a
@@ -506,9 +545,16 @@ impl Location {
     fn locations(self) -> Locations {
         match self {
             Location::Named { .. } => Locations::NAMED_SLOTS,
+            Location::DirectGetter { immutable: true, .. } => Locations::NONE,
+            Location::DirectGetter { .. } => Locations::HOST_FIELDS,
             Location::GlobalBinding { .. } => Locations::GLOBAL_BINDINGS,
             Location::Binding { .. } => Locations::BINDINGS.union(Locations::GLOBAL_BINDINGS),
-            Location::ElementCount { .. } | Location::TypedArrayDataOffset { .. } => Locations::ELEMENT_COUNTS,
+            Location::ElementCount {
+                count: ElementCount::TypedArrayLength,
+                ..
+            }
+            | Location::TypedArrayDataOffset { .. } => Locations::TYPED_ARRAY_STORAGE,
+            Location::ElementCount { .. } => Locations::ELEMENT_COUNTS,
             Location::Element { .. } => Locations::ELEMENTS_AND_COUNTS,
         }
     }
@@ -519,9 +565,12 @@ impl Location {
             Location::Named { object, .. }
             | Location::ElementCount { object, .. }
             | Location::TypedArrayDataOffset { object } => Some(object),
-            // NB: Typed arrays may share their buffers, so every write of
-            //     elements may change the elements of any storage.
-            Location::GlobalBinding { .. } | Location::Binding { .. } | Location::Element { .. } => None,
+            // NB: Typed arrays may share their buffers. Likewise a call may change a host field through
+            //     another object, e.g. removing a node changes its siblings.
+            Location::GlobalBinding { .. }
+            | Location::Binding { .. }
+            | Location::Element { .. }
+            | Location::DirectGetter { .. } => None,
         }
     }
 }
@@ -710,9 +759,6 @@ impl<'w> Facts<'w> {
     fn narrow_kinds(&mut self, value: NodeId, kinds: Kinds) {
         let known = self.kinds(value);
         let narrowed = known.intersect(kinds);
-        if narrowed == known && (narrowed != Kinds::ALL || !self.kinds.contains_key(&value)) {
-            return;
-        }
         if narrowed == Kinds::ALL {
             self.kinds.remove(self.zone, &value);
         } else {
@@ -726,17 +772,19 @@ impl<'w> Facts<'w> {
         Kinds::of_condition(condition).is_some()
     }
 
-    /// Whether a branch like the one `key` names held, if it went the same
-    /// way on every path here.
-    pub fn branch_outcome(&self, key: &BranchKey) -> Option<bool> {
-        self.branch_outcomes.get(key).copied()
-    }
+    /// If this branch already went the same way on every path here, return its outcome.
+    /// Otherwise split the facts at the branch, keeping the false edge here and returning the true edge.
+    pub fn split_on_branch(&mut self, key: BranchKey) -> ControlFlow<bool, Self> {
+        let index = match self.branch_outcomes.find(&key) {
+            Ok(index) => return ControlFlow::Break(self.branch_outcomes.as_slice()[index].1),
+            Err(index) => index,
+        };
 
-    /// Records whether a branch like the one `key` names held.
-    pub fn set_branch_outcome(&mut self, key: BranchKey, holds: bool) {
-        if self.branch_outcome(&key) != Some(holds) {
-            self.branch_outcomes.insert(self.zone, key, holds);
-        }
+        // Both edges insert the same key into the same sorted list.
+        let mut passed = self.share();
+        passed.branch_outcomes.0.make_mut(self.zone).insert(index, (key, true));
+        self.branch_outcomes.0.make_mut(self.zone).insert(index, (key, false));
+        ControlFlow::Continue(passed)
     }
 
     /// Records that `value` is of `kind`, narrowing what was known.
@@ -822,9 +870,7 @@ impl<'w> Facts<'w> {
     }
 
     pub fn set_elements_kind(&mut self, value: NodeId, kind: ElementsKind) {
-        if self.elements_kind(value) != Some(kind) {
-            self.elements.insert(self.zone, value, kind);
-        }
+        self.elements.insert(self.zone, value, kind);
     }
 
     pub fn shapes(&self, value: NodeId) -> Option<&'w [ShapeCheck]> {
@@ -862,10 +908,8 @@ impl<'w> Facts<'w> {
         if unvalidated {
             self.unvalidated.remove(self.zone, &value);
         }
-        if self.shapes(value) == Some(shapes) {
-            return;
-        }
         let narrowed: &'w [ShapeCheck] = match self.shapes(value) {
+            Some(known) if known == shapes => return,
             Some(known) if !unvalidated => self
                 .zone
                 .alloc_slice_from_iter(shapes.iter().filter(|shape| known.contains(shape)).copied()),
@@ -887,9 +931,7 @@ impl<'w> Facts<'w> {
     }
 
     pub fn set_contents(&mut self, location: Location, value: NodeId) {
-        if self.contents(location) != Some(value) {
-            self.contents.insert(self.zone, location, value);
-        }
+        self.contents.insert(self.zone, location, value);
     }
 
     /// `object` gets a new shape: the values that may be it, which are those
@@ -934,8 +976,8 @@ impl<'w> Facts<'w> {
         });
     }
 
-    pub fn is_unexposed(&self, object: NodeId) -> bool {
-        self.unexposed.contains(&object)
+    pub fn has_unexposed_objects(&self) -> bool {
+        !self.unexposed.is_empty()
     }
 
     pub fn set_unexposed(&mut self, object: NodeId) {
@@ -952,9 +994,7 @@ impl<'w> Facts<'w> {
     }
 
     pub fn set_refinement(&mut self, value: NodeId, refinement: NodeId) {
-        if self.refinement(value) != Some(refinement) {
-            self.refinements.insert(self.zone, value, refinement);
-        }
+        self.refinements.insert(self.zone, value, refinement);
     }
 
     /// A branch establishes facts about `value`, which only the branch's
@@ -1038,21 +1078,14 @@ impl<'w> Facts<'w> {
         let mut merged = first;
         let zone = merged.zone;
         for other in facts {
-            narrow_unless_shared(&mut merged.kinds.0, &other.kinds.0, zone, |kinds| {
-                kinds.retain_mut(|(value, kinds)| {
-                    let Some(other) = other.kinds.get(value) else {
-                        return false;
-                    };
-                    *kinds = kinds.union(*other);
-                    true
-                });
+            merged.kinds.merge(zone, &other.kinds, |kinds, other| {
+                *kinds = kinds.union(other);
+                true
             });
             narrow_unless_shared(&mut merged.checked_values.0, &other.checked_values.0, zone, |values| {
                 values.retain(|value| other.checked_values.contains(value));
             });
-            narrow_unless_shared(&mut merged.elements.0, &other.elements.0, zone, |elements| {
-                elements.retain(|(value, kind)| other.elements.get(value) == Some(kind));
-            });
+            merged.elements.intersect(zone, &other.elements);
             narrow_unless_shared(
                 &mut merged.valid_prototype_chains.0,
                 &other.valid_prototype_chains.0,
@@ -1061,9 +1094,7 @@ impl<'w> Facts<'w> {
                     chains.retain(|cell| other.valid_prototype_chains.contains(cell));
                 },
             );
-            narrow_unless_shared(&mut merged.contents.0, &other.contents.0, zone, |contents| {
-                contents.retain(|(location, value)| other.contents.get(location) == Some(value));
-            });
+            merged.contents.intersect(zone, &other.contents);
             narrow_unless_shared(&mut merged.unexposed.0, &other.unexposed.0, zone, |unexposed| {
                 unexposed.retain(|object| other.unexposed.contains(object));
             });
@@ -1073,33 +1104,19 @@ impl<'w> Facts<'w> {
                 }
             }
             merged.code_valid &= other.code_valid;
-            narrow_unless_shared(
-                &mut merged.branch_outcomes.0,
-                &other.branch_outcomes.0,
-                zone,
-                |outcomes| {
-                    outcomes.retain(|(key, holds)| other.branch_outcomes.get(key) == Some(holds));
-                },
-            );
-            narrow_unless_shared(&mut merged.refinements.0, &other.refinements.0, zone, |refinements| {
-                refinements.retain(|(key, value)| other.refinements.get(key) == Some(value));
-            });
-            narrow_unless_shared(&mut merged.shapes.0, &other.shapes.0, zone, |shapes| {
-                shapes.retain_mut(|(value, shapes)| {
-                    let Some(other_shapes) = other.shapes.get(value) else {
-                        return false;
-                    };
-                    if other_shapes.iter().any(|shape| !shapes.contains(shape)) {
-                        let mut united = ZoneVec::from_slice_in(shapes, zone);
-                        for shape in *other_shapes {
-                            if !united.contains(shape) {
-                                united.push(*shape);
-                            }
+            merged.branch_outcomes.intersect(zone, &other.branch_outcomes);
+            merged.refinements.intersect(zone, &other.refinements);
+            merged.shapes.merge(zone, &other.shapes, |shapes, other_shapes| {
+                if other_shapes.iter().any(|shape| !shapes.contains(shape)) {
+                    let mut united = ZoneVec::from_slice_in(shapes, zone);
+                    for shape in other_shapes {
+                        if !united.contains(shape) {
+                            united.push(*shape);
                         }
-                        *shapes = united.into_slice();
                     }
-                    true
-                });
+                    *shapes = united.into_slice();
+                }
+                true
             });
         }
         let shapes = &merged.shapes;
@@ -1160,6 +1177,27 @@ mod tests {
     }
 
     #[test]
+    fn both_edges_remember_the_outcome_of_a_branch() {
+        let key = |value| BranchKey {
+            condition: 0,
+            inputs: [BranchInput::Value(NodeId(value)), BranchInput::Absent],
+        };
+        let mut failed = facts();
+        // Insert between two outcomes that the edges have in common.
+        let _ = failed.split_on_branch(key(1));
+        let _ = failed.split_on_branch(key(3));
+        let ControlFlow::Continue(mut passed) = failed.split_on_branch(key(2)) else {
+            panic!("the branch was not decided");
+        };
+        assert_eq!(passed.split_on_branch(key(2)), ControlFlow::Break(true));
+        assert_eq!(failed.split_on_branch(key(2)), ControlFlow::Break(false));
+        let mut merged = Facts::merge(crate::test_zone(), [passed, failed].into_iter());
+        assert_eq!(merged.split_on_branch(key(1)), ControlFlow::Break(false));
+        assert_eq!(merged.split_on_branch(key(3)), ControlFlow::Break(false));
+        assert!(merged.split_on_branch(key(2)).is_continue());
+    }
+
+    #[test]
     fn merges_intersect_knowledge_and_union_shape_sets() {
         let (a, b, c) = (NodeId(1), NodeId(2), NodeId(3));
         let mut left = facts();
@@ -1182,6 +1220,26 @@ mod tests {
         assert_eq!(merged.shapes(a), Some(&[shape(10), shape(11)][..]));
         assert_eq!(merged.shapes(b), None);
         assert_eq!(merged.contents(named(a, 0)), Some(c));
+    }
+
+    #[test]
+    fn intersecting_maps_skips_missing_keys_on_either_side() {
+        let zone = crate::test_zone();
+        let mut left = FactMap::new();
+        let mut right = FactMap::new();
+        for key in [1, 3, 5, 6, 8, 9] {
+            left.insert(zone, key, key);
+        }
+        for key in [2, 3, 4, 6, 7, 8] {
+            right.insert(zone, key, key);
+        }
+        right.insert(zone, 6, 0);
+        let before = left.share();
+        left.intersect(zone, &right);
+        assert_eq!(left.as_slice(), &[(3, 3), (8, 8)]);
+        right.intersect(zone, &before);
+        assert_eq!(left, right);
+        assert_eq!(before.as_slice().len(), 6);
     }
 
     #[test]
@@ -1326,7 +1384,6 @@ mod tests {
                 inputs: ak::ZoneVec::new_in(crate::test_zone()),
                 repr: Some(repr),
                 frame_state: None,
-                pc: 0,
             });
         }
         let value = NodeId(1);

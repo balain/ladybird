@@ -9,6 +9,7 @@
 
 #include <AK/WeakPtr.h>
 #include <LibWebView/AccessibilityTreeManager.h>
+#include <LibWebView/StringConversionsMacOS.h>
 #include <UI/Qt/MacWindow.h>
 
 #import <AppKit/AppKit.h>
@@ -147,6 +148,11 @@ extern "C" void NSAccessibilityHandleFocusChanged();
 
 - (void)performAccessibilityAction:(NSString*)action forNodeID:(int64_t)nodeID
 {
+    [self performAccessibilityAction:action forNodeID:nodeID value:WebView::AccessibilityActionValue {}];
+}
+
+- (void)performAccessibilityAction:(NSString*)action forNodeID:(int64_t)nodeID value:(WebView::AccessibilityActionValue)value
+{
     // An assistive technology that moves the focus into the page moves the keyboard focus there too, as a click does.
     // Otherwise, keys would go to the location editor, for example, while VoiceOver reports a text field in the page as
     // focused. VoiceOver also sets the focus on what its cursor moves to when the keyboard focus follows that cursor,
@@ -157,13 +163,14 @@ extern "C" void NSAccessibilityHandleFocusChanged();
     auto& view = *_webContentView;
     auto* focus_widget = view.window()->focusWidget();
     auto focus_is_in_view = focus_widget && (focus_widget == &view || view.isAncestorOf(focus_widget));
-    if ([action isEqualToString:@"focus"] && view.isVisible() && !focus_is_in_view) {
+    if (([action isEqualToString:@"focus"] || !value.has<Empty>()) && view.isVisible() && !focus_is_in_view) {
         Ladybird::make_appkit_window_first_responder(view);
         view.setFocus(Qt::OtherFocusReason);
     }
 
     auto action_string = MUST(String::from_utf8(StringView { [action UTF8String], strlen([action UTF8String]) }));
-    _webContentView->perform_accessibility_action(nodeID, AK::move(action_string));
+    if (_webContentView)
+        _webContentView->perform_accessibility_action(nodeID, AK::move(action_string), AK::move(value));
 }
 
 - (NSURL*)accessibilityPageURL
@@ -324,7 +331,7 @@ static WebContentAccessibilityView* find_overlay_for_element(id element)
     auto* widget = qobject_cast<Ladybird::WebContentView*>(iface->object());
     if (!widget)
         return nil;
-    NSView* ns_view = (__bridge NSView*)reinterpret_cast<void*>(widget->winId());
+    NSView* ns_view = Ladybird::appkit_view_of(*widget);
     if (!ns_view)
         return nil;
     for (NSView* subview in ns_view.subviews) {
@@ -427,7 +434,7 @@ static void install_swizzles()
 
 static WebContentAccessibilityView* get_overlay(QWidget* widget)
 {
-    NSView* view = (__bridge NSView*)reinterpret_cast<void*>(widget->winId());
+    NSView* view = Ladybird::appkit_view_of(*widget);
     if (!view)
         return nil;
     for (NSView* subview in view.subviews) {
@@ -469,13 +476,12 @@ void install_accessibility(WebContentView* view)
 
     install_swizzles();
 
-    NSView* ns_view = (__bridge NSView*)reinterpret_cast<void*>(view->winId());
+    NSView* ns_view = Ladybird::appkit_view_of(*view);
     if (!ns_view)
         return;
 
-    // The overlay is a subview of the widget's NSView, and goes away with it when QWidget::destroy() drops that view
-    // (prepare_for_window_move(), as a tab moves to another window) — so finish_window_move() calls this again for the
-    // view create() made. A view that still has its overlay keeps it.
+    // The overlay is a subview of the widget's NSView, and goes away with it when Qt drops that view, so this can be
+    // called again for the view Qt makes in its place. A view that still has its overlay keeps it.
     if (get_overlay(view))
         return;
 
@@ -503,7 +509,7 @@ void update_accessibility_tree(WebContentView* view, bool announce_load, bool re
     if (!overlay)
         return;
 
-    NSView* ns_view = (__bridge NSView*)reinterpret_cast<void*>(view->winId());
+    NSView* ns_view = Ladybird::appkit_view_of(*view);
 
     // Keep the element of every node that is still in the tree, so a tree update only costs the elements of the nodes it
     // removed, rather than discarding and re-creating one for every node on every DOM mutation — and so the handles an
@@ -554,6 +560,114 @@ void uninstall_accessibility(WebContentView* view)
 {
     if (auto* overlay = get_overlay(view))
         [overlay detach];
+}
+
+Vector<TextControlChange> text_control_changes(WebView::AccessibilityTreeManager const& manager, ReadonlySpan<WebView::AccessibilityNodeData> nodes)
+{
+    Vector<TextControlChange> changes;
+    for (auto const& node : nodes) {
+        auto const& current = node.details->text_control_selection_utf16;
+        if (!current.has_value())
+            continue;
+        auto const* old = manager.node(node.id);
+        if (!old || !old->details->text_control_selection_utf16.has_value())
+            continue;
+        auto previous = *old->details->text_control_selection_utf16;
+        if (previous != *current || old->details->value != node.details->value)
+            changes.append({ node.id, previous, *current, old->details->value, node.details->value });
+    }
+    return changes;
+}
+
+static NSArray* text_edits(TextControlChange const& change)
+{
+    auto* before = WebView::string_to_ns_string(change.old_value);
+    auto* after = WebView::string_to_ns_string(change.new_value);
+    auto start = [before commonPrefixWithString:after options:NSLiteralSearch].length;
+    if (start < before.length && CFStringIsSurrogateLowCharacter([before characterAtIndex:start]))
+        --start;
+    auto old_end = before.length;
+    auto new_end = after.length;
+    while (old_end > start && new_end > start && [before characterAtIndex:old_end - 1] == [after characterAtIndex:new_end - 1]) {
+        --old_end;
+        --new_end;
+    }
+    if (old_end < before.length && CFStringIsSurrogateLowCharacter([before characterAtIndex:old_end])) {
+        ++old_end;
+        ++new_end;
+    }
+
+    auto* edits = [NSMutableArray array];
+    enum class Edit {
+        Delete = 1,
+        Insert = 2,
+    };
+    auto append = [&](Edit type, NSString* value, NSUInteger end) {
+        if (end == start)
+            return;
+        auto range = NSMakeRange(start, end - start);
+        [edits addObject:@{
+            @"AXTextEditType" : @(to_underlying(type)),
+            @"AXTextChangeValue" : [value substringWithRange:range],
+            @"AXTextChangeValueLength" : @(range.length),
+        }];
+    };
+    append(Edit::Delete, before, old_end);
+    append(Edit::Insert, after, new_end);
+    return edits;
+}
+
+void post_text_control_changes(WebContentView* view, ReadonlySpan<TextControlChange> changes)
+{
+    if (changes.is_empty() || !view->isVisible())
+        return;
+    auto* overlay = get_overlay(view);
+    if (!overlay)
+        return;
+
+    enum class ChangeType {
+        Edit = 1,
+        Move = 2,
+        Extend = 3,
+    };
+    enum class Direction {
+        Unknown = 0,
+        Previous = 3,
+        Next = 4,
+    };
+    for (auto const& change : changes) {
+        id element = [overlay accessibilityElementForNodeID:change.id];
+        if (!element)
+            continue;
+        auto const& previous = change.previous;
+        auto const& current = change.current;
+        auto collapsed = current.start == current.end;
+        auto type = collapsed ? ChangeType::Move : ChangeType::Extend;
+        auto direction = Direction::Unknown;
+        if (change.old_value != change.new_value) {
+            type = ChangeType::Edit;
+            NSAccessibilityPostNotificationWithUserInfo(
+                element,
+                NSAccessibilityValueChangedNotification,
+                @{
+                    @"AXTextChangeValues" : text_edits(change),
+                    @"AXTextStateChangeType" : @(to_underlying(type)),
+                    @"AXTextChangeElement" : element,
+                });
+        } else if (collapsed && previous.start == previous.end) {
+            direction = current.start > previous.start ? Direction::Next : Direction::Previous;
+        }
+        if (current != previous) {
+            NSAccessibilityPostNotificationWithUserInfo(
+                element,
+                NSAccessibilitySelectedTextChangedNotification,
+                @{
+                    @"AXTextStateChangeType" : @(to_underlying(type)),
+                    @"AXTextChangeElement" : element,
+                    @"AXTextSelectionDirection" : @(to_underlying(direction)),
+                });
+        }
+    }
 }
 
 void post_accessibility_focus_changed(WebContentView* view, i64 node_id)

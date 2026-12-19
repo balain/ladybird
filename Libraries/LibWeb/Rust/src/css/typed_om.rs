@@ -25,6 +25,7 @@ use crate::css::dimension_units::{
 use crate::css::ffi_support::FfiUtf16View;
 use crate::css::parser::arbitrary_substitution::SubstitutionFunctionsPresence;
 use crate::css::parser::arbitrary_substitution::collect_arbitrary_substitution_function_presence;
+use crate::css::parser::descriptor_parser::parse_descriptor_text;
 use crate::css::parser::query_parser::{parse_supports_condition_handle, supports_query_matches};
 use crate::css::parser::syntax::{SyntaxNode, rust_parse_syntax, rust_syntax_is_universal};
 use crate::css::parser::value_parser::{
@@ -34,8 +35,9 @@ use crate::css::parser::value_parser::{
 };
 pub use crate::css::property_metadata::property_is_shorthand;
 use crate::css::property_metadata::{
-    is_custom_property_name, property_accepted_value_types, property_id, property_id_from_name, property_name,
-    property_numeric_ranges, property_percentages_resolve_to,
+    is_custom_property_name, property_accepted_value_types, property_id, property_id_from_name,
+    property_is_positional_value_list_shorthand, property_name, property_numeric_ranges,
+    property_percentages_resolve_to,
 };
 use crate::css::serialize::{SerializationMode, TextSink, serialize_style_value};
 use crate::css::style_compute::{
@@ -322,6 +324,13 @@ impl NumericValue {
 pub fn serialize_a_number(s: &mut String, value: f64) {
     let mut sink = TextSink::new();
     crate::css::serialize::serialize_a_number(&mut sink, value, SerializationMode::Normal);
+    s.push_str(&String::from_utf16_lossy(&sink.into_utf16()));
+}
+
+/// A number serialized with six fraction digits, for an attribute that is parsed back into the value it reflects.
+pub fn serialize_a_number_with_six_fraction_digits(s: &mut String, value: f64) {
+    let mut sink = TextSink::new();
+    crate::css::serialize::serialize_a_number_with_six_fraction_digits(&mut sink, value);
     s.push_str(&String::from_utf16_lossy(&sink.into_utf16()));
 }
 
@@ -1032,6 +1041,29 @@ pub fn parse_a_numeric_value(css_text: &ak::Utf16String) -> Option<RetainedStyle
     })
 }
 
+/// Whether a StylePropertyMap refuses the value for the property, although its types are ones the property accepts.
+// FIXME: This should have been rejected earlier, but the types a property accepts are too basic for what we need.
+pub fn property_map_rejects_value(property_id: u16, value: &RetainedStyleValue) -> bool {
+    if property_is_positional_value_list_shorthand(property_id) {
+        return !(value.is_shorthand()
+            || value.is_unresolved()
+            || value.is_pending_substitution()
+            || value.is_guaranteed_invalid()
+            || value.is_css_wide_keyword());
+    }
+    // A non-empty space-separated list of filter functions and url() references.
+    let StyleValueData::ValueList { separator, values, .. } = value.data() else {
+        return false;
+    };
+    let is_filter_value_list = !values.as_slice().is_empty()
+        && *separator == 0
+        && values
+            .as_slice()
+            .iter()
+            .all(|value| matches!(value.data(), StyleValueData::Filter { .. } | StyleValueData::Url(_)));
+    matches!(property_id, property_id::BACKDROP_FILTER | property_id::FILTER) && !is_filter_value_list
+}
+
 /// The canonical name and the id of the property with the name, if there is one.
 pub fn property_from_name(name: &ak::Utf16String) -> Option<(ak::Utf16String, u16)> {
     let units = name.to_utf16();
@@ -1095,6 +1127,15 @@ impl RetainedStyleValue {
     pub fn is_computationally_independent(&self) -> bool {
         rust_style_value_is_computationally_independent(self.data())
     }
+}
+
+/// The value of the text for the descriptor of the at-rule, with no document to parse it for.
+pub fn parse_value_for_descriptor(at_rule: u8, name: &str, css_text: &ak::Utf16String) -> Option<RetainedStyleValue> {
+    if css_text.is_empty() {
+        return None;
+    }
+    let name: Vec<u16> = name.encode_utf16().collect();
+    parse_descriptor_text(at_rule, &name, &css_text.to_utf16()).map(RetainedStyleValue::from_arc)
 }
 
 /// The non-generic font families of a value of the font property, or None if it does not parse as one.

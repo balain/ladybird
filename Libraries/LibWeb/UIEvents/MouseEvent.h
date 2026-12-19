@@ -11,7 +11,6 @@
 #include <AK/Optional.h>
 #include <AK/Utf16FlyString.h>
 #include <LibGC/Ptr.h>
-#include <LibJS/Forward.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWebCommon/HighResolutionTime/DOMHighResTimeStamp.h>
@@ -20,10 +19,8 @@
 
 namespace Web::UIEvents {
 
-// MouseEvent (https://w3c.github.io/uievents/#interface-mouseevent) is implemented in Rust
-// (Bindings/Rust/src/ui_events/mouse_event.rs), as are PointerEvent, WheelEvent and DragEvent, which inherit from it.
-// C++ creates the events it fires as the Bindings::RustUIEvent that such an object owns, and reads them through these
-// functions. DOM::Event::is_mouse_event() and is_pointer_event() tell them apart.
+// https://w3c.github.io/uievents/#interface-mouseevent
+// PointerEvent, WheelEvent and DragEvent inherit from it. Implemented in Bindings/Rust/src/ui_events/mouse_event.rs.
 
 struct MouseEventOptions {
     bool bubbles { false };
@@ -93,6 +90,8 @@ struct MouseEventData {
     i16 button { 0 };
     u16 buttons { 0 };
     u16 modifiers { 0 };
+    // Whether script of a world other than the main one created the event.
+    bool created_in_isolated_world { false };
 
     bool ctrl_key() const { return modifiers & Ctrl; }
     bool shift_key() const { return modifiers & Shift; }
@@ -115,13 +114,15 @@ enum class WheelEventIsCancelable : u8 {
 WEB_API GC::Ref<DOM::Event> create_mouse_event(Utf16FlyString const& type, MouseEventOptions const&, double page_x, double page_y, double offset_x, double offset_y, HighResolutionTime::DOMHighResTimeStamp);
 
 // A mouse event from the platform, which bubbles, is cancelable and is composed.
-GC::Ref<DOM::Event> create_mouse_event_from_platform_event(JS::Object const& relevant_global_object, GC::Ptr<HTML::WindowProxy>, Utf16FlyString const& type, CSSPixelPoint screen, CSSPixelPoint page, CSSPixelPoint client, CSSPixelPoint offset, Optional<CSSPixelPoint> movement, unsigned button, unsigned buttons, unsigned modifiers, int detail = 0);
+GC::Ref<DOM::Event> create_mouse_event_from_platform_event(HighResolutionTime::DOMHighResTimeStamp time_stamp, GC::Ptr<HTML::WindowProxy>, Utf16FlyString const& type, CSSPixelPoint screen, CSSPixelPoint page, CSSPixelPoint client, CSSPixelPoint offset, Optional<CSSPixelPoint> movement, unsigned button, unsigned buttons, unsigned modifiers, int detail = 0);
 
 // A MouseEvent with the type, view, detail, related target and state of the event, which is a mouse event.
 GC::Ref<DOM::Event> create_mouse_event_from_mouse_event(DOM::Event const&, HighResolutionTime::DOMHighResTimeStamp);
 
 // The state of the event with the values of the attributes, if it is a mouse event.
 Optional<MouseEventData> mouse_event_attributes(DOM::Event const&);
+
+i32 mouse_event_detail(DOM::Event const&);
 
 // Sets the offsetX and offsetY of the event, which is a mouse event.
 void set_mouse_event_offset(DOM::Event&, double offset_x, double offset_y);
@@ -133,19 +134,12 @@ GC::Ref<DOM::Event> create_pointer_event(Utf16FlyString const& type, PointerEven
 GC::Ref<DOM::Event> create_pointer_event_with_coalesced_events(Utf16FlyString const& type, PointerEventOptions const&, double page_x, double page_y, double offset_x, double offset_y, HighResolutionTime::DOMHighResTimeStamp);
 
 // A pointer event of the mouse from the platform, which bubbles, is cancelable and is composed.
-GC::Ref<DOM::Event> create_pointer_event_from_platform_event(JS::Object const& relevant_global_object, GC::Ptr<HTML::WindowProxy>, Utf16FlyString const& type, CSSPixelPoint screen, CSSPixelPoint page, CSSPixelPoint client, CSSPixelPoint offset, Optional<CSSPixelPoint> movement, unsigned button, unsigned buttons, unsigned modifiers, int detail = 0);
+GC::Ref<DOM::Event> create_pointer_event_from_platform_event(HighResolutionTime::DOMHighResTimeStamp time_stamp, GC::Ptr<HTML::WindowProxy>, Utf16FlyString const& type, CSSPixelPoint screen, CSSPixelPoint page, CSSPixelPoint client, CSSPixelPoint offset, Optional<CSSPixelPoint> movement, unsigned button, unsigned buttons, unsigned modifiers, int detail = 0);
 
 // The pointerType of the event, if it is a pointer event.
 Optional<Utf16FlyString> pointer_event_pointer_type(DOM::Event const&);
 
-// Sets the target of the coalesced events of the event, which is a pointer event, to its target.
-void set_target_of_coalesced_events(DOM::Event&);
-
 // A wheel event from the platform, which bubbles and is composed.
-GC::Ref<DOM::Event> create_wheel_event_from_platform_event(JS::Object const& relevant_global_object, GC::Ptr<HTML::WindowProxy>, Utf16FlyString const& type, CSSPixelPoint screen, CSSPixelPoint page, CSSPixelPoint client, CSSPixelPoint offset, double delta_x, double delta_y, double wheel_tick_120ths_x, double wheel_tick_120ths_y, unsigned button, unsigned buttons, unsigned modifiers, WheelEventIsCancelable = WheelEventIsCancelable::Yes);
-
-// The RustUIEvent of a new object of an interface that inherits from MouseEvent, and the state of its MouseEvent.
-GC::Ref<DOM::Event> create_event_for_mouse_event(Utf16FlyString const& type, MouseEventOptions const&, HighResolutionTime::DOMHighResTimeStamp);
-MouseEventData mouse_event_data(MouseEventOptions const&, double page_x, double page_y, double offset_x, double offset_y);
+GC::Ref<DOM::Event> create_wheel_event_from_platform_event(HighResolutionTime::DOMHighResTimeStamp time_stamp, GC::Ptr<HTML::WindowProxy>, Utf16FlyString const& type, CSSPixelPoint screen, CSSPixelPoint page, CSSPixelPoint client, CSSPixelPoint offset, double delta_x, double delta_y, double wheel_tick_120ths_x, double wheel_tick_120ths_y, unsigned button, unsigned buttons, unsigned modifiers, WheelEventIsCancelable = WheelEventIsCancelable::Yes);
 
 }

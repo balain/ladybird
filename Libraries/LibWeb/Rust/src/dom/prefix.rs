@@ -17,8 +17,8 @@
 //!
 //! For the classes whose objects Rust defines whole (see node_objects.rs and element_objects.rs), Rust writes each slot
 //! of a new node as the C++ constructors would, and C++ visits, finalizes and destroys what the slots hold through
-//! hooks. For an element, Rust compares the slots with what they start out as, so that it only calls a hook when C++
-//! has something to do.
+//! hooks. For an element, and as it finalizes or destroys any other node Rust defines whole, Rust compares the slots
+//! with what they start out as, so that it only calls a hook when C++ has something to do.
 //!
 //! | Prefix | Slot | What C++ keeps there | What would let Rust own it |
 //! |---|---|---|---|
@@ -26,23 +26,11 @@
 //! | WrappablePrefix | cell_header | GC::Cell's identity hash state, State and CellKind | the GC API crate |
 //! | WrappablePrefix | preservation_flags | GC::Cell's embedder flags, which Bindings::GCAllocatedWrappable keeps its wrapper preservation flags in, and DOM::EventTarget whether it is an event target that is no node | wrapper preservation in Rust |
 //! | WrappablePrefix | main_world_wrapper | Bindings::Wrappable::m_main_world_wrapper, a GC::Weak<JS::HostObject> | the GC API crate's weak references |
-//! | TextPrefix | slottable_mixin_vtable | the vtable pointer of DOM::Text's SlottableMixin base | SlottableMixin without virtual functions |
-//! | ElementPrefix | slottable_mixin_vtable | the vtable pointer of DOM::Element's SlottableMixin base | SlottableMixin without virtual functions |
-//! | ElementPrefix | aria_mixin_vtable | the vtable pointer of DOM::Element's ARIA::ARIAMixin base | ARIAMixin without virtual functions |
-//! | ElementPrefix | animatable_vtable | the vtable pointer of DOM::Element's Animations::Animatable base | Animatable without virtual functions |
 //! | ElementPrefix | animations | Animations::Animatable::m_animations, a pointer to the element's animations in Rust | the animations kept in a typed field |
-//! | ElementPrefix | inline_declarations | DOM::Element::m_inline_declarations, a pointer to the style attribute's declarations | the declarations kept in a typed field |
 //! | ElementPrefix | installed_style | DOM::Element::m_installed_style, a CSS::InstalledStyle | the style engine reaching the element's record |
-//! | ElementPrefix | animation_style_generation | DOM::Element::m_animation_style_generation, a u64 | the animation bookkeeping in Rust |
 //! | ElementPrefix | animation_subtree_style_generation | DOM::Element::m_animation_subtree_style_generation, a u64 | the animation bookkeeping in Rust |
-//! | ElementPrefix | published_presentational_hint_properties | DOM::Element::m_published_presentational_hint_properties, a Vector<CSS::StyleProperty> | presentational hints in Rust |
 //! | ElementPrefix | style_flags | DOM::Element's one-bit flags, from m_is_being_activated to m_style_attribute_awaits_content_security_policy_check | flags Rust reads, in the core |
 //! | ElementPrefix | inline_style | DOM::Element::m_inline_style, a GC::Member<CSS::CSSStyleProperties> | the GC API crate |
-//! | ElementPrefix | lang_value | DOM::Element::m_lang_value, an Optional<Utf16String> | the lang value in the core |
-//! | HTMLElementPrefix | global_event_handlers_vtable | the vtable pointer of HTML::HTMLElement's HTML::GlobalEventHandlers base | GlobalEventHandlers without virtual functions |
-//! | HTMLElementPrefix | form_associated_element_vtable | the vtable pointer of HTML::HTMLElement's HTML::FormAssociatedElement base | FormAssociatedElement without virtual functions |
-//! | MathMLElementPrefix | global_event_handlers_vtable | the vtable pointer of MathML::MathMLElement's HTML::GlobalEventHandlers base | GlobalEventHandlers without virtual functions |
-//! | DocumentPrefix | global_event_handlers_vtable | the vtable pointer of DOM::Document's HTML::GlobalEventHandlers base | GlobalEventHandlers without virtual functions |
 //!
 //! Each level starts after all of the level above it, padding included, which is where #[repr(C)] places a nested
 //! struct's successor, and where every C++ ABI places the members of a derived class. The Itanium ABI could also place
@@ -59,6 +47,7 @@ use core::mem::offset_of;
 use core::ptr::NonNull;
 
 use libgc_api::Trace;
+use libgc_api::capi::GCHeap;
 use libgc_api::cell::{CELL_KIND_OTHER, CELL_STATE_LIVE};
 use libgc_api::layout::CELL_IDENTITY_HASH_STATE_OFFSET;
 
@@ -75,9 +64,9 @@ use super::node_core::DocumentFragmentCore;
 use super::node_core::NodeCore;
 use super::node_core::NodePointer;
 use super::node_core::NodeType;
-use super::node_core::ParentNodeCore;
-use super::node_core::TextCore;
+use super::node_core::TreeVersions;
 use super::slots::ShadowRootCore;
+use super::strings::OptionalStringField;
 use crate::css::style::pipeline::Record;
 
 /// The prefix `P` of the object whose cell starts at `cell`, read for `'a`.
@@ -136,6 +125,17 @@ impl<T: Copy + PartialEq, const N: usize> OpaqueCxx<T, N> {
         // SAFETY: As in holds().
         unsafe { (*self.0.get()).assume_init_read() }
     }
+
+    /// Makes the slot hold `units`, for a member that Rust owns once the object exists.
+    ///
+    /// # Safety
+    ///
+    /// As for holds(), and nothing may hold a reference into the slot during the call.
+    #[inline(always)]
+    pub(super) unsafe fn write(&self, units: [T; N]) {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { *self.0.get() = MaybeUninit::new(units) };
+    }
 }
 
 #[cfg(test)]
@@ -156,10 +156,14 @@ pub struct WrappablePrefix {
     /// The class of the node this is, which Rust writes as it makes the prefix of the node, or NodeClassId::NotANode,
     /// which C++ writes as it constructs an event target that is no node.
     class_id: NodeClassId,
+    /// Bindings::Wrappable::m_main_world_wrapper, a GC::Weak, which C++ only constructs and destroys, and which the Rust
+    /// bindings read and write in place: the weak reference to the wrapper of the wrappable in the main world.
     main_world_wrapper: OpaqueCxx<u64, 1>,
 }
 
 impl WrappablePrefix {
+    pub(super) const CLASS_ID_OFFSET: usize = offset_of!(WrappablePrefix, class_id);
+
     /// The offset of Bindings::Wrappable::m_main_world_wrapper in a wrappable.
     pub(super) const MAIN_WORLD_WRAPPER_OFFSET: usize = offset_of!(WrappablePrefix, main_world_wrapper);
 
@@ -196,6 +200,80 @@ impl WrappablePrefix {
             libgc_api::WeakImpl::cell_of_raw(NonNull::new_unchecked(weak_impl))
         }
     }
+
+    /// Makes Bindings::Wrappable::m_main_world_wrapper hold a weak reference to `wrapper`, or to none.
+    ///
+    /// # Safety
+    ///
+    /// The prefix must be one of a live wrappable that C++ constructed, or whose prefix Rust made, `wrapper` the start of
+    /// a live cell, and the call made on the thread that owns the wrappable's heap.
+    #[inline]
+    pub(crate) unsafe fn set_main_world_wrapper(&self, wrapper: Option<NonNull<c_void>>) {
+        let weak_impl = match wrapper {
+            // SAFETY: Guaranteed by the caller.
+            Some(wrapper) => unsafe { libgc_api::WeakImpl::for_cell(wrapper) },
+            None => libgc_api::WeakImpl::null(),
+        };
+        let new_weak_impl = weak_impl.into_raw().as_ptr().expose_provenance() as u64;
+        // SAFETY: Guaranteed by the caller: the member is a GC::Weak, which owns a reference to the GC::WeakImpl at
+        //         its address, which this hands to a WeakImpl to drop once the member holds the new one.
+        unsafe {
+            let old_weak_impl = self.main_world_wrapper.read()[0];
+            self.main_world_wrapper.write([new_weak_impl]);
+            drop(libgc_api::WeakImpl::from_raw(NonNull::new_unchecked(
+                core::ptr::with_exposed_provenance_mut(old_weak_impl as usize),
+            )));
+        }
+    }
+
+    /// Releases the reference Bindings::Wrappable::m_main_world_wrapper holds to its GC::WeakImpl, as the destructor of
+    /// the GC::Weak does, and makes it hold `null_weak_impl`, the shared null impl, whose references the destructor of
+    /// the GC::Weak then releases without counting them.
+    ///
+    /// # Safety
+    ///
+    /// The prefix must be one of a wrappable that LibGC is destroying, on the thread that owns its heap.
+    #[inline(always)]
+    pub(super) unsafe fn release_main_world_wrapper(&self, null_weak_impl: u64) {
+        // SAFETY: Guaranteed by the caller: the member is a GC::Weak, which owns a reference to the GC::WeakImpl at its
+        //         address, which this hands to a WeakImpl to drop once the member holds the null impl. The null impl
+        //         counts no references, so the member holds it without taking one, as a null GC::Weak does.
+        unsafe {
+            let [old_weak_impl] = self.main_world_wrapper.read();
+            if old_weak_impl == null_weak_impl {
+                return;
+            }
+            self.main_world_wrapper.write([null_weak_impl]);
+            drop(libgc_api::WeakImpl::from_raw(NonNull::new_unchecked(
+                core::ptr::with_exposed_provenance_mut(old_weak_impl as usize),
+            )));
+        }
+    }
+
+    /// Whether the wrapper preservation flag `flag` of the wrappable is set, see WRAPPABLE_MAIN_WORLD_WRAPPER_IS_PRESERVED.
+    ///
+    /// # Safety
+    ///
+    /// As for main_world_wrapper().
+    #[inline(always)]
+    pub(crate) unsafe fn has_preservation_flag(&self, flag: u8) -> bool {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { self.preservation_flags.read()[0] & flag != 0 }
+    }
+
+    /// Sets the wrapper preservation flag `flag` of the wrappable, which C++ reads as an embedder flag of the cell.
+    ///
+    /// # Safety
+    ///
+    /// As for main_world_wrapper(), and the wrappable must be a Bindings::GCAllocatedWrappable.
+    #[inline(always)]
+    pub(crate) unsafe fn set_preservation_flag(&self, flag: u8) {
+        // SAFETY: Guaranteed by the caller. The embedder flags of a cell are plain bits that only its thread touches.
+        unsafe {
+            let flags = self.preservation_flags.read()[0];
+            self.preservation_flags.write([flags | flag]);
+        }
+    }
 }
 
 /// The start of every DOM::EventTarget.
@@ -204,7 +282,8 @@ impl WrappablePrefix {
 pub struct EventTargetPrefix {
     pub(super) wrappable: WrappablePrefix,
     pub(super) core: EventTargetCore,
-    /// The target's DOM::EventTarget::Data, which C++ allocates as the target first needs it, and frees.
+    /// The target's EventTargetData, which Rust allocates as the target first needs it, and frees as C++ destroys the
+    /// target.
     pub(super) data: EventTargetDataField,
 }
 
@@ -225,12 +304,12 @@ pub struct NodePrefix {
     pub(super) rare_data: RareDataField,
 }
 
-/// The start of every DOM::ParentNode: an element, a document or a DocumentFragment.
+/// The start of every DOM::ParentNode: an element, a document or a DocumentFragment. DOM::ParentNode has no fields of
+/// its own.
 #[derive(Trace)]
 #[repr(C)]
 pub struct ParentNodePrefix {
     pub(super) node: NodePrefix,
-    pub(super) core: ParentNodeCore,
 }
 
 /// The start of every DOM::CharacterData node.
@@ -241,13 +320,22 @@ pub struct CharacterDataPrefix {
     pub(super) core: CharacterDataCore,
 }
 
-/// The start of every DOM::Text node.
-#[derive(Trace)]
+/// The start of every DOM::Text node, which keeps the rest of its state in the TextCore of its rare data.
 #[repr(C)]
 pub struct TextPrefix {
     pub(super) character_data: CharacterDataPrefix,
-    slottable_mixin_vtable: OpaqueCxx<u64, 1>,
-    pub(super) core: TextCore,
+}
+
+// SAFETY: Traces the fields of the prefix, and the TextCore in the node's rare data, which lives as long as the node.
+unsafe impl Trace for TextPrefix {
+    #[inline(always)]
+    fn trace<'c>(&'c self, visitor: &mut libgc_api::Visitor<'c>) {
+        self.character_data.trace(visitor);
+        // SAFETY: The prefix is that of a Text node, whose rare data is a DOM::Text::RareData.
+        if let Some(core) = unsafe { self.character_data.node.rare_data.text_core() } {
+            core.trace(visitor);
+        }
+    }
 }
 
 /// The start of every DOM::Attr node.
@@ -263,6 +351,8 @@ pub struct AttrPrefix {
 #[repr(C)]
 pub struct DocumentFragmentPrefix {
     pub(super) parent_node: ParentNodePrefix,
+    /// The version counters of the tree the fragment heads, see tree_version.rs.
+    pub(super) tree_versions: TreeVersions,
     pub(super) core: DocumentFragmentCore,
 }
 
@@ -279,7 +369,8 @@ pub struct ShadowRootPrefix {
 #[repr(C)]
 pub struct DocumentPrefix {
     pub(super) parent_node: ParentNodePrefix,
-    global_event_handlers_vtable: OpaqueCxx<u64, 1>,
+    /// The version counters of the document's tree, see tree_version.rs.
+    pub(super) tree_versions: TreeVersions,
     pub(super) core: DocumentCore,
 }
 
@@ -288,22 +379,21 @@ pub struct DocumentPrefix {
 #[repr(C)]
 pub struct ElementPrefix {
     pub(super) parent_node: ParentNodePrefix,
-    slottable_mixin_vtable: OpaqueCxx<u64, 1>,
-    aria_mixin_vtable: OpaqueCxx<u64, 1>,
-    animatable_vtable: OpaqueCxx<u64, 1>,
-    animations: OpaqueCxx<u64, 1>,
+    /// Animations::Animatable::m_animations, the element's lists of its animations, or null.
+    pub(super) animations: OpaqueCxx<u64, 1>,
     pub(super) core: ElementCore,
-    inline_declarations: OpaqueCxx<u64, 1>,
     installed_style: OpaqueCxx<u64, 1>,
-    animation_style_generation: OpaqueCxx<u64, 1>,
     animation_subtree_style_generation: OpaqueCxx<u64, 1>,
-    published_presentational_hint_properties: OpaqueCxx<u64, 3>,
     style_flags: OpaqueCxx<u8, 2>,
-    /// DOM::Element::m_custom_element_state, a CustomElementState, which C++ keeps as the element's custom element state
-    /// changes, and which Rust reads and writes as it clones an element.
+    /// DOM::Element::m_custom_element_state, a CustomElementState, which Rust writes, see element.rs, and C++ reads.
     /// https://dom.spec.whatwg.org/#concept-element-custom-element-state
     pub(super) custom_element_state: Cell<u8>,
+    /// DOM::Element::m_html_element_state, the state of an HTML::HTMLElement that fits in bits, see the
+    /// HTML_ELEMENT_STATE_* masks. Only an HTML element reads or writes it.
+    pub(super) html_element_state: Cell<u8>,
     inline_style: OpaqueCxx<u32, 1>,
+    /// DOM::Element::m_lang_value, the cached language of the element, which C++ destroys, and only Rust reads and
+    /// writes, see language.rs.
     lang_value: OpaqueCxx<u64, 1>,
 }
 
@@ -312,34 +402,23 @@ pub struct ElementPrefix {
 #[repr(C)]
 pub struct HTMLElementPrefix {
     pub(super) element: ElementPrefix,
-    global_event_handlers_vtable: OpaqueCxx<u64, 1>,
-    form_associated_element_vtable: OpaqueCxx<u64, 1>,
-    /// HTML::HTMLElement::m_content_editable_state, a CONTENT_EDITABLE_STATE_* number, which C++ writes as the
-    /// contenteditable attribute changes, and Rust reads.
-    /// https://html.spec.whatwg.org/multipage/interaction.html#attr-contenteditable
-    pub(crate) content_editable_state: Cell<u8>,
-    /// HTML::HTMLElement::m_click_in_progress, which only Rust reads and writes.
-    /// https://html.spec.whatwg.org/multipage/interaction.html#click-in-progress-flag
-    pub(crate) click_in_progress: Cell<bool>,
-    /// HTML::HTMLElement::m_popover_visibility_state, POPOVER_VISIBILITY_STATE_HIDDEN or
-    /// POPOVER_VISIBILITY_STATE_SHOWING, which Rust writes and the style engine reads in C++, see html/popover.rs.
-    /// https://html.spec.whatwg.org/multipage/popover.html#popover-visibility-state
-    pub(crate) popover_visibility_state: Cell<u8>,
-    /// HTML::HTMLElement::m_popover_showing_or_hiding, which only Rust reads and writes.
-    /// https://html.spec.whatwg.org/multipage/popover.html#popover-showing-or-hiding
-    pub(crate) popover_showing_or_hiding: Cell<bool>,
 }
 
-/// The popover visibility states, as HTML::HTMLElement::PopoverVisibilityState numbers them.
-pub(crate) const POPOVER_VISIBILITY_STATE_HIDDEN: u8 = 0;
-pub(crate) const POPOVER_VISIBILITY_STATE_SHOWING: u8 = 1;
+/// The bits of ElementPrefix::html_element_state, which DOM::Element::HTMLElementState mirrors. The content editable
+/// state is a CONTENT_EDITABLE_STATE_* number in the low bits.
+pub const HTML_ELEMENT_STATE_CONTENT_EDITABLE_MASK: u8 = 0b11;
+pub const HTML_ELEMENT_STATE_CLICK_IN_PROGRESS: u8 = 1 << 2;
+pub const HTML_ELEMENT_STATE_POPOVER_SHOWING: u8 = 1 << 3;
+pub const HTML_ELEMENT_STATE_POPOVER_SHOWING_OR_HIDING: u8 = 1 << 4;
+/// The state of a new element: the inherit content editable state, and no flag.
+pub const HTML_ELEMENT_STATE_OF_NEW_ELEMENT: u8 = 3;
+const _: () = assert!(HTML_ELEMENT_STATE_OF_NEW_ELEMENT == CONTENT_EDITABLE_STATE_INHERIT);
 
 /// The start of every MathML::MathMLElement.
 #[derive(Trace)]
 #[repr(C)]
 pub struct MathMLElementPrefix {
     pub(super) element: ElementPrefix,
-    global_event_handlers_vtable: OpaqueCxx<u64, 1>,
 }
 
 /// What C++ writes into a node it constructs that Rust has to write into a node it makes: the vtable pointers of the
@@ -382,21 +461,38 @@ impl NodePrefix {
             rare_data: RareDataField::null(),
         }
     }
+
+    /// Whether a C++ member in the slots of the finalized node holds anything the destructor of DOM::Node has to
+    /// release: its event target data or its rare data. The caller releases the weak reference to its wrapper first,
+    /// see WrappablePrefix::release_main_world_wrapper().
+    ///
+    /// NB: The other members that destructor and those of the classes it derives from destroy have nothing to release:
+    ///     the cores of DOM::Node and DOM::EventTarget are trivially destructible fields in unions, the counters of
+    ///     DOM::Node are u32s, the header of GC::Cell is plain data, and the GC::Weak then holds the null impl, which
+    ///     counts no references.
+    ///
+    /// # Safety
+    ///
+    /// The prefix must be that of a node LibGC is destroying, which C++ does not change during the call.
+    #[inline(always)]
+    pub(super) unsafe fn needs_cxx_destroy(&self) -> bool {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { !self.event_target.data.is_null() || !self.rare_data.is_null() }
+    }
 }
 
 impl ParentNodePrefix {
     /// The prefix of a new ParentNode that starts with `node`, as the constructor of DOM::ParentNode makes it.
     #[inline(always)]
     pub(super) fn new(node: NodePrefix) -> Self {
-        Self {
-            node,
-            core: ParentNodeCore::new(),
-        }
+        Self { node }
     }
 }
 
 /// The custom element state that C++ gives a new element, CustomElementState::Undefined.
 pub(super) const CUSTOM_ELEMENT_STATE_UNDEFINED: u8 = 0;
+/// CustomElementState::Failed.
+pub(super) const CUSTOM_ELEMENT_STATE_FAILED: u8 = 1;
 /// CustomElementState::Uncustomized.
 pub(super) const CUSTOM_ELEMENT_STATE_UNCUSTOMIZED: u8 = 2;
 /// CustomElementState::Precustomized.
@@ -411,33 +507,21 @@ pub(crate) const CONTENT_EDITABLE_STATE_INHERIT: u8 = 3;
 
 impl ElementPrefix {
     /// The prefix of a new element that starts with `parent_node` and has the core `core`, as the constructor of
-    /// DOM::Element makes it, whose SlottableMixin, ARIA::ARIAMixin and Animations::Animatable bases C++ gives the
-    /// vtable pointers `slottable_mixin_vtable`, `aria_mixin_vtable` and `animatable_vtable`.
+    /// DOM::Element makes it.
     #[inline(always)]
-    pub(super) fn new(
-        parent_node: ParentNodePrefix,
-        slottable_mixin_vtable: u64,
-        aria_mixin_vtable: u64,
-        animatable_vtable: u64,
-        core: ElementCore,
-    ) -> Self {
+    pub(super) fn new(parent_node: ParentNodePrefix, core: ElementCore) -> Self {
         Self {
             parent_node,
-            slottable_mixin_vtable: OpaqueCxx::new([slottable_mixin_vtable]),
-            aria_mixin_vtable: OpaqueCxx::new([aria_mixin_vtable]),
-            animatable_vtable: OpaqueCxx::new([animatable_vtable]),
-            // NB: Null pointers, an empty CSS::InstalledStyle, generations of 0, an empty Vector, clear flags, a null
-            //     GC::Member and an empty Optional, as DOM::Element's default member initializers make them, which
+            // NB: Null pointers, an empty CSS::InstalledStyle, generations of 0, clear flags, a null GC::Member and an
+            //     empty Optional, as DOM::Element's default member initializers make them, which
             //     holds_new_slots() checks against an element C++ constructs.
             animations: OpaqueCxx::new([0]),
             core,
-            inline_declarations: OpaqueCxx::new([0]),
             installed_style: OpaqueCxx::new([0]),
-            animation_style_generation: OpaqueCxx::new([0]),
             animation_subtree_style_generation: OpaqueCxx::new([0]),
-            published_presentational_hint_properties: OpaqueCxx::new([0; 3]),
             style_flags: OpaqueCxx::new([0; 2]),
             custom_element_state: Cell::new(CUSTOM_ELEMENT_STATE_UNDEFINED),
+            html_element_state: Cell::new(HTML_ELEMENT_STATE_OF_NEW_ELEMENT),
             inline_style: OpaqueCxx::new([0]),
             lang_value: OpaqueCxx::new([0]),
         }
@@ -449,28 +533,25 @@ impl ElementPrefix {
     /// # Safety
     ///
     /// The prefix must be that of an element C++ constructed, which it does not change during the call.
-    pub(super) unsafe fn holds_new_slots(
-        &self,
-        slottable_mixin_vtable: u64,
-        aria_mixin_vtable: u64,
-        animatable_vtable: u64,
-    ) -> bool {
+    pub(super) unsafe fn holds_new_slots(&self) -> bool {
         // SAFETY: Guaranteed by the caller.
         unsafe {
-            self.slottable_mixin_vtable.holds([slottable_mixin_vtable])
-                && self.aria_mixin_vtable.holds([aria_mixin_vtable])
-                && self.animatable_vtable.holds([animatable_vtable])
-                && self.animations.holds([0])
-                && self.inline_declarations.holds([0])
+            self.animations.holds([0])
                 && self.installed_style.holds([0])
-                && self.animation_style_generation.holds([0])
                 && self.animation_subtree_style_generation.holds([0])
-                && self.published_presentational_hint_properties.holds([0; 3])
                 && self.style_flags.holds([0; 2])
                 && self.custom_element_state.get() == CUSTOM_ELEMENT_STATE_UNDEFINED
+                && self.html_element_state.get() == HTML_ELEMENT_STATE_OF_NEW_ELEMENT
                 && self.inline_style.holds([0])
                 && self.lang_value.holds([0])
         }
+    }
+
+    /// The cached language of the element.
+    #[inline(always)]
+    pub(super) fn lang_value(&self) -> &OptionalStringField {
+        // SAFETY: The slot holds an AK::Optional<AK::Utf16String>, whose layout an OptionalStringField has.
+        unsafe { &*core::ptr::from_ref(&self.lang_value).cast::<OptionalStringField>() }
     }
 
     /// The record DOM::Element::m_installed_style, a CSS::InstalledStyle, holds a reference to, or none while it holds
@@ -488,8 +569,8 @@ impl ElementPrefix {
         }
     }
 
-    /// Whether C++ keeps cells in the slots of the element, which only it can visit: a preserved wrapper, the event
-    /// handlers of its event target data, its rare data, its animations or the CSSOM object of its style attribute.
+    /// Whether C++ keeps cells in the slots of the element, which only it can visit: a preserved wrapper, its rare data,
+    /// its animations or the CSSOM object of its style attribute.
     ///
     /// # Safety
     ///
@@ -501,15 +582,15 @@ impl ElementPrefix {
         // SAFETY: Guaranteed by the caller.
         unsafe {
             !event_target.wrappable.preservation_flags.holds([0])
-                || !event_target.data.is_null()
                 || !node.rare_data.is_null()
                 || !self.animations.holds([0])
                 || !self.inline_style.holds([0])
         }
     }
 
-    /// Whether C++ keeps memory outside the heap in the slots of the element, which only it can measure: its event
-    /// target data, its rare data or the declarations of its style attribute.
+    /// Whether the element holds memory outside the heap that only C++ measures, on the main thread: its event target
+    /// data, its rare data, or the declarations of its style attribute, which its data keeps, and whose block only the
+    /// main thread may read.
     ///
     /// # Safety
     ///
@@ -518,50 +599,53 @@ impl ElementPrefix {
     pub(super) unsafe fn has_cxx_external_memory(&self) -> bool {
         let node = &self.parent_node.node;
         // SAFETY: Guaranteed by the caller.
-        unsafe {
-            !node.event_target.data.is_null() || !node.rare_data.is_null() || !self.inline_declarations.holds([0])
-        }
+        let has_event_target_data = unsafe { !node.event_target.data.is_null() };
+        has_event_target_data || !node.rare_data.is_null() || self.core.data().inline_declarations().is_some()
     }
 
-    /// Whether DOM::Element::finalize() has anything to do for the dead element: preserved wrappers outside the main
-    /// world to forget, a node directory slot to free, the declarations of its style attribute or its animations to
-    /// destroy.
+    /// Whether DOM::Element::finalize() has anything to do for the dead element: a node directory slot to free, or its
+    /// animations to destroy. NB: Those are all it does. DOM::Node::finalize() frees the slot, and the classes it
+    ///     derives from, DOM::EventTarget, Bindings::GCAllocatedWrappable, Bindings::Wrappable and JS::Cell, keep the
+    ///     empty GC::Cell::finalize(). A preserved wrapper is only visited, so it needs no finalize, and a class whose
+    ///     payload overrides finalize() says so with NODE_OBJECT_PAYLOAD_NEEDS_FINALIZE, which the caller tests.
     ///
     /// # Safety
     ///
     /// As for has_cxx_edges().
     #[inline(always)]
     pub(super) unsafe fn needs_cxx_finalize(&self) -> bool {
-        let node = &self.parent_node.node;
         // SAFETY: Guaranteed by the caller.
-        unsafe {
-            !node.event_target.wrappable.preservation_flags.holds([0])
-                || node.node_directory_slot.get() != 0
-                || !self.inline_declarations.holds([0])
-                || !self.animations.holds([0])
-        }
+        self.parent_node.node.node_directory_slot.get() != 0 || unsafe { !self.animations.holds([0]) }
     }
 
-    /// Whether a C++ member in the slots of the finalized element holds anything its destructor has to release: a weak
-    /// reference to its wrapper, its event target data, its rare data, its animations, its installed style, its
-    /// presentational hints or its lang value. `null_weak_impl` is what a null GC::Weak holds.
+    /// Whether a C++ member in the slots of the finalized element holds anything its destructor has to release: its
+    /// event target data, its rare data, its animations, its installed style or its lang value. The caller releases the
+    /// weak reference to its wrapper first, see WrappablePrefix::release_main_world_wrapper(), after which that member
+    /// holds the null impl, whose destructor does nothing.
     ///
     /// # Safety
     ///
     /// As for has_cxx_edges().
     #[inline(always)]
-    pub(super) unsafe fn needs_cxx_destroy(&self, null_weak_impl: u64) -> bool {
-        let node = &self.parent_node.node;
+    pub(super) unsafe fn needs_cxx_destroy(&self) -> bool {
         // SAFETY: Guaranteed by the caller.
         unsafe {
-            !node.event_target.wrappable.main_world_wrapper.holds([null_weak_impl])
-                || !node.event_target.data.is_null()
-                || !node.rare_data.is_null()
+            self.parent_node.node.needs_cxx_destroy()
                 || !self.animations.holds([0])
                 || !self.installed_style.holds([0])
-                || !self.published_presentational_hint_properties.holds([0; 3])
                 || !self.lang_value.holds([0])
         }
+    }
+
+    /// Whether the element has animations, which C++ keeps as DOM::Element::element_animations_if_created().
+    ///
+    /// # Safety
+    ///
+    /// As for has_cxx_edges().
+    #[inline(always)]
+    pub(super) unsafe fn has_animations(&self) -> bool {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { !self.animations.holds([0]) }
     }
 
     /// Whether the element has rare data, which C++ keeps.
@@ -574,7 +658,8 @@ impl ElementPrefix {
         !self.parent_node.node.rare_data.is_null()
     }
 
-    /// Whether the element's style attribute has declarations, or a CSSOM object of them, which C++ keeps.
+    /// Whether the element's style attribute has declarations, which its data keeps, or a CSSOM object of them, which
+    /// C++ keeps.
     ///
     /// # Safety
     ///
@@ -582,101 +667,103 @@ impl ElementPrefix {
     #[inline(always)]
     pub(super) unsafe fn has_inline_style(&self) -> bool {
         // SAFETY: Guaranteed by the caller.
-        unsafe { !self.inline_declarations.holds([0]) || !self.inline_style.holds([0]) }
+        self.core.data().inline_declarations().is_some() || unsafe { !self.inline_style.holds([0]) }
     }
 }
 
 impl HTMLElementPrefix {
-    /// The prefix of a new HTML element that starts with `element`, as the constructor of HTML::HTMLElement makes it,
-    /// whose HTML::GlobalEventHandlers and HTML::FormAssociatedElement bases C++ gives the vtable pointers
-    /// `global_event_handlers_vtable` and `form_associated_element_vtable`.
+    /// The prefix of a new HTML element that starts with `element`, as the constructor of HTML::HTMLElement makes it.
     #[inline(always)]
-    pub(super) fn new(
-        element: ElementPrefix,
-        global_event_handlers_vtable: u64,
-        form_associated_element_vtable: u64,
-    ) -> Self {
-        Self {
-            element,
-            global_event_handlers_vtable: OpaqueCxx::new([global_event_handlers_vtable]),
-            form_associated_element_vtable: OpaqueCxx::new([form_associated_element_vtable]),
-            content_editable_state: Cell::new(CONTENT_EDITABLE_STATE_INHERIT),
-            click_in_progress: Cell::new(false),
-            popover_visibility_state: Cell::new(POPOVER_VISIBILITY_STATE_HIDDEN),
-            popover_showing_or_hiding: Cell::new(false),
-        }
+    pub(super) fn new(element: ElementPrefix) -> Self {
+        Self { element }
     }
 
-    /// Whether the slots of HTML::HTMLElement in the prefix hold what new() writes into them, see
+    /// Whether the state of HTML::HTMLElement in the prefix holds what a new element has, see
     /// ElementPrefix::holds_new_slots().
-    ///
-    /// # Safety
-    ///
-    /// The prefix must be that of an HTML element C++ constructed, which it does not change during the call.
-    pub(super) unsafe fn holds_new_slots(
-        &self,
-        global_event_handlers_vtable: u64,
-        form_associated_element_vtable: u64,
-    ) -> bool {
-        // SAFETY: Guaranteed by the caller.
-        unsafe {
-            self.global_event_handlers_vtable.holds([global_event_handlers_vtable])
-                && self
-                    .form_associated_element_vtable
-                    .holds([form_associated_element_vtable])
-                && self.content_editable_state.get() == CONTENT_EDITABLE_STATE_INHERIT
-                && !self.click_in_progress.get()
-                && self.popover_visibility_state.get() == POPOVER_VISIBILITY_STATE_HIDDEN
-                && !self.popover_showing_or_hiding.get()
-        }
+    pub(super) fn holds_new_slots(&self) -> bool {
+        self.element.html_element_state.get() == HTML_ELEMENT_STATE_OF_NEW_ELEMENT
+    }
+
+    #[inline(always)]
+    fn has_state(&self, mask: u8) -> bool {
+        self.element.html_element_state.get() & mask != 0
+    }
+
+    #[inline(always)]
+    fn set_state(&self, mask: u8, value: bool) {
+        let state = self.element.html_element_state.get();
+        self.element
+            .html_element_state
+            .set(if value { state | mask } else { state & !mask });
+    }
+
+    /// HTML::HTMLElement::content_editable_state(), a CONTENT_EDITABLE_STATE_* number, which C++ writes as the
+    /// contenteditable attribute changes, and Rust reads.
+    /// https://html.spec.whatwg.org/multipage/interaction.html#attr-contenteditable
+    #[inline(always)]
+    pub(crate) fn content_editable_state(&self) -> u8 {
+        self.element.html_element_state.get() & HTML_ELEMENT_STATE_CONTENT_EDITABLE_MASK
+    }
+
+    /// The click in progress flag, which only Rust reads and writes.
+    /// https://html.spec.whatwg.org/multipage/interaction.html#click-in-progress-flag
+    pub(crate) fn click_in_progress(&self) -> bool {
+        self.has_state(HTML_ELEMENT_STATE_CLICK_IN_PROGRESS)
+    }
+
+    pub(crate) fn set_click_in_progress(&self, value: bool) {
+        self.set_state(HTML_ELEMENT_STATE_CLICK_IN_PROGRESS, value);
+    }
+
+    /// Whether the popover visibility state is showing, which Rust writes and the style engine reads in C++, see
+    /// html/popover.rs.
+    /// https://html.spec.whatwg.org/multipage/popover.html#popover-visibility-state
+    pub(crate) fn popover_is_showing(&self) -> bool {
+        self.has_state(HTML_ELEMENT_STATE_POPOVER_SHOWING)
+    }
+
+    pub(crate) fn set_popover_is_showing(&self, value: bool) {
+        self.set_state(HTML_ELEMENT_STATE_POPOVER_SHOWING, value);
+    }
+
+    /// The popover showing or hiding flag, which only Rust reads and writes.
+    /// https://html.spec.whatwg.org/multipage/popover.html#popover-showing-or-hiding
+    pub(crate) fn popover_showing_or_hiding(&self) -> bool {
+        self.has_state(HTML_ELEMENT_STATE_POPOVER_SHOWING_OR_HIDING)
+    }
+
+    pub(crate) fn set_popover_showing_or_hiding(&self, value: bool) {
+        self.set_state(HTML_ELEMENT_STATE_POPOVER_SHOWING_OR_HIDING, value);
     }
 }
 
 impl MathMLElementPrefix {
     /// The prefix of a new MathML element that starts with `element`, as the constructor of MathML::MathMLElement makes
-    /// it, whose HTML::GlobalEventHandlers base C++ gives the vtable pointer `global_event_handlers_vtable`.
+    /// it.
     #[inline(always)]
-    pub(super) fn new(element: ElementPrefix, global_event_handlers_vtable: u64) -> Self {
-        Self {
-            element,
-            global_event_handlers_vtable: OpaqueCxx::new([global_event_handlers_vtable]),
-        }
-    }
-
-    /// Whether the slot of MathML::MathMLElement in the prefix holds what new() writes into it, see
-    /// ElementPrefix::holds_new_slots().
-    ///
-    /// # Safety
-    ///
-    /// The prefix must be that of a MathML element C++ constructed, which it does not change during the call.
-    pub(super) unsafe fn holds_new_slots(&self, global_event_handlers_vtable: u64) -> bool {
-        // SAFETY: Guaranteed by the caller.
-        unsafe { self.global_event_handlers_vtable.holds([global_event_handlers_vtable]) }
+    pub(super) fn new(element: ElementPrefix) -> Self {
+        Self { element }
     }
 }
 
 impl DocumentPrefix {
-    /// The prefix of a new document that starts with `parent_node`, as the constructor of DOM::Document makes it, which
-    /// writes the vtable pointer of its HTML::GlobalEventHandlers base.
+    /// The prefix of a new document allocated in `heap` that starts with `parent_node`, as the constructor of
+    /// DOM::Document makes it.
     #[inline(always)]
-    pub(super) fn new(parent_node: ParentNodePrefix) -> Self {
+    pub(super) fn new(parent_node: ParentNodePrefix, heap: *mut GCHeap) -> Self {
         Self {
             parent_node,
-            global_event_handlers_vtable: OpaqueCxx::new([0]),
-            core: DocumentCore::new(),
+            tree_versions: TreeVersions::new(),
+            core: DocumentCore::new(heap),
         }
     }
 }
 
 impl TextPrefix {
-    /// The prefix of a new Text node, whose SlottableMixin base C++ gives the vtable pointer `slottable_mixin_vtable`.
+    /// The prefix of a new Text node, which has no rare data, so no assigned slot and no maximum length.
     #[inline(always)]
-    pub(super) fn new(character_data: CharacterDataPrefix, slottable_mixin_vtable: u64) -> Self {
-        Self {
-            character_data,
-            slottable_mixin_vtable: OpaqueCxx::new([slottable_mixin_vtable]),
-            core: TextCore::new(),
-        }
+    pub(super) fn new(character_data: CharacterDataPrefix) -> Self {
+        Self { character_data }
     }
 }
 
@@ -718,22 +805,11 @@ impl NodePrefix {
 }
 
 #[cfg(test)]
-impl TextPrefix {
-    pub(crate) fn for_test(character_data: CharacterDataPrefix, core: TextCore) -> Self {
-        Self {
-            character_data,
-            slottable_mixin_vtable: OpaqueCxx::zeroed_for_test(),
-            core,
-        }
-    }
-}
-
-#[cfg(test)]
 impl DocumentPrefix {
     pub(crate) fn for_test(parent_node: ParentNodePrefix, core: DocumentCore) -> Self {
         Self {
             parent_node,
-            global_event_handlers_vtable: OpaqueCxx::zeroed_for_test(),
+            tree_versions: TreeVersions::for_test(),
             core,
         }
     }
@@ -744,18 +820,13 @@ impl ElementPrefix {
     pub(crate) fn for_test(parent_node: ParentNodePrefix, core: ElementCore) -> Self {
         Self {
             parent_node,
-            slottable_mixin_vtable: OpaqueCxx::zeroed_for_test(),
-            aria_mixin_vtable: OpaqueCxx::zeroed_for_test(),
-            animatable_vtable: OpaqueCxx::zeroed_for_test(),
             animations: OpaqueCxx::zeroed_for_test(),
             core,
-            inline_declarations: OpaqueCxx::zeroed_for_test(),
             installed_style: OpaqueCxx::zeroed_for_test(),
-            animation_style_generation: OpaqueCxx::zeroed_for_test(),
             animation_subtree_style_generation: OpaqueCxx::zeroed_for_test(),
-            published_presentational_hint_properties: OpaqueCxx::zeroed_for_test(),
             style_flags: OpaqueCxx::zeroed_for_test(),
             custom_element_state: Cell::new(0),
+            html_element_state: Cell::new(HTML_ELEMENT_STATE_OF_NEW_ELEMENT),
             inline_style: OpaqueCxx::zeroed_for_test(),
             lang_value: OpaqueCxx::zeroed_for_test(),
         }
@@ -782,47 +853,32 @@ const _: () = assert!(
         && offset_of!(NodePrefix, node_directory_slot) == 84
         && offset_of!(NodePrefix, rare_data) == 88
 );
-const _: () = assert!(size_of::<ParentNodePrefix>() == 112 && offset_of!(ParentNodePrefix, core) == 96);
+const _: () = assert!(size_of::<ParentNodePrefix>() == 96);
 const _: () = assert!(size_of::<CharacterDataPrefix>() == 104 && offset_of!(CharacterDataPrefix, core) == 96);
-const _: () = assert!(
-    size_of::<TextPrefix>() == 128
-        && offset_of!(TextPrefix, slottable_mixin_vtable) == 104
-        && offset_of!(TextPrefix, core) == 112
-);
+const _: () = assert!(size_of::<TextPrefix>() == 104);
 const _: () = assert!(size_of::<AttrPrefix>() == 120 && offset_of!(AttrPrefix, core) == 96);
-const _: () = assert!(size_of::<DocumentFragmentPrefix>() == 120 && offset_of!(DocumentFragmentPrefix, core) == 112);
-const _: () = assert!(size_of::<ShadowRootPrefix>() == 168 && offset_of!(ShadowRootPrefix, core) == 120);
 const _: () = assert!(
-    size_of::<DocumentPrefix>() == 232
-        && offset_of!(DocumentPrefix, global_event_handlers_vtable) == 112
-        && offset_of!(DocumentPrefix, core) == 120
+    size_of::<DocumentFragmentPrefix>() == 120
+        && offset_of!(DocumentFragmentPrefix, tree_versions) == 96
+        && offset_of!(DocumentFragmentPrefix, core) == 112
+);
+const _: () = assert!(size_of::<ShadowRootPrefix>() == 176 && offset_of!(ShadowRootPrefix, core) == 120);
+const _: () = assert!(
+    size_of::<DocumentPrefix>() == 392
+        && offset_of!(DocumentPrefix, tree_versions) == 96
+        && offset_of!(DocumentPrefix, core) == 112
 );
 const _: () = assert!(
-    size_of::<ElementPrefix>() == 296
-        && offset_of!(ElementPrefix, slottable_mixin_vtable) == 112
-        && offset_of!(ElementPrefix, aria_mixin_vtable) == 120
-        && offset_of!(ElementPrefix, animatable_vtable) == 128
-        && offset_of!(ElementPrefix, animations) == 136
-        && offset_of!(ElementPrefix, core) == 144
-        && offset_of!(ElementPrefix, inline_declarations) == 224
-        && offset_of!(ElementPrefix, installed_style) == 232
-        && offset_of!(ElementPrefix, animation_style_generation) == 240
-        && offset_of!(ElementPrefix, animation_subtree_style_generation) == 248
-        && offset_of!(ElementPrefix, published_presentational_hint_properties) == 256
-        && offset_of!(ElementPrefix, style_flags) == 280
-        && offset_of!(ElementPrefix, custom_element_state) == 282
-        && offset_of!(ElementPrefix, inline_style) == 284
-        && offset_of!(ElementPrefix, lang_value) == 288
+    size_of::<ElementPrefix>() == 184
+        && offset_of!(ElementPrefix, animations) == 96
+        && offset_of!(ElementPrefix, core) == 104
+        && offset_of!(ElementPrefix, installed_style) == 152
+        && offset_of!(ElementPrefix, animation_subtree_style_generation) == 160
+        && offset_of!(ElementPrefix, style_flags) == 168
+        && offset_of!(ElementPrefix, custom_element_state) == 170
+        && offset_of!(ElementPrefix, html_element_state) == 171
+        && offset_of!(ElementPrefix, inline_style) == 172
+        && offset_of!(ElementPrefix, lang_value) == 176
 );
-const _: () = assert!(
-    size_of::<HTMLElementPrefix>() == 320
-        && offset_of!(HTMLElementPrefix, global_event_handlers_vtable) == 296
-        && offset_of!(HTMLElementPrefix, form_associated_element_vtable) == 304
-        && offset_of!(HTMLElementPrefix, content_editable_state) == 312
-        && offset_of!(HTMLElementPrefix, click_in_progress) == 313
-        && offset_of!(HTMLElementPrefix, popover_visibility_state) == 314
-        && offset_of!(HTMLElementPrefix, popover_showing_or_hiding) == 315
-);
-const _: () = assert!(
-    size_of::<MathMLElementPrefix>() == 304 && offset_of!(MathMLElementPrefix, global_event_handlers_vtable) == 296
-);
+const _: () = assert!(size_of::<HTMLElementPrefix>() == 184);
+const _: () = assert!(size_of::<MathMLElementPrefix>() == 184);

@@ -347,10 +347,9 @@ pub fn generate() -> LayoutHeader {
         frame_id,
         program_counter,
         yield_continuation,
-        yield_is_await,
-        yield_value_is_iterator_result,
         caller_is_construct,
         frame_initialized,
+        suspend_kind,
         this_value,
         executable,
         caller_frame,
@@ -464,8 +463,8 @@ pub fn generate() -> LayoutHeader {
         own_property_keys,
         is_cacheable_for_inherited_property,
         error_data,
-        finalize,
         get_indexed_value,
+        has_own_index,
         preserve_identity,
     });
     check_host_object_abi_struct!(w, JSHostFunctionHooks { call, construct, finalize });

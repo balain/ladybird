@@ -7,9 +7,10 @@
 use core::cell::Cell;
 
 use super::buffer::BlockSlice;
-use super::cell::CellHeaderTail;
+use super::cell::{CellHeaderTail, Gc};
 use super::feedback::ExecutableFeedbackHead;
 use super::property_lookup_cache::{EnvironmentCoordinate, GlobalVariableCache, PropertyLookupCache};
+use super::shape::Shape;
 use super::value::Value;
 
 /// The `jit::CompileState` of executables whose JIT code new frames run in.
@@ -49,9 +50,18 @@ pub struct ExecutableHead {
     /// The `asm_call_metadata` of the executable's function, which calls of it read from here. Its closure and construct
     /// counts can be behind those of the function, as calls do not read them.
     pub call_metadata: Cell<u64>,
+    pub object_shape_caches: BlockSlice<ObjectShapeCache>,
 }
 
-const _: () = assert!(size_of::<ExecutableHead>() == 112);
+const _: () = assert!(size_of::<ExecutableHead>() == 120);
+
+/// The first value of a name table index field that is not an index itself. From there up to
+/// `bytecode::operand::NO_NAME_INDEX`, the field holds how many bytes back from it the index is, in the
+/// WideNameIndices right before the instruction.
+pub const WIDE_NAME_INDEX_MARK: u16 = 0xff00;
+
+/// The final shape of an object literal. The VM's sweep callback clears it when it dies or moves.
+pub type ObjectShapeCache = Cell<Option<Gc<Shape>>>;
 
 /// The bits of `CallCache::callee` while the cache is empty: a reserved tag that no value has.
 pub const CALL_CACHE_EMPTY_CALLEE: u64 = super::feedback::value_feedback::EMPTY_VALUE_BUCKET;

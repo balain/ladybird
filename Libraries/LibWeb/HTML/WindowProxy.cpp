@@ -4,13 +4,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/GlobalObject.h>
-#include <LibWeb/Bindings/PlatformObject.h>
 #include <LibWeb/Bindings/Wrappable.h>
-#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/CrossOrigin/AbstractOperations.h>
+#include <LibWeb/HTML/CrossOrigin/CrossOriginPropertyDescriptorMap.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/RemoteNavigable.h>
 #include <LibWeb/HTML/RemoteWindow.h>
@@ -21,106 +18,108 @@ namespace Web::HTML {
 
 GC_DEFINE_ALLOCATOR(WindowProxy);
 
-// The internal methods of the exotic object, which the Rust bindings define in
-// Libraries/LibWeb/Bindings/Rust/src/html/window_proxy.rs.
-extern "C" JSHostObjectHooks const web_html_window_proxy_hooks;
+// What the Rust bindings, in Libraries/LibWeb/Bindings/Rust/src/html/window_proxy.rs, do with the exotic object.
+extern "C" {
+GC::Cell* web_html_create_window_proxy_object_in_no_realm(WindowProxy*);
+void web_html_window_proxy_object_did_change_window(GC::Cell* object, Bindings::Wrappable* window);
+}
 
-constexpr JSHostClass window_proxy_host_class = JS::make_host_class(JS_HOST_CLASS_OBJECT, "WindowProxy"sv, nullptr, &web_html_window_proxy_hooks, nullptr,
-    Bindings::platform_object_host_class_flags
-        | JS_HOST_CLASS_MAY_INTERFERE_WITH_INDEXED_PROPERTY_ACCESS
-        | JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE
-        | JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS);
-
-// NB: Direct getters read the wrappable slot of any platform object without checking what it holds, so it stays null
-//     here. [[Window]] is not an implementation object that this proxy wraps.
-GC::Ref<WindowProxy> WindowProxy::create(JS::Realm& realm)
+GC::Ref<WindowProxy> WindowProxy::create()
 {
-    auto object = JS::HostObject::create(realm, window_proxy_host_class, nullptr);
-    auto window_proxy = realm.create<WindowProxy>(object);
-    object->set_host_data(window_proxy);
+    return GC::Heap::the().allocate<WindowProxy>();
+}
+
+GC::Ref<WindowProxy> WindowProxy::create(GC::Ref<RemoteWindow> window)
+{
+    auto window_proxy = create();
+    window_proxy->m_object = web_html_create_window_proxy_object_in_no_realm(window_proxy.ptr());
+    window_proxy->set_window(window);
     return window_proxy;
 }
 
-WindowProxy::WindowProxy(GC::Ref<JS::HostObject> object)
-    : m_object(object)
-{
-}
+WindowProxy::~WindowProxy() = default;
 
-JS::Realm& WindowProxy::realm() const
-{
-    return m_object->shape().realm();
-}
-
-void WindowProxy::visit_edges(JS::Cell::Visitor& visitor)
+void WindowProxy::visit_edges(GC::Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(m_object);
     visitor.visit(m_window);
     visitor.visit(m_remote_window);
-    visitor.visit(m_cross_origin_window_wrapper);
+    visitor.visit(m_main_world_window_proxy);
+    visitor.visit(m_remote_cross_origin_property_descriptor_map);
+}
+
+template<typename Callback>
+void WindowProxy::for_each_other_world_window_proxy(Callback callback)
+{
+    if (m_other_world_window_proxies)
+        m_other_world_window_proxies->for_each(callback);
 }
 
 void WindowProxy::set_window(GC::Ref<Window> window)
 {
-    m_window = move(window);
+    m_window = window;
     m_remote_window = nullptr;
-    m_cross_origin_window_wrapper = nullptr;
-
-    if (!is_of_main_world()) {
-        m_object->set_prototype(nullptr);
-        return;
-    }
-
-    // OPTIMIZATION: Model the current Window wrapper as an engine-internal
-    // prototype of the stable WindowProxy. WindowProxy's [[GetPrototypeOf]]
-    // still exposes Window's public prototype, while ordinary property caches
-    // can guard and load through this hidden link. Retargeting the proxy after
-    // navigation changes its shape and invalidates those caches naturally.
-
-    // The proxy's shape keeps its realm alive, so it follows the Window instead of pinning the realm it was created in.
-    auto& window_realm = m_window->principal_realm();
-    auto& window_wrapper = Bindings::platform_object_for_window(*m_window, window_realm);
-    m_object->set_realm_and_prototype(window_realm, &window_wrapper);
+    did_change_window();
+    for_each_other_world_window_proxy([&](WindowProxy& window_proxy) {
+        window_proxy.set_window(window);
+    });
 }
 
 void WindowProxy::set_window(GC::Ref<RemoteWindow> window)
 {
     m_window = nullptr;
-    set_remote_window_over_provisional_window(window);
+    m_remote_window = window;
+    did_change_window();
+    for_each_other_world_window_proxy([&](WindowProxy& window_proxy) {
+        window_proxy.set_window(window);
+    });
 }
 
 void WindowProxy::set_remote_window_over_provisional_window(GC::Ref<RemoteWindow> window)
 {
     m_remote_window = window;
-    m_cross_origin_window_wrapper = nullptr;
+    did_change_window();
+    for_each_other_world_window_proxy([&](WindowProxy& window_proxy) {
+        window_proxy.set_remote_window_over_provisional_window(window);
+    });
+}
 
-    if (!is_of_main_world()) {
-        m_object->set_prototype(nullptr);
+WindowProxy& WindowProxy::window_proxy_for(Bindings::WrapperWorld& wrapper_world)
+{
+    VERIFY(!m_main_world_window_proxy);
+    if (wrapper_world.is_main_world())
+        return *this;
+    if (!m_other_world_window_proxies)
+        m_other_world_window_proxies = make<Bindings::WrapperWorldWeakValueCache<WindowProxy>>();
+    if (auto window_proxy = m_other_world_window_proxies->get(wrapper_world))
+        return *window_proxy;
+
+    auto window_proxy = create();
+    window_proxy->m_main_world_window_proxy = this;
+    window_proxy->m_window = m_window;
+    window_proxy->m_remote_window = m_remote_window;
+    m_other_world_window_proxies->set(wrapper_world, window_proxy);
+    return *window_proxy;
+}
+
+CrossOriginPropertyDescriptorMap& WindowProxy::remote_cross_origin_property_descriptor_map()
+{
+    VERIFY(m_remote_window);
+    if (!m_remote_cross_origin_property_descriptor_map)
+        m_remote_cross_origin_property_descriptor_map = heap().allocate<CrossOriginPropertyDescriptorMap>();
+    return *m_remote_cross_origin_property_descriptor_map;
+}
+
+// NB: The Rust bindings retarget the exotic object at the [[Window]], or at none for a Window of another process. An
+//     exotic object they create later starts out at the [[Window]] it has then.
+void WindowProxy::did_change_window()
+{
+    // NB: The map is that of the [[Window]], which is another now.
+    m_remote_cross_origin_property_descriptor_map = nullptr;
+    if (!m_object)
         return;
-    }
-
-    // A Window of another process has no realm here, so the proxy belongs to none instead of pinning the realm of the
-    // Window it followed.
-    m_object->set_realm_and_prototype(vm().empty_realm(), nullptr);
-}
-
-// Only a proxy of the main world stands for a Window of another process, in the empty realm.
-bool WindowProxy::is_of_main_world() const
-{
-    if (&realm() == &vm().empty_realm())
-        return true;
-    return realm().host_defined() && Bindings::host_defined_wrapper_world(realm()).is_main_world();
-}
-
-JS::HostObject& WindowProxy::cross_origin_window_wrapper() const
-{
-    if (m_cross_origin_window_wrapper)
-        return *m_cross_origin_window_wrapper;
-
-    auto& window_wrapper = Bindings::platform_object_for_window(*const_cast<Window*>(m_window.ptr()), realm());
-    Bindings::preserve_wrapper(*const_cast<Window*>(m_window.ptr()), window_wrapper);
-    m_cross_origin_window_wrapper = window_wrapper;
-    return window_wrapper;
+    web_html_window_proxy_object_did_change_window(m_object.ptr(), m_remote_window ? nullptr : m_window.ptr());
 }
 
 GC::Ptr<BrowsingContext> WindowProxy::associated_browsing_context() const
@@ -141,17 +140,36 @@ GC::Ptr<Navigable> WindowProxy::navigable() const
 
 // The state of a WindowProxy that the internal methods of its exotic object, which the Rust bindings define, read.
 extern "C" {
-JSObject* web_html_window_proxy_same_origin_window_wrapper(JSObject* object, bool* is_of_main_world);
-bool web_html_window_proxy_is_same_origin(JSObject* object);
-u32 web_html_window_proxy_document_tree_child_navigable_count(JSObject* object);
-bool web_html_window_proxy_document_tree_child_navigable(JSObject* object, u32 index, JSValue* value);
-bool web_html_window_proxy_document_tree_child_navigable_target_named(JSObject* object, FlatPtr name, JSValue* value);
-JSObject* web_html_window_proxy_cross_origin_object(JSObject* object);
+GC::Cell* web_html_window_proxy_object(WindowProxy* window_proxy);
+void web_html_window_proxy_set_object(WindowProxy* window_proxy, GC::Cell* object);
+Bindings::Wrappable* web_html_window_proxy_window(WindowProxy* window_proxy);
+Bindings::Wrappable* web_html_window_proxy_same_origin_window(WindowProxy* window_proxy);
+bool web_html_window_proxy_is_same_origin(WindowProxy* window_proxy);
+u32 web_html_window_proxy_document_tree_child_navigable_count(WindowProxy* window_proxy);
+bool web_html_window_proxy_document_tree_child_navigable(WindowProxy* window_proxy, u32 index, WindowProxy** active_window_proxy);
+bool web_html_window_proxy_document_tree_child_navigable_target_named(WindowProxy* window_proxy, FlatPtr name, WindowProxy** active_window_proxy);
 }
 
-static WindowProxy& window_proxy_of(JSObject* object)
+// The exotic object of the WindowProxy, or null if no realm handed it to script yet.
+GC::Cell* web_html_window_proxy_object(WindowProxy* window_proxy)
 {
-    return static_cast<WindowProxy&>(*static_cast<JS::HostObject&>(*JS::HostABI::object_from_abi(object)).host_data());
+    return window_proxy->object().ptr();
+}
+
+// Makes the exotic object that the Rust bindings created for the WindowProxy its own.
+void web_html_window_proxy_set_object(WindowProxy* window_proxy, GC::Cell* object)
+{
+    VERIFY(!window_proxy->object());
+    window_proxy->set_object(*object);
+}
+
+// W, where W is the value of the [[Window]] internal slot of the WindowProxy, if it is a Window of this process, or
+// null otherwise.
+Bindings::Wrappable* web_html_window_proxy_window(WindowProxy* window_proxy)
+{
+    if (window_proxy->remote_window())
+        return nullptr;
+    return window_proxy->window().ptr();
 }
 
 static bool is_platform_object_same_origin(WindowProxy const& window_proxy)
@@ -161,22 +179,19 @@ static bool is_platform_object_same_origin(WindowProxy const& window_proxy)
     return is_platform_object_same_origin(*window_proxy.window());
 }
 
-// W's wrapper in the realm of the WindowProxy, if IsPlatformObjectSameOrigin(W) is true, where W is the value of the
-// [[Window]] internal slot of the WindowProxy, and null otherwise.
-JSObject* web_html_window_proxy_same_origin_window_wrapper(JSObject* object, bool* is_of_main_world)
+// W, if IsPlatformObjectSameOrigin(W) is true, where W is the value of the [[Window]] internal slot of the WindowProxy,
+// and null otherwise.
+Bindings::Wrappable* web_html_window_proxy_same_origin_window(WindowProxy* window_proxy)
 {
-    auto& window_proxy = window_proxy_of(object);
-    if (!is_platform_object_same_origin(window_proxy))
+    if (!is_platform_object_same_origin(*window_proxy))
         return nullptr;
-    auto& realm = window_proxy.realm();
-    *is_of_main_world = Bindings::host_defined_wrapper_world(realm).is_main_world();
-    return JS::HostABI::object_to_abi(&Bindings::platform_object_for_window(*window_proxy.window(), realm));
+    return window_proxy->window().ptr();
 }
 
 // IsPlatformObjectSameOrigin(W).
-bool web_html_window_proxy_is_same_origin(JSObject* object)
+bool web_html_window_proxy_is_same_origin(WindowProxy* window_proxy)
 {
-    return is_platform_object_same_origin(window_proxy_of(object));
+    return is_platform_object_same_origin(*window_proxy);
 }
 
 static Vector<GC::Root<Navigable>> document_tree_child_navigables(WindowProxy const& window_proxy)
@@ -186,56 +201,37 @@ static Vector<GC::Root<Navigable>> document_tree_child_navigables(WindowProxy co
     return window_proxy.window()->associated_document().document_tree_child_navigables();
 }
 
-static JSValue active_window_proxy_value(Navigable& navigable)
-{
-    auto window_proxy = navigable.active_window_proxy();
-    if (!window_proxy)
-        return JS::HostABI::value_to_abi(JS::js_null());
-    return JS::HostABI::value_to_abi(&window_proxy->object());
-}
-
 // The size of the document-tree child navigables of W's associated Document.
-u32 web_html_window_proxy_document_tree_child_navigable_count(JSObject* object)
+u32 web_html_window_proxy_document_tree_child_navigable_count(WindowProxy* window_proxy)
 {
-    return document_tree_child_navigables(window_proxy_of(object)).size();
+    return document_tree_child_navigables(*window_proxy).size();
 }
 
 // The active WindowProxy of the document-tree child navigable of W's associated Document at the index, sorted in
 // ascending order, with navigableA being less than navigableB if navigableA's container was inserted into W's
 // associated Document earlier than navigableB's container was, or null if it has none, if there is one at the index.
-bool web_html_window_proxy_document_tree_child_navigable(JSObject* object, u32 index, JSValue* value)
+bool web_html_window_proxy_document_tree_child_navigable(WindowProxy* window_proxy, u32 index, WindowProxy** active_window_proxy)
 {
     // NOTE: children are coming sorted in required order from document_tree_child_navigables()
-    auto children = document_tree_child_navigables(window_proxy_of(object));
+    auto children = document_tree_child_navigables(*window_proxy);
     if (index >= children.size())
         return false;
-    *value = active_window_proxy_value(*children[index]);
+    *active_window_proxy = children[index]->active_window_proxy().ptr();
     return true;
 }
 
 // The active WindowProxy of the named object of W with the name, if the name is in W's document-tree child navigable
 // target name property set.
-bool web_html_window_proxy_document_tree_child_navigable_target_named(JSObject* object, FlatPtr name, JSValue* value)
+bool web_html_window_proxy_document_tree_child_navigable_target_named(WindowProxy* window_proxy, FlatPtr name, WindowProxy** active_window_proxy)
 {
-    auto& window_proxy = window_proxy_of(object);
-    auto navigable_property_set = window_proxy.remote_window()
-        ? window_proxy.remote_window()->document_tree_child_navigable_target_name_property_set()
-        : window_proxy.window()->document_tree_child_navigable_target_name_property_set();
+    auto navigable_property_set = window_proxy->remote_window()
+        ? window_proxy->remote_window()->document_tree_child_navigable_target_name_property_set()
+        : window_proxy->window()->document_tree_child_navigable_target_name_property_set();
     auto navigable = navigable_property_set.get(Utf16FlyString::from_raw(name));
     if (!navigable.has_value())
         return false;
-    *value = active_window_proxy_value(*navigable.value());
+    *active_window_proxy = navigable.value()->active_window_proxy().ptr();
     return true;
-}
-
-// The object whose [[CrossOriginPropertyDescriptorMap]] CrossOriginGetOwnPropertyHelper(W, P) uses: W's wrapper in the
-// realm of the WindowProxy, or for a Window hosted by another process, the WindowProxy object.
-JSObject* web_html_window_proxy_cross_origin_object(JSObject* object)
-{
-    auto& window_proxy = window_proxy_of(object);
-    if (window_proxy.remote_window())
-        return object;
-    return JS::HostABI::object_to_abi(&window_proxy.cross_origin_window_wrapper());
 }
 
 }

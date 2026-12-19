@@ -15,6 +15,7 @@ use crate::runtime::abstract_operations::construct;
 use crate::runtime::big_int::BigInt;
 use crate::runtime::big_int_algorithms;
 use crate::runtime::big_int_object::BigIntObject;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -61,7 +62,7 @@ fn this_bigint_value(vm: &Vm, value: Value) -> ThrowCompletionOr<Gc<BigInt>> {
 
 impl BigIntPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<BigIntPrototype> {
-        realm.create_object(vm, |_| BigIntPrototype {
+        realm.create_prototype_object(vm, |_| BigIntPrototype {
             base: Object::new_with_prototype(
                 vm,
                 Self::CLASS,
@@ -73,7 +74,7 @@ impl BigIntPrototype {
     }
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
         let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
         object.define_native_function(
             vm,

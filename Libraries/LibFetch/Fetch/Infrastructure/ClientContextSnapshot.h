@@ -15,9 +15,11 @@
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
+#include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
 #include <LibWebCommon/HTML/Scripting/SerializedEnvironment.h>
 #include <LibWebCommon/HTML/Scripting/SerializedEnvironmentSettingsObject.h>
 #include <LibWebCommon/MixedContent/ProhibitsMixedSecurityContexts.h>
+#include <LibWebCommon/ServiceWorker/ServiceWorkerIds.h>
 
 namespace Web::Fetch::Infrastructure {
 
@@ -63,6 +65,11 @@ struct ClientContext {
         Yes,
     };
 
+    enum class IsServiceWorker : u8 {
+        No,
+        Yes,
+    };
+
     URL::Origin origin;
     URL::Origin site_for_cookies;
     HTML::SerializedEnvironment environment;
@@ -70,6 +77,7 @@ struct ClientContext {
     IsWindowOfATopLevelNavigable is_window_of_a_top_level_navigable { IsWindowOfATopLevelNavigable::No };
     IsWindowOfADecodedSVGImage is_window_of_a_decoded_svg_image { IsWindowOfADecodedSVGImage::No };
     IsPartOfTheBrowser is_part_of_the_browser { IsPartOfTheBrowser::No };
+    IsServiceWorker is_service_worker { IsServiceWorker::No };
     HasCrossSiteAncestor has_cross_site_ancestor { HasCrossSiteAncestor::No };
     HTML::CanUseCrossOriginIsolatedAPIs cross_origin_isolated_capability { HTML::CanUseCrossOriginIsolatedAPIs::No };
     IsSecureContext is_secure_context { IsSecureContext::No };
@@ -84,6 +92,16 @@ struct ClientContext {
     // that navigable's top-level traversable.
     Optional<HTML::CrossProcessId> navigable_id;
     Optional<HTML::CrossProcessId> top_level_traversable_id;
+
+    // The associated Document of the Window that is the global object, if this process hosts the Window and the Hub
+    // knows the Document.
+    Optional<HTML::CrossProcessId> document_id;
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-id
+    HTML::EnvironmentId id;
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-active-service-worker
+    Optional<ServiceWorker::ServiceWorkerId> active_service_worker;
 
     // The URL a "client" referrer is determined from, or none for no referrer.
     Optional<URL::URL> referrer_source;
@@ -125,6 +143,9 @@ struct ReservedClientContext {
         TargetBrowsingContext target_browsing_context { TargetBrowsingContext::None };
         Optional<Parent> parent;
     };
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-id
+    HTML::EnvironmentId id;
 
     HTML::SerializedEnvironment environment;
     IsSecureContext is_secure_context { IsSecureContext::No };

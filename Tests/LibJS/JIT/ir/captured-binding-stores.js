@@ -1,20 +1,24 @@
-// Stores to bindings of the closure's environments that their scope declares mutable, like the `var` stack pointers of
-// asm.js modules, skip the check of the binding's mutability. They still check it is initialized.
+// Both the var and the simple parameter are initialized before either closure can run.
 
-function outer() {
+function outer(parameter) {
     var top = 0;
     function store(value) {
         top = value;
+        parameter = value;
     }
     return store;
 }
 const store = outer();
+const other = outer();
 jit.prepare(store);
-for (let i = 0; i < 10; ++i) store(i);
+for (let i = 0; i < 10; ++i) {
+    store(i);
+    other(i);
+}
 jit.compile(store);
 
 // CHECK-FUNCTION: store
 // CHECK-PASS: graph building
-// CHECK-NOT: BindingMutable
-// CHECK: BranchTaggedNotEquals
-// CHECK: StoreEnvironmentBinding
+// CHECK-NOT: LoadEnvironmentBinding
+// CHECK-NOT: BranchTaggedNotEquals
+// CHECK-COUNT-2: StoreEnvironmentBinding

@@ -290,7 +290,12 @@ static BookmarkItem item_for(Record const& record)
         .id = record.id,
         .date_added = record.date_added,
         .last_modified = record.last_modified,
-        .data = BookmarkItem::Bookmark { .url = *record.url, .title = record.title, .favicon_hash = record.favicon_hash },
+        .data = BookmarkItem::Bookmark {
+            .url = *record.url,
+            .title = record.title,
+            .favicon_hash = record.favicon_hash,
+            .favicon_is_site_fallback = record.favicon_is_site_fallback,
+        },
     };
 }
 

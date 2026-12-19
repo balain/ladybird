@@ -14,6 +14,7 @@ use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::array_iterator::ArrayIterator;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::iterator::create_iterator_result_object;
 use crate::runtime::native_function::raw_native;
@@ -38,7 +39,7 @@ define_object_class!(ArrayIteratorPrototype, extends: [Object], methods: {
 
 impl ArrayIteratorPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<ArrayIteratorPrototype> {
-        realm.create_object(vm, |_| ArrayIteratorPrototype {
+        realm.create_prototype_object(vm, |_| ArrayIteratorPrototype {
             base: Object::new_with_prototype(
                 vm,
                 Self::CLASS,
@@ -53,7 +54,7 @@ impl ArrayIteratorPrototype {
         object.define_native_function(
             vm,
             realm,
-            &vm.names.next,
+            &NAMES.next,
             raw_native!(ArrayIteratorPrototype::next),
             0,
             PropertyAttributes::new(Attribute::CONFIGURABLE | Attribute::WRITABLE),

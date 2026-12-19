@@ -1,0 +1,28 @@
+"<input type=\"checkbox\" value=\"a\nb\">"
+  type=checkbox value="a\nb" value attribute="a\nb" checked=false
+  type=checkbox value="a\nb" value attribute="a\nb" checked=false
+  type=checkbox value="a\nb" value attribute="a\nb" checked=false
+  type=checkbox value="a\nb" value attribute="a\nb" checked=false
+  type=checkbox value="a\nb" value attribute="a\nb" checked=false
+"<input value=\"a\nb\" type=\"checkbox\">"
+  type=checkbox value="ab" value attribute="ab" checked=false
+  type=checkbox value="ab" value attribute="ab" checked=false
+  type=checkbox value="ab" value attribute="ab" checked=false
+  type=checkbox value="ab" value attribute="ab" checked=false
+  type=checkbox value="ab" value attribute="ab" checked=false
+"<input class=\"x\" type=\"checkbox\" checked value=\"a\nb\">"
+  type=checkbox value="a\nb" value attribute="a\nb" checked=true
+  type=checkbox value="a\nb" value attribute="a\nb" checked=true
+  type=checkbox value="a\nb" value attribute="a\nb" checked=true
+  type=checkbox value="a\nb" value attribute="a\nb" checked=true
+  type=checkbox value="a\nb" value attribute="a\nb" checked=true
+["text","",false]
+["text","ab",true]
+["text","",false]
+["text","ab",true]
+["checkbox","on",false]
+["checkbox","a\nb",true]
+["text",false,"checkbox",true,"on"]
+["text","ab","a\nb",true]
+["checkbox","ab","ab",true]
+["checkbox","a\nb","a\nb",true]

@@ -5,7 +5,7 @@
  */
 
 use super::scroll_state::{NO_SCROLL_STATE_SLOT, ScrollState, ScrollStateSlot};
-use super::{SpatialData, StickyData, UniqueNodeId, VisualContextTree};
+use super::{SpatialData, SpatialNodeIndex, StickyData, UniqueNodeId, VisualContextTree};
 use crate::css::computed_value_types::ComputedLengthPercentageOrAuto;
 use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixelSize, CssPixels};
 use crate::layout::geometry::{Frame, Side};
@@ -57,15 +57,36 @@ fn resolve_sticky_insets_in_css_pixels(
     let Some(style) = layout_arena.node_style_if_live(slot) else {
         return ResolvedStickyInsets::default();
     };
-    let resolve_side = |side: &ComputedLengthPercentageOrAuto, scrollport_extent: CssPixels| {
+    // https://drafts.csswg.org/css-anchor-position-1/#anchor-valid
+    // An anchor() function in the inset of a box that is not absolutely positioned resolves to its fallback value. One
+    // without a fallback value makes the declaration invalid at computed-value time, which makes the inset auto.
+    let resolve_side = |side: &ComputedLengthPercentageOrAuto,
+                        bare_anchor: &crate::css::computed_value_types::ComputedStyleValueHandle,
+                        scrollport_extent: CssPixels| {
+        if !bare_anchor.pointer.is_null() {
+            return crate::layout::style_values::resolve_calc_with_unresolvable_anchor_functions_if_valid(
+                bare_anchor.pointer.cast(),
+                scrollport_extent,
+            )
+            .map(CssPixels::truncated_value_for);
+        }
         (!side.is_auto()).then(|| side.to_px(scrollport_extent))
     };
-    let inset = &style.surround().inset;
+    let surround = style.surround();
+    let inset = &surround.inset;
     let mut insets = [
-        resolve_side(&inset.top, scrollport_size.height),
-        resolve_side(&inset.right, scrollport_size.width),
-        resolve_side(&inset.bottom, scrollport_size.height),
-        resolve_side(&inset.left, scrollport_size.width),
+        resolve_side(&inset.top, &surround.top_anchor_inset_wrapper, scrollport_size.height),
+        resolve_side(
+            &inset.right,
+            &surround.right_anchor_inset_wrapper,
+            scrollport_size.width,
+        ),
+        resolve_side(
+            &inset.bottom,
+            &surround.bottom_anchor_inset_wrapper,
+            scrollport_size.height,
+        ),
+        resolve_side(&inset.left, &surround.left_anchor_inset_wrapper, scrollport_size.width),
     ];
     // https://drafts.csswg.org/css-position-3/#sticky-pos
     // If this results in a sticky view rectangle size in any axis less than the size of the border box of the sticky
@@ -154,6 +175,33 @@ fn is_containing_block_descendant_of(
     false
 }
 
+// A sticky ancestor only moves the containing block when it holds it in the box tree. A table cell's containing block is
+// the table, so a sticky row group around the cell moves the cell but not the region the cell may move within. A sticky
+// inline does hold an inline-block inside it, even though the inline is not on the containing block chain.
+fn nearest_sticky_holding_containing_block(
+    layout_arena: &impl PaintableRowsRead,
+    scroll_state: &ScrollState,
+    sticky_slot: ScrollStateSlot,
+    containing_block: NodeSlotId,
+) -> Option<SpatialNodeIndex> {
+    let mut slot = scroll_state.state_at_slot(sticky_slot).parent_slot;
+    while slot != NO_SCROLL_STATE_SLOT {
+        let state = scroll_state.state_at_slot(slot);
+        if !state.is_sticky {
+            return None;
+        }
+        let mut node = Some(containing_block);
+        while let Some(current) = node {
+            if current == state.paintable {
+                return Some(scroll_state.node_index_for_slot(slot));
+            }
+            node = layout_arena.node_parent_if_live(current);
+        }
+        slot = state.parent_slot;
+    }
+    None
+}
+
 // The geometry stays zero while either row has been replaced by a subtree relayout: the pending
 // tree rebuild recreates the node before anything reads it.
 pub(crate) fn compute_sticky_data(
@@ -212,13 +260,15 @@ pub(crate) fn compute_sticky_data(
     let scroller_rect = paintable_geometry::absolute_rect(layout_arena, scroller);
     // NB: The box moves within the content box of its containing block, less its own margins. For the scroll
     //     container itself, that is its scrollable overflow rectangle less its padding. This matches other engines.
-    let (containing_block_content_box, needs_parent_offset_adjustment) = if containing_block == scroller {
+    let containing_block_content_box = if containing_block == scroller {
         let overflow_rect = paintable_geometry::scrollable_overflow_rect(layout_arena, containing_block)
             .unwrap_or_else(|| paintable_geometry::absolute_padding_box_rect(layout_arena, containing_block));
         let padding = paintable_geometry::committed_padding(layout_arena, containing_block);
-        (deflated(overflow_rect, padding), false)
+        deflated(overflow_rect, padding)
     } else {
-        (paintable_geometry::absolute_rect(layout_arena, containing_block), true)
+        data.containing_block_sticky =
+            nearest_sticky_holding_containing_block(layout_arena, scroll_state, sticky_slot, containing_block);
+        paintable_geometry::absolute_rect(layout_arena, containing_block)
     };
     let containing_block_width = paintable_geometry::absolute_rect(layout_arena, containing_block).width;
     let containing_block_region = deflated(
@@ -258,7 +308,6 @@ pub(crate) fn compute_sticky_data(
         width: region_size.width,
         height: region_size.height,
     };
-    data.needs_parent_offset_adjustment = needs_parent_offset_adjustment;
     data.inset_top = device_inset(insets.top);
     data.inset_right = device_inset(insets.right);
     data.inset_bottom = device_inset(insets.bottom);

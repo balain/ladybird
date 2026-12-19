@@ -8,18 +8,17 @@
 
 #include <AK/Types.h>
 #include <LibGfx/DecodedImageFrame.h>
-#include <LibWeb/CSS/StyleValues/AbstractImageStyleValue.h>
 #include <LibWeb/Compositor/NavigablePresenter.h>
+#include <LibWeb/Compositor/Snapshot.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/PaintConfig.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Painting/DisplayListDumpOptions.h>
 #include <LibWeb/Painting/DisplayListRecording.h>
-#include <LibWeb/Painting/DocumentPaintState.h>
-#include <LibWeb/Painting/DragImageOverlay.h>
 #include <LibWeb/Painting/FlexboxInspectorOverlay.h>
 #include <LibWeb/Painting/GridInspectorOverlay.h>
+#include <LibWeb/Painting/ImagePaint.h>
 #include <LibWeb/Painting/PaintableTypes.h>
 
 namespace Web::Compositor {
@@ -38,7 +37,6 @@ WEB_API void dump_stacking_context_tree(Layout::BegunRead const&, StringBuilder&
 WEB_API void dump_layout_tree(StringBuilder&, Layout::Node const&, bool interactive);
 
 WEB_API Compositing::RustFFI::FfiVisualContextTreeInputs visual_context_tree_inputs(DOM::Document&);
-WEB_API Layout::RustFFI::FfiPhysicalOverflowDirections rust_physical_overflow_directions(Layout::Node const&);
 WEB_API void register_geometry_host(Layout::NodeArena&);
 WEB_API void rust_update_visual_viewport_transform(Layout::BegunRead const&, DOM::Document&);
 struct InspectorOverlayInputs {
@@ -57,11 +55,10 @@ struct InspectorOverlayInputs {
     Vector<GridHighlight> grid_highlights;
     Vector<FlexHighlight> flex_highlights;
     Optional<CSSPixelRect> caret_debug_rect;
-    Optional<DragImageOverlay> drag_image;
 };
 
-struct ElementRaster {
-    Gfx::DecodedImageFrame frame;
+struct ElementSnapshot {
+    Compositor::Snapshot snapshot;
     CSSPixelSize size;
     CSSPixelPoint point_in_raster;
 };
@@ -70,9 +67,9 @@ struct ElementRaster {
 // no box to record. Records the document's viewport for the host to publish, or, given `committed`, the presentation of
 // the navigable's next frame, commits the frame to the render owner, which presents it beside the event loop.
 WEB_API Optional<DisplayListRecording> start_rust_display_list_recording(Layout::BegunRead const&, DOM::Document&, u64 visual_context_tree_structural_epoch, Optional<Gfx::Color> surface_clear_color, PaintCommandCacheMode, HTML::PaintConfig const&, InspectorOverlayInputs const&, Optional<Compositor::FlightPresentation> committed = {});
-// Rasterizes the box `layout_node` of the document alone, scaled down to fit in `maximum_size`, if given. Returns the
-// raster, its size after that scale, and where `point_in_viewport` lands in it.
-WEB_API Optional<ElementRaster> rasterize_element(Layout::BegunRead const&, DOM::Document&, Layout::Node const&, Optional<CSSPixelSize> maximum_size = {}, Optional<CSSPixelPoint> point_in_viewport = {});
+// Has the compositor keep a snapshot of the box `layout_node` of the document alone, scaled down to fit in
+// `maximum_size`, if given. Returns the snapshot, its size after that scale, and where `point_in_viewport` lands in it.
+WEB_API Optional<ElementSnapshot> snapshot_element(Layout::BegunRead const&, DOM::Document&, Layout::Node const&, Optional<CSSPixelSize> maximum_size = {}, Optional<CSSPixelPoint> point_in_viewport = {});
 // Commits the navigable's next frame, which keeps the display list the compositor has, to the render owner, which
 // presents it with `presentation` beside the event loop.
 WEB_API void commit_unrecorded_frame(Layout::BegunRead const&, DOM::Document&, Compositor::FlightPresentation presentation);
@@ -81,8 +78,6 @@ WEB_API void commit_unrecorded_frame(Layout::BegunRead const&, DOM::Document&, C
 WEB_API void render_vector_images(Layout::BegunRead const&, DOM::Document&);
 // Publishes the recording, which has landed and stands.
 WEB_API void publish_rust_display_list_recording(Layout::BegunRead const&, DOM::Document&);
-// Hands the document the trace the recording it took in last left, if it left one.
-WEB_API void take_recording_trace_if_pending(Layout::BegunRead const&, DOM::Document&);
 // Dumps the display list the document recorded last.
 WEB_API Utf16String serialize_painting_dump(Layout::BegunRead const&, DOM::Document const&, DisplayListDumpOptions const&);
 WEB_API Utf16String display_list_dump_changes(Optional<StringView> previous_jsonl, StringView jsonl);
@@ -103,5 +98,9 @@ WEB_API Layout::RustFFI::FfiVectorImageKey vector_image_key_to_ffi(VectorImageKe
 WEB_API bool rasterize_image_paint(Compositor::CompositorHost const&, ImagePaint const&, ImagePaintRequest const&, double device_pixels_per_css_pixel, NonnullRefPtr<Gfx::Bitmap> target);
 // Has the compositor rasterize one image frame drawn into the destination rectangle, in device pixels, into `target`.
 WEB_API bool rasterize_image_frame(Compositor::CompositorHost const&, Gfx::DecodedImageFrame const&, Gfx::FloatRect const& dest_rect, Gfx::ScalingMode, NonnullRefPtr<Gfx::Bitmap> target);
+// Has the compositor keep a snapshot of the size, at most 8192 pixels on a side, that an image frame or what a canvas
+// shows fills.
+WEB_API Optional<Compositor::Snapshot> snapshot_image_frame(Compositor::CompositorHost const&, Gfx::DecodedImageFrame const&, Gfx::IntSize);
+WEB_API Optional<Compositor::Snapshot> snapshot_canvas(Compositor::CompositorHost const&, Optional<Compositing::CanvasId>, Gfx::IntSize);
 
 }

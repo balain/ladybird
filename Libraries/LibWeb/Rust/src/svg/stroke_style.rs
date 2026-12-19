@@ -45,7 +45,7 @@ pub(crate) fn svg_stroke_style_for_percentage_basis(
     let resolve = |handle: &crate::css::computed_value_types::ComputedStyleValueHandle, default: f32| {
         handle
             .length_percentage()
-            .map_or(default, |value| value.to_px(basis).to_double() as f32)
+            .map_or(default, |value| value.to_px_without_rounding(basis) as f32)
     };
 
     let mut dash_array: Vec<f32> = svg
@@ -78,7 +78,7 @@ pub(crate) fn svg_stroke_style_for_percentage_basis(
             stroke_linejoin::BEVEL => JoinStyle::Bevel,
             _ => JoinStyle::Miter,
         },
-        miter_limit: svg.stroke_miterlimit as f32,
+        miter_limit: svg.stroke_miterlimit,
         width: resolve(&svg.stroke_width, 1.0),
         dash_array,
         dash_offset: resolve(&svg.stroke_dashoffset, 0.0),

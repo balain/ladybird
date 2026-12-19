@@ -1,9 +1,9 @@
 Harness status: OK
 
-Found 441 tests
+Found 469 tests
 
-428 Pass
-13 Fail
+457 Pass
+12 Fail
 Pass	Setup
 Pass	isolation (type: discrete) has testInterpolation function
 Pass	isolation uses discrete animation when animating between "auto" and "isolate" with linear easing
@@ -63,6 +63,18 @@ Pass	math-style (type: discrete) has testInterpolation function
 Pass	math-style uses discrete animation when animating between "normal" and "compact" with linear easing
 Pass	math-style uses discrete animation when animating between "normal" and "compact" with effect easing
 Pass	math-style uses discrete animation when animating between "normal" and "compact" with keyframe easing
+Pass	marker-end (type: discrete) has testInterpolation function
+Pass	marker-end uses discrete animation when animating between "url("http://localhost/test-1")" and "url("http://localhost/test-2")" with linear easing
+Pass	marker-end uses discrete animation when animating between "url("http://localhost/test-1")" and "url("http://localhost/test-2")" with effect easing
+Pass	marker-end uses discrete animation when animating between "url("http://localhost/test-1")" and "url("http://localhost/test-2")" with keyframe easing
+Pass	marker-mid (type: discrete) has testInterpolation function
+Pass	marker-mid uses discrete animation when animating between "url("http://localhost/test-1")" and "url("http://localhost/test-2")" with linear easing
+Pass	marker-mid uses discrete animation when animating between "url("http://localhost/test-1")" and "url("http://localhost/test-2")" with effect easing
+Pass	marker-mid uses discrete animation when animating between "url("http://localhost/test-1")" and "url("http://localhost/test-2")" with keyframe easing
+Pass	marker-start (type: discrete) has testInterpolation function
+Pass	marker-start uses discrete animation when animating between "url("http://localhost/test-1")" and "url("http://localhost/test-2")" with linear easing
+Pass	marker-start uses discrete animation when animating between "url("http://localhost/test-1")" and "url("http://localhost/test-2")" with effect easing
+Pass	marker-start uses discrete animation when animating between "url("http://localhost/test-1")" and "url("http://localhost/test-2")" with keyframe easing
 Pass	mask (type: discrete) has testInterpolation function
 Pass	mask uses discrete animation when animating between "url("http://localhost/test-1")" and "url("http://localhost/test-2")" with linear easing
 Pass	mask uses discrete animation when animating between "url("http://localhost/test-1")" and "url("http://localhost/test-2")" with effect easing
@@ -214,6 +226,14 @@ Pass	resize (type: discrete) has testInterpolation function
 Pass	resize uses discrete animation when animating between "both" and "horizontal" with linear easing
 Pass	resize uses discrete animation when animating between "both" and "horizontal" with effect easing
 Pass	resize uses discrete animation when animating between "both" and "horizontal" with keyframe easing
+Pass	ruby-align (type: discrete) has testInterpolation function
+Pass	ruby-align uses discrete animation when animating between "start" and "center" with linear easing
+Pass	ruby-align uses discrete animation when animating between "start" and "center" with effect easing
+Pass	ruby-align uses discrete animation when animating between "start" and "center" with keyframe easing
+Pass	ruby-position (type: discrete) has testInterpolation function
+Pass	ruby-position uses discrete animation when animating between "under" and "over" with linear easing
+Pass	ruby-position uses discrete animation when animating between "under" and "over" with effect easing
+Pass	ruby-position uses discrete animation when animating between "under" and "over" with keyframe easing
 Pass	scroll-behavior (type: discrete) has testInterpolation function
 Pass	scroll-behavior uses discrete animation when animating between "auto" and "smooth" with linear easing
 Pass	scroll-behavior uses discrete animation when animating between "auto" and "smooth" with effect easing
@@ -311,6 +331,14 @@ Pass	text-anchor (type: discrete) has testInterpolation function
 Pass	text-anchor uses discrete animation when animating between "middle" and "end" with linear easing
 Pass	text-anchor uses discrete animation when animating between "middle" and "end" with effect easing
 Pass	text-anchor uses discrete animation when animating between "middle" and "end" with keyframe easing
+Pass	text-box-edge (type: discrete) has testInterpolation function
+Pass	text-box-edge uses discrete animation when animating between "auto" and "text" with linear easing
+Pass	text-box-edge uses discrete animation when animating between "auto" and "text" with effect easing
+Pass	text-box-edge uses discrete animation when animating between "auto" and "text" with keyframe easing
+Pass	text-box-trim (type: discrete) has testInterpolation function
+Pass	text-box-trim uses discrete animation when animating between "none" and "trim-start" with linear easing
+Pass	text-box-trim uses discrete animation when animating between "none" and "trim-start" with effect easing
+Pass	text-box-trim uses discrete animation when animating between "none" and "trim-start" with keyframe easing
 Pass	text-decoration (type: discrete) has testInterpolation function
 Fail	text-decoration uses discrete animation when animating between "underline" and "overline" with linear easing
 Fail	text-decoration uses discrete animation when animating between "underline" and "overline" with effect easing
@@ -384,7 +412,7 @@ Pass	transform: rotateY
 Pass	transform: non-invertible matrices
 Pass	transform: non-invertible matrices in matched transform lists
 Pass	transform: non-invertible matrices in mismatched transform lists
-Fail	transform: perspective
+Pass	transform: perspective
 Pass	transform-box (type: discrete) has testInterpolation function
 Pass	transform-box uses discrete animation when animating between "fill-box" and "border-box" with linear easing
 Pass	transform-box uses discrete animation when animating between "fill-box" and "border-box" with effect easing

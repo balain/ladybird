@@ -48,6 +48,13 @@ extern "C" {
 #if defined(AK_OS_FREEBSD)
 #    include <sys/user.h>
 #endif
+#if defined(LADYBIRD_PGO_GENERATE)
+#    include <AK/Atomic.h>
+#    include <sched.h>
+
+extern "C" int __llvm_profile_write_file();
+extern "C" void __llvm_profile_set_dumped();
+#endif
 
 namespace Core {
 
@@ -202,9 +209,11 @@ static int file_action_target(ProcessSpawnOptions::FileActionType const& file_ac
 }
 
 // The descriptors above stderr that the child gets on purpose, in ascending order.
-static Vector<int> declared_descriptors(ReadonlySpan<ProcessSpawnOptions::FileActionType> file_actions)
+static Vector<int> declared_descriptors(ReadonlySpan<ProcessSpawnOptions::FileActionType> file_actions, Optional<int> executable_fd)
 {
     Vector<int> descriptors;
+    if (executable_fd.has_value() && *executable_fd > STDERR_FILENO)
+        descriptors.append(*executable_fd);
     for (auto const& file_action : file_actions) {
         if (file_action.has<FileAction::CloseFile>())
             continue;
@@ -368,7 +377,9 @@ NO_SANITIZE_ADDRESS static int spawned_child_main(void* argument)
     if (syscall(SYS_rt_sigprocmask, SIG_SETMASK, &context.child_signal_mask, nullptr, kernel_signal_set_size) < 0)
         report_errno_and_exit(context, errno);
 
-    if (context.options.search_for_executable_in_path)
+    if (context.options.executable_fd.has_value())
+        syscall(SYS_execveat, *context.options.executable_fd, "", context.arguments.data(), context.environment, AT_EMPTY_PATH);
+    else if (context.options.search_for_executable_in_path)
         execvpe(context.options.executable.characters(), const_cast<char* const*>(context.arguments.data()), context.environment);
     else
         execve(context.options.executable.characters(), const_cast<char* const*>(context.arguments.data()), context.environment);
@@ -379,8 +390,7 @@ NO_SANITIZE_ADDRESS static int spawned_child_main(void* argument)
 // Share memory until exec(), as posix_spawn() does, to avoid fork()'s page-table copying and copy-on-write setup.
 static ErrorOr<pid_t> fork_and_exec(ProcessSpawnOptions const& options, ReadonlySpan<ProcessSpawnOptions::FileActionType> file_actions, Span<char const*> arguments, char** environment)
 {
-    auto descriptors_to_keep = declared_descriptors(file_actions);
-    quick_sort(descriptors_to_keep);
+    auto descriptors_to_keep = declared_descriptors(file_actions, options.executable_fd);
 
     SpawnedChildContext context {
         .options = options,
@@ -584,9 +594,41 @@ ErrorOr<Process> Process::spawn(StringView path, ReadonlySpan<StringView> argume
 
 void Process::terminate_immediately(int status)
 {
+#if defined(LADYBIRD_PGO_GENERATE)
+    write_profile_counters();
+#endif
     _exit(status);
     VERIFY_NOT_REACHED();
 }
+
+#if defined(LADYBIRD_PGO_GENERATE)
+enum class ProfileCounterWrite : u8 {
+    Pending,
+    InProgress,
+    Finished,
+};
+static Atomic<ProfileCounterWrite> s_profile_counter_write { ProfileCounterWrite::Pending };
+
+void Process::write_profile_counters()
+{
+    // A second write would add the same counts to the file again.
+    auto expected = ProfileCounterWrite::Pending;
+    if (s_profile_counter_write.compare_exchange_strong(expected, ProfileCounterWrite::InProgress)) {
+        __llvm_profile_write_file();
+        s_profile_counter_write.store(ProfileCounterWrite::Finished);
+        return;
+    }
+    // Ending the process now would cut short the write of another thread.
+    while (s_profile_counter_write.load() == ProfileCounterWrite::InProgress)
+        sched_yield();
+}
+
+void Process::stop_writing_profile_counters()
+{
+    s_profile_counter_write.store(ProfileCounterWrite::Finished);
+    __llvm_profile_set_dumped();
+}
+#endif
 
 ErrorOr<void> Process::terminate_process(pid_t pid, TerminationMode mode)
 {
@@ -750,3 +792,10 @@ ErrorOr<int> Process::wait_for_termination() const
 }
 
 }
+
+#if defined(LADYBIRD_PGO_GENERATE)
+extern "C" void ladybird_core_process_write_profile_counters()
+{
+    Core::Process::write_profile_counters();
+}
+#endif

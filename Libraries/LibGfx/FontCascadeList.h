@@ -96,6 +96,10 @@ public:
         u8 slope { 0 };
         // The features the cascade's request asks of every font, which a system fallback font applies as well.
         ShapeFeatures shape_features;
+        FontVariationSettings variations {};
+        float oblique_angle { 14 };
+        bool allows_weight_synthesis { true };
+        bool allows_style_synthesis { true };
         bool allows_small_caps_synthesis { true };
     };
 
@@ -119,7 +123,11 @@ public:
     // of its font-display timeline that a frozen lookup renders it in without resolving it.
     void add_pending_face(Vector<UnicodeRange> unicode_ranges, u64 face_id, PendingFontState state, PendingFaceFont font = {});
 
-    void extend(FontCascadeListBuilder&& other);
+    enum class FamilyKind : u8 {
+        Named,
+        Generic,
+    };
+    void extend(FontCascadeListBuilder&& other, FamilyKind = FamilyKind::Named);
 
     void extend_fallback(FontCascadeListBuilder const& other);
 
@@ -130,6 +138,7 @@ public:
         NonnullRefPtr<Font const> font;
         // Empty means the entry covers every code point.
         Vector<UnicodeRange> unicode_ranges;
+        bool is_generic { false };
     };
 
     void set_last_resort_font(NonnullRefPtr<Font> font) { m_last_resort_font = move(font); }

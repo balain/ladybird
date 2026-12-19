@@ -41,7 +41,7 @@ namespace Gfx {
 
 static Atomic<u64> s_next_id { 1 };
 
-Font::Font(NonnullRefPtr<Typeface const> typeface, float point_width, float point_height, FontVariationSettings const variations, ShapeFeatures const& features, FontSynthesis synthesis)
+Font::Font(NonnullRefPtr<Typeface const> typeface, float point_width, float point_height, FontVariationSettings const variations, ShapeFeatures const& features, FontSynthesis synthesis, FontMetricsOverrides metrics_overrides, FontPalette palette)
     : m_id(s_next_id.fetch_add(1, AK::MemoryOrder::memory_order_relaxed))
     , m_typeface(move(typeface))
     , m_point_width(point_width)
@@ -49,6 +49,8 @@ Font::Font(NonnullRefPtr<Typeface const> typeface, float point_width, float poin
     , m_font_variation_settings(move(variations))
     , m_shape_features(features)
     , m_synthesis(synthesis)
+    , m_metrics_overrides(metrics_overrides)
+    , m_palette(move(palette))
 {
     m_pixel_size = m_point_height * (DEFAULT_DPI / POINTS_PER_INCH);
     m_style = m_typeface->style_for_variations(m_font_variation_settings.to_sorted_list());
@@ -80,8 +82,12 @@ FontPixelMetrics Font::compute_pixel_metrics() const
         auto requested_typo_metrics = os2.contains(62, 2) && (os2.u16_at(62) & USE_TYPO_METRICS);
         auto hhea_has_metrics = hhea.contains(4, 4) && (hhea.i16_at(4) != 0 || hhea.i16_at(6) != 0);
         if (!requested_typo_metrics && hhea_has_metrics) {
+            // NB: FreeType rounds the line height to the nearest pixel as a whole, so the line gap is what's left of it
+            //     once the ascent and descent take their enclosing pixel sizes.
+            auto line_height = AK::round(metrics.ascent + metrics.descent + metrics.line_gap);
             metrics.ascent = AK::ceil(AK::round(metrics.ascent * text_shaping_resolution) / text_shaping_resolution);
             metrics.descent = AK::ceil(AK::round(metrics.descent * text_shaping_resolution) / text_shaping_resolution);
+            metrics.line_gap = max(0.0f, line_height - metrics.ascent - metrics.descent);
         }
     }
 #endif
@@ -111,6 +117,11 @@ FontPixelMetrics Font::compute_pixel_metrics() const
         metrics.cap_height = static_cast<float>(extents.y_bearing) * m_pixel_size / static_cast<float>(y_scale);
     }
 
+    // https://learn.microsoft.com/en-us/typography/opentype/spec/base
+    hb_position_t alphabetic_baseline = 0;
+    if (hb_ot_layout_get_baseline(m_harfbuzz_font, HB_OT_LAYOUT_BASELINE_TAG_ROMAN, HB_DIRECTION_LTR, HB_OT_TAG_DEFAULT_SCRIPT, HB_OT_TAG_DEFAULT_LANGUAGE, &alphabetic_baseline))
+        metrics.alphabetic_baseline = static_cast<float>(alphabetic_baseline) / text_shaping_resolution;
+
     // https://drafts.csswg.org/css-values-4/#ch
     // The advance of the glyph that shaping uses for "0". In the cases where it is impossible or impractical to
     // determine the measure of the "0" glyph, it must be assumed to be 0.5em wide.
@@ -126,6 +137,13 @@ FontPixelMetrics Font::compute_pixel_metrics() const
     // https://learn.microsoft.com/en-us/typography/opentype/spec/hhea
     if (FontTable hhea { face, FourCC { "hhea" } }; hhea.contains(10, 2))
         metrics.maximum_character_advance = hhea.u16_at(10) * design_units_to_pixels;
+
+    if (m_metrics_overrides.ascent.has_value())
+        metrics.ascent = *m_metrics_overrides.ascent * m_pixel_size;
+    if (m_metrics_overrides.descent.has_value())
+        metrics.descent = *m_metrics_overrides.descent * m_pixel_size;
+    if (m_metrics_overrides.line_gap.has_value())
+        metrics.line_gap = *m_metrics_overrides.line_gap * m_pixel_size;
 
     return metrics;
 }
@@ -174,7 +192,7 @@ float Font::width(Utf16View const& view) const
 
 NonnullRefPtr<Font> Font::invisible_variant() const
 {
-    return m_typeface->invisible_font(m_point_height, m_font_variation_settings, m_shape_features, m_synthesis);
+    return m_typeface->invisible_font(m_point_height, m_font_variation_settings, m_shape_features, m_synthesis, m_metrics_overrides, m_palette);
 }
 
 static bool aat_feature_has_selector(hb_face_t* face, hb_aat_layout_feature_type_t type, hb_aat_layout_feature_selector_t selector)
@@ -347,8 +365,8 @@ NonnullRefPtr<Font> Font::derived_variant(float point_size, ShapeFeatures const&
 {
     // NB: A variant of the invisible fallback of a face in its block period must draw nothing either.
     if (m_is_invisible)
-        return m_typeface->invisible_font(point_size, m_font_variation_settings, shape_features, synthesis);
-    return m_typeface->font(point_size, m_font_variation_settings, shape_features, synthesis);
+        return m_typeface->invisible_font(point_size, m_font_variation_settings, shape_features, synthesis, m_metrics_overrides, m_palette);
+    return m_typeface->font(point_size, m_font_variation_settings, shape_features, synthesis, m_metrics_overrides, m_palette);
 }
 
 float Font::pixel_size() const
@@ -423,16 +441,6 @@ bool Font::is_emoji_font() const
         auto* hb_font = harfbuzz_font();
         hb_face_t* face = hb_font_get_face(hb_font);
 
-        // hb_ot_color_has_layers() only reports COLRv0 layered glyphs; COLRv1 fonts (e.g. Noto Color Emoji's COLRv1
-        // build) carry a paint graph instead, reported by hb_ot_color_has_paint().
-        bool has_colr = hb_ot_color_has_layers(face) || hb_ot_color_has_paint(face);
-        bool has_svg = hb_ot_color_has_svg(face);
-
-        bool has_sbix = face_has_table(face, FourCC { "sbix" });
-        bool has_cbdt = face_has_table(face, FourCC { "CBDT" });
-        bool has_cblc = face_has_table(face, FourCC { "CBLC" });
-        bool has_any_color = has_colr || has_svg || has_sbix || (has_cbdt && has_cblc);
-
         auto looks_like_text = [&]() {
             hb_codepoint_t uppercase_a_glyph_id = 0;
             hb_codepoint_t lowercase_a_glyph_id = 0;
@@ -441,7 +449,16 @@ bool Font::is_emoji_font() const
             return has_uppercase_a && has_lowercase_a;
         }();
 
-        auto verdict = (name_contains_emoji && !looks_like_text) || (has_any_color && !looks_like_text) ? TriState::True : TriState::False;
+        // NB: HarfBuzz validates the entire COLR table when asked about layers or paints.
+        //     Checking the table directory avoids paging in megabytes of glyph data during font fallback.
+        auto has_color_tables = [&] {
+            return face_has_table(face, FourCC { "COLR" })
+                || face_has_table(face, FourCC { "SVG " })
+                || face_has_table(face, FourCC { "sbix" })
+                || (face_has_table(face, FourCC { "CBDT" }) && face_has_table(face, FourCC { "CBLC" }));
+        };
+
+        auto verdict = !looks_like_text && (name_contains_emoji || has_color_tables()) ? TriState::True : TriState::False;
         m_is_emoji_font.store(verdict, AK::MemoryOrder::memory_order_relaxed);
         return verdict == TriState::True;
     }
@@ -466,6 +483,7 @@ extern "C" void ladybird_gfx_font_snapshot(void const* font, Gfx::FFI::FfiFontSn
         .line_gap = metrics.line_gap,
         .x_height = metrics.x_height,
         .cap_height = metrics.cap_height,
+        .alphabetic_baseline = metrics.alphabetic_baseline,
         .zero_advance = metrics.advance_of_ascii_zero,
         .average_character_advance = metrics.average_character_advance,
         .maximum_character_advance = metrics.maximum_character_advance,

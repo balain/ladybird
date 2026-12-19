@@ -81,6 +81,7 @@ SUPPORTED_OPERATION_EXTENDED_ATTRIBUTES = {
     "CreatesPromise",
     "CEReactions",
     "Default",
+    "DirectGetter",
     "Experimental",
     "Exposed",
     "FIXME",
@@ -93,6 +94,8 @@ SUPPORTED_OPERATION_EXTENDED_ATTRIBUTES = {
     "NewObject",
     # NB: The implementation returns the JS value of the result, as it does for an attribute.
     "ReturnsJSValue",
+    # NB: The native function of the operation is no web_native!(), see native_function_of_operation_set().
+    "ReturnsValuesOfOtherWorlds",
     "RustBindings",
     "SameObject",
     "SecureContext",
@@ -322,6 +325,7 @@ class RustIndexedPropertySetter:
     https://webidl.spec.whatwg.org/#legacy-platform-object-set"""
 
     value_parameter: OperationParameter
+    has_ce_reactions: bool
 
 
 @dataclass
@@ -429,6 +433,13 @@ class RustConstructor:
 
 
 @dataclass
+class RustReflectedAttribute:
+    """An attribute that reflects a content attribute, see rust_reflection.py."""
+
+    attribute: Attribute
+
+
+@dataclass
 class RustMembers:
     # The attributes and the operations that the implementation has methods for.
     attributes: List[RustAttribute] = field(default_factory=list)
@@ -448,8 +459,8 @@ class RustMembers:
     constructors: List[RustConstructor] = field(default_factory=list)
     constants: List[RustConstant] = field(default_factory=list)
     # The regular attributes in the order of the IDL, as the prototype defines them: an attribute of `attributes`, or
-    # the identifier of one marked [FIXME].
-    attributes_in_order: List[Union[RustAttribute, str]] = field(default_factory=list)
+    # one that the bindings reflect without a method of the implementation, or the identifier of one marked [FIXME].
+    attributes_in_order: List[Union[RustAttribute, RustReflectedAttribute, str]] = field(default_factory=list)
     # The identifiers of the operations marked [FIXME] that have no implemented overload, each once.
     unimplemented_operation_names: List[str] = field(default_factory=list)
 
@@ -462,7 +473,11 @@ class RustMembers:
     def property_names(self) -> List[str]:
         """The identifiers of the members that the interface prototype object has a property for, in the order of
         their definition."""
-        names = [attribute.attribute.name for attribute in self.attributes]
+        names = [
+            attribute.attribute.name
+            for attribute in self.attributes_in_order
+            if not isinstance(attribute, str) and "LegacyUnforgeable" not in attribute.attribute.extended_attributes
+        ]
         names.extend(operation_set.name for operation_set in self.operation_sets)
         if self.stringifier is not None:
             names.append("toString")
@@ -494,8 +509,9 @@ def rust_members(interface: Interface) -> RustMembers:
 
     def check_extended_attributes(member_name: str, extended_attributes: dict, supported: set) -> None:
         if "RustBindings" in extended_attributes:
-            # NB: The C++ steps of a [RustBindings] member call the function of the bindings glue that implements it.
-            supported = supported | {"ImplementedInBindings"}
+            # NB: The C++ steps of a [RustBindings] member call the function of the bindings glue that implements it,
+            #     with the settings object of the realm of the call if it takes that.
+            supported = supported | {"ImplementedInBindings", "NeedsSettingsObject"}
         unsupported = set(extended_attributes) - supported
         if unsupported:
             fail(f"the Rust bindings do not handle the extended attributes {sorted(unsupported)} of {member_name}")
@@ -583,7 +599,10 @@ def rust_members(interface: Interface) -> RustMembers:
             fail("it has an indexed property setter and no indexed property getter")
         if setter.name:
             fail("its indexed property setter has an identifier, which the Rust bindings do not handle yet")
-        members.indexed_property_setter = RustIndexedPropertySetter(setter.parameters[1])
+        check_extended_attributes("its indexed property setter", setter.extended_attributes, {"CEReactions"})
+        members.indexed_property_setter = RustIndexedPropertySetter(
+            setter.parameters[1], "CEReactions" in setter.extended_attributes
+        )
 
     def named_property_operation(
         special_operation: Optional[SpecialOperation], kind: str, anonymous_method: str
@@ -615,13 +634,6 @@ def rust_members(interface: Interface) -> RustMembers:
     if named_getter is None and (named_setter is not None or named_deleter is not None):
         fail("it has a named property setter or deleter and no named property getter")
     if named_getter is not None:
-        if setter is not None:
-            fail(
-                "it has an indexed property setter and supports named properties, which the Rust bindings do not "
-                "handle yet"
-            )
-        if interface.parent_name:
-            fail("it supports named properties and inherits from another interface")
         if named_getter.operation.name and not named_getter.operation.return_type.nullable:
             fail(
                 "its named property getter has an identifier and does not return a nullable type, by which the Rust "
@@ -681,6 +693,9 @@ def rust_members(interface: Interface) -> RustMembers:
             members.constructors.append(RustConstructor(constructor, "construct", "construct"))
 
     for attribute in interface.regular_attributes:
+        if "Reflect" in attribute.extended_attributes:
+            members.attributes_in_order.append(RustReflectedAttribute(attribute))
+            continue
         check_extended_attributes(
             attribute.name, attribute.extended_attributes, SUPPORTED_ATTRIBUTE_EXTENDED_ATTRIBUTES
         )
@@ -690,10 +705,6 @@ def rust_members(interface: Interface) -> RustMembers:
             continue
         if "CachedAccessor" in attribute.extended_attributes and not attribute.readonly:
             fail(f"its attribute {attribute.name} is [CachedAccessor] and not read only")
-        if "LegacyUnforgeable" in attribute.extended_attributes and is_implemented_in_rust(interface):
-            fail(
-                f"its attribute {attribute.name} is [LegacyUnforgeable], which only a member of a C++ interface can be"
-            )
         if "CachedAttribute" in attribute.extended_attributes and (
             "LegacyUnforgeable" not in attribute.extended_attributes or not attribute.readonly
         ):

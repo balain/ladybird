@@ -12,12 +12,14 @@ use core::ptr::NonNull;
 
 use libjs_rust::api::{Must, NativeFunction, PropertyKey, Trace, Value, length_of_array_like};
 
+use crate::bindings::WebIdlResult;
+use crate::bindings::callback::create_callback_type;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::dom_node::wrap_wrappable;
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::{Ref, Wrappable, implementation_if_wrapper};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::geometry::dom_rect_read_only::DOMRectReadOnly;
 
 // https://w3c.github.io/IntersectionObserver/#intersectionobserverentry
@@ -71,31 +73,31 @@ impl IntersectionObserverEntry {
         }
     }
 
-    pub(crate) fn time(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn time(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.time)
     }
 
-    pub(crate) fn root_bounds(&self, _: &mut CallContext) -> WebIdlResult<Option<Ref<DOMRectReadOnly>>> {
+    pub(crate) fn root_bounds(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<DOMRectReadOnly>>> {
         Ok(self.root_bounds)
     }
 
-    pub(crate) fn bounding_client_rect(&self, _: &mut CallContext) -> WebIdlResult<Ref<DOMRectReadOnly>> {
+    pub(crate) fn bounding_client_rect(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<DOMRectReadOnly>> {
         Ok(self.bounding_client_rect)
     }
 
-    pub(crate) fn intersection_rect(&self, _: &mut CallContext) -> WebIdlResult<Ref<DOMRectReadOnly>> {
+    pub(crate) fn intersection_rect(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<DOMRectReadOnly>> {
         Ok(self.intersection_rect)
     }
 
-    pub(crate) fn is_intersecting(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn is_intersecting(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.is_intersecting)
     }
 
-    pub(crate) fn intersection_ratio(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn intersection_ratio(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.intersection_ratio)
     }
 
-    pub(crate) fn target(&self, cx: &mut CallContext) -> WebIdlResult<CppInterface> {
+    pub(crate) fn target(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
         let target = NonNull::new(self.target.as_ptr()).expect("an entry has a target");
         // SAFETY: The entry keeps its target alive, an Element, which is a Bindings::GCAllocatedWrappable.
         Ok(unsafe { CppInterface::from_wrapper(wrap_wrappable(cx, target)) })
@@ -109,9 +111,6 @@ unsafe extern "C" {
         target: *mut c_void,
         is_intersecting: bool,
     );
-
-    /// A new WebIDL::CallbackType of the object, whose callback context is the settings object.
-    fn web_bindings_create_callback_with_context(callable: *mut c_void, callback_context: *mut c_void) -> *mut c_void;
 }
 
 /// The callback of the lazy load intersection observer of the document, for C++: a WebIDL::CallbackType of a built-in
@@ -153,6 +152,5 @@ pub extern "C" fn web_intersection_observer_create_lazy_load_callback(
             Ok(Value::UNDEFINED)
         },
     );
-    // SAFETY: The function and the settings object are live, and LibWeb returns a live callback.
-    unsafe { web_bindings_create_callback_with_context(function.as_ptr().cast(), settings_object.as_ptr()) }
+    create_callback_type(vm, function.upcast(), &settings_object)
 }

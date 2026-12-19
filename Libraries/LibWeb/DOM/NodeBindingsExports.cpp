@@ -5,17 +5,14 @@
  */
 
 #include <AK/Utf16String.h>
-#include <LibWeb/CSS/StyleSheetList.h>
 #include <LibWeb/DOM/BindingsGlue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
-#include <LibWeb/DOM/HTMLCollection.h>
 #include <LibWeb/DOM/NodeList.h>
 #include <LibWeb/DOM/ParentNode.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
-#include <LibWeb/HTML/CustomElements/CustomStateSet.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/HTMLSlotElement.h>
 
@@ -28,27 +25,13 @@ namespace Web::DOM {
 // The elements of a node that web_dom_node_element() reads.
 enum class NodeElement : u8 {
     Active,
-    Fullscreen,
-    PictureInPicture,
     AssignedSlot,
 };
 
 // The objects of a node that web_dom_node_object() reads.
 enum class NodeObject : u8 {
     CustomElementRegistry,
-    StyleSheets,
-    Children,
-    ChildNodes,
     Labels,
-    CustomStateSet,
-};
-
-// The collections of the elements of a node that web_dom_node_collection() makes.
-enum class NodeCollection : u8 {
-    TagName,
-    TagNameNS,
-    ClassName,
-    Name,
 };
 
 extern "C" {
@@ -56,45 +39,17 @@ extern "C" {
 // Called by the Rust bindings of the node interfaces.
 Element* web_dom_node_element(Node*, NodeElement);
 void* web_dom_node_object(Node*, NodeObject);
-GC::Cell* web_dom_node_collection(Node*, NodeCollection, bool has_first, FlatPtr first, FlatPtr second);
 bool web_dom_parent_node_move_before(RustFFI::HookException*, Node*, Node* node, Node* child);
-bool web_dom_parent_node_query_selector(RustFFI::HookException*, Node*, FlatPtr selectors, bool all, GC::Cell** result);
-Element* web_dom_node_element_from_point(Node*, double x, double y);
-void web_dom_node_elements_from_point(Node*, double x, double y, void* context, void (*append)(void*, Element*));
-
-Element* web_dom_node_element_from_point(Node* node, double x, double y)
-{
-    if (auto* document = as_if<Document>(*node))
-        return const_cast<Element*>(document->element_from_point(x, y));
-    return const_cast<Element*>(as<ShadowRoot>(*node).element_from_point(x, y));
-}
-
-void web_dom_node_elements_from_point(Node* node, double x, double y, void* context, void (*append)(void*, Element*))
-{
-    auto elements = [&] {
-        if (auto* document = as_if<Document>(*node))
-            return document->elements_from_point(x, y);
-        return as<ShadowRoot>(*node).elements_from_point(x, y);
-    }();
-    for (auto& element : elements)
-        append(context, element.ptr());
-}
+bool web_dom_parent_node_query_selector(RustFFI::HookException*, Node*, FlatPtr selectors, bool all, void** result);
 
 Element* web_dom_node_element(Node* node, NodeElement which)
 {
-    if (which == NodeElement::AssignedSlot) {
-        if (auto* element = as_if<Element>(*node))
-            return element->assigned_slot().ptr();
-        return as<Text>(*node).assigned_slot().ptr();
-    }
+    if (which == NodeElement::AssignedSlot)
+        return SlottableMixin::assigned_slot(*node).ptr();
     if (auto* document = as_if<Document>(*node)) {
         switch (which) {
         case NodeElement::Active:
             return const_cast<Element*>(document->active_element());
-        case NodeElement::Fullscreen:
-            return document->retargeted_fullscreen_element().ptr();
-        case NodeElement::PictureInPicture:
-            return document->retargeted_picture_in_picture_element().ptr();
         case NodeElement::AssignedSlot:
             break;
         }
@@ -104,10 +59,6 @@ Element* web_dom_node_element(Node* node, NodeElement which)
     switch (which) {
     case NodeElement::Active:
         return shadow_root.active_element().ptr();
-    case NodeElement::Fullscreen:
-        return shadow_root.retargeted_fullscreen_element().ptr();
-    case NodeElement::PictureInPicture:
-        return shadow_root.retargeted_picture_in_picture_element().ptr();
     case NodeElement::AssignedSlot:
         break;
     }
@@ -118,43 +69,9 @@ void* web_dom_node_object(Node* node, NodeObject which)
 {
     switch (which) {
     case NodeObject::CustomElementRegistry:
-        if (auto* document = as_if<Document>(*node))
-            return document->custom_element_registry().ptr();
-        if (auto* shadow_root = as_if<ShadowRoot>(*node))
-            return shadow_root->custom_element_registry().ptr();
-        return as<Element>(*node).custom_element_registry().ptr();
-    case NodeObject::StyleSheets:
-        if (auto* document = as_if<Document>(*node))
-            return Bindings::style_sheets(*document).ptr();
-        return Bindings::style_sheets(as<ShadowRoot>(*node)).ptr();
-    case NodeObject::Children:
-        return as<ParentNode>(*node).children().ptr();
-    case NodeObject::ChildNodes:
-        return node->child_nodes().ptr();
+        return HTML::look_up_a_custom_element_registry(*node).ptr();
     case NodeObject::Labels:
         return as<HTML::HTMLElement>(*node).labels().ptr();
-    case NodeObject::CustomStateSet:
-        return static_cast<Bindings::RustInterfaceCell*>(&as<Element>(*node).ensure_custom_state_set());
-    }
-    VERIFY_NOT_REACHED();
-}
-
-GC::Cell* web_dom_node_collection(Node* node, NodeCollection which, bool has_first, FlatPtr first, FlatPtr second)
-{
-    auto& parent_node = as<ParentNode>(*node);
-    switch (which) {
-    case NodeCollection::TagName:
-        return parent_node.get_elements_by_tag_name(Utf16FlyString { Utf16String::from_raw(first) }).ptr();
-    case NodeCollection::TagNameNS: {
-        Optional<Utf16FlyString> namespace_;
-        if (has_first)
-            namespace_ = Utf16FlyString { Utf16String::from_raw(first) };
-        return parent_node.get_elements_by_tag_name_ns(move(namespace_), Utf16FlyString { Utf16String::from_raw(second) }).ptr();
-    }
-    case NodeCollection::ClassName:
-        return parent_node.get_elements_by_class_name(Utf16String::from_raw(first)).ptr();
-    case NodeCollection::Name:
-        return as<Document>(*node).get_elements_by_name(Utf16String::from_raw(first)).ptr();
     }
     VERIFY_NOT_REACHED();
 }
@@ -165,7 +82,7 @@ bool web_dom_parent_node_move_before(RustFFI::HookException* exception, Node* pa
     return completed_normally(*exception, result);
 }
 
-bool web_dom_parent_node_query_selector(RustFFI::HookException* exception, Node* node, FlatPtr raw_selectors, bool all, GC::Cell** result)
+bool web_dom_parent_node_query_selector(RustFFI::HookException* exception, Node* node, FlatPtr raw_selectors, bool all, void** result)
 {
     *result = nullptr;
     auto& parent_node = as<ParentNode>(*node);

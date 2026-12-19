@@ -83,8 +83,11 @@ ProcessManager::ProcessManager()
     , on_process_exceeded_memory_limit([](Process&, u64) { })
     , m_process_monitor(ProcessMonitor([this](pid_t pid, Optional<int> exit_status) {
         auto child_id = m_child_ids_by_pid.get(pid);
-        if (!child_id.has_value())
+        if (!child_id.has_value()) {
+            if (auto on_exit = m_exit_callbacks.take(pid); on_exit.has_value())
+                (*on_exit)();
             return;
+        }
         if (auto process = remove_process(*child_id); process.has_value()) {
             process->save_crash_report(exit_status);
             on_process_exited(process.release_value(), exit_status);
@@ -132,8 +135,10 @@ ChildIdentity ProcessManager::add_process(WebView::Process&& process)
     VERIFY(m_processes.set(child_id, move(process)) == AK::HashSetResult::InsertedNewEntry);
     VERIFY(m_child_ids_by_pid.set(pid, child_id) == AK::HashSetResult::InsertedNewEntry);
     m_statistics.processes.append(make<Core::Platform::ProcessInfo>(pid));
-    if (auto core_process = m_processes.get(child_id)->core_process(); core_process.has_value())
-        m_process_monitor.add_process(*core_process);
+    if (auto core_process = m_processes.get(child_id)->core_process(); core_process.has_value()) {
+        if (auto result = m_process_monitor.add_process(*core_process); result.is_error())
+            warnln("Could not watch process {} for its exit: {}", pid, result.error());
+    }
     return { child_id, pid };
 }
 
@@ -147,6 +152,24 @@ ErrorOr<void> ProcessManager::terminate_child(u64 child_id, Core::Process::Termi
     // NB: The process is still in the table, so its exit has not been handled yet. On POSIX it has not been reaped, so
     //     its PID cannot belong to another process yet. On Windows it is ended through the handle that its record holds.
     return process->terminate(mode);
+}
+
+#if !defined(AK_OS_WINDOWS)
+void ProcessManager::handle_exited_processes()
+{
+    verify_event_loop();
+    m_process_monitor.handle_exited_processes();
+}
+#endif
+
+// A child that is no helper, such as a program that an extension has the browser start. It is reaped with the helpers,
+// so only the callback tells that its PID no longer names it.
+ErrorOr<void> ProcessManager::watch_for_exit(Core::Process const& process, Function<void()> on_exit)
+{
+    verify_event_loop();
+    TRY(m_process_monitor.add_process(process));
+    m_exit_callbacks.set(process.pid(), move(on_exit));
+    return {};
 }
 
 void ProcessManager::for_each_process(Function<void(Process&)> callback)

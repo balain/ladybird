@@ -72,6 +72,24 @@ test("computed property names infer anonymous function names", () => {
     expect(Object.getOwnPropertyDescriptor(object, setterSymbol).set.name).toBe("set []");
 });
 
+test("object accessors get their names from the converted key", () => {
+    let conversions = 0;
+    const key = {
+        [Symbol.toPrimitive]() {
+            ++conversions;
+            return 42n;
+        },
+    };
+    const object = {
+        get [key]() {},
+        set 42n(value) {},
+    };
+    const descriptor = Object.getOwnPropertyDescriptor(object, "42");
+    expect(conversions).toBe(1);
+    expect(descriptor.get.name).toBe("get 42");
+    expect(descriptor.set.name).toBe("set 42");
+});
+
 test("computed property name inference does not leak between evaluations", () => {
     function objectName(key) {
         return { [key]: function () {} }[key].name;
@@ -129,6 +147,41 @@ test("a named class does not pass on the name it would have got to the functions
         },
     } = {};
     expect(Object.getOwnPropertyNames(c.prototype)).toEqual(["constructor", "empty"]);
+});
+
+test("names that are known before the function is created", () => {
+    const arrow = () => {};
+    expect(arrow.name).toBe("arrow");
+
+    const object = {
+        method() {},
+        get g() {
+            return 1;
+        },
+        set s(value) {},
+        get 0() {
+            return 0;
+        },
+    };
+    expect(object.method.name).toBe("method");
+    expect(Object.getOwnPropertyDescriptor(object, "g").get.name).toBe("get g");
+    expect(Object.getOwnPropertyDescriptor(object, "s").set.name).toBe("set s");
+    expect(Object.getOwnPropertyDescriptor(object, "0").get.name).toBe("get 0");
+
+    const { d = function () {} } = {};
+    expect(d.name).toBe("d");
+
+    expect(eval("for (var h = function () {} in {}); h").name).toBe("h");
+
+    class C {
+        x = function () {};
+        #p = function () {};
+        static p(instance) {
+            return instance.#p;
+        }
+    }
+    expect(new C().x.name).toBe("x");
+    expect(C.p(new C()).name).toBe("#p");
 });
 
 test("names of native functions", () => {

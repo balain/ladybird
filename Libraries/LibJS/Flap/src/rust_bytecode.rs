@@ -10,7 +10,7 @@
 //! `Libraries/LibJS/JIT/Rust/build.rs` (the JIT's bytecode decoder) generate
 //! Rust code from interpreter.flap. The pieces they have in common live here so
 //! that there is exactly one implementation of the instruction set loading, the
-//! `Instruction` enum, the encoder and the field readers.
+//! opcode definitions, the encoder and the field readers.
 //!
 //! The generated code expects the including module to provide the operand types
 //! named by `field_type_info()` (`Operand`, `Label`, `IdentifierTableIndex`,
@@ -23,10 +23,9 @@
 use crate::metadata::Field;
 use crate::metadata::InstructionDefinition;
 use crate::metadata::OPERAND_SIZE;
+use crate::metadata::ParameterMode;
 use crate::metadata::Specialization;
-use crate::metadata::SpecializedInstruction;
 use crate::metadata::field_type_info;
-use crate::metadata::user_fields;
 use std::error::Error;
 use std::io::Write;
 use std::path::Path;
@@ -39,8 +38,7 @@ pub struct InstructionSet {
     /// Every opcode, in opcode order. The specialized instructions follow the
     /// handlers they were derived from.
     pub ops: Vec<InstructionDefinition>,
-    pub specializations: Vec<Specialization>,
-    pub specialized_ops: Vec<SpecializedInstruction>,
+    pub(crate) specializations: Vec<Specialization>,
 }
 
 impl InstructionSet {
@@ -48,21 +46,23 @@ impl InstructionSet {
     pub fn load(flap_path: &Path) -> Result<Self, Box<dyn Error>> {
         let content = std::fs::read_to_string(flap_path)
             .map_err(|error| format!("failed to read {}: {error}", flap_path.display()))?;
-        let source_name = flap_path.to_string_lossy();
-        let mut ops = crate::metadata::parse_flap_metadata(&source_name, &content)?;
-        let specializations = crate::metadata::parse_specializations(&source_name, &content)?;
-        crate::validate_specializations(&ops, &specializations)?;
-        let specialized_ops = crate::metadata::derive_specialized_instructions(&ops, &specializations)?;
-        ops.extend(
-            specialized_ops
-                .iter()
-                .map(|specialization| specialization.definition.clone()),
-        );
-        Ok(Self {
-            ops,
-            specializations,
-            specialized_ops,
-        })
+        let unit = crate::CompilationUnit {
+            source: crate::SourceInput {
+                name: &flap_path.to_string_lossy(),
+                contents: &content,
+            },
+            constants: None,
+        };
+        Ok(unit.parse()?.instructions)
+    }
+
+    /// The handlers that can have slow paths, before operand specializations.
+    pub fn base_ops(&self) -> &[InstructionDefinition] {
+        &self.ops[..self.ops.len() - self.specializations.len()]
+    }
+
+    pub fn specializations(&self) -> impl Iterator<Item = (&Specialization, &InstructionDefinition)> {
+        self.specializations.iter().zip(&self.ops[self.base_ops().len()..])
     }
 }
 
@@ -100,7 +100,7 @@ pub fn read_expr_for_type(ty: &str, offset: &str, reader: &str) -> String {
         "u8" => format!("u32::from(bytes[{offset}])"),
         "u16" => format!("{reader}read_u16(bytes, {offset})"),
         "i32" => format!("{reader}read_u32(bytes, {offset}) as i32"),
-        "u32" | "TemplateObjectCacheIndex" | "ObjectPropertyIteratorCacheIndex" | "EnvironmentShapeCacheIndex" => {
+        "u32" | "TemplateObjectCacheIndex" | "ObjectPropertyIteratorCacheIndex" => {
             format!("{reader}read_u32(bytes, {offset})")
         }
         "PropertyLookupCacheIndex"
@@ -117,9 +117,6 @@ pub fn read_expr_for_type(ty: &str, offset: &str, reader: &str) -> String {
             format!("match bytes[{offset}] {{ u8::MAX => None, raw => Some(Operand::from_raw(u32::from(raw))) }}")
         }
         "Label" => format!("Label({reader}read_u32(bytes, {offset}))"),
-        "Optional<Label>" => {
-            format!("if bytes[{offset} + 4] != 0 {{ Some(Label({reader}read_u32(bytes, {offset}))) }} else {{ None }}")
-        }
         "IdentifierTableIndex" => format!("IdentifierTableIndex({reader}read_name_index(bytes, {offset}))"),
         "Optional<IdentifierTableIndex>" => {
             format!("{reader}read_optional_name_index(bytes, {offset}).map(IdentifierTableIndex)")
@@ -132,8 +129,7 @@ pub fn read_expr_for_type(ty: &str, offset: &str, reader: &str) -> String {
         "EnvironmentCoordinate" => format!(
             "EnvironmentCoordinate {{ hops: u32::from(bytes[{offset}]), index: u32::from({reader}read_u16(bytes, {offset} + 1)) }}"
         ),
-        "Builtin" | "Completion::Type" | "IteratorHint" | "EnvironmentMode" | "PutKind" | "ArgumentsKind"
-        | "FunctionNamePrefix" => format!("bytes[{offset}]"),
+        "Builtin" | "GetIteratorMode" | "PutKind" | "ArgumentsKind" => format!("bytes[{offset}]"),
         other => unreachable!("Unknown field type: {other}"),
     }
 }
@@ -141,12 +137,12 @@ pub fn read_expr_for_type(ty: &str, offset: &str, reader: &str) -> String {
 /// Emit `let <field> = <read>;` for every non-array user field of `op`,
 /// reading the instruction that starts at `at`.
 pub fn generate_field_reads(w: &mut impl Write, op: &InstructionDefinition, reader: &str) -> GeneratorResult {
-    for f in user_fields(op) {
+    for f in &op.fields {
         if f.is_array {
             continue;
         }
         let rname = rust_field_name(&f.name);
-        let offset = op.layout.field_offsets.get(&f.name).expect("field offset missing");
+        let offset = f.offset;
         let expr = read_expr_for_type(&f.ty, &format!("at + {offset}"), reader);
         writeln!(w, "            let {rname} = {expr};")?;
     }
@@ -222,20 +218,35 @@ pub fn generate_instruction_length_from_bytes(
         "/// Works out the size of variable-length instructions from their count; for fixed-"
     )?;
     writeln!(w, "/// length instructions, returns the statically-known size.")?;
+    writeln!(w, "#[inline]")?;
     writeln!(
         w,
         "pub fn instruction_length_from_bytes(opcode: u8, bytes: &[u8], at: usize) -> Result<usize, {error}> {{"
     )?;
+    // Bytecode walks need only the size of each instruction. Keep the common case a table lookup,
+    // leaving variable-length instructions and invalid opcodes to the decoder below.
+    let mut lengths = [0u8; 256];
+    for (i, op) in ops.iter().enumerate() {
+        if op.array.is_none() {
+            lengths[i] = u8::try_from(op.fixed_size)?;
+        }
+    }
+    writeln!(w, "    const LENGTHS: [u8; 256] = {lengths:?};")?;
+    writeln!(w, "    let length = LENGTHS[usize::from(opcode)];")?;
+    writeln!(w, "    if length != 0 {{ return Ok(usize::from(length)); }}")?;
+    writeln!(w, "    variable_instruction_length(opcode, bytes, at)")?;
+    writeln!(w, "}}")?;
+    writeln!(w)?;
+    writeln!(
+        w,
+        "fn variable_instruction_length(opcode: u8, bytes: &[u8], at: usize) -> Result<usize, {error}> {{"
+    )?;
     writeln!(w, "    match opcode {{")?;
 
     for (i, op) in ops.iter().enumerate() {
-        if let Some(final_size) = op.layout.size {
-            let op_name = &op.name;
-            writeln!(w, "        {i} => Ok({final_size}), // {op_name}")?;
-        } else {
-            let minimum_length = op.layout.minimum_size;
-            let array = op.array.as_ref().expect("variable op missing array metadata");
-            let count_offset = op.layout.field_offsets[&op.fields[array.count_field_index].name];
+        if let Some(array) = &op.array {
+            let minimum_length = op.fixed_size;
+            let count_offset = op.fields[array.count_field_index].offset;
             let element_size = array.element_size;
             let op_name = &op.name;
             writeln!(w, "        {i} => {{ // {op_name} (variable-length)")?;
@@ -265,43 +276,24 @@ pub fn generate_instruction_length_from_bytes(
     Ok(())
 }
 
-/// How the `Instruction` enum holds the trailing array of an instruction.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ArrayFields {
-    /// A `Vec` of the elements: `Instruction` owns them.
-    Owned,
-    /// A slice of the elements: `Instruction<'a>` borrows them for `'a`.
-    Borrowed,
-}
-
 /// Emit the `Instruction` enum with one variant per opcode. `derives` is the
 /// list of traits to derive, for example `"Debug, Clone"`.
-pub fn generate_instruction_enum(
-    mut w: impl Write,
-    ops: &[InstructionDefinition],
-    derives: &str,
-    arrays: ArrayFields,
-) -> GeneratorResult {
+pub fn generate_instruction_enum(mut w: impl Write, ops: &[InstructionDefinition], derives: &str) -> GeneratorResult {
     writeln!(w, "/// A bytecode instruction with typed fields.")?;
     writeln!(w, "///")?;
     writeln!(w, "/// Each variant corresponds to one instruction definition.")?;
     writeln!(w, "#[derive({derives})]")?;
-    match arrays {
-        ArrayFields::Owned => writeln!(w, "pub enum Instruction {{")?,
-        ArrayFields::Borrowed => writeln!(w, "pub enum Instruction<'a> {{")?,
-    }
+    writeln!(w, "pub enum Instruction<'a> {{")?;
     for op in ops {
-        let fields = user_fields(op);
+        let fields = &op.fields;
         if fields.is_empty() {
             writeln!(w, "    {},", op.name)?;
         } else {
             writeln!(w, "    {} {{", op.name)?;
-            for f in &fields {
+            for f in fields {
                 let info = field_type_info(&f.ty);
                 let r_name = rust_field_name(&f.name);
-                if f.is_array && arrays == ArrayFields::Owned {
-                    writeln!(w, "        {}: Vec<{}>,", r_name, info.rust_type)?;
-                } else if f.is_array {
+                if f.is_array {
                     writeln!(w, "        {}: &'a [{}],", r_name, info.rust_type)?;
                 } else {
                     writeln!(w, "        {}: {},", r_name, info.rust_type)?;
@@ -317,7 +309,7 @@ pub fn generate_instruction_enum(
 
 /// The match pattern for `op` that ignores all of its fields.
 pub fn wildcard_pattern(op: &InstructionDefinition) -> String {
-    if user_fields(op).is_empty() {
+    if op.fields.is_empty() {
         format!("Instruction::{}", op.name)
     } else {
         format!("Instruction::{} {{ .. }}", op.name)
@@ -337,120 +329,6 @@ pub fn generate_opcode_method(mut w: impl Write, ops: &[InstructionDefinition]) 
     Ok(())
 }
 
-/// Emit `Instruction::is_terminator()`. Must be called inside an `impl Instruction`.
-pub fn generate_is_terminator_method(mut w: impl Write, ops: &[InstructionDefinition]) -> GeneratorResult {
-    writeln!(w, "    pub fn is_terminator(&self) -> bool {{")?;
-    writeln!(w, "        matches!(self, ")?;
-    let terminators: Vec<&InstructionDefinition> = ops.iter().filter(|op| op.is_terminator).collect();
-    for (i, op) in terminators.iter().enumerate() {
-        let sep = if i + 1 < terminators.len() { " |" } else { "" };
-        writeln!(w, "            {}{}", wildcard_pattern(op), sep)?;
-    }
-    writeln!(w, "        )")?;
-    writeln!(w, "    }}")?;
-    writeln!(w)?;
-    Ok(())
-}
-
-/// Emit `Instruction::encoded_size()`. Must be called inside an `impl Instruction`.
-pub fn generate_encoded_size_method(mut w: impl Write, ops: &[InstructionDefinition]) -> GeneratorResult {
-    writeln!(w, "    /// Returns the encoded size of this instruction in bytes.")?;
-    writeln!(w, "    pub fn encoded_size(&self) -> usize {{")?;
-    writeln!(w, "        match self {{")?;
-
-    for op in ops {
-        let fields = user_fields(op);
-        let name_fields = name_index_fields(op);
-
-        if !name_fields.is_empty() {
-            // NB: A WideNameIndices before the instruction is part of it.
-            let mut bindings = Vec::new();
-            let mut indices = Vec::new();
-            for field in &fields {
-                let name = rust_field_name(&field.name);
-                if name_fields.iter().any(|name_field| name_field.name == field.name) {
-                    if field.ty.starts_with("Optional<") {
-                        indices.push(format!("{name}.map_or(u32::MAX, |index| index.0)"));
-                    } else {
-                        indices.push(format!("{name}.0"));
-                    }
-                    bindings.push(name);
-                } else if field.is_array {
-                    bindings.push(name);
-                } else {
-                    bindings.push(format!("{name}: _"));
-                }
-            }
-            let size = match (op.layout.size, &op.array) {
-                (Some(size), _) => size.to_string(),
-                (None, Some(array)) => format!(
-                    "{} + {}",
-                    op.layout.minimum_size,
-                    scaled(
-                        &format!("{}.len()", rust_field_name(&op.fields[array.field_index].name)),
-                        array.element_size
-                    )
-                ),
-                (None, None) => unreachable!("variable op missing array metadata"),
-            };
-            writeln!(
-                w,
-                "            Instruction::{} {{ {} }} => {{",
-                op.name,
-                bindings.join(", ")
-            )?;
-            writeln!(
-                w,
-                "                let wide = [{}].into_iter().any(is_wide_name_index);",
-                indices.join(", ")
-            )?;
-            writeln!(
-                w,
-                "                {size} + if wide {{ {WIDE_NAME_INDICES_LENGTH} }} else {{ 0 }}"
-            )?;
-            writeln!(w, "            }}")?;
-        } else if let Some(final_size) = op.layout.size {
-            writeln!(w, "            {} => {final_size},", wildcard_pattern(op))?;
-        } else {
-            let array = op.array.as_ref().expect("variable op missing array metadata");
-            let array_field = &op.fields[array.field_index];
-            let arr_name = rust_field_name(&array_field.name);
-
-            // Bind only the array field
-            let bindings: Vec<String> = fields
-                .iter()
-                .map(|f| {
-                    let rname = rust_field_name(&f.name);
-                    if rname == arr_name {
-                        rname
-                    } else {
-                        format!("{rname}: _")
-                    }
-                })
-                .collect();
-            writeln!(
-                w,
-                "            Instruction::{} {{ {} }} => {{",
-                op.name,
-                bindings.join(", ")
-            )?;
-            writeln!(
-                w,
-                "                {} + {}",
-                op.layout.minimum_size,
-                scaled(&format!("{arr_name}.len()"), array.element_size)
-            )?;
-            writeln!(w, "            }}")?;
-        }
-    }
-
-    writeln!(w, "        }}")?;
-    writeln!(w, "    }}")?;
-    writeln!(w)?;
-
-    Ok(())
-}
-
 /// Emit `Instruction::encode()`, which serializes an instruction into bytes
 /// in the struct layout of its fields. Must be called inside an `impl Instruction`.
 pub fn generate_encode_method(
@@ -458,7 +336,6 @@ pub fn generate_encode_method(
     ops: &[InstructionDefinition],
     method_name: &str,
     encoder_type: &str,
-    arrays: ArrayFields,
 ) -> GeneratorResult {
     writeln!(
         w,
@@ -468,7 +345,7 @@ pub fn generate_encode_method(
     writeln!(w, "        match self {{")?;
 
     for op in ops {
-        let fields = user_fields(op);
+        let fields = &op.fields;
 
         // Generate match arm with field bindings
         if fields.is_empty() {
@@ -481,15 +358,13 @@ pub fn generate_encode_method(
                 op.name,
                 bindings.join(", ")
             )?;
-            if arrays == ArrayFields::Borrowed {
-                for f in fields.iter().filter(|f| f.is_array) {
-                    let name = rust_field_name(&f.name);
-                    writeln!(w, "                let {name} = *{name};")?;
-                }
+            for f in fields.iter().filter(|f| f.is_array) {
+                let name = rust_field_name(&f.name);
+                writeln!(w, "                let {name} = *{name};")?;
             }
         }
 
-        generate_encode_body(&mut w, op)?;
+        generate_encode_body(&mut w, op, None)?;
 
         writeln!(w, "            }}")?;
     }
@@ -508,8 +383,9 @@ const WIDE_NAME_INDICES_LENGTH: usize = 1 + 4 * WIDE_NAME_INDEX_SLOTS;
 
 /// The fields of `op` that hold a name table index, in the order of their slots in a WideNameIndices.
 fn name_index_fields(op: &InstructionDefinition) -> Vec<&Field> {
-    let fields = user_fields(op)
-        .into_iter()
+    let fields = op
+        .fields
+        .iter()
         .filter(|field| matches!(field_type_info(&field.ty).kind, "u32_newtype" | "optional_u32_newtype"))
         .collect::<Vec<_>>();
     assert!(
@@ -521,12 +397,9 @@ fn name_index_fields(op: &InstructionDefinition) -> Vec<&Field> {
 }
 
 /// Emit the statements that encode `op`, whose fields are bound by reference.
-fn generate_encode_body(mut w: impl Write, op: &InstructionDefinition) -> GeneratorResult {
+fn generate_encode_body(mut w: impl Write, op: &InstructionDefinition, destination: Option<&Field>) -> GeneratorResult {
     // The fixed part of the instruction goes through one buffer of its exact size.
-    let fixed_size = match &op.array {
-        Some(array) => array.offset,
-        None => op.layout.size.expect("fixed op missing encoded size"),
-    };
+    let fixed_size = op.fixed_size;
     writeln!(w, "                let mut out = [0u8; {fixed_size}];")?;
     writeln!(w, "                out[0] = OpCode::{} as u8;", op.name)?;
 
@@ -564,13 +437,18 @@ fn generate_encode_body(mut w: impl Write, op: &InstructionDefinition) -> Genera
         writeln!(w, "                }}")?;
     }
 
+    // The destination is relative to the instruction itself, after any WideNameIndices.
+    if let Some(field) = destination {
+        writeln!(w, "                encoder.note_destination(*dst, {});", field.offset)?;
+    }
+
     // NB: Only the user fields get written; the opcode is written above.
     for f in &op.fields {
-        if f.is_array || f.name == "m_type" || f.name == "m_strict" {
+        if f.is_array {
             continue;
         }
         let info = field_type_info(&f.ty);
-        let field_offset = op.layout.field_offsets[&f.name];
+        let field_offset = f.offset;
         assert!(
             field_offset + info.size <= fixed_size,
             "{}: field {} does not fit the fixed part",
@@ -589,7 +467,6 @@ fn generate_encode_body(mut w: impl Write, op: &InstructionDefinition) -> Genera
         }
         emit_field_store(&mut w, &rust_field_name(&f.name), info.kind, field_offset)?;
     }
-    writeln!(w, "                let start = encoder.bytes.len();")?;
     writeln!(w, "                encoder.bytes.extend_from_slice(&out);")?;
 
     // Write trailing array elements
@@ -601,48 +478,34 @@ fn generate_encode_body(mut w: impl Write, op: &InstructionDefinition) -> Genera
         writeln!(w, "                for item in {rname} {{")?;
         emit_field_write(&mut w, "item", info.kind)?;
         writeln!(w, "                }}")?;
-        writeln!(
-            w,
-            "                let target = {} + {};",
-            op.layout.minimum_size,
-            scaled(&format!("{rname}.len()"), array.element_size)
-        )?;
-        writeln!(w, "                encoder.bytes.resize(start + target, 0);")?;
-    } else {
-        writeln!(w, "                let _ = start;")?;
     }
 
     Ok(())
 }
 
-/// Emit a module with a plain struct for every instruction, for code that knows which instruction it writes: the fields
-/// are those of `Instruction`, with a slice for a trailing array, so writing one takes no allocation and no enum.
-/// `specializable_operands` names the operands of an instruction whose value may select a specialized form.
+/// Emit a module with a plain struct for every instruction, for code that knows which instruction it writes. A trailing
+/// array is a slice. Its length supplies the count field in the encoded instruction.
 pub fn generate_typed_instructions(
     mut w: impl Write,
     ops: &[InstructionDefinition],
     module_name: &str,
     encoder_type: &str,
-    specializable_operands: &dyn Fn(&str) -> Vec<String>,
+    generate_specializations: impl Fn(&mut dyn Write, &InstructionDefinition) -> GeneratorResult,
 ) -> GeneratorResult {
     writeln!(w, "pub mod {module_name} {{")?;
     writeln!(w, "use super::*;")?;
     writeln!(w)?;
     writeln!(w, "pub trait TypedInstruction {{")?;
-    writeln!(w, "    const OPCODE: OpCode;")?;
-    writeln!(w, "    const IS_TERMINATOR: bool;")?;
-    writeln!(
-        w,
-        "    /// Whether an operand that is a constant may select a specialized form."
-    )?;
-    writeln!(w, "    fn may_specialize(&self) -> bool;")?;
+    writeln!(w, "    const CAN_FALL_THROUGH: bool;")?;
+    writeln!(w, "    #[inline(always)]")?;
+    writeln!(w, "    fn for_each_label(&self, _visit: impl FnMut(Label)) {{}}")?;
     writeln!(w, "    fn encode(&self, encoder: &mut {encoder_type});")?;
-    writeln!(w, "    fn to_instruction(&self) -> Instruction;")?;
     writeln!(w, "}}")?;
+    writeln!(w, "pub trait WithDestination: TypedInstruction {{}}")?;
     writeln!(w)?;
     for op in ops {
-        let fields = user_fields(op);
-        let has_array = fields.iter().any(|f| f.is_array);
+        let fields = op.typed_fields().collect::<Vec<_>>();
+        let has_array = op.array.is_some();
         let lifetime = if has_array { "<'a>" } else { "" };
         let anonymous_lifetime = if has_array { "<'_>" } else { "" };
         writeln!(w, "#[derive(Clone, Copy)]")?;
@@ -662,51 +525,47 @@ pub fn generate_typed_instructions(
             writeln!(w, "}}")?;
         }
         writeln!(w, "impl TypedInstruction for {}{anonymous_lifetime} {{", op.name)?;
-        writeln!(w, "    const OPCODE: OpCode = OpCode::{};", op.name)?;
-        writeln!(w, "    const IS_TERMINATOR: bool = {};", op.is_terminator)?;
-        let operands = specializable_operands(&op.name);
-        writeln!(w, "    #[inline(always)]")?;
-        if operands.is_empty() {
-            writeln!(w, "    fn may_specialize(&self) -> bool {{ false }}")?;
-        } else {
-            let tests = operands
-                .iter()
-                .map(|operand| format!("self.{operand}.is_constant()"))
-                .collect::<Vec<_>>();
-            writeln!(w, "    fn may_specialize(&self) -> bool {{ {} }}", tests.join(" || "))?;
+        writeln!(w, "    const CAN_FALL_THROUGH: bool = {};", op.can_fall_through())?;
+        let mut labels = fields.iter().filter(|field| field.ty == "Label").peekable();
+        if labels.peek().is_some() {
+            writeln!(w, "    #[inline(always)]")?;
+            writeln!(w, "    fn for_each_label(&self, mut visit: impl FnMut(Label)) {{")?;
+            for field in labels {
+                let name = rust_field_name(&field.name);
+                if field.is_array {
+                    writeln!(w, "        self.{name}.iter().copied().for_each(&mut visit);")?;
+                } else {
+                    writeln!(w, "        visit(self.{name});")?;
+                }
+            }
+            writeln!(w, "    }}")?;
         }
         writeln!(w, "    #[inline(always)]")?;
         writeln!(w, "    fn encode(&self, encoder: &mut {encoder_type}) {{")?;
+        generate_specializations(&mut w, op)?;
         if !fields.is_empty() {
             let bindings: Vec<String> = fields.iter().map(|f| rust_field_name(&f.name)).collect();
             writeln!(w, "                let Self {{ {} }} = self;", bindings.join(", "))?;
-            for f in fields.iter().filter(|f| f.is_array) {
-                let name = rust_field_name(&f.name);
+            if let Some(array) = &op.array {
+                let field = &op.fields[array.field_index];
+                let name = rust_field_name(&field.name);
+                let count = rust_field_name(&op.fields[array.count_field_index].name);
                 writeln!(w, "                let {name} = *{name};")?;
+                if field.ty == "Operand" {
+                    writeln!(w, "                assert!({name}.len() <= MAX_OPERAND_LIST_LENGTH);")?;
+                }
+                writeln!(w, "                let {count} = &crate::u32_from_usize({name}.len());")?;
             }
         }
-        generate_encode_body(&mut w, op)?;
-        writeln!(w, "    }}")?;
-        writeln!(w, "    #[inline(always)]")?;
-        writeln!(w, "    fn to_instruction(&self) -> Instruction {{")?;
-        if fields.is_empty() {
-            writeln!(w, "        Instruction::{}", op.name)?;
-        } else {
-            let values: Vec<String> = fields
-                .iter()
-                .map(|f| {
-                    let name = rust_field_name(&f.name);
-                    if f.is_array {
-                        format!("{name}: self.{name}.to_vec()")
-                    } else {
-                        format!("{name}: self.{name}")
-                    }
-                })
-                .collect();
-            writeln!(w, "        Instruction::{} {{ {} }}", op.name, values.join(", "))?;
-        }
+        let destination = op.fields.iter().find(|field| {
+            field.name == "m_dst" && field.ty == "Operand" && !field.is_array && field.mode == ParameterMode::Out
+        });
+        generate_encode_body(&mut w, op, destination)?;
         writeln!(w, "    }}")?;
         writeln!(w, "}}")?;
+        if destination.is_some() {
+            writeln!(w, "impl WithDestination for {}{anonymous_lifetime} {{}}", op.name)?;
+        }
     }
     writeln!(w, "}}")?;
     writeln!(w)?;
@@ -745,14 +604,6 @@ fn emit_field_store(mut w: impl Write, name: &str, kind: &str, offset: usize) ->
         "label" => {
             writeln!(w, "{prefix}encoder.note_label({offset});")?;
             writeln!(w, "{prefix}{}", store(&format!("{name}.0.to_ne_bytes()"), 4))?;
-        }
-        "optional_label" => {
-            // Optional<Label> layout: u32 value, then bool has_value.
-            writeln!(w, "{prefix}if let Some(lbl) = {name} {{")?;
-            writeln!(w, "{prefix}    encoder.note_label({offset});")?;
-            writeln!(w, "{prefix}    {}", store("lbl.0.to_ne_bytes()", 4))?;
-            writeln!(w, "{prefix}    out[{}] = 1;", offset + 4)?;
-            writeln!(w, "{prefix}}}")?;
         }
         "cache_index" => writeln!(
             w,

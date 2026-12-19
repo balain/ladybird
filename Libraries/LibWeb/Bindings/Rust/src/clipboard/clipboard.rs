@@ -24,11 +24,11 @@ use crate::bindings::interface::{
     Interface, Ref, Wrappable, allocate, implementation_if, with_temporary_execution_context,
     with_temporary_execution_context_and_callbacks, wrap,
 };
-use crate::bindings::promise::{
-    TaskSource, WebIdlPromise, create_promise, deferred_invoke, promise_realm, queue_a_global_task, react_to_promise,
-    reject_promise_with_exception, resolve_promise, spin_until_promise_is_settled,
-};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::promise::{TaskSource, deferred_invoke, queue_a_global_task, spin_until_promise_is_settled};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::with_call_context;
+use crate::bindings::world::{self, StoredPromise};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::clipboard::clipboard_item::{ClipboardItem, Representation};
 use crate::file_api::blob::{AnyBlob, Blob};
 use crate::file_api::file::File;
@@ -49,7 +49,7 @@ unsafe extern "C" {
     ) -> bool;
 
     /// Calls the steps with the request and the system clipboard data, a Vector<SystemClipboardItem>, once the UI
-    /// process hands it over.
+    /// process hands it over, or with null if the Window may not read the system clipboard.
     fn web_clipboard_request_system_clipboard_data(
         window: *mut c_void,
         request: *mut c_void,
@@ -68,6 +68,10 @@ unsafe extern "C" {
         representations: ak::Span<'_, SystemClipboardRepresentationAbi<'_>>,
         presentation_style: ak::Span<'_, u8>,
     );
+
+    /// Whether the embedder lets the associated Document of the Window read the system clipboard, or write it if
+    /// `write`, without the user's activation.
+    fn web_clipboard_access_granted_by_embedder(window: *mut c_void, write: bool) -> bool;
 }
 
 // https://w3c.github.io/clipboard-apis/#system-clipboard-representation
@@ -271,6 +275,13 @@ fn check_clipboard_read_permission(realm: Gc<Realm>, is_running_from_paste: bool
 
     let window = relevant_window(realm);
 
+    // INTEROP: A document that the embedder grants clipboard access, as other browsers grant the pages of an extension
+    //          with the permission to read the clipboard, reads it with no gesture and no "Paste" element.
+    // SAFETY: The Window is live.
+    if unsafe { web_clipboard_access_granted_by_embedder(window.as_ptr(), false) } {
+        return ClipboardReadPermission::Granted;
+    }
+
     // NB: "This API must not be available unless the script is executing in the context of a document that has focus."
     //     https://w3c.github.io/clipboard-apis/#privacy-async
     if !window.associated_document().has_focus() {
@@ -304,8 +315,17 @@ fn check_clipboard_write_permission(realm: Gc<Realm>) -> bool {
     //       the Permissions spec. So this partially implements the proposed update:
     //       https://pr-preview.s3.amazonaws.com/w3c/clipboard-apis/pull/164.html#write-permission
 
+    let window = relevant_window(realm);
+
+    // INTEROP: A document that the embedder grants clipboard access, as other browsers grant the pages of an extension
+    //          with the permission to write the clipboard, writes it with no gesture.
+    // SAFETY: The Window is live.
+    if unsafe { web_clipboard_access_granted_by_embedder(window.as_ptr(), true) } {
+        return true;
+    }
+
     // 1. Let hasGesture be true if the relevant global object of this has transient activation, false otherwise.
-    let has_gesture = relevant_window(realm).has_transient_activation();
+    let has_gesture = window.has_transient_activation();
 
     // 2. If hasGesture then,
     if has_gesture {
@@ -318,15 +338,15 @@ fn check_clipboard_write_permission(realm: Gc<Realm>) -> bool {
     false
 }
 
-fn queue_a_permission_denial(vm: &Vm, realm: Gc<Realm>, promise: WebIdlPromise, message: &'static str) {
+fn queue_a_permission_denial(vm: &Vm, realm: Gc<Realm>, promise: StoredPromise, message: &'static str) {
     queue_a_global_task(
         vm,
         realm.global_object(),
         TaskSource::Permissions,
         (promise, message),
         |vm, (promise, message)| {
-            with_temporary_execution_context(promise_realm(promise), || {
-                reject_promise_with_exception(vm, promise, not_allowed_error(message));
+            with_temporary_execution_context(promise.realm(), || {
+                promise.reject_with_exception(vm, not_allowed_error(message));
             });
         },
     );
@@ -344,7 +364,7 @@ pub(crate) struct ClipboardUnsanitizedFormats {
 #[derive(Trace)]
 struct ReadRequest {
     realm: Gc<Realm>,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
     formats: ClipboardUnsanitizedFormats,
 }
 
@@ -357,7 +377,7 @@ impl EmbedderValue for ReadRequest {
 #[derive(Trace)]
 struct ReadTextRequest {
     realm: Gc<Realm>,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
 }
 
 static READ_TEXT_REQUEST_CLASS: EmbedderClass<ReadTextRequest> = EmbedderClass::new("ClipboardReadTextRequest");
@@ -388,7 +408,7 @@ impl EmbedderValue for ReadItems {
 #[derive(Trace)]
 struct WriteData {
     realm: Gc<Realm>,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
     data: Vec<Ref<ClipboardItem>>,
 }
 
@@ -401,7 +421,7 @@ impl EmbedderValue for WriteData {
 #[derive(Trace)]
 struct ItemList {
     realm: Gc<Realm>,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
     blobs: GcRefCell<Vec<AnyBlob>>,
 }
 
@@ -447,8 +467,8 @@ impl Clipboard {
     // https://w3c.github.io/clipboard-apis/#dom-clipboard-read
     pub(crate) fn read(
         &self,
-        cx: &mut CallContext,
-        promise: WebIdlPromise,
+        cx: &BrandedCallContext<'_>,
+        promise: StoredPromise,
         formats: ClipboardUnsanitizedFormats,
     ) -> WebIdlResult<()> {
         let vm = cx.vm();
@@ -489,12 +509,11 @@ impl Clipboard {
 
             // 3. Let data be the system clipboard data.
             // NB: A read running as a result of a paste of the system clipboard reads the data being pasted.
-            if result == ClipboardReadPermission::Granted {
-                read_steps_with_data(
-                    vm,
-                    request,
-                    pasted_data.expect("a read granted as a result of a paste has its data"),
-                );
+            // NB: A read that the embedder grants outside a paste reads the system clipboard data from the Hub.
+            if result == ClipboardReadPermission::Granted
+                && let Some(pasted_data) = pasted_data
+            {
+                read_steps_with_data(vm, request, pasted_data);
                 return;
             }
 
@@ -506,7 +525,7 @@ impl Clipboard {
     }
 
     // https://w3c.github.io/clipboard-apis/#dom-clipboard-readtext
-    pub(crate) fn read_text(&self, cx: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
+    pub(crate) fn read_text(&self, cx: &BrandedCallContext<'_>, promise: StoredPromise) -> WebIdlResult<()> {
         let vm = cx.vm();
         let realm = cx.realm();
 
@@ -532,12 +551,11 @@ impl Clipboard {
 
             // 3. Let data be a copy of the system clipboard data.
             // NB: A read running as a result of a paste of the system clipboard reads the data being pasted.
-            if result == ClipboardReadPermission::Granted {
-                read_text_steps_with_data(
-                    vm,
-                    request,
-                    pasted_data.expect("a read granted as a result of a paste has its data"),
-                );
+            // NB: A read that the embedder grants outside a paste reads the system clipboard data from the Hub.
+            if result == ClipboardReadPermission::Granted
+                && let Some(pasted_data) = pasted_data
+            {
+                read_text_steps_with_data(vm, request, pasted_data);
                 return;
             }
 
@@ -551,8 +569,8 @@ impl Clipboard {
     // https://w3c.github.io/clipboard-apis/#dom-clipboard-write
     pub(crate) fn write(
         &self,
-        cx: &mut CallContext,
-        promise: WebIdlPromise,
+        cx: &BrandedCallContext<'_>,
+        promise: StoredPromise,
         data: MarkedVec<'_, Ref<ClipboardItem>>,
     ) -> WebIdlResult<()> {
         let vm = cx.vm();
@@ -595,8 +613,8 @@ impl Clipboard {
     // https://w3c.github.io/clipboard-apis/#dom-clipboard-writetext
     pub(crate) fn write_text(
         &self,
-        cx: &mut CallContext,
-        promise: WebIdlPromise,
+        cx: &BrandedCallContext<'_>,
+        promise: StoredPromise,
         data: Utf16String,
     ) -> WebIdlResult<()> {
         let vm = cx.vm();
@@ -646,7 +664,7 @@ impl Clipboard {
 
                     // 6. Resolve p.
                     with_temporary_execution_context(realm, || {
-                        resolve_promise(vm, promise, Value::UNDEFINED);
+                        promise.resolve(vm, world::Value::UNDEFINED);
                     });
                 },
             );
@@ -671,20 +689,22 @@ fn request_system_clipboard_data<T: EmbedderValue>(
 unsafe fn requested_data_arguments<'a, T: EmbedderValue>(
     request: *mut c_void,
     system_clipboard_data: *const c_void,
-) -> (&'a Vm, Gc<EmbedderCell<T>>, Vec<SystemClipboardItem>) {
+) -> (&'a Vm, Gc<EmbedderCell<T>>, Option<Vec<SystemClipboardItem>>) {
     let mut data = Vec::new();
-    // SAFETY: The caller passes live pointers, and the list outlives the call.
+    // SAFETY: The caller passes live pointers or a null list, and the list outlives the call.
     unsafe {
-        web_clipboard_for_each_system_clipboard_item(
-            system_clipboard_data,
-            (&raw mut data).cast(),
-            on_system_clipboard_item,
-            on_system_clipboard_representation,
-        );
+        if !system_clipboard_data.is_null() {
+            web_clipboard_for_each_system_clipboard_item(
+                system_clipboard_data,
+                (&raw mut data).cast(),
+                on_system_clipboard_item,
+                on_system_clipboard_representation,
+            );
+        }
         (
             crate::bindings::cpp_cell::vm_of_cell(request),
             Gc::from_non_null(NonNull::new(request.cast()).expect("LibWeb passes the request")),
-            data,
+            (!system_clipboard_data.is_null()).then_some(data),
         )
     }
 }
@@ -692,20 +712,20 @@ unsafe fn requested_data_arguments<'a, T: EmbedderValue>(
 unsafe extern "C" fn read_with_requested_data(request: *mut c_void, data: *const c_void) {
     // SAFETY: LibWeb passes the request that read() made and the data.
     let (vm, request, data) = unsafe { requested_data_arguments::<ReadRequest>(request, data) };
-    if data.is_empty() {
+    let Some(data) = data else {
         queue_a_permission_denial(vm, request.realm, request.promise, READING_IS_NOT_ALLOWED);
         return;
-    }
+    };
     read_steps_with_data(vm, request, data);
 }
 
 unsafe extern "C" fn read_text_with_requested_data(request: *mut c_void, data: *const c_void) {
     // SAFETY: LibWeb passes the request that readText() made and the data.
     let (vm, request, data) = unsafe { requested_data_arguments::<ReadTextRequest>(request, data) };
-    if data.is_empty() {
+    let Some(data) = data else {
         queue_a_permission_denial(vm, request.realm, request.promise, READING_IS_NOT_ALLOWED);
         return;
-    }
+    };
     read_text_steps_with_data(vm, request, data);
 }
 
@@ -750,7 +770,7 @@ fn read_steps_with_data(vm: &Vm, request: Gc<EmbedderCell<ReadRequest>>, data: V
                     is_custom: false,
 
                     // 5. Set representation’s data to a new promise in realm.
-                    data: create_promise(vm, realm),
+                    data: StoredPromise::create(vm, realm),
                 };
 
                 // 6. Append representation to item’s list of representations.
@@ -809,11 +829,12 @@ fn read_steps_with_data(vm: &Vm, request: Gc<EmbedderCell<ReadRequest>>, data: V
                 }
 
                 // 3. Resolve p with clipboardItems.
-                let cx = CallContext::new(vm, realm);
-                let clipboard_items =
-                    rooted_sequence_to_js(&cx, clipboard_items, |item| Ok(Value::from_object(wrap(&cx, *item))))
-                        .expect("converting clipboard items does not throw");
-                resolve_promise(vm, items.request.promise, clipboard_items);
+                with_call_context(vm, realm, |cx| {
+                    let clipboard_items =
+                        rooted_sequence_to_js(cx, clipboard_items, |item| Ok(Value::from_object(wrap(cx, *item))))
+                            .expect("converting clipboard items does not throw");
+                    items.request.promise.resolve(vm, clipboard_items);
+                });
             });
         });
     });
@@ -870,16 +891,15 @@ fn read_text_steps_with_data(vm: &Vm, request: Gc<EmbedderCell<ReadTextRequest>>
 
                             let (string, _, _) = encoding_rs::UTF_8.decode(&system_clipboard_representation.data);
                             let string = PrimitiveString::create(vm, Utf16String::from_utf8(&string));
-                            resolve_promise(vm, promise, Value::from_string(string));
+                            promise.resolve(vm, Value::from_string(string));
                             return;
                         }
                     }
                 }
 
                 // 2. Reject p with "NotFoundError" DOMException in realm.
-                reject_promise_with_exception(
+                promise.reject_with_exception(
                     vm,
-                    promise,
                     Exception::Dom(
                         "NotFoundError",
                         Utf16String::from_utf8("Did not find a text item in the system clipboard"),
@@ -923,19 +943,18 @@ fn write_task(vm: &Vm, data: Gc<EmbedderCell<WriteData>>) {
             let representation_data_promise = representation.data;
 
             // 2. React to representationDataPromise:
-            let reaction = react_to_promise(
+            let reaction = representation_data_promise.react(
                 vm,
-                representation_data_promise,
                 (item_list, clipboard_item, index),
                 // 1. If representationDataPromise was fulfilled with value v, then:
                 Some(|cx, (item_list, clipboard_item, index), value| {
                     let vm = cx.vm();
 
                     // 1. If v is a DOMString, then follow the below steps:
-                    if value.is_string() {
+                    if value.raw().is_string() {
                         // 1. Let dataAsBytes be the result of UTF-8 encoding v.
                         let data_as_bytes =
-                            String::from_utf16_lossy(&value.as_string().utf16_string().to_utf16()).into_bytes();
+                            String::from_utf16_lossy(&value.raw().as_string().utf16_string().to_utf16()).into_bytes();
 
                         // 2. Let blobData be a Blob created using dataAsBytes with its type set to representation’s MIME type.
                         let mime_type = clipboard_item
@@ -949,23 +968,22 @@ fn write_task(vm: &Vm, data: Gc<EmbedderCell<WriteData>>) {
                         item_list.blobs.borrow_mut(vm).push(AnyBlob::Blob(blob_data));
                     }
                     // 2. If v is a Blob, then add v to itemList.
-                    else if value.is_object()
-                        && let Some(blob) = clipboard_item_data_blob(value)
+                    else if value.raw().is_object()
+                        && let Some(blob) = clipboard_item_data_blob(value.raw())
                     {
                         item_list.blobs.borrow_mut(vm).push(blob);
                     }
 
-                    Ok(Value::UNDEFINED)
+                    Ok(world::Value::UNDEFINED)
                 }),
                 // 2. If representationDataPromise was rejected, then:
                 Some(|cx, (item_list, _, _), reason| {
                     let vm = cx.vm();
                     with_temporary_execution_context(item_list.realm, || {
                         // 1. Reject p with "NotAllowedError" DOMException in realm.
-                        let reason = reason.to_utf16_string_without_side_effects();
-                        reject_promise_with_exception(
+                        let reason = reason.raw().to_utf16_string_without_side_effects();
+                        item_list.promise.reject_with_exception(
                             vm,
-                            item_list.promise,
                             Exception::Dom(
                                 "NotAllowedError",
                                 Utf16String::from_utf8(&format!(
@@ -979,17 +997,18 @@ fn write_task(vm: &Vm, data: Gc<EmbedderCell<WriteData>>) {
                     // 2. Abort these steps.
                     // NOTE: This is handled below.
 
-                    Ok(Value::UNDEFINED)
+                    Ok(world::Value::UNDEFINED)
                 }),
             );
 
             // FIXME: Spec issue: The spec assumes the reaction steps above occur synchronously. This is never
             //        the case; even if the promise is already settled, the reaction jobs are queued as microtasks.
             //        https://github.com/w3c/clipboard-apis/issues/237
-            spin_until_promise_is_settled(reaction);
+            spin_until_promise_is_settled(reaction.raw());
 
             // NB: The reaction promise is fulfilled even when the steps above abort, so check representationDataPromise.
             if representation_data_promise
+                .raw()
                 .promise()
                 .downcast::<Promise>()
                 .expect("a representation's data is a Promise")
@@ -1008,9 +1027,8 @@ fn write_task(vm: &Vm, data: Gc<EmbedderCell<WriteData>>) {
             // 2. If type is not in the mandatory data types or optional data types list, then reject p with
             //    "NotAllowedError" DOMException in realm and abort these steps.
             if !ClipboardItem::supports_type(r#type) {
-                reject_promise_with_exception(
+                promise.reject_with_exception(
                     vm,
-                    promise,
                     Exception::Dom(
                         "NotAllowedError",
                         Utf16String::from_utf8(&format!(
@@ -1041,5 +1059,5 @@ fn write_task(vm: &Vm, data: Gc<EmbedderCell<WriteData>>) {
     }
 
     // 5. Resolve p.
-    resolve_promise(vm, promise, Value::UNDEFINED);
+    promise.resolve(vm, world::Value::UNDEFINED);
 }

@@ -1,0 +1,77 @@
+<!doctype html>
+<script src="../include.js"></script>
+<script>
+    // An extension page sees the events of its requests that are not for blocking listeners: the headers that went out,
+    // the start of the response, a redirect, a request for authentication, the end of a request, an error, a request
+    // that the page stopped, a redirect that the page does not follow, one that it stops before it ends, and the
+    // redirect of a frame to another site.
+    promiseTest(async () => {
+        const server = httpTestServer();
+        const echo = async (path, status, headers = {}, options = {}) => {
+            const url = new URL(
+                await server.createEcho("GET", path, {
+                    ...options,
+                    status,
+                    headers: {
+                        "Access-Control-Allow-Origin": "*",
+                        "Cache-Control": "no-store",
+                        "Content-Type": "text/plain",
+                        ...headers,
+                    },
+                    body: "body",
+                })
+            );
+            url.hostname = "a.webrequest.localhost";
+            return url.href;
+        };
+        const urls = {};
+        urls.completed = await echo("/events-completed", 200);
+        urls.target = await echo("/events-target", 200);
+        // NB: The server holds the rest of the body of the redirect until the test ends, so the page follows the redirect
+        //     and stops its load before the load ends.
+        const redirectToken = `events-redirect-${crypto.randomUUID()}`;
+        urls.redirect = `${await echo("/events-redirect", 302, { Location: urls.target })}?chunks=2,2&chunk_unblock_tokens=${redirectToken}`;
+        // NB: The load of this redirect may end before or after the page follows it.
+        urls.endedTarget = await echo("/events-ended-target", 200);
+        urls.ended = await echo("/events-ended", 302, { Location: urls.endedTarget });
+        urls.auth = await echo("/events-auth", 401, { "WWW-Authenticate": 'Basic realm="events"' });
+        // NB: The background page of the extension cancels this request.
+        urls.blocked = await echo("/blocked-events", 200);
+        // NB: Nothing listens on port 2, which fetches may use. The path is that of an echo of this copy of the test, as
+        //     other copies may run at the same time.
+        urls.refused = `http://a.webrequest.localhost:2${new URL(urls.completed).pathname}-refused`;
+        const token = `events-aborted-${crypto.randomUUID()}`;
+        urls.aborted = await echo("/events-aborted", 200, {}, { wait_for_unblock: token });
+        urls.held = await echo("/events-held", 200);
+        urls.manualTarget = await echo("/events-manual-target", 200);
+        urls.manual = await echo("/events-manual", 302, { Location: urls.manualTarget });
+        // NB: The server holds the rest of the body of this redirect until the test ends, so the page stops its load.
+        urls.manualStopped = `${await echo("/events-manual-stopped", 302, { Location: urls.manualTarget })}?chunks=2,2&chunk_unblock_tokens=${redirectToken}`;
+        // NB: The pages of extensions are secure contexts, so the frame loads over HTTPS.
+        const secure = async (path, hostname, status, headers) => {
+            const url = new URL(await echo(path, status, headers));
+            url.protocol = "https:";
+            url.port = internals.getHttpsEchoServerPort();
+            url.hostname = hostname;
+            return url.href;
+        };
+        urls.frameTarget = await secure("/events-frame-target", "b.webrequest.localhost", 200, {
+            "Content-Type": "text/html",
+        });
+        urls.frame = await secure("/events-frame", "a.webrequest.localhost", 302, { Location: urls.frameTarget });
+
+        const report = new Promise(resolve =>
+            addEventListener("message", event => {
+                if (Array.isArray(event.data)) resolve(event.data);
+            })
+        );
+        const iframe = document.createElement("iframe");
+        iframe.src = `moz-extension://c0ffee00-0000-4000-8000-000000000001/war/web-request-events-page.html#${encodeURIComponent(JSON.stringify(urls))}`;
+        document.body.appendChild(iframe);
+        await server.waitForRequest(urls.aborted);
+        iframe.contentWindow.postMessage("abort", "*");
+        for (const line of await report) println(line);
+        await fetch(`${server.baseURL}/unblock/${token}`);
+        await fetch(`${server.baseURL}/unblock/${redirectToken}`);
+    });
+</script>

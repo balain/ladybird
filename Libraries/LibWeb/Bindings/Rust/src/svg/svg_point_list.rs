@@ -9,9 +9,9 @@
 use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::{Trace, Vm};
 use libweb_rust::parse_svg_points;
-use libweb_rust::typed_om::serialize_a_number;
+use libweb_rust::typed_om::serialize_a_number_with_six_fraction_digits;
 
-use crate::bindings::interface::{Inherits, InterfaceCell, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
 use crate::dom::element::CppElement;
 use crate::geometry::dom_point::DOMPoint;
 use crate::svg::svg_list::{SVGList, SVGListInterface, svg_list_members, synchronize_items};
@@ -34,7 +34,8 @@ impl SVGListInterface for SVGPointList {
     fn copy_if_not_detached(this: &Ref<Self>, vm: &Vm, point: Ref<DOMPoint>) -> Ref<DOMPoint> {
         // FIXME: A DOMPoint does not know which list it is an element of, so only a point that is an element of this
         //        list is known not to be detached. Also copy a point that is an element of another list.
-        if !this.list.contains(&point) {
+        // NB: The current translate point object of an svg element is not detached either.
+        if !this.list.contains(&point) && !point.is_current_translate() {
             return point;
         }
 
@@ -60,9 +61,9 @@ impl SVGListInterface for SVGPointList {
                 serialization.push(' ');
             }
             let [x, y, ..] = point.parent().coordinates();
-            serialize_a_number(&mut serialization, x);
+            serialize_a_number_with_six_fraction_digits(&mut serialization, x);
             serialization.push(',');
-            serialize_a_number(&mut serialization, y);
+            serialize_a_number_with_six_fraction_digits(&mut serialization, y);
         }
         Utf16String::from_utf8(&serialization)
     }
@@ -86,7 +87,7 @@ impl SVGPointList {
     }
 
     // https://svgwg.org/svg2-draft/types.html#TermSynchronizeList
-    fn synchronize(this: &Ref<Self>, vm: &Vm) {
+    pub(crate) fn synchronize(this: &Ref<Self>, vm: &Vm) {
         // NB: The list does not need to be synchronized with a value that it has just reserialized itself.
         if this.list.is_reserializing() {
             return;
@@ -106,11 +107,4 @@ impl SVGPointList {
             |item, [x, y]| item.set_x_and_y(f64::from(*x), f64::from(*y)),
         );
     }
-}
-
-/// https://svgwg.org/svg2-draft/types.html#SynchronizingReflectedValues
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_svg_point_list_synchronize(list: &InterfaceCell) {
-    let vm = list.vm();
-    SVGPointList::synchronize(&list.object::<SVGPointList>(), vm);
 }

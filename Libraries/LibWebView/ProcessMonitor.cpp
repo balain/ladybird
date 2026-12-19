@@ -19,20 +19,27 @@ ProcessMonitor::ProcessMonitor(Function<void(pid_t, Optional<int> exit_status)> 
 {
 #if !defined(AK_OS_WINDOWS)
     m_signal_handle = Core::EventLoop::register_signal(SIGCHLD, [this](int) {
-        auto result = Core::System::waitpid(-1, WNOHANG);
-        while (!result.is_error() && result.value().pid > 0) {
-            auto& [pid, status] = result.value();
-            if (m_monitored_processes.contains(pid)) {
-                if (WIFEXITED(status) || WIFSIGNALED(status)) {
-                    m_monitored_processes.remove(pid);
-                    m_on_process_exit(pid, status);
-                }
-            }
-            result = Core::System::waitpid(-1, WNOHANG);
-        }
+        handle_exited_processes();
     });
 #endif
 }
+
+#if !defined(AK_OS_WINDOWS)
+void ProcessMonitor::handle_exited_processes()
+{
+    auto result = Core::System::waitpid(-1, WNOHANG);
+    while (!result.is_error() && result.value().pid > 0) {
+        auto& [pid, status] = result.value();
+        if (m_monitored_processes.contains(pid)) {
+            if (WIFEXITED(status) || WIFSIGNALED(status)) {
+                m_monitored_processes.remove(pid);
+                m_on_process_exit(pid, status);
+            }
+        }
+        result = Core::System::waitpid(-1, WNOHANG);
+    }
+}
+#endif
 
 ProcessMonitor::~ProcessMonitor()
 {
@@ -45,11 +52,11 @@ ProcessMonitor::~ProcessMonitor()
 #endif
 }
 
-void ProcessMonitor::add_process(Core::Process const& process)
+ErrorOr<void> ProcessMonitor::add_process(Core::Process const& process)
 {
     auto pid = process.pid();
     if (m_monitored_processes.set(pid, AK::HashSetExistingEntryBehavior::Keep) != AK::HashSetResult::InsertedNewEntry)
-        return;
+        return {};
 
 #if defined(AK_OS_WINDOWS)
     auto result = Core::EventLoop::register_process(process, [this](pid_t pid, Optional<int> exit_code) {
@@ -57,10 +64,11 @@ void ProcessMonitor::add_process(Core::Process const& process)
         m_on_process_exit(pid, exit_code);
     });
     if (result.is_error()) {
-        warnln("Could not watch process {} for its exit: {}", pid, result.error());
         m_monitored_processes.remove(pid);
+        return result.release_error();
     }
 #endif
+    return {};
 }
 
 }

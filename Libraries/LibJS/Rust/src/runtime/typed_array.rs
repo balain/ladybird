@@ -29,6 +29,7 @@ use crate::runtime::array_buffer::{
 use crate::runtime::array_iterator::packed_array_iteration_is_unobservable;
 use crate::runtime::byte_length::{ByteLength, ByteLengthSlot};
 use crate::runtime::canonical_index::{CanonicalIndex, CanonicalIndexType};
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::{ErrorKind, RangeError};
 use crate::runtime::error_types::{AkDouble, ErrorType};
@@ -135,6 +136,13 @@ pub struct TypedArrayBaseStorage {
 pub static TYPED_ARRAY_BASE_METHODS: ObjectMethods = ObjectMethods {
     internal_prevent_extensions: TypedArrayBase::internal_prevent_extensions,
     internal_get_own_property: TypedArrayBase::internal_get_own_property,
+    // As in [[HasProperty]], avoid reading the element and possibly allocating a BigInt.
+    has_own_index: Some(|object, key| {
+        is_valid_integer_index(
+            as_typed_array(object),
+            CanonicalIndex::new(CanonicalIndexType::Index, key.as_number()),
+        )
+    }),
     internal_has_property: TypedArrayBase::internal_has_property,
     internal_define_own_property: TypedArrayBase::internal_define_own_property,
     internal_get: TypedArrayBase::internal_get,
@@ -145,7 +153,7 @@ pub static TYPED_ARRAY_BASE_METHODS: ObjectMethods = ObjectMethods {
     internal_set: TypedArrayBase::internal_set,
     internal_delete: TypedArrayBase::internal_delete,
     internal_own_property_keys: TypedArrayBase::internal_own_property_keys,
-    eligible_for_own_property_enumeration_fast_path: |_| false,
+    eligible_for_own_property_enumeration_fast_path: Some(|_| false),
     ..ORDINARY_OBJECT_METHODS
 };
 
@@ -285,8 +293,8 @@ impl TypedArrayBase {
         usize::from(self.element_size.get())
     }
 
-    pub fn element_name(&self, vm: &Vm) -> Utf16FlyString {
-        let names = &vm.names;
+    pub fn element_name(&self) -> Utf16FlyString {
+        let names = &NAMES;
         let name = match self.kind() {
             Kind::Uint8Array => &names.Uint8Array,
             Kind::Uint8ClampedArray => &names.Uint8ClampedArray,
@@ -1180,13 +1188,13 @@ fn initialize_typed_array_from_typed_array(
     let source_data = source_array.viewed_array_buffer();
 
     // 2. Let elementType be TypedArrayElementType(O).
-    let element_type = typed_array.element_name(vm);
+    let element_type = typed_array.element_name();
 
     // 3. Let elementSize be TypedArrayElementSize(O).
     let element_size = typed_array.element_size();
 
     // 4. Let srcType be TypedArrayElementType(srcArray).
-    let source_type = source_array.element_name(vm);
+    let source_type = source_array.element_name();
 
     // 5. Let srcElementSize be TypedArrayElementSize(srcArray).
     let source_element_size = source_array.element_size() as u64;
@@ -1731,7 +1739,7 @@ macro_rules! define_typed_arrays {
                 fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
                     object.define_direct_property(
                         vm,
-                        &vm.names.BYTES_PER_ELEMENT,
+                        &NAMES.BYTES_PER_ELEMENT,
                         Value::from_i32(Kind::$class.element_type().size() as i32),
                         PropertyAttributes::new(0),
                     );
@@ -1760,7 +1768,7 @@ macro_rules! define_typed_arrays {
                     realm.create_object(
                         vm,
                         |_| $constructor {
-                            base: NativeFunction::new_with_prototype(vm, Self::CLASS, realm, typed_array_constructor, Some(vm.names.$class.as_string().clone())),
+                            base: NativeFunction::new_with_prototype(vm, Self::CLASS, realm, typed_array_constructor, Some(NAMES.$class.as_string().clone())),
                         },
                     )
                 }
@@ -1769,7 +1777,7 @@ macro_rules! define_typed_arrays {
                     // 23.2.6.2 TypedArray.prototype, https://tc39.es/ecma262/#sec-typedarray.prototype
                     object.define_direct_property(
                         vm,
-                        &vm.names.prototype,
+                        &NAMES.prototype,
                         Value::from_object(realm.intrinsics().$prototype_accessor(vm)),
                         PropertyAttributes::new(0),
                     );
@@ -1777,14 +1785,14 @@ macro_rules! define_typed_arrays {
                     // 23.2.6.1 TypedArray.BYTES_PER_ELEMENT, https://tc39.es/ecma262/#sec-typedarray.bytes_per_element
                     object.define_direct_property(
                         vm,
-                        &vm.names.BYTES_PER_ELEMENT,
+                        &NAMES.BYTES_PER_ELEMENT,
                         Value::from_i32(Kind::$class.element_type().size() as i32),
                         PropertyAttributes::new(0),
                     );
 
                     object.define_direct_property(
                         vm,
-                        &vm.names.length,
+                        &NAMES.length,
                         Value::from_i32(3),
                         PropertyAttributes::new(Attribute::CONFIGURABLE),
                     );
@@ -1796,7 +1804,7 @@ macro_rules! define_typed_arrays {
 
                 // 23.2.5.1 TypedArray ( ...args ), https://tc39.es/ecma262/#sec-typedarray
                 fn call(_: &NativeFunction, vm: &Vm) -> ThrowCompletionOr<Value> {
-                    vm.throw_completion(ErrorKind::TypeError, ErrorType::ConstructorWithoutNew, &[&vm.names.$class])
+                    vm.throw_completion(ErrorKind::TypeError, ErrorType::ConstructorWithoutNew, &[&NAMES.$class])
                 }
 
                 // 23.2.5.1 TypedArray ( ...args ), https://tc39.es/ecma262/#sec-typedarray

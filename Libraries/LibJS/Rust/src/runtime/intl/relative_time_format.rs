@@ -10,12 +10,13 @@ use core::ops::Deref;
 use ak::Utf16String;
 use libgc_api::Trace;
 
-use crate::gc::class::{Finalize, GcCell, define_cell};
+use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::array::Array;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -49,7 +50,13 @@ pub struct RelativeTimeFormat {
     formatter: RefCell<Option<unicode_relative_time_format::RelativeTimeFormat>>,
 }
 
-define_cell!(RelativeTimeFormat, Object, extends: [Object], finalize: finalize);
+define_cell!(
+    RelativeTimeFormat,
+    Object,
+    extends: [Object],
+    finalize: finalize,
+    external_memory_size: external_memory_size
+);
 
 impl Deref for RelativeTimeFormat {
     type Target = Object;
@@ -62,6 +69,15 @@ impl Deref for RelativeTimeFormat {
 impl Finalize for RelativeTimeFormat {
     fn finalize(&self) {
         drop(self.formatter.replace(None));
+    }
+}
+
+impl ExternalMemorySize for RelativeTimeFormat {
+    fn external_memory_size(&self) -> usize {
+        self.formatter
+            .borrow()
+            .as_ref()
+            .map_or(0, unicode_relative_time_format::RelativeTimeFormat::memory_size)
     }
 }
 
@@ -137,7 +153,8 @@ impl RelativeTimeFormat {
         )
     }
 
-    pub fn set_formatter(&self, formatter: unicode_relative_time_format::RelativeTimeFormat) {
+    pub fn set_formatter(&self, vm: &Vm, formatter: unicode_relative_time_format::RelativeTimeFormat) {
+        vm.heap().did_allocate_external_memory(formatter.memory_size());
         self.formatter.replace(Some(formatter));
     }
 }
@@ -150,9 +167,9 @@ impl IntlObject for RelativeTimeFormat {
     }
 
     // 18.2.3 Internal slots, https://tc39.es/ecma402/#sec-Intl.RelativeTimeFormat-internal-slots
-    fn resolution_option_descriptors<'vm>(&self, vm: &'vm Vm) -> Vec<ResolutionOptionDescriptor<'vm>> {
+    fn resolution_option_descriptors(&self) -> Vec<ResolutionOptionDescriptor> {
         // The value of the [[ResolutionOptionDescriptors]] internal slot is « { [[Key]]: "nu", [[Property]]: "numberingSystem" } ».
-        vec![ResolutionOptionDescriptor::string("nu", &vm.names.numberingSystem)]
+        vec![ResolutionOptionDescriptor::string("nu", &NAMES.numberingSystem)]
     }
 }
 
@@ -270,7 +287,7 @@ pub fn format_relative_time_to_parts(
         object
             .create_data_property_or_throw(
                 vm,
-                &vm.names.type_,
+                &NAMES.type_,
                 Value::from_string(PrimitiveString::create(vm, part.type_)),
             )
             .must();
@@ -279,7 +296,7 @@ pub fn format_relative_time_to_parts(
         object
             .create_data_property_or_throw(
                 vm,
-                &vm.names.value,
+                &NAMES.value,
                 Value::from_string(PrimitiveString::create(vm, part.value)),
             )
             .must();
@@ -290,7 +307,7 @@ pub fn format_relative_time_to_parts(
             object
                 .create_data_property_or_throw(
                     vm,
-                    &vm.names.unit,
+                    &NAMES.unit,
                     Value::from_string(PrimitiveString::create(vm, part.unit)),
                 )
                 .must();

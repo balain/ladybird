@@ -9,12 +9,13 @@
 
 use libweb_rust::dom::bindings as dom_bindings;
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::dom_node::DomNode;
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::dom::node::node_of;
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-legend-form
-pub(crate) fn form(this: &DomNode, _: &mut CallContext) -> WebIdlResult<Option<DomNode>> {
-    // SAFETY: The node is a live legend element, and the bindings run on the main thread.
-    Ok(unsafe { dom_bindings::legend_element_form(this.cell()) }.map(node_of))
+pub(crate) fn form(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<DomNode>> {
+    // SAFETY: The node is wrapped before anything calls into C++.
+    Ok(unsafe { dom_bindings::legend_element_form(cx, this.cell()) }.map(node_of))
 }

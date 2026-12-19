@@ -1,0 +1,113 @@
+notifications: object
+contextMenus: object
+menus: undefined
+commands: object
+windows: object
+idle: object
+management: object
+privacy: object
+browserAction: object
+notifications.create(): resolves "notification-1"
+notifications.onClosed: ["notification-1",true]
+chrome notification closes in browser: ["from-chrome",true]
+notifications.create("id"): resolves "id"
+notifications.update(): resolves false
+notifications.clear(): resolves false
+notifications.getAll(): resolves {}
+notifications events: true
+contextMenus.onClicked: true
+commands.getAll(): resolves [{"name":"lock","description":"Lock the extension","shortcut":""}]
+commands.update(): rejects commands.update() is not supported
+commands.onCommand: true
+windows.WINDOW_ID_NONE: -1, WINDOW_ID_CURRENT: -2
+windows.getCurrent(): the tab's window true, normal, normal, incognito false
+windows.get() of the tab's window: the tab's window true, normal, normal, incognito false, tabs 1
+windows.get(999999999): rejects Invalid window ID: 999999999
+windows.getAll(): has the tab's window true
+windows.create() of a popup: rejects The browser cannot open such a window
+windows events: true
+permissions.contains({"permissions":["storage"]}): resolves true
+permissions.contains({"permissions":["storage","cookies"]}): resolves false
+permissions.contains({"origins":["*://a.webrequest.localhost/*"]}): resolves true
+permissions.contains({"origins":["*://a.contentscript.localhost/*"]}): resolves false
+permissions.contains({"origins":["https://example.com/*"]}): resolves false
+permissions.contains({"origins":["not a pattern"]}): rejects An origin is not a match pattern
+permissions.request({"permissions":["storage"]}): rejects permissions.request may only be called from a user input handler
+permissions.request({"permissions":["cookies"]}): rejects permissions.request may only be called from a user input handler
+permissions.remove({"permissions":["storage"]}): rejects You cannot remove required permissions
+chrome.permissions.contains() with a callback: true
+permissions.getAll(): true, false
+permissions events: true
+toJSON calls of webRequest.onBeforeRequest.addListener(): 2
+tabs.onReplaced has the listener: true
+tabs events: true
+runtime events: true
+extension events: true
+notifications events: true
+idle.queryState(): resolves "active"
+idle.setDetectionInterval(): undefined
+idle.onStateChanged: true
+management.getSelf(): true, Basic test extension, 1.0, extension, true
+management.getSelf().permissions: true, hosts: true
+management.getAll: undefined
+management.uninstallSelf(): rejects The add-on cannot be uninstalled
+privacy.services.passwordSavingEnabled.get(): resolves {"value":false,"levelOfControl":"not_controllable"}
+privacy.services.passwordSavingEnabled.set(): resolves false
+privacy.network.globalPrivacyControl: resolves {"value":false,"levelOfControl":"not_controllable"}
+privacy.network.httpsOnlyMode: resolves {"value":"never","levelOfControl":"not_controllable"}
+privacy.network.peerConnectionEnabled: resolves {"value":true,"levelOfControl":"not_controllable"}
+privacy.network.webRTCMultipleRoutesEnabled: resolves {"value":true,"levelOfControl":"not_controllable"}
+privacy.network.webRTCNonProxiedUdpEnabled: resolves {"value":true,"levelOfControl":"not_controllable"}
+privacy.services.alternateErrorPagesEnabled: resolves {"value":false,"levelOfControl":"not_controllable"}
+privacy.services.autofillAddressEnabled: resolves {"value":false,"levelOfControl":"not_controllable"}
+privacy.services.autofillCreditCardEnabled: resolves {"value":false,"levelOfControl":"not_controllable"}
+privacy.services.autofillEnabled: resolves {"value":false,"levelOfControl":"not_controllable"}
+privacy.services.passwordSavingEnabled: resolves {"value":false,"levelOfControl":"not_controllable"}
+privacy.services.safeBrowsingEnabled: resolves {"value":false,"levelOfControl":"not_controllable"}
+privacy.services.safeBrowsingExtendedReportingEnabled: resolves {"value":false,"levelOfControl":"not_controllable"}
+privacy.services.spellingServiceEnabled: resolves {"value":false,"levelOfControl":"not_controllable"}
+privacy.websites.adMeasurementEnabled: resolves {"value":false,"levelOfControl":"not_controllable"}
+privacy.websites.doNotTrackEnabled: resolves {"value":false,"levelOfControl":"not_controllable"}
+privacy.websites.firstPartyIsolate: resolves {"value":false,"levelOfControl":"not_controllable"}
+privacy.websites.fledgeEnabled: resolves {"value":false,"levelOfControl":"not_controllable"}
+privacy.websites.referrersEnabled: resolves {"value":true,"levelOfControl":"not_controllable"}
+privacy.websites.relatedWebsiteSetsEnabled: resolves {"value":false,"levelOfControl":"not_controllable"}
+privacy.websites.resistFingerprinting: resolves {"value":false,"levelOfControl":"not_controllable"}
+privacy.websites.thirdPartyCookiesAllowed: resolves {"value":false,"levelOfControl":"not_controllable"}
+privacy.websites.topicsEnabled: resolves {"value":false,"levelOfControl":"not_controllable"}
+privacy.websites.trackingProtectionMode: resolves {"value":"always","levelOfControl":"not_controllable"}
+browserSettings.allowPopupsForUserEvents: resolves {"value":true,"levelOfControl":"not_controllable"}
+browserSettings.cacheEnabled: resolves {"value":true,"levelOfControl":"not_controllable"}
+browserSettings.closeTabsByDoubleClick: resolves {"value":false,"levelOfControl":"not_controllable"}
+browserSettings.contextMenuShowEvent: resolves {"value":"mousedown","levelOfControl":"not_controllable"}
+browserSettings.ftpProtocolEnabled: resolves {"value":false,"levelOfControl":"not_controllable"}
+browserSettings.homepageOverride: resolves {"value":"about:newtab","levelOfControl":"not_controllable"}
+browserSettings.imageAnimationBehavior: resolves {"value":"normal","levelOfControl":"not_controllable"}
+browserSettings.newTabPosition: resolves {"value":"relatedAfterCurrent","levelOfControl":"not_controllable"}
+browserSettings.openBookmarksInNewTabs: resolves {"value":false,"levelOfControl":"not_controllable"}
+browserSettings.openSearchResultsInNewTabs: resolves {"value":false,"levelOfControl":"not_controllable"}
+browserSettings.openUrlbarResultsInNewTabs: resolves {"value":false,"levelOfControl":"not_controllable"}
+browserSettings.overrideContentColorScheme: resolves {"value":"auto","levelOfControl":"not_controllable"}
+browserSettings.overrideDocumentColors: resolves {"value":"never","levelOfControl":"not_controllable"}
+browserSettings.useDocumentFonts: resolves {"value":true,"levelOfControl":"not_controllable"}
+browserSettings.verticalTabs: resolves {"value":false,"levelOfControl":"not_controllable"}
+browserSettings.webNotificationsDisabled: resolves {"value":false,"levelOfControl":"not_controllable"}
+browserSettings.zoomFullPage: resolves {"value":true,"levelOfControl":"not_controllable"}
+browserSettings.zoomSiteSpecific: resolves {"value":true,"levelOfControl":"not_controllable"}
+browserSettings.verticalTabs.set(): resolves false
+browserAction.getTitle(): resolves "Basic"
+browserAction.getPopup(): resolves "moz-extension://c0ffee00-0000-4000-8000-000000000001/popup/popup.html?from=manifest"
+browserAction.openPopup(): rejects browserAction.openPopup() is not supported
+browserAction.onClicked: true
+pageAction.show(): resolves undefined
+pageAction.isShown(): resolves false
+pageAction.getTitle(): resolves "Basic page"
+pageAction.onClicked: true
+storage.managed.get(): rejects Managed storage manifest not found
+storage.managed.onChanged: true
+runtime.setUninstallURL("https://example.com/goodbye"): resolves undefined
+runtime.setUninstallURL(""): resolves undefined
+runtime.setUninstallURL("ftp://example.com/"): rejects url must have the scheme http or https
+chrome.windows.getCurrent(callback): true, lastError: undefined
+chrome.windows.get(999999999, callback): lastError: Invalid window ID: 999999999
+after the page changed built-ins: moz-extension://c0ffee00-0000-4000-8000-000000000001/popup/popup.html?from=manifest

@@ -52,17 +52,11 @@ pub struct RawNativeFunction {
 
 const _: () = assert!(size_of::<RawNativeFunction>() == 72);
 
-/// A raw native getter that reads a wrapped value straight out of a platform object, at offsets the embedder provides:
-/// word offsets of pointer-sized fields, and the byte offset of the implementation value, which is a compressed cell
-/// pointer if `implementation_value_is_compressed` is 1, and pointer-sized if it is 0.
+/// A raw native getter that can read a field of a platform object without calling the bindings.
 #[repr(C)]
 pub struct DirectGetterFunction {
     pub base: RawNativeFunction,
-    pub wrapper_implementation_word_offset: Cell<u32>,
-    pub implementation_value_offset: Cell<u32>,
-    pub main_world_wrapper_word_offset: Cell<u32>,
-    pub weak_impl_value_word_offset: Cell<u32>,
-    pub implementation_value_is_compressed: Cell<u32>,
+    pub descriptor: &'static libjs_abi::direct_getter::DirectGetter,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,7 +147,6 @@ pub mod asm_call_metadata {
     pub const STRICT: u64 = 1 << 35;
     pub const FUNCTION_ENVIRONMENT_NEEDED: u64 = 1 << 36;
     pub const THIS_VALUE_NEEDS_ENVIRONMENT_RESOLUTION: u64 = 1 << 37;
-    pub const MIGHT_NEED_ARGUMENTS_OBJECT: u64 = 1 << 38;
     pub const CONTAINS_DIRECT_CALL_TO_EVAL: u64 = 1 << 39;
     pub const IS_ARROW_FUNCTION: u64 = 1 << 40;
     pub const HAS_SIMPLE_PARAMETER_LIST: u64 = 1 << 41;
@@ -198,7 +191,9 @@ pub struct CallEnvironmentTemplate {
     pub header: CellHeader,
     pub size_class: u64,
     pub cell_size: u64,
-    pub binding_values_offset: u64,
+    pub binding_values_offset: u32,
+    /// One bit per inline value (one for undefined, zero for empty), followed by a one.
+    pub initial_values: u32,
     pub binds_this: u64,
     pub has_function_fields: u64,
     pub words: [u64; FUNCTION_ENVIRONMENT_WORDS],

@@ -22,7 +22,8 @@ use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_from_abi, cell_into_abi};
 use crate::bindings::lent_string::LentUtf16FlyString;
-use crate::bindings::{CallContext, Exception, MustNotThrow, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
 use crate::dom::element::CppElement;
 
 #[derive(Trace)]
@@ -94,13 +95,13 @@ impl DOMTokenList {
         self.needs_sync.set(true);
     }
 
-    pub(crate) fn length(&self, _: &mut CallContext) -> WebIdlResult<u32> {
+    pub(crate) fn length(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
         self.ensure_synced();
         Ok(u32::try_from(self.token_set.borrow().len()).expect("a token list has fewer than 2^32 tokens"))
     }
 
     // https://dom.spec.whatwg.org/#dom-domtokenlist-item
-    pub(crate) fn item(&self, _: &mut CallContext, index: u32) -> WebIdlResult<Option<Utf16String>> {
+    pub(crate) fn item(&self, _: &BrandedCallContext<'_>, index: u32) -> WebIdlResult<Option<Utf16String>> {
         self.ensure_synced();
         let token_set = self.token_set.borrow();
         let index = index as usize;
@@ -115,12 +116,12 @@ impl DOMTokenList {
     }
 
     // https://dom.spec.whatwg.org/#dom-domtokenlist-contains
-    pub(crate) fn contains(&self, _: &mut CallContext, token: Utf16String) -> WebIdlResult<bool> {
+    pub(crate) fn contains(&self, _: &BrandedCallContext<'_>, token: Utf16String) -> WebIdlResult<bool> {
         self.ensure_synced();
         Ok(self.token_set.borrow().contains(&token))
     }
 
-    pub(crate) fn add(&self, _: &mut CallContext, tokens: Vec<Utf16String>) -> WebIdlResult<()> {
+    pub(crate) fn add(&self, _: &BrandedCallContext<'_>, tokens: Vec<Utf16String>) -> WebIdlResult<()> {
         self.add_tokens(&tokens)
     }
 
@@ -145,7 +146,7 @@ impl DOMTokenList {
         Ok(())
     }
 
-    pub(crate) fn remove(&self, _: &mut CallContext, tokens: Vec<Utf16String>) -> WebIdlResult<()> {
+    pub(crate) fn remove(&self, _: &BrandedCallContext<'_>, tokens: Vec<Utf16String>) -> WebIdlResult<()> {
         self.remove_tokens(&tokens)
     }
 
@@ -170,7 +171,12 @@ impl DOMTokenList {
         Ok(())
     }
 
-    pub(crate) fn toggle(&self, _: &mut CallContext, token: Utf16String, force: Option<bool>) -> WebIdlResult<bool> {
+    pub(crate) fn toggle(
+        &self,
+        _: &BrandedCallContext<'_>,
+        token: Utf16String,
+        force: Option<bool>,
+    ) -> WebIdlResult<bool> {
         self.toggle_token(token, force)
     }
 
@@ -209,7 +215,7 @@ impl DOMTokenList {
     // https://dom.spec.whatwg.org/#dom-domtokenlist-replace
     pub(crate) fn replace(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         token: Utf16String,
         new_token: Utf16String,
     ) -> WebIdlResult<bool> {
@@ -243,7 +249,7 @@ impl DOMTokenList {
     }
 
     // https://dom.spec.whatwg.org/#dom-domtokenlist-supports
-    pub(crate) fn supports(&self, _: &mut CallContext, token: Utf16String) -> WebIdlResult<bool> {
+    pub(crate) fn supports(&self, _: &BrandedCallContext<'_>, token: Utf16String) -> WebIdlResult<bool> {
         // 1. Let result be the return value of validation steps called with token.
         // 2. Return result.
         self.run_validation_steps(Utf16View::of_string(&token))
@@ -323,7 +329,7 @@ impl DOMTokenList {
     }
 
     // https://dom.spec.whatwg.org/#dom-domtokenlist-value
-    pub(crate) fn value(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn value(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self
             .associated_element
             .get_attribute_ns(None, &self.associated_attribute)
@@ -331,7 +337,7 @@ impl DOMTokenList {
     }
 
     // https://dom.spec.whatwg.org/#ref-for-concept-element-attributes-set-value%E2%91%A2
-    pub(crate) fn set_value(&self, _: &mut CallContext, value: Utf16String) -> WebIdlResult<()> {
+    pub(crate) fn set_value(&self, _: &BrandedCallContext<'_>, value: Utf16String) -> WebIdlResult<()> {
         self.associated_element
             .set_attribute_value(&self.associated_attribute, value);
         Ok(())
@@ -473,10 +479,12 @@ fn serialize_ordered_set(token_set: &[Utf16String]) -> Utf16String {
 /// The DOMTokenList of the reflected IDL attribute of `this`, an element of a class whose payload Rust does not define,
 /// that reflects `attribute`.
 /// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes
-pub(crate) fn reflected_token_list(this: &DomNode, attribute: TokenListAttribute) -> WebIdlResult<Ref<DOMTokenList>> {
-    // SAFETY: The node is a live element of an interface whose bindings call this, and the bindings run on the main
-    //         thread.
-    let list = unsafe { dom_bindings::reflected_token_list(this.cell(), attribute) };
+pub(crate) fn reflected_token_list(
+    this: &DomNode,
+    cx: &BrandedCallContext<'_>,
+    attribute: TokenListAttribute,
+) -> WebIdlResult<Ref<DOMTokenList>> {
+    let list = dom_bindings::reflected_token_list(cx, this.cell(), attribute);
     // SAFETY: The element keeps the DOMTokenList, a cell of an interface implemented in Rust, alive.
     Ok(unsafe { cell_from_abi(list.as_ptr()) })
 }
@@ -489,6 +497,20 @@ pub extern "C" fn web_dom_token_list_create(
     let vm = element.vm();
     let (element, attribute) = (CppElement::from_lent(element), attribute.to_utf16_fly_string());
     cell_into_abi(allocate(vm, |_| DOMTokenList::new(element, attribute)))
+}
+
+/// A new DOMTokenList of `element` for `attribute`, for the DOM hook of libweb_rust that makes the DOMTokenLists of the
+/// reflected IDL attributes of elements.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_dom_token_list_create_reflected(
+    element: &LentCppCell<cpp_class::Element>,
+    attribute: TokenListAttribute,
+) -> *mut c_void {
+    let vm = element.vm();
+    let attribute = Utf16FlyString::from_utf8(attribute.local_name());
+    cell_into_abi(allocate(vm, |_| {
+        DOMTokenList::new(CppElement::from_lent(element), attribute)
+    }))
 }
 
 #[unsafe(no_mangle)]

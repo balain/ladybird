@@ -7,7 +7,6 @@
 
 #include <LibHTTP/Cookie/Cookie.h>
 #include <LibHTTP/Cookie/ParsedCookie.h>
-#include <LibJS/Runtime/Realm.h>
 #include <LibURL/URL.h>
 #include <LibWeb/CookieStore/CookieStore.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -40,35 +39,29 @@ struct ParsedCookieABI {
 
 extern "C" {
 // Defined in Bindings/Rust/src/cookie_store/exports.rs.
-void* web_rust_cookie_store_create_cookie_store(void* realm);
-void web_rust_cookie_store_process_cookie_changes(CookieStore*, ReadonlySpan<CookieABI>);
+void web_rust_cookie_store_process_cookie_changes(HTML::Window*, ReadonlySpan<CookieABI>);
 
 // Called by Bindings/Rust/src/cookie_store/cookie_store.rs.
 void web_cookie_store_request_all_cookies(HTML::EnvironmentSettingsObject*, URL::FFI::RustUrl const*, void* ctx, void (*on_cookie)(void*, ReadonlyBytes name, ReadonlyBytes value, bool http_only));
 void web_cookie_store_set_cookie(HTML::EnvironmentSettingsObject*, URL::FFI::RustUrl const*, ParsedCookieABI const*);
 }
 
-GC::Ref<CookieStore> CookieStore::create(JS::Realm& realm)
-{
-    return *static_cast<CookieStore*>(web_rust_cookie_store_create_cookie_store(&realm));
-}
-
-void CookieStore::process_cookie_changes(Vector<HTTP::Cookie::Cookie> const& cookies)
+void process_cookie_changes(HTML::Window& window, Vector<HTTP::Cookie::Cookie> const& cookies)
 {
     Vector<CookieABI> changes;
     changes.ensure_capacity(cookies.size());
     for (auto const& cookie : cookies)
         changes.unchecked_append({ cookie.name.bytes(), cookie.value.bytes(), cookie.expiry_time.milliseconds_since_epoch() });
 
-    web_rust_cookie_store_process_cookie_changes(this, changes);
+    web_rust_cookie_store_process_cookie_changes(&window, changes);
 }
 
 static PageClient& page_client(HTML::EnvironmentSettingsObject& settings_object)
 {
-    auto& global_object = settings_object.global_object();
-    if (auto* window = HTML::window_from_global_object(global_object))
+    auto& global_object = settings_object.global_object_impl();
+    if (auto* window = as_if<HTML::Window>(global_object))
         return window->page().client();
-    return Bindings::service_worker_global_scope_from_global_object(global_object)->page()->client();
+    return as<ServiceWorker::ServiceWorkerGlobalScope>(global_object).page()->client();
 }
 
 void web_cookie_store_request_all_cookies(HTML::EnvironmentSettingsObject* settings_object, URL::FFI::RustUrl const* rust_url, void* ctx, void (*on_cookie)(void*, ReadonlyBytes name, ReadonlyBytes value, bool http_only))

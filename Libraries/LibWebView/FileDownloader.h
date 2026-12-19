@@ -72,7 +72,7 @@ public:
         Optional<String> error;
 
         bool can_resume { false };
-        u32 connection_count { 0 };
+        bool can_retry { false };
         Optional<u64> bytes_per_second;
         bool is_waiting_to_retry { false };
         UnixDateTime created_time;
@@ -89,6 +89,18 @@ public:
         Yes,
     };
 
+    enum class RequestCredentials : u8 {
+        Omit,
+        SameOrigin,
+        Include,
+    };
+
+    struct RetryRequest {
+        HTTP::Cookie::SameSiteContext same_site_context;
+        RequestCredentials credentials { RequestCredentials::Include };
+        MayReplaceDestination may_replace_destination { MayReplaceDestination::No };
+    };
+
     u64 download_file(IsPrivate, URL::URL const&, LexicalPath, MayReplaceDestination = MayReplaceDestination::No);
     using ResponseFinished = Function<void(u64 decoded_body_size, Requests::RequestTimingInfo const*,
         Optional<StringView> error)>;
@@ -97,11 +109,10 @@ public:
         No,
         Yes,
     };
-    u64 adopt_download(IsPrivate, URL::URL const&, LexicalPath, Optional<u64> total_size, HTTP::Cookie::SameSiteContext, int request_server_client_id, u64 request_server_request_id, int owner_client_id, MayIssueOwnRequests, ResponseFinished = {});
-    u64 start_download(IsPrivate, URL::URL const&, LexicalPath, Optional<u64> total_size = {}, MayReplaceDestination = MayReplaceDestination::No);
+    u64 adopt_download(IsPrivate, URL::URL const&, LexicalPath, Optional<u64> total_size, HTTP::Cookie::SameSiteContext, int request_server_client_id, u64 request_server_request_id, int owner_client_id, MayIssueOwnRequests, Optional<RequestCredentials> retry_credentials = {}, ResponseFinished = {});
+    u64 start_download(IsPrivate, URL::URL const&, LexicalPath, Optional<u64> total_size = {}, MayReplaceDestination = MayReplaceDestination::No, Optional<RetryRequest> = {});
     bool has_active_downloads() const;
     bool has_unresumable_downloads() const;
-    void set_cancel_callback(u64 id, Function<void()>);
     void append_download_data(u64 id, ReadonlyBytes);
     void finish_download(u64 id);
     void cancel_unresumable_downloads();
@@ -109,10 +120,12 @@ public:
     void cancel_download(u64 id);
     void pause_download(u64 id);
     void resume_download(u64 id);
+    void retry_download(u64 id);
     void pause_active_downloads();
     void fail_download(u64 id, String);
-    Vector<u64> prune_inactive_downloads(IsPrivate);
-    Vector<u64> remove_inactive_downloads_created_since(UnixDateTime, Optional<IsPrivate> = {});
+    void remove_inactive_download(u64 id);
+    void prune_inactive_downloads(IsPrivate);
+    void remove_inactive_downloads_created_since(UnixDateTime, Optional<IsPrivate> = {});
 
     ReadonlySpan<Download> downloads() const { return m_downloads.span(); }
     // The downloads of one browsing session, which that session's UI lists without the other's.
@@ -132,6 +145,7 @@ private:
 
     Download* mutable_download_or_null(u64 id);
     ActiveDownload* active_download(u64 id);
+    ActiveDownload* create_active_download(Download const&, MayReplaceDestination);
     void start_download_request(u64 id, URL::URL const&);
     void follow_download_redirect(u64 id, HTTP::HeaderList const&);
     void attach_request_to_download(u64 id, size_t segment_index, NonnullRefPtr<Requests::Request>,
@@ -177,6 +191,7 @@ private:
 
     Vector<Download> m_downloads;
     HashMap<u64, NonnullOwnPtr<ActiveDownload>> m_active_downloads;
+    HashMap<u64, RetryRequest> m_retry_requests;
     Vector<FileDownloaderObserver&> m_observers;
     DownloadStore* m_download_store { nullptr };
     HashTable<ByteString> m_directories_cleared_of_orphaned_temporary_files;

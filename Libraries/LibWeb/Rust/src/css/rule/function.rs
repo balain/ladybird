@@ -13,6 +13,7 @@ use crate::css::custom_properties::{
 use crate::css::function_signature::FunctionSignature;
 use crate::css::media_list::MediaListData;
 use crate::css::parser::component_value::ComponentValueList;
+use crate::css::static_data::StaticArc;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -23,7 +24,7 @@ pub(crate) struct FunctionDeclarationInput {
     /// The container conditions around the block, nearest first, which hold for an element or not.
     pub(crate) containers: Vec<Arc<ContainerConditionsData>>,
     /// The `@media` lists around the block, which hold for the document or not.
-    pub(crate) media: Vec<Arc<MediaListData>>,
+    pub(crate) media: Vec<StaticArc<MediaListData>>,
 }
 
 // Immutable compilation output. Media and container conditions stay inputs, evaluated where the
@@ -42,7 +43,7 @@ impl CompiledFunction {
             rule: RuleRef<'_>,
             outer_containers: &[Arc<ContainerConditionsData>],
             containers: &mut Vec<Arc<ContainerConditionsData>>,
-            media: &mut Vec<Arc<MediaListData>>,
+            media: &mut Vec<StaticArc<MediaListData>>,
             inputs: &mut Vec<FunctionDeclarationInput>,
         ) {
             match rule.rule_type() {
@@ -127,6 +128,9 @@ pub(super) fn note_attr_names_read_by_function(host: &crate::render_state::Docum
         .map(SubstitutionFunctionDeclaration::tokens);
     for tokens in defaults.map(|tokens| tokens.as_ref()).chain(bodies) {
         crate::css::style::host_atoms::note_attr_names_read_by_tokens(host, tokens);
+    }
+    for containers in function.inputs.iter().flat_map(|input| &input.containers) {
+        containers.note_attr_names_read(host);
     }
 }
 

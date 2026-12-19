@@ -638,7 +638,7 @@ test("weekdays", () => {
 });
 
 test("timezone name", () => {
-    // Compatible with Chrome and Firefox. Anything that is not a closing bracket following an open bracket is ignored.
+    // Compatible with Chrome and Firefox. Anything up to the bracket that closes an open bracket is ignored.
     const originalTimeZone = setTimeZone("America/Vancouver");
 
     expect("2020-12-05T20:23:00.000Z").toBe(new Date("Thu Dec 5 2020 12:23 -0800 (America/Vancouver)").toISOString());
@@ -648,6 +648,13 @@ test("timezone name", () => {
         new Date(
             "Thu Dec 5 2020 12:23 -0800 (Whatever alpha 123 numerics or punctuation $# ({}[] works )"
         ).toISOString()
+    );
+
+    expect("2020-12-05T20:23:00.000Z").toBe(
+        new Date("Thu Dec 5 2020 12:23 -0800 (Pacific (Standard) Time)").toISOString()
+    );
+    expect("2020-12-05T20:23:00.000Z").toBe(
+        new Date("Thu Dec 5 (Pacific (Standard) Time) 2020 12:23 -0800").toISOString()
     );
 
     expect(Date.parse("Mon Dec Tue 5 Wed 2024 (Cannot close a bracket ) twice)")).toBeNaN();
@@ -712,6 +719,15 @@ test("non-ASCII input", () => {
     expect(Date.parse("Jan 01 2024 12:34\u00a0PM")).toBeNaN();
     expect(Date.parse("Jan 01 2024 GMT\u00a0")).toBeNaN();
     expect(Date.parse("Jan 01 2024 (UTC)\u00a0")).toBeNaN();
+
+    // A time zone name may hold any character.
+    expect("2026-12-01T10:00:00.000Z").toBe(
+        new Date("Tue Dec 01 2026 12:00:00 GMT+0200 (Itä-Euroopan normaaliaika)").toISOString()
+    );
+
+    // A narrow no-break space separates date components as a space does.
+    expect(Date.parse("12/1/2026, 3:45:00\u202fPM")).toBe(Date.parse("12/1/2026, 3:45:00 PM"));
+    expect(Date.parse("Dec\u202f1\u202f2026")).toBe(Date.parse("Dec 1 2026"));
 });
 
 test("named month followed by three numbers", () => {

@@ -1,0 +1,3 @@
+NavigationResult.committed: fulfilled
+NavigationResult.finished: TypeError: rejected by the handler, an Error of this world
+NavigationTransition.finished: TypeError: rejected by the handler, an Error of this world

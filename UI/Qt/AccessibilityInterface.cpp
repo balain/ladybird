@@ -80,6 +80,27 @@ QAccessible::Role WebContentViewAccessible::role() const
     return QAccessible::Grouping;
 }
 
+#if defined(Q_OS_WIN)
+QAccessibleInterface* WebContentViewAccessible::childAt(int x, int y) const
+{
+    auto* view = static_cast<WebContentView*>(widget());
+    if (!view || !view->m_accessibility_manager || view->m_accessibility_manager->is_empty())
+        return nullptr;
+
+    auto const& manager = *view->m_accessibility_manager;
+    auto position = view->mapFromGlobal(QPoint(x, y));
+    auto zoom = view->zoom_level();
+    auto const* node = manager.hit_test({ qRound(position.x() / zoom), qRound(position.y() / zoom) });
+    while (node && node->parent_id != -1 && !AccessibilityInterface::is_exposed(node) && !AccessibilityInterface::is_exposed_text_leaf(manager, *node))
+        node = manager.node(node->parent_id);
+    if (!node)
+        node = manager.root();
+    if (!node)
+        return nullptr;
+    return view->accessibility_interface_for_node(node->id);
+}
+#endif
+
 static bool is_ignored_role(Utf16View role, String const& name)
 {
     // Generic containers without a name (div, span, etc.) add no meaning — and cluttering Orca's tree with them hurts
@@ -205,10 +226,26 @@ void AccessibilityInterface::collect_exposed_children(i64 node_id, QList<i64>& o
         auto const* child_data = m_manager->node(child_id);
         if (!child_data)
             continue;
-        if (child_data->role.view() == "text leaf"sv)
+        if (child_data->role.view() == "text leaf"sv) {
+#if defined(Q_OS_WIN)
+            if (is_exposed_text_leaf(*m_manager, *child_data))
+                out.append(child_id);
+#endif
             continue;
+        }
         out.append(child_id);
     }
+}
+
+QList<i64> const& AccessibilityInterface::exposed_children() const
+{
+    if (m_exposed_children_generation != m_manager->generation()) {
+        m_exposed_children.clear();
+        m_exposed_child_indexes.clear();
+        collect_exposed_children(m_node_id, m_exposed_children);
+        m_exposed_children_generation = m_manager->generation();
+    }
+    return m_exposed_children;
 }
 
 i64 AccessibilityInterface::find_unignored_parent(i64 node_id) const
@@ -228,6 +265,30 @@ i64 AccessibilityInterface::find_unignored_parent(i64 node_id) const
     }
     return -1;
 }
+
+bool AccessibilityInterface::is_exposed(WebView::AccessibilityNodeData const* data)
+{
+    return data && !is_unnamed_container(*data) && data->role.view() != "text leaf"sv;
+}
+
+bool AccessibilityInterface::is_unnamed_container(WebView::AccessibilityNodeData const& data)
+{
+    return is_ignored_role(data.role.view(), data.name);
+}
+
+#if defined(Q_OS_WIN)
+bool AccessibilityInterface::is_exposed_text_leaf(WebView::AccessibilityTreeManager const& manager, WebView::AccessibilityNodeData const& data)
+{
+    if (data.role.view() != "text leaf"sv || data.name.bytes_as_string_view().is_whitespace())
+        return false;
+    auto const* container = manager.node(data.parent_id);
+    while (container && is_unnamed_container(*container))
+        container = manager.node(container->parent_id);
+    if (!container || is_text_control(*container))
+        return false;
+    return !is_leaf_like_container_role(container->role.view()) || container->name.is_empty();
+}
+#endif
 
 // QAccessibleInterface
 
@@ -349,8 +410,7 @@ QAccessibleInterface* AccessibilityInterface::parent() const
 
 QAccessibleInterface* AccessibilityInterface::child(int index) const
 {
-    QList<i64> children;
-    collect_exposed_children(m_node_id, children);
+    auto const& children = exposed_children();
     if (index < 0 || index >= children.size())
         return nullptr;
     return m_view->accessibility_interface_for_node(children[index]);
@@ -379,26 +439,21 @@ QAccessibleInterface* AccessibilityInterface::focusChild() const
 
 int AccessibilityInterface::childCount() const
 {
-    QList<i64> children;
-    collect_exposed_children(m_node_id, children);
-    return children.size();
+    return exposed_children().size();
 }
 
 int AccessibilityInterface::indexOfChild(QAccessibleInterface const* iface) const
 {
-    if (!iface)
+    // Qt may pass any interface here, and expects -1 for one that isn't a child of this one.
+    auto node_id = m_view->accessibility_node_id_of(iface);
+    if (!node_id.has_value())
         return -1;
-
-    // Qt may pass any interface here and expects -1 for one that's not our child — so a downcast would be undefined for
-    // anything that isn't an AccessibilityInterface. Instead compare identity against what our own children resolve to;
-    // child() hands out these same pointers.
-    QList<i64> children;
-    collect_exposed_children(m_node_id, children);
-    for (int index = 0; index < children.size(); ++index) {
-        if (m_view->accessibility_interface_for_node(children[index]) == iface)
-            return index;
+    auto const& children = exposed_children();
+    if (m_exposed_child_indexes.isEmpty()) {
+        for (int index = 0; index < children.size(); ++index)
+            m_exposed_child_indexes.insert(children[index], index);
     }
-    return -1;
+    return m_exposed_child_indexes.value(*node_id, -1);
 }
 
 QString AccessibilityInterface::text(QAccessible::Text t) const
@@ -581,7 +636,12 @@ QAccessible::Role AccessibilityInterface::map_role() const
 
 QAccessible::Role AccessibilityInterface::role() const
 {
-    return map_role();
+    auto role = map_role();
+#if defined(Q_OS_WIN)
+    if (role == QAccessible::Section || role == QAccessible::Footer || role == QAccessible::Form || role == QAccessible::Row)
+        return QAccessible::Grouping;
+#endif
+    return role;
 }
 
 QAccessible::State AccessibilityInterface::state() const
@@ -615,8 +675,13 @@ QAccessible::State AccessibilityInterface::state() const
         || role == "switch"sv;
     if (role_is_focusable || data->is_editable || data->is_focused)
         accessible_state.focusable = true;
+#if defined(Q_OS_WIN)
+    if (data->is_focused && m_view && m_view->hasFocus())
+        accessible_state.focused = true;
+#else
     if (data->is_focused)
         accessible_state.focused = true;
+#endif
     if (data->is_disabled)
         accessible_state.disabled = true;
     if (data->is_password)
@@ -766,10 +831,16 @@ QStringList AccessibilityInterface::actionNames() const
 
 void AccessibilityInterface::doAction(QString const& actionName)
 {
-    if (actionName == QAccessibleActionInterface::pressAction())
+    if (actionName == QAccessibleActionInterface::pressAction()
+        || actionName == QAccessibleActionInterface::toggleAction()
+        || actionName == QAccessibleActionInterface::showMenuAction()) {
         m_view->perform_accessibility_action(m_node_id, "press"_string);
-    else if (actionName == QAccessibleActionInterface::setFocusAction())
+    } else if (actionName == QAccessibleActionInterface::setFocusAction()) {
+#if defined(Q_OS_WIN)
+        m_view->setFocus(Qt::OtherFocusReason);
+#endif
         m_view->perform_accessibility_action(m_node_id, "focus"_string);
+    }
 }
 
 QStringList AccessibilityInterface::keyBindingsForAction(QString const&) const
@@ -1399,6 +1470,10 @@ QVariant AccessibilityInterface::attributeValue(QAccessible::Attribute key) cons
         attrs[QStringLiteral("tag")] = QStringLiteral("div");
     else if (!role.is_empty())
         attrs[QStringLiteral("tag")] = QStringLiteral("div");
+
+    // "display": Browse modes in the NVDA family start a new line at an object only where this says it's a block.
+    if (!data->display.is_empty())
+        attrs[QStringLiteral("display")] = qstring_from_utf16_string(data->display);
 
     // "xml-roles": Orca uses this to distinguish landmark types.
     if (!role.is_empty() && role != "text leaf"sv) {

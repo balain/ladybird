@@ -20,6 +20,7 @@ use crate::css::parser::syntax_parser::SharedRule;
 use crate::css::property_rule::PropertyRuleData;
 use crate::css::scope_selectors::ScopeSelectors;
 use crate::css::selector_parser::RustParsedSelectorList;
+use crate::css::static_data::StaticArc;
 use std::borrow::Cow;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -38,11 +39,6 @@ pub struct NativeRuleView<'a> {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_change_needs_style_environment_bump(rule: &NativeRule) -> bool {
-    RuleRef::Materialized(rule).change_needs_style_environment_bump()
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn rust_rule_view_identity(view: &NativeRuleView<'_>) -> u64 {
     view.rule.identity()
 }
@@ -52,8 +48,7 @@ pub extern "C" fn rust_rule_view_type(view: &NativeRuleView<'_>) -> NativeRuleTy
     view.rule.rule_type()
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_list_has_implicit_scope(list: &NativeRuleList) -> bool {
+pub(crate) fn rule_list_has_implicit_scope(list: &NativeRuleList) -> bool {
     list.visit_descendant_rules(&mut |rule| {
         if rule.scope().is_some_and(|scope| scope.start.is_none()) {
             ControlFlow::Break(())
@@ -66,6 +61,12 @@ pub extern "C" fn rust_rule_list_has_implicit_scope(list: &NativeRuleList) -> bo
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_rule_list_has_counter_style_rules(list: &NativeRuleList) -> bool {
+    if list
+        .shared_contents()
+        .is_some_and(|sheet| !sheet.has_counter_style_rules)
+    {
+        return false;
+    }
     list.visit_descendant_rules(&mut |rule| {
         if rule.rule_type() == NativeRuleType::CounterStyle {
             ControlFlow::Break(())
@@ -76,8 +77,7 @@ pub extern "C" fn rust_rule_list_has_counter_style_rules(list: &NativeRuleList) 
     .is_break()
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_list_has_anonymous_layer(list: &NativeRuleList) -> bool {
+pub(crate) fn rule_list_has_anonymous_layer(list: &NativeRuleList) -> bool {
     list.visit_descendant_rules(&mut |rule| {
         let anonymous = match rule {
             RuleRef::Materialized(rule) => match &rule.payload {
@@ -95,20 +95,6 @@ pub extern "C" fn rust_rule_list_has_anonymous_layer(list: &NativeRuleList) -> b
         }
     })
     .is_break()
-}
-
-// The caller must retain the source list or a snapshot for as long as it uses this identity.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_list_shared_contents_identity(list: &NativeRuleList) -> usize {
-    list.shared_contents()
-        .map_or(0, |contents| std::sync::Arc::as_ptr(&contents) as usize)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_list_clone_shared_contents(list: &NativeRuleList) -> *const NativeRuleList {
-    list.shared_contents().map_or(std::ptr::null(), |contents| {
-        std::rc::Rc::into_raw(NativeRuleList::from_parsed(contents))
-    })
 }
 
 #[unsafe(no_mangle)]
@@ -216,6 +202,7 @@ impl<'a> RuleRef<'a> {
             | NativeRuleType::Supports
             | NativeRuleType::Container
             | NativeRuleType::Scope
+            | NativeRuleType::StartingStyle
             | NativeRuleType::LayerBlock => self
                 .visit_children(&mut |child| {
                     if child.change_needs_style_environment_bump() {
@@ -232,7 +219,8 @@ impl<'a> RuleRef<'a> {
             | NativeRuleType::FontFace
             | NativeRuleType::Function
             | NativeRuleType::CounterStyle
-            | NativeRuleType::FontFeatureValues => false,
+            | NativeRuleType::FontFeatureValues
+            | NativeRuleType::FontPaletteValues => false,
             _ => true,
         }
     }
@@ -247,13 +235,14 @@ impl<'a> RuleRef<'a> {
         }
     }
 
-    pub(crate) fn descriptors(self) -> Option<Arc<DescriptorBlockData>> {
+    pub(crate) fn descriptors(self) -> Option<StaticArc<DescriptorBlockData>> {
         match self {
             Self::Materialized(rule) => match &rule.payload {
                 RulePayload::FontFace(block)
                 | RulePayload::FunctionDeclarations(block)
                 | RulePayload::Page { descriptors: block, .. } => Some(block.data()),
                 RulePayload::CounterStyle(rule) => Some(rule.descriptors()),
+                RulePayload::FontPaletteValues(rule) => Some(rule.descriptors()),
                 _ => None,
             },
             Self::Shared(rule, _) => rule.descriptors(),
@@ -324,6 +313,7 @@ impl<'a> RuleRef<'a> {
                 RulePayload::Property(property) => Some(property.name.clone()),
                 RulePayload::Keyframes(name) => Some(name.borrow().clone()),
                 RulePayload::CounterStyle(rule) => Some(rule.name()),
+                RulePayload::FontPaletteValues(rule) => Some(rule.name()),
                 RulePayload::PositionTry { name, .. } => Some(name.clone()),
                 _ => None,
             },
@@ -402,13 +392,27 @@ impl<'a> RuleRef<'a> {
         }
     }
 
-    pub(crate) fn media_data(self) -> Arc<crate::css::media_list::MediaListData> {
+    pub(crate) fn media_data(self) -> StaticArc<crate::css::media_list::MediaListData> {
         match self {
             Self::Materialized(rule) => match &rule.payload {
                 RulePayload::Media { list } => list.data(),
                 _ => unreachable!(),
             },
             Self::Shared(rule, _) => rule.media_data(),
+        }
+    }
+
+    pub(crate) fn matches_dark_color_scheme(self, environment: MediaEnvironment<'_>) -> bool {
+        match self {
+            Self::Materialized(rule) => match &rule.payload {
+                RulePayload::Media { list } => list.matches_dark_color_scheme(environment),
+                _ => unreachable!(),
+            },
+            Self::Shared(rule, list) => list.media_results.borrow().get(&self.identity()).is_some_and(|result| {
+                rule.media()
+                    .unwrap()
+                    .matches_dark_color_scheme(&result.matches, environment)
+            }),
         }
     }
 
@@ -434,7 +438,7 @@ impl<'a> RuleRef<'a> {
         }
     }
 
-    pub(crate) fn namespace(self) -> Option<Arc<NamespaceRuleData>> {
+    pub(crate) fn namespace(self) -> Option<StaticArc<NamespaceRuleData>> {
         match self {
             Self::Materialized(rule) => match &rule.payload {
                 RulePayload::Namespace(namespace) => Some(namespace.clone()),
@@ -565,10 +569,15 @@ pub unsafe extern "C" fn rust_rule_list_visit_font_rules(
     context: *const std::ffi::c_void,
     visit: unsafe extern "C" fn(*const std::ffi::c_void, &NativeRuleView<'_>),
 ) {
+    // A constructed sheet can be adopted by many shadow roots. Until CSSOM exposes
+    // or edits a rule, the parse tells us whether there can be any fonts to visit.
+    if list.shared_contents().is_some_and(|sheet| !sheet.has_font_rules) {
+        return;
+    }
     let _ = list.visit_descendant_rules(&mut |rule| {
         if matches!(
             rule.rule_type(),
-            NativeRuleType::FontFace | NativeRuleType::FontFeatureValues
+            NativeRuleType::FontFace | NativeRuleType::FontFeatureValues | NativeRuleType::FontPaletteValues
         ) {
             unsafe {
                 visit(context, &NativeRuleView { rule, containers: &[] });

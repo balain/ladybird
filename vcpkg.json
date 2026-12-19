@@ -1,5 +1,5 @@
 {
-  "builtin-baseline": "944dee83774536dd280cf459f41989584b9ef86a",
+  "builtin-baseline": "50148a28eff131ab790ec49383ac5d27ebb2ea59",
   "dependencies": [
     {
       "name": "angle",
@@ -326,7 +326,7 @@
     },
     {
       "name": "curl",
-      "version": "8.23.0#3"
+      "version": "8.24.0#0"
     },
     {
       "name": "dav1d",
@@ -346,11 +346,11 @@
     },
     {
       "name": "ffmpeg",
-      "version": "9.0.2#1"
+      "version": "9.1#0"
     },
     {
       "name": "ffmpeg-bin2c",
-      "version": "9.0.2#0",
+      "version": "9.1#0",
       "$comment": "ffmpeg-bin2c is a host tool built from the FFmpeg sources, so keep it on the same version as ffmpeg."
     },
     {
@@ -419,7 +419,7 @@
     },
     {
       "name": "mimalloc",
-      "version": "2.2.7#2"
+      "version": "2.2.7#5"
     },
     {
       "name": "nghttp2",
@@ -463,7 +463,7 @@
     },
     {
       "name": "skia",
-      "version": "148#3"
+      "version": "148#4"
     },
     {
       "name": "sparkle",

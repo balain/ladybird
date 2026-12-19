@@ -32,13 +32,12 @@ Each property will have some set of these fields on it:
 | `max-values`                        | No       | `1`        | Integer. How many values can be parsed for this property. eg, `margin` can have up to 4 values.             |                                                                                                                                                                                                                                                             |
 | `multiplicity`                      | No       | `"single"` | String. Category for whether this property is a single value or a list of values. See below.                | `bool property_is_list_valued(PropertyID)`                                                                                                                                                                                                                  |
 | `percentages-resolve-to`            | No       | Nothing    | String. What type percentages get resolved to. eg, for `width` percentages are resolved to `length` values. | `Optional<ValueType> property_resolves_percentages_relative_to(PropertyID)`                                                                                                                                                                                 |
-| `positional-value-list-shorthand`   | No       | `false`    | Boolean. Whether this property is a "positional value list shorthand". See below.                           | `bool property_is_positional_value_list_shorthand(PropertyID)`                                                                                                                                                                                              |
+| `positional-value-list-shorthand`   | No       | `false`    | Boolean. Whether this property is a "positional value list shorthand". See below.                           |                                                                                                                                                                                                                                                             |
 | `quirks`                            | No       | `[]`       | Array of strings. Some properties have special behavior in "quirks mode", which are listed here. See below. |                                                                                                                                                                                                                                                             |
 | `requires-computation`              | Yes      |            | String. When a property's value needs to be run through the computation process. See below.                 | `bool property_requires_computation_with_inherited_value(PropertyID)`<br/>`bool property_requires_computation_with_initial_value(PropertyID)`<br/>`bool property_requires_computation_with_cascaded_value(PropertyID)`                                      |
 | `typed-om-multiplicity`             | No       | Nothing    | String. Overrides `multiplicity` for Typed OM. See `multiplicity` below.                                    | `bool property_is_list_valued(PropertyID)`                                                                                                                                                                                                                  |
 | `valid-identifiers`                 | No       | `[]`       | Array of strings. Which keywords the property accepts. See below.                                           | `bool property_accepts_keyword(PropertyID, Keyword)`                                                                                                                                                                                                        |
 | `valid-types`                       | No       | `[]`       | Array of strings. Which value types the property accepts. See below.                                        | `bool property_accepts_type(PropertyID, ValueType)`                                                                                                                                                                                                         |
-| `needs-layout-for-getcomputedstyle` | No       | `false`    | Boolean. Whether this property requires up-to-date layout before it could be queried by getComputedStyle()  | `bool property_needs_layout_for_getcomputedstyle(PropertyID)`                                                                                                                                                                                               |
 
 ### `animation-type`
 
@@ -164,10 +163,7 @@ that the at-rule can have.
 The generated code provides:
 - An `AtRuleID` enum, mostly used as a parameter for parsing descriptors, as multiple at-rules may have descriptors with 
   the same name.
-- `Utf16FlyString to_string(AtRuleID)`, mostly for debug logging.
 - A `DescriptorID` enum, listing every descriptor.
-- `Optional<DescriptorID> descriptor_id_from_string(AtRuleID, Utf16View)` for getting a DescriptorID from a string, if
-  it exists in that at-rule.
 - `Utf16FlyString const& to_string(DescriptorID)` for serializing descriptor names.
 - `bool at_rule_supports_descriptor(AtRuleID, DescriptorID)` to query if the given at-rule allows the descriptor.
 - `RefPtr<StyleValue const> descriptor_initial_value(AtRuleID, DescriptorID)` for getting a descriptor's initial value.
@@ -398,7 +394,6 @@ The generated code provides:
 
 This is a JSON object with the keys being dimension type names, and the values being objects. Those objects' keys are
 unit names, and their values are data about each unit.
-It generates `Units.h` and `Units.cpp`.
 
 Each unit has the following properties:
 
@@ -406,16 +401,11 @@ Each unit has the following properties:
 |----------------------------|------------------------------------------------------------------------------------------------------------------------------------|
 | `is-canonical-unit`        | Boolean, default `false`. Each dimension has one canonical unit.                                                                   |
 | `number-of-canonical-unit` | Number. How many of the canonical units 1 of this is equivalent to. Ignore this for relative units, and the canonical unit itself. |
-| `is-relative-to`           | String. Some length units are relative to the font or viewport. Set this to `"font"` or `"viewport"` for those.                    |
+| `relative-to`              | String. A relative length uses `"font"`, `"viewport"` or `"container"` as its reference.                                            |
 
-The generated code provides:
-- A `DimensionType` enum, listing each type of dimension that has units defined.
-- `Optional<DimensionType> dimension_for_unit(StringView)` for querying which dimension a unit applies to, if any.
-- A `FooUnit` enum for each dimension "foo", which lists all the units of that dimension.
-- For each of those...
-  - `constexpr FooUnit canonical_foo_unit()` which is the canonical unit for that type.
-  - `Optional<FooUnit> string_to_foo_unit(StringView)` for parsing a unit from a string.
-  - `StringView to_string(FooUnit)` for serializing those units.
-  - `bool units_are_compatible(FooUnit, FooUnit)` which returns whether these are compatible - basically whether you can convert from one to the other.
-  - `double ratio_between_units(FooUnit, FooUnit)` to get a multiplier for converting the first unit into the second.
-- `bool is_absolute(LengthUnit)`, `bool is_font_relative(LengthUnit)`, `bool is_viewport_relative(LengthUnit)`, and `bool is_relative(LengthUnit)` for checking the category of length units.
+The C++ generator uses the length entries to produce the following in `Units.h` and `Units.cpp`.
+
+- `LengthUnit` lists the length units in the same order used by Rust.
+- `Utf16FlyString to_string(LengthUnit)` gives the unit name.
+- `double ratio_between_units(LengthUnit, LengthUnit)` gives the multiplier for converting between absolute lengths.
+- `is_absolute`, `is_font_relative`, `is_container_relative` and `is_viewport_relative` classify a length unit.

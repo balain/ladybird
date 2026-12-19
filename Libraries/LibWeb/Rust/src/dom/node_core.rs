@@ -7,21 +7,33 @@
 //! The core of a DOM node: the tree state of a node, whose layout is defined here, and which C++ embeds in DOM::Node and
 //! reads and writes in place.
 
+use crate::css::style::scope_sheets::{STYLE_SCOPE_INITIAL_FLAGS, StyleScopeField};
 use core::cell::Cell;
 use core::num::NonZeroU32;
+use core::ptr::NonNull;
 
 use libgc_api::Trace;
+use libgc_api::capi::GCHeap;
 use libgc_api::member::write_barrier;
 
+use super::direct_getters::Field;
+use super::element_tree_positions::ElementTreePositionsField;
 use super::event_target::EventTargetMember;
 use super::id_map::IdMapField;
 use super::node_ref::NodeRef;
+use super::slots::NodeListField;
 use super::strings::FlyStringField;
+use super::strings::OptionalStringField;
 use super::strings::StringField;
-use super::weak_cells::WeakCellRegistryField;
+use super::trace::WrappableMember;
 use super::weak_cells::WeakCoreListField;
 use crate::css::style::tree::StyleNodeID;
 use crate::css::style::tree::TreeScopeID;
+use crate::editing::document_editing::DocumentEditingField;
+use crate::html::custom_element_registry::CustomElementRegistryMember;
+use crate::html::parser::HtmlParser;
+use crate::html::parser::HtmlParserMember;
+use crate::html::the_end::EndStateField;
 use crate::render_state::DocumentHost;
 use crate::stage::MainThread;
 
@@ -63,6 +75,12 @@ impl NodeMember {
         Self(Cell::new(0))
     }
 
+    /// A field that holds `node`, as GC::Member's constructor makes it, which takes no write barrier.
+    #[inline(always)]
+    pub(crate) fn new(node: NodePointer) -> Self {
+        Self(Cell::new(node.compressed()))
+    }
+
     #[inline(always)]
     pub fn get(&self) -> Option<NodePointer> {
         NonZeroU32::new(self.0.get()).map(NodePointer)
@@ -86,6 +104,14 @@ impl DocumentMember {
     #[inline(always)]
     pub fn get(&self) -> Option<NodePointer> {
         NonZeroU32::new(self.0.get()).map(NodePointer)
+    }
+
+    /// Stores `document`, as GC::Member's assignment does, through the write barrier hook.
+    #[inline(always)]
+    fn set(&self, document: NodePointer) {
+        let compressed = document.compressed();
+        write_barrier(self.0.as_ptr(), compressed);
+        self.0.set(compressed);
     }
 }
 
@@ -256,6 +282,11 @@ impl WindowMember {
     }
 }
 
+/// A field that holds a selection, laid out as C++'s GC::Member<Selection::Selection>, which is what C++ sees it as.
+#[derive(Trace)]
+#[repr(transparent)]
+pub struct SelectionMember(WrappableMember);
+
 /// A field that holds the host of the style engine that tracks a document's tree, or null while none tracks it, laid out
 /// as the pointer C++ sees it as. C++ sets it as the engine starts tracking the tree, and the host lives as long as the
 /// document.
@@ -269,38 +300,45 @@ impl StyleEngineHostField {
     }
 }
 
-/// The state of a Text node beyond that of every CharacterData node, which C++ embeds in DOM::Text as its only storage
-/// of it.
+/// The state of a Text node beyond that of every CharacterData node, which C++ embeds in DOM::Text::RareData as its only
+/// storage of it, at TEXT_RARE_DATA_CORE_OFFSET. A Text node without rare data has no assigned slot and no maximum
+/// length.
 /// https://dom.spec.whatwg.org/#text
+///
+/// OPTIMIZATION: Only a Text node assigned to a slot, or the text node of a text control, has any of this state, so it
+///               lives in the rare data, and every Text node is a smaller cell.
 #[derive(Trace)]
 #[repr(C)]
 pub struct TextCore {
     assigned_slot: ElementMember,
-    /// The maximum length of the text of the form control whose value the node holds, or TEXT_NO_MAX_LENGTH for none,
-    /// which only C++ reads and writes.
+    /// The maximum length of the text of the form control whose value the node holds, or TEXT_NO_MAX_LENGTH for none.
     max_length: Cell<u32>,
-    /// Whether the node holds the value of a password input, which only C++ reads and writes.
-    is_password_input: Cell<bool>,
+    // NB: Whether the node holds the value of a password input is NODE_IS_PASSWORD_INPUT_TEXT.
 }
 
 /// What a Text node's max_length holds where it has no maximum length.
 pub const TEXT_NO_MAX_LENGTH: u32 = u32::MAX;
 
-impl TextCore {
-    /// The core of a new Text node: one without an assigned slot, a maximum length, or a password to hold.
-    #[inline(always)]
-    pub(super) fn new() -> Self {
-        Self {
-            assigned_slot: ElementMember(Cell::new(0)),
-            max_length: Cell::new(TEXT_NO_MAX_LENGTH),
-            is_password_input: Cell::new(false),
-        }
-    }
+/// Where DOM::Text::RareData keeps its TextCore, in bytes from its start, which Text.cpp asserts.
+pub const TEXT_RARE_DATA_CORE_OFFSET: usize = 80;
 
+impl TextCore {
     /// https://dom.spec.whatwg.org/#slotable-assigned-slot
     #[inline(always)]
     pub fn assigned_slot(&self) -> Option<NodePointer> {
         self.assigned_slot.get()
+    }
+
+    /// The maximum length of the text of the form control whose value the node holds, if it has one.
+    #[inline(always)]
+    pub(crate) fn max_length(&self) -> Option<u32> {
+        let max_length = self.max_length.get();
+        (max_length != TEXT_NO_MAX_LENGTH).then_some(max_length)
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_max_length(&self, max_length: Option<u32>) {
+        self.max_length.set(max_length.unwrap_or(TEXT_NO_MAX_LENGTH));
     }
 }
 
@@ -342,6 +380,13 @@ pub struct DocumentFragmentCore {
     style_engine_tree_scope: TreeScopeField,
 }
 
+impl super::direct_getters::Fields {
+    pub const SHADOW_ROOT_HOST: Field = super::direct_getters::member(
+        core::mem::offset_of!(super::prefix::DocumentFragmentPrefix, core)
+            + core::mem::offset_of!(DocumentFragmentCore, host),
+    );
+}
+
 impl DocumentFragmentCore {
     /// The core of a new DocumentFragment, which has no host, and the tree scope number 0, as the constructor of
     /// DOM::DocumentFragment makes it.
@@ -378,6 +423,11 @@ impl DocumentFragmentCore {
     pub fn style_engine_tree_scope(&self) -> TreeScopeID {
         self.style_engine_tree_scope.get()
     }
+
+    #[inline(always)]
+    pub(crate) fn set_style_engine_tree_scope(&self, tree_scope: TreeScopeID) {
+        self.style_engine_tree_scope.0.set(tree_scope.0);
+    }
 }
 
 /// Whether the document may have a node with a blocking wheel event listener, which C++ sets as it adds the first such
@@ -404,6 +454,81 @@ pub const DOCUMENT_HAS_EDITING_HISTORY: u8 = 1 << 6;
 /// selection, which C++ sets while it dispatches the input event of an editing command.
 pub const DOCUMENT_PRESERVES_SELECTION_OFFSETS_DURING_IDENTICAL_REPLACEMENT: u8 = 1 << 7;
 
+// The flags of a document's core that concern its editing state, a bit each in its editing flags byte. C++ resets the
+// CSS styling flag and the default single-line container name as document.open() resets the editing state of the
+// document.
+
+/// Whether a state override or a value override of the document is set, which Rust keeps as it sets and unsets them,
+/// see history.rs, so that C++ crosses into Rust for them only where there are some.
+/// https://w3c.github.io/editing/docs/execCommand/#state-override
+pub const DOCUMENT_EDITING_HAS_COMMAND_OVERRIDES: u8 = 1 << 0;
+/// The CSS styling flag of the document, which the styleWithCSS and useCSS commands set.
+/// https://w3c.github.io/editing/docs/execCommand/#css-styling-flag
+pub const DOCUMENT_EDITING_CSS_STYLING_FLAG: u8 = 1 << 1;
+/// Whether the default single-line container name of the document is "p" rather than "div", which the
+/// defaultParagraphSeparator command sets.
+/// https://w3c.github.io/editing/docs/execCommand/#default-single-line-container-name
+pub const DOCUMENT_EDITING_DEFAULT_SINGLE_LINE_CONTAINER_IS_P: u8 = 1 << 2;
+/// Whether the document has a browsing context, which C++ keeps as it sets the browsing context, so that getSelection()
+/// returns the document's selection.
+/// https://w3c.github.io/selection-api/#dom-document-getselection
+pub const DOCUMENT_EDITING_HAS_BROWSING_CONTEXT: u8 = 1 << 3;
+/// Whether execCommand() or a command that a user edit runs is running in the document, which refuses to run another
+/// meanwhile, see exec_command.rs.
+pub const DOCUMENT_EDITING_INSIDE_EXEC_COMMAND: u8 = 1 << 4;
+/// Whether execCommand() runs the action of the copy or the cut command in the document, whose script callbacks must not
+/// run another command.
+pub const DOCUMENT_EDITING_INSIDE_CLIPBOARD_EXEC_COMMAND: u8 = 1 << 5;
+/// Whether a script runs execCommand() in the document on its own, rather than to edit for the user, as an edit that
+/// the user would not lose.
+pub const DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN: u8 = 1 << 6;
+/// Whether the action of an editing command is being taken in the document, during which C++ leaves the styles of its
+/// selection highlight alone.
+pub const DOCUMENT_EDITING_RUNNING_COMMAND_ACTION: u8 = 1 << 7;
+
+// The other flags of a document's core, a bit each in its extra flags byte, which C++ keeps.
+
+/// Whether the document's custom element registry is a global custom element registry, which is kept as the registry is
+/// set. Whether a registry is scoped never changes, so this changes only with the registry.
+/// https://html.spec.whatwg.org/multipage/custom-elements.html#is-a-global-custom-element-registry
+pub const DOCUMENT_EXTRA_CUSTOM_ELEMENT_REGISTRY_IS_GLOBAL: u8 = 1 << 0;
+/// Whether the user has edited the document, which C++ sets as it records the first user edit, see
+/// DOM::Document::did_make_user_edit(). It is never cleared.
+pub const DOCUMENT_EXTRA_HAD_USER_EDITS: u8 = 1 << 1;
+/// Whether the areas of the image maps of the document's images need to be published again before its next hit test,
+/// which Rust keeps.
+const DOCUMENT_EXTRA_IMAGE_MAP_AREAS_NEED_PUBLICATION: u8 = 1 << 2;
+/// Whether a scroll-state() query asked about a container of the document, which Rust keeps.
+pub const DOCUMENT_EXTRA_HAS_SCROLL_STATE_QUERY_CONTAINERS: u8 = 1 << 6;
+/// Whether the document was created by the algorithm for the appropriate template contents owner document of a document,
+/// which C++ sets as it creates it. It never changes.
+/// https://html.spec.whatwg.org/multipage/scripting.html#appropriate-template-contents-owner-document
+pub const DOCUMENT_EXTRA_CREATED_FOR_APPROPRIATE_TEMPLATE_CONTENTS: u8 = 1 << 3;
+/// Whether the registered properties of the @property rules of the document's sheets need to be collected again.
+pub const DOCUMENT_EXTRA_NEEDS_REGISTERED_PROPERTIES_CACHE_UPDATE: u8 = 1 << 4;
+/// Whether the counter style registries of the document's style scopes need to be settled again.
+pub const DOCUMENT_EXTRA_COUNTER_STYLE_SCOPES_NEED_UPDATE: u8 = 1 << 5;
+/// Whether a form or fieldset element has ever connected to the document. Its insertion steps set this
+/// before those of the controls inside it. Disconnecting the element leaves the bit set.
+pub const DOCUMENT_EXTRA_HAS_FORM_OR_FIELDSET_ELEMENT: u8 = 1 << 7;
+
+// The flags of a document's core that concern document.open(), document.write() and the loads of iframes, a bit each in
+// its open flags byte.
+/// Whether a nested document.write() went past the limit of nested writes, which suppresses further writes until the
+/// outermost one returns.
+pub const DOCUMENT_OPEN_WRITE_LIMIT_REACHED: u8 = 1 << 0;
+/// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-load-in-progress
+pub const DOCUMENT_OPEN_IFRAME_LOAD_IN_PROGRESS: u8 = 1 << 1;
+/// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#mute-iframe-load
+pub const DOCUMENT_OPEN_MUTE_IFRAME_LOAD: u8 = 1 << 2;
+/// Whether document.open() aborted the parser that a navigation that loads the document was to create.
+pub const DOCUMENT_OPEN_NAVIGATION_PARSER_WAS_ABORTED: u8 = 1 << 3;
+
+// The values of a document's visibility state, which C++ sets, laid out as Bindings::DocumentVisibilityState.
+// https://html.spec.whatwg.org/multipage/interaction.html#visibility-state
+pub const DOCUMENT_VISIBILITY_STATE_VISIBLE: u8 = 0;
+pub const DOCUMENT_VISIBILITY_STATE_HIDDEN: u8 = 1;
+
 // The flags of a document's core that concern its style engine, a bit each in its style flags byte, which C++ keeps but
 // where noted.
 
@@ -419,6 +544,54 @@ pub const DOCUMENT_STYLE_IN_QUIRKS_MODE: u8 = 1 << 1;
 /// layer only where it has members, such as as an element is removed.
 /// https://drafts.csswg.org/css-position-4/#document-top-layer
 pub const DOCUMENT_STYLE_HAS_TOP_LAYER_ELEMENTS: u8 = 1 << 2;
+/// Whether an element with auto directionality, such as a dir=auto or bdi element, has ever been connected in the
+/// document, which C++ sets as it finds one. It is never cleared. Without one, the text that joins or leaves the
+/// document decides no element's directionality.
+pub const DOCUMENT_STYLE_HAS_ELEMENT_WITH_AUTO_DIRECTIONALITY: u8 = 1 << 3;
+/// Whether the document's style engine has noted arrivals it has yet to take in, and no children wait to arrive in a
+/// display:none subtree, which C++ keeps as the style engine's state of either changes. Under it, a node that waits to
+/// arrive with its parent element needs no arrival of its own recorded.
+pub const DOCUMENT_STYLE_NOTES_ARRIVALS_WITHOUT_WAITING_CHILDREN: u8 = 1 << 4;
+/// Whether the boundary events of a pointer have targeted a node of the document, which C++ sets. The removal of a node
+/// of the document then runs the C++ steps that move such a target to its nearest connected ancestor.
+pub const DOCUMENT_STYLE_HAS_HAD_POINTER_BOUNDARY_TARGET: u8 = 1 << 5;
+/// Whether a text node of the document holds spelling markers, whose ::spelling-error highlights its style then
+/// computes, which Rust keeps, see editing/spelling.rs.
+pub const DOCUMENT_STYLE_HAS_SPELLING_MARKERS: u8 = 1 << 6;
+/// Whether the spellchecker or the writing suggestions of the document follow the caret, so that C++ tells them of a
+/// selection change, which Rust keeps, see editing/document_editing.rs.
+pub const DOCUMENT_STYLE_EDITING_FOLLOWS_CARET: u8 = 1 << 7;
+
+/// The flags of a document's core that concern its loading, a bit each in its loading flags byte.
+#[repr(u8)]
+#[derive(Clone, Copy)]
+pub enum DocumentLoadingFlag {
+    /// https://html.spec.whatwg.org/multipage/document-lifecycle.html#page-showing
+    PageShowing = 1 << 0,
+    /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#print-when-loaded
+    PrintWhenLoaded = 1 << 1,
+    /// https://html.spec.whatwg.org/multipage/dom.html#is-initial-about:blank
+    IsInitialAboutBlank = 1 << 2,
+    /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#active-parser-was-aborted
+    ActiveParserWasAborted = 1 << 3,
+    /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#scripts-may-run-for-the-newly-created-document
+    ReadyToRunScripts = 1 << 4,
+    /// Whether a navigation that loads the document will create its parser, but hasn't yet.
+    NavigationParserIsPending = 1 << 5,
+    /// https://dom.spec.whatwg.org/#document-allow-declarative-shadow-roots
+    AllowDeclarativeShadowRoots = 1 << 6,
+    XmlParserActive = 1 << 7,
+}
+
+/// https://html.spec.whatwg.org/multipage/dom.html#documentreadystate
+/// NB: Laid out as C++'s HTML::DocumentReadyState.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DocumentReadyState {
+    Loading,
+    Interactive,
+    Complete,
+}
 
 /// The state of a document that the DOM algorithms in Rust read, which C++ embeds in DOM::Document as its only storage
 /// of it.
@@ -428,22 +601,24 @@ pub const DOCUMENT_STYLE_HAS_TOP_LAYER_ELEMENTS: u8 = 1 << 2;
 pub struct DocumentCore {
     /// The DOCUMENT_* flags.
     flags: Cell<u8>,
-    /// Whether the document's custom element registry is a global custom element registry, which C++ keeps as it sets
-    /// the registry. Whether a registry is scoped never changes, so this changes only with the registry.
-    /// https://html.spec.whatwg.org/multipage/custom-elements.html#is-a-global-custom-element-registry
-    custom_element_registry_is_global: Cell<bool>,
+    /// The DOCUMENT_EXTRA_* flags.
+    extra_flags: Cell<u8>,
     /// The DOCUMENT_STYLE_* flags, in what was padding before the Window.
     style_flags: Cell<u8>,
+    /// The DOCUMENT_EDITING_* flags, which the editing algorithms keep, in what was padding before the Window.
+    editing_flags: Cell<u8>,
     /// The document's Window, which is its relevant global object while it has a browsing context.
     window: WindowMember,
     /// The script element that the document's currentScript returns, which C++ sets as it runs the element's script.
     /// https://html.spec.whatwg.org/multipage/dom.html#dom-document-currentscript
     current_script: ElementMember,
-    /// The live ranges whose start node's node document is the document, as its DOM::WeakCellRegistry of them mirrors
-    /// them, see weak_cells.rs.
+    /// How many registered observers were appended to the registered observer lists of nodes whose node document is
+    /// the document, wrapping, in what was padding before the live ranges, see mutation_observers.rs.
+    registered_observer_appends: Cell<u32>,
+    /// The live ranges whose start node's node document is the document, see range.rs.
     /// https://dom.spec.whatwg.org/#concept-live-range
     #[gc(untraced = "the document holds its live ranges weakly")]
-    live_ranges: WeakCellRegistryField,
+    live_ranges: WeakCoreListField,
     /// The NodeIterator objects whose root's node document is the document, see traversal.rs.
     /// https://dom.spec.whatwg.org/#nodeiterator
     #[gc(untraced = "the document holds its NodeIterators weakly")]
@@ -454,59 +629,256 @@ pub struct DocumentCore {
     /// The stamp of the last change to the children of a node whose node document is the document that added or
     /// removed an element.
     element_tree_version: Cell<u64>,
-    /// The stamps the last changes to the attributes of the elements whose node document is the document that the
-    /// filters of collections read took, one for each HTMLCollection::AttributeInvalidationType but None.
+    /// The stamps the last changes to the state of the elements whose node document is the document that the filters
+    /// of collections read took, one for each CollectionAttributeType but None.
     collection_attribute_versions: [Cell<u64>; COLLECTION_ATTRIBUTE_TYPE_COUNT],
-    /// The DOM tree version of the document that the tree positions of its elements, which C++ keeps to sort its
-    /// animations, were taken at. An attribute change moves no element, so it keeps them, see attributes.rs.
-    element_tree_positions_dom_tree_version: Cell<u64>,
+    /// The version counters of the trees whose root is an element whose node document is the document, see
+    /// tree_version.rs.
+    element_rooted_tree_versions: TreeVersions,
     /// The elements of the document tree by their IDs, see id_map.rs.
     #[gc(untraced = "the map holds its elements weakly")]
     ids: IdMapField,
     /// The host of the style engine that tracks the document's tree, which the DOM algorithms tell of what they change.
     style_engine_host: StyleEngineHostField,
+    /// The address of the heap the document was allocated in, which every node whose node document it is is allocated
+    /// in too, see node_objects.rs. Rust writes it as it makes the document, and it never changes.
+    #[gc(untraced = "the heap is no cell")]
+    heap: usize,
+    /// The document's editing history, spellchecker and writing suggestions, see editing/document_editing.rs.
+    editing: DocumentEditingField,
+    /// The state of the steps of "the end" that run for the document, see html/the_end.rs.
+    parser_end_state: EndStateField,
+    /// The selection associated with the document, which C++ makes as it initializes the document, and which never
+    /// changes after, see selection/core.rs.
+    /// https://w3c.github.io/selection-api/#dfn-selection
+    selection: SelectionMember,
+    /// The custom element registry of the document, in what was padding after the selection.
+    /// https://dom.spec.whatwg.org/#document-custom-element-registry
+    custom_element_registry: CustomElementRegistryMember,
+    /// The focused area of the document, or null where its viewport is focused, see html/focus.rs.
+    /// https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
+    focused_area: NodeMember,
+    /// https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-starting-point
+    sequential_focus_navigation_starting_point: NodeMember,
+    /// The editing host that has the focus, whose selection the user edits, see html/key_input.rs.
+    active_editing_host: NodeMember,
+    /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#unload-counter
+    unload_counter: Cell<u32>,
+    /// When the cursor last restarted its blink cycle, in nanoseconds of the monotonic clock.
+    cursor_blink_cycle_start_time_ns: Cell<i64>,
+    /// The tree positions of the document's elements, see element_tree_positions.rs.
+    #[gc(untraced = "the positions hold no cells")]
+    element_tree_positions: ElementTreePositionsField,
+    /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#throw-on-dynamic-markup-insertion-counter
+    throw_on_dynamic_markup_insertion_counter: Cell<u32>,
+    /// https://html.spec.whatwg.org/multipage/dom.html#current-document-readiness
+    #[gc(untraced = "a readiness holds no cells")]
+    readiness: Cell<DocumentReadyState>,
+    /// The flags of DocumentLoadingFlag.
+    loading_flags: Cell<u8>,
+    /// The flags of the style scope of the document, see css/style/scope_sheets.rs.
+    style_scope_flags: Cell<u16>,
+    /// The generation of the document's parser, which changes whenever a parser is associated with the document.
+    parser_generation: Cell<u64>,
+    /// The HTML parser associated with the document, or null.
+    parser: HtmlParserMember,
+    /// How deeply calls of document.write() on the document nest, see Bindings/Rust/src/dom/document.rs.
+    document_write_depth: Cell<u8>,
+    /// The DOCUMENT_OPEN_* flags.
+    open_flags: Cell<u8>,
+    /// The visibility state of the document, a DOCUMENT_VISIBILITY_STATE_* value.
+    /// https://html.spec.whatwg.org/multipage/interaction.html#visibility-state
+    visibility_state: Cell<u8>,
+    /// https://html.spec.whatwg.org/multipage/semantics.html#pragma-set-default-language
+    pragma_set_default_language: OptionalStringField,
+    /// The language the Content-Language header of the response the document was created from gave, which C++ sets as
+    /// it creates the document.
+    http_content_language: OptionalStringField,
+    /// The stamp of the last change to the set of style sheets of the document or of any of its shadow roots.
+    style_sheet_set_generation: Cell<u64>,
+    /// The stamp of the last change to what the style environment of the document gives the rules of its sheets.
+    style_environment_version: Cell<u64>,
+    /// The style sheets of the document, see css/style/scope_sheets.rs.
+    style_scope: StyleScopeField,
+    /// The Picture-in-Picture element of the document, which C++ sets.
+    /// https://w3c.github.io/picture-in-picture/#picture-in-picture-element
+    picture_in_picture_element: ElementMember,
+    /// The potentially named elements of the document, in tree order, see html/named_properties.rs.
+    potentially_named_elements: NodeListField,
 }
 
 /// The number of attribute types whose changes DocumentCore counts for the collections.
-pub const COLLECTION_ATTRIBUTE_TYPE_COUNT: usize = 5;
+pub const COLLECTION_ATTRIBUTE_TYPE_COUNT: usize = 6;
 
-// NB: The style flags take what was padding, so the core keeps its size.
+// NB: The style flags and the count of registered observers appended take what was padding, so the core keeps its size.
 const _: () = assert!(core::mem::offset_of!(DocumentCore, window) == 4);
+const _: () = assert!(
+    core::mem::offset_of!(DocumentCore, registered_observer_appends) == 12
+        && core::mem::offset_of!(DocumentCore, live_ranges) == 16
+);
+// NB: The unload counter, the depth of document.write() calls, the open flags and the visibility state take what was
+//     padding.
+const _: () = assert!(size_of::<DocumentCore>() == 280);
 
 impl DocumentCore {
     pub(super) const CURRENT_SCRIPT_OFFSET: usize = core::mem::offset_of!(DocumentCore, current_script);
 
-    /// The core of a new document, which has no flags, Window, live ranges, NodeIterators or elements with IDs, and
-    /// whose tree versions rust_dom_start_tree_versions_of_document() starts, as the constructor of DOM::Document makes
-    /// it.
+    /// The core of a new document allocated in `heap`, which has no flags, Window, live ranges, NodeIterators or elements
+    /// with IDs, and whose tree versions rust_dom_start_tree_versions_of_document() starts, as the constructor of
+    /// DOM::Document makes it.
     #[inline(always)]
-    pub(super) fn new() -> Self {
+    pub(super) fn new(heap: *mut GCHeap) -> Self {
         Self {
             flags: Cell::new(0),
-            custom_element_registry_is_global: Cell::new(false),
+            extra_flags: Cell::new(
+                DOCUMENT_EXTRA_NEEDS_REGISTERED_PROPERTIES_CACHE_UPDATE
+                    | DOCUMENT_EXTRA_COUNTER_STYLE_SCOPES_NEED_UPDATE,
+            ),
             style_flags: Cell::new(0),
+            editing_flags: Cell::new(0),
             window: WindowMember(EventTargetMember::null()),
             current_script: ElementMember::new(None),
-            live_ranges: WeakCellRegistryField::empty(),
+            registered_observer_appends: Cell::new(0),
+            live_ranges: WeakCoreListField::empty(),
             node_iterators: WeakCoreListField::empty(),
             node_tree_version: Cell::new(0),
             element_tree_version: Cell::new(0),
             collection_attribute_versions: Default::default(),
-            element_tree_positions_dom_tree_version: Cell::new(0),
+            element_rooted_tree_versions: TreeVersions::new(),
             ids: IdMapField::empty(),
             style_engine_host: StyleEngineHostField::null(),
+            heap: heap.expose_provenance(),
+            editing: DocumentEditingField::null(),
+            parser_end_state: EndStateField::null(),
+            selection: SelectionMember(WrappableMember::null()),
+            custom_element_registry: CustomElementRegistryMember::null(),
+            focused_area: NodeMember::null(),
+            sequential_focus_navigation_starting_point: NodeMember::null(),
+            active_editing_host: NodeMember::null(),
+            unload_counter: Cell::new(0),
+            cursor_blink_cycle_start_time_ns: Cell::new(0),
+            element_tree_positions: ElementTreePositionsField::empty(),
+            throw_on_dynamic_markup_insertion_counter: Cell::new(0),
+            // https://html.spec.whatwg.org/multipage/dom.html#current-document-readiness
+            // Each Document has a current document readiness, a string, initially "complete".
+            // Spec Note: For Document objects created via the create and initialize a Document object algorithm, this
+            //            will be immediately reset to "loading" before any script can observe the value of
+            //            document.readyState. This default applies to other cases such as initial about:blank Documents
+            //            or Documents without a browsing context.
+            readiness: Cell::new(DocumentReadyState::Complete),
+            loading_flags: Cell::new(0),
+            style_scope_flags: Cell::new(STYLE_SCOPE_INITIAL_FLAGS),
+            parser_generation: Cell::new(0),
+            parser: HtmlParserMember::null(),
+            document_write_depth: Cell::new(0),
+            open_flags: Cell::new(0),
+            visibility_state: Cell::new(DOCUMENT_VISIBILITY_STATE_HIDDEN),
+            pragma_set_default_language: OptionalStringField::none(),
+            http_content_language: OptionalStringField::none(),
+            style_sheet_set_generation: Cell::new(0),
+            style_environment_version: Cell::new(0),
+            style_scope: StyleScopeField::new(),
+            picture_in_picture_element: ElementMember::new(None),
+            potentially_named_elements: NodeListField::new(),
         }
     }
 
-    /// Releases the document's map of elements by ID and its NodeIterators, as LibGC destroys the document.
+    /// Sets the pragma-set default language of the document to `language`.
+    pub(crate) fn set_pragma_set_default_language(&self, language: ak::Utf16String) {
+        // SAFETY: The field holds a live AK::Optional<AK::Utf16String>, whose code units nothing borrows across a write.
+        drop(unsafe { self.pragma_set_default_language.replace(Some(language)) });
+    }
+
+    /// The language of a node none of whose ancestors says one: the pragma-set default language, or else the language
+    /// of the higher-level protocol, if either is set.
+    pub(crate) fn default_language(&self) -> Option<&StringField> {
+        self.pragma_set_default_language
+            .get()
+            .or_else(|| self.http_content_language.get())
+    }
+
+    /// The heap the document was allocated in.
+    #[inline(always)]
+    pub(crate) fn heap(&self) -> *mut GCHeap {
+        core::ptr::with_exposed_provenance_mut(self.heap)
+    }
+
+    /// Releases what the core owns outside of the heap, as LibGC destroys the document.
     ///
     /// # Safety
     ///
-    /// The core must be that of a document that is being destroyed, and nothing may read the map or the NodeIterators
-    /// after.
+    /// The core must be that of a document that is being destroyed, and nothing may read the map, the live ranges or the
+    /// NodeIterators after.
     pub(super) unsafe fn release(&self, main_thread: &mut MainThread<'_>) {
+        self.style_scope.release();
         self.ids.release(main_thread);
+        self.live_ranges.release();
         self.node_iterators.release();
+        self.element_tree_positions.release();
+        // SAFETY: Nothing reads the editing state of a document that is being destroyed.
+        unsafe { self.editing.release() };
+        self.parser_end_state.set(None);
+        self.potentially_named_elements.free();
+    }
+
+    /// The potentially named elements of the document, see html/named_properties.rs.
+    #[inline(always)]
+    pub(crate) fn potentially_named_elements(&self) -> &NodeListField {
+        &self.potentially_named_elements
+    }
+
+    /// The cell of the selection associated with the document, whatever its browsing context.
+    #[inline(always)]
+    pub(crate) fn selection_cell(&self) -> Option<NonNull<core::ffi::c_void>> {
+        self.selection.0.get()
+    }
+
+    /// The field that owns the document's editing history, spellchecker and writing suggestions.
+    #[inline(always)]
+    pub(crate) fn editing(&self) -> &DocumentEditingField {
+        &self.editing
+    }
+
+    /// The state of the steps of "the end" that run for the document.
+    #[inline(always)]
+    pub(crate) fn parser_end_state(&self) -> &EndStateField {
+        &self.parser_end_state
+    }
+
+    /// The HTML parser associated with the document.
+    #[inline(always)]
+    pub(crate) fn parser(&self) -> Option<NonNull<HtmlParser>> {
+        self.parser.get()
+    }
+
+    #[inline(always)]
+    pub(crate) fn parser_generation(&self) -> u64 {
+        self.parser_generation.get()
+    }
+
+    /// Associates `parser` with the document.
+    pub(crate) fn associate_parser(&self, parser: NonNull<HtmlParser>) {
+        self.parser_generation.set(self.parser_generation.get() + 1);
+        self.parser.set(Some(parser));
+        self.set_loading_flag(DocumentLoadingFlag::NavigationParserIsPending, false);
+    }
+
+    /// Leaves the document without a parser, and its parser generation as it is.
+    pub(crate) fn detach_parser(&self) {
+        self.parser.set(None);
+    }
+
+    /// Sets the DOCUMENT_STYLE_* flag `flag`, which Rust keeps, where `value` holds, and clears it otherwise.
+    #[inline(always)]
+    pub(crate) fn set_rust_style_flag(&self, flag: u8, value: bool) {
+        let flags = self.style_flags.get();
+        self.style_flags.set(if value { flags | flag } else { flags & !flag });
+    }
+
+    /// Whether the DOCUMENT_STYLE_* flag `flag` is set.
+    #[inline(always)]
+    pub(crate) fn has_style_flag(&self, flag: u8) -> bool {
+        self.style_flags.get() & flag != 0
     }
 
     /// The DOCUMENT_* flags.
@@ -517,15 +889,160 @@ impl DocumentCore {
 
     /// Sets the DOCUMENT_* flags `flags`.
     #[inline(always)]
-    pub(super) fn add_flags(&self, flags: u8) {
+    pub(crate) fn add_flags(&self, flags: u8) {
         self.flags.set(self.flags.get() | flags);
+    }
+
+    /// Clears the DOCUMENT_* flags `flags`.
+    #[inline(always)]
+    pub(crate) fn remove_flags(&self, flags: u8) {
+        self.flags.set(self.flags.get() & !flags);
+    }
+
+    /// Whether the DOCUMENT_EDITING_* flag `flag` is set.
+    #[inline(always)]
+    pub(crate) fn has_editing_flag(&self, flag: u8) -> bool {
+        self.editing_flags.get() & flag != 0
+    }
+
+    /// Sets the DOCUMENT_EDITING_* flag `flag` where `value` holds, and clears it otherwise.
+    #[inline(always)]
+    pub(crate) fn set_editing_flag(&self, flag: u8, value: bool) {
+        let flags = self.editing_flags.get();
+        self.editing_flags.set(if value { flags | flag } else { flags & !flag });
+    }
+
+    /// Whether the document has a browsing context, see DOCUMENT_EDITING_HAS_BROWSING_CONTEXT.
+    #[inline(always)]
+    pub(crate) fn has_browsing_context(&self) -> bool {
+        self.has_editing_flag(DOCUMENT_EDITING_HAS_BROWSING_CONTEXT)
+    }
+
+    /// Whether `flag` is set.
+    #[inline(always)]
+    pub(crate) fn has_loading_flag(&self, flag: DocumentLoadingFlag) -> bool {
+        self.loading_flags.get() & flag as u8 != 0
+    }
+
+    /// Sets `flag` where `value` holds, and clears it otherwise.
+    #[inline(always)]
+    pub(crate) fn set_loading_flag(&self, flag: DocumentLoadingFlag, value: bool) {
+        let (flags, flag) = (self.loading_flags.get(), flag as u8);
+        self.loading_flags.set(if value { flags | flag } else { flags & !flag });
+    }
+
+    /// https://html.spec.whatwg.org/multipage/dom.html#current-document-readiness
+    #[inline(always)]
+    pub(crate) fn readiness(&self) -> DocumentReadyState {
+        self.readiness.get()
+    }
+
+    /// Sets only the value, see update_the_current_document_readiness().
+    pub(crate) fn set_readiness(&self, readiness: DocumentReadyState) {
+        self.readiness.set(readiness);
+    }
+
+    /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#throw-on-dynamic-markup-insertion-counter
+    #[inline(always)]
+    pub(crate) fn throw_on_dynamic_markup_insertion_counter(&self) -> u32 {
+        self.throw_on_dynamic_markup_insertion_counter.get()
+    }
+
+    /// Increments the throw-on-dynamic-markup-insertion counter of the document.
+    #[inline(always)]
+    pub(crate) fn increment_throw_on_dynamic_markup_insertion_counter(&self) {
+        let counter = &self.throw_on_dynamic_markup_insertion_counter;
+        counter.set(counter.get() + 1);
+    }
+
+    /// Decrements the throw-on-dynamic-markup-insertion counter of the document.
+    #[inline(always)]
+    pub(crate) fn decrement_throw_on_dynamic_markup_insertion_counter(&self) {
+        let counter = &self.throw_on_dynamic_markup_insertion_counter;
+        counter.set(counter.get().checked_sub(1).expect("the counter was incremented"));
+    }
+
+    /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#unload-counter
+    #[inline(always)]
+    pub(crate) fn unload_counter(&self) -> u32 {
+        self.unload_counter.get()
+    }
+
+    /// How deeply calls of document.write() on the document nest.
+    #[inline(always)]
+    pub(crate) fn document_write_depth(&self) -> &Cell<u8> {
+        &self.document_write_depth
+    }
+
+    /// https://html.spec.whatwg.org/multipage/interaction.html#visibility-state
+    #[inline(always)]
+    pub(crate) fn is_hidden(&self) -> bool {
+        self.visibility_state.get() == DOCUMENT_VISIBILITY_STATE_HIDDEN
+    }
+
+    /// Whether the DOCUMENT_OPEN_* flag `flag` is set.
+    #[inline(always)]
+    pub(crate) fn has_open_flag(&self, flag: u8) -> bool {
+        self.open_flags.get() & flag != 0
+    }
+
+    /// Sets the DOCUMENT_OPEN_* flag `flag` where `value` holds, and clears it otherwise.
+    #[inline(always)]
+    pub(crate) fn set_open_flag(&self, flag: u8, value: bool) {
+        let flags = self.open_flags.get();
+        self.open_flags.set(if value { flags | flag } else { flags & !flag });
+    }
+
+    /// Notes whether a state override or a value override of the document is set.
+    #[inline(always)]
+    pub(crate) fn set_has_command_overrides(&self, has_command_overrides: bool) {
+        self.set_editing_flag(DOCUMENT_EDITING_HAS_COMMAND_OVERRIDES, has_command_overrides);
+    }
+
+    /// How many registered observers were appended to the registered observer lists of nodes whose node document is
+    /// the document, wrapping.
+    #[inline(always)]
+    pub(super) fn registered_observer_appends(&self) -> u32 {
+        self.registered_observer_appends.get()
+    }
+
+    /// Counts a registered observer appended to the registered observer list of a node whose node document is the
+    /// document.
+    #[inline(always)]
+    pub(super) fn count_registered_observer_append(&self) {
+        self.registered_observer_appends
+            .set(self.registered_observer_appends.get().wrapping_add(1));
+    }
+
+    pub(crate) fn note_style_sheet_set_change(&self) {
+        self.style_sheet_set_generation
+            .set(self.style_sheet_set_generation.get() + 1);
+    }
+
+    pub(crate) fn bump_style_environment_version(&self) {
+        self.style_environment_version
+            .set(self.style_environment_version.get() + 1);
+        crate::animations::rendering_trace::note_rendering_trace_event("style environment changed");
     }
 
     /// Whether the document's style engine may have a deferred style change event to consume, see
     /// DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT.
     #[inline(always)]
-    pub(super) fn may_have_deferred_style_change_event(&self) -> bool {
+    pub(crate) fn may_have_deferred_style_change_event(&self) -> bool {
         self.style_flags.get() & DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT != 0
+    }
+
+    /// Whether the boundary events of a pointer have targeted a node of the document, see
+    /// DOCUMENT_STYLE_HAS_HAD_POINTER_BOUNDARY_TARGET.
+    #[inline(always)]
+    pub(super) fn has_had_pointer_boundary_target(&self) -> bool {
+        self.style_flags.get() & DOCUMENT_STYLE_HAS_HAD_POINTER_BOUNDARY_TARGET != 0
+    }
+
+    /// Whether the document's top layer contains an element.
+    #[inline(always)]
+    pub(super) fn has_top_layer_elements(&self) -> bool {
+        self.style_flags.get() & DOCUMENT_STYLE_HAS_TOP_LAYER_ELEMENTS != 0
     }
 
     /// Sets whether the document's top layer contains an element, see DOCUMENT_STYLE_HAS_TOP_LAYER_ELEMENTS.
@@ -541,9 +1058,42 @@ impl DocumentCore {
 
     /// The host of the style engine that tracks the document's tree, or none while none tracks it.
     #[inline(always)]
+    pub(crate) fn style_scope(&self) -> &StyleScopeField {
+        &self.style_scope
+    }
+
+    pub(crate) fn style_scope_flags(&self) -> &Cell<u16> {
+        &self.style_scope_flags
+    }
+
     pub fn style_engine_host(&self) -> Option<&DocumentHost> {
         // SAFETY: C++ points the field at the host of the document's style engine, which lives as long as the document.
         unsafe { self.style_engine_host.0.get().as_ref() }
+    }
+
+    /// Whether an element with auto directionality has ever been connected in the document, see
+    /// DOCUMENT_STYLE_HAS_ELEMENT_WITH_AUTO_DIRECTIONALITY.
+    #[inline(always)]
+    pub(crate) fn has_element_with_auto_directionality(&self) -> bool {
+        self.style_flags.get() & DOCUMENT_STYLE_HAS_ELEMENT_WITH_AUTO_DIRECTIONALITY != 0
+    }
+
+    /// Notes that an element with auto directionality was connected in the document.
+    #[inline(always)]
+    pub(crate) fn set_has_element_with_auto_directionality(&self) {
+        self.style_flags
+            .set(self.style_flags.get() | DOCUMENT_STYLE_HAS_ELEMENT_WITH_AUTO_DIRECTIONALITY);
+    }
+
+    /// Whether a connecting node that waits to arrive with its parent element needs no arrival of its own recorded: the
+    /// document's style engine notes arrivals while no children wait in a display:none subtree, and has no deferred
+    /// style change event to consume, see DOCUMENT_STYLE_NOTES_ARRIVALS_WITHOUT_WAITING_CHILDREN and
+    /// DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT.
+    #[inline(always)]
+    pub(super) fn arrivals_wait_with_parent_elements(&self) -> bool {
+        let flags = DOCUMENT_STYLE_NOTES_ARRIVALS_WITHOUT_WAITING_CHILDREN
+            | DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT;
+        (self.style_flags.get() & flags) == DOCUMENT_STYLE_NOTES_ARRIVALS_WITHOUT_WAITING_CHILDREN
     }
 
     /// Whether the document is in quirks mode, see DOCUMENT_STYLE_IN_QUIRKS_MODE.
@@ -555,7 +1105,80 @@ impl DocumentCore {
     /// Whether the document's custom element registry is a global custom element registry.
     #[inline(always)]
     pub(super) fn custom_element_registry_is_global(&self) -> bool {
-        self.custom_element_registry_is_global.get()
+        self.extra_flags.get() & DOCUMENT_EXTRA_CUSTOM_ELEMENT_REGISTRY_IS_GLOBAL != 0
+    }
+
+    /// Keeps whether the document's custom element registry is a global custom element registry.
+    #[inline(always)]
+    pub(crate) fn set_custom_element_registry_is_global(&self, is_global: bool) {
+        let flags = self.extra_flags.get() & !DOCUMENT_EXTRA_CUSTOM_ELEMENT_REGISTRY_IS_GLOBAL;
+        self.extra_flags.set(match is_global {
+            true => flags | DOCUMENT_EXTRA_CUSTOM_ELEMENT_REGISTRY_IS_GLOBAL,
+            false => flags,
+        });
+    }
+
+    /// The field of the custom element registry of the document, which set_custom_element_registry_of_document() in
+    /// html/custom_element_registry.rs sets.
+    #[inline(always)]
+    pub(crate) fn custom_element_registry(&self) -> &CustomElementRegistryMember {
+        &self.custom_element_registry
+    }
+
+    /// Whether the document was created for appropriate template contents, see
+    /// DOCUMENT_EXTRA_CREATED_FOR_APPROPRIATE_TEMPLATE_CONTENTS.
+    #[inline(always)]
+    pub(super) fn created_for_appropriate_template_contents(&self) -> bool {
+        self.extra_flags.get() & DOCUMENT_EXTRA_CREATED_FOR_APPROPRIATE_TEMPLATE_CONTENTS != 0
+    }
+
+    /// Whether the document has recorded a user edit, see DOCUMENT_EXTRA_HAD_USER_EDITS.
+    #[inline(always)]
+    pub(crate) fn had_user_edits(&self) -> bool {
+        self.extra_flags.get() & DOCUMENT_EXTRA_HAD_USER_EDITS != 0
+    }
+
+    /// Makes the document publish the areas of the image maps of its images again before its next hit test.
+    #[inline(always)]
+    pub(crate) fn set_image_map_areas_need_publication(&self) {
+        self.extra_flags
+            .set(self.extra_flags.get() | DOCUMENT_EXTRA_IMAGE_MAP_AREAS_NEED_PUBLICATION);
+    }
+
+    pub(crate) fn set_needs_registered_properties_cache_update(&self) {
+        self.extra_flags
+            .set(self.extra_flags.get() | DOCUMENT_EXTRA_NEEDS_REGISTERED_PROPERTIES_CACHE_UPDATE);
+    }
+
+    pub(crate) fn set_has_scroll_state_query_containers(&self, value: bool) {
+        let flags = self.extra_flags.get() & !DOCUMENT_EXTRA_HAS_SCROLL_STATE_QUERY_CONTAINERS;
+        self.extra_flags.set(match value {
+            true => flags | DOCUMENT_EXTRA_HAS_SCROLL_STATE_QUERY_CONTAINERS,
+            false => flags,
+        });
+    }
+
+    pub(crate) fn set_counter_style_scopes_need_update(&self) {
+        self.extra_flags
+            .set(self.extra_flags.get() | DOCUMENT_EXTRA_COUNTER_STYLE_SCOPES_NEED_UPDATE);
+    }
+
+    pub(super) fn has_form_or_fieldset_element(&self) -> bool {
+        self.extra_flags.get() & DOCUMENT_EXTRA_HAS_FORM_OR_FIELDSET_ELEMENT != 0
+    }
+
+    pub(crate) fn set_has_form_or_fieldset_element(&self) {
+        self.extra_flags
+            .set(self.extra_flags.get() | DOCUMENT_EXTRA_HAS_FORM_OR_FIELDSET_ELEMENT);
+    }
+
+    /// Whether the document is to publish the areas of the image maps of its images again, which it then no longer is.
+    #[inline(always)]
+    pub(crate) fn take_image_map_areas_need_publication(&self) -> bool {
+        let flags = self.extra_flags.get();
+        self.extra_flags
+            .set(flags & !DOCUMENT_EXTRA_IMAGE_MAP_AREAS_NEED_PUBLICATION);
+        flags & DOCUMENT_EXTRA_IMAGE_MAP_AREAS_NEED_PUBLICATION != 0
     }
 
     /// The elements of the document tree by their IDs.
@@ -572,11 +1195,68 @@ impl DocumentCore {
 
     /// The script element that the document's currentScript returns.
     #[inline(always)]
-    pub(super) fn current_script(&self) -> Option<NodeRef> {
+    pub(crate) fn current_script(&self) -> Option<NodeRef> {
         // SAFETY: The document keeps its current script alive.
         self.current_script
             .get()
             .map(|element| unsafe { NodeRef::from_pointer(element) })
+    }
+
+    /// Sets the script element that the document's currentScript returns, or none.
+    #[inline(always)]
+    pub(crate) fn set_current_script(&self, script: Option<NodeRef>) {
+        self.current_script.set(script.map(|script| script.pointer()));
+    }
+
+    /// https://w3c.github.io/picture-in-picture/#picture-in-picture-element
+    #[inline(always)]
+    pub(crate) fn picture_in_picture_element(&self) -> Option<NodeRef> {
+        // SAFETY: The document keeps its Picture-in-Picture element alive.
+        self.picture_in_picture_element
+            .get()
+            .map(|element| unsafe { NodeRef::from_pointer(element) })
+    }
+
+    /// The focused area of the document, or none where its viewport is focused.
+    #[inline(always)]
+    pub(crate) fn focused_area(&self) -> Option<NodeRef> {
+        // SAFETY: The document keeps its focused area alive.
+        unsafe { NodeRef::from_member(&self.focused_area) }
+    }
+
+    /// Sets the focused area of the document, without the steps of html::focus::set_focused_area().
+    #[inline(always)]
+    pub(crate) fn set_focused_area(&self, focused_area: Option<NodeRef>) {
+        self.focused_area.set(focused_area.map(NodeRef::pointer));
+    }
+
+    /// The editing host that has the focus, if any.
+    #[inline(always)]
+    pub(crate) fn active_editing_host(&self) -> Option<NodeRef> {
+        // SAFETY: The document keeps its active editing host alive.
+        unsafe { NodeRef::from_member(&self.active_editing_host) }
+    }
+
+    pub(crate) fn set_active_editing_host(&self, host: Option<NodeRef>) {
+        self.active_editing_host.set(host.map(NodeRef::pointer));
+    }
+
+    pub(crate) fn reset_cursor_blink_cycle(&self) {
+        self.cursor_blink_cycle_start_time_ns
+            .set(ak::time::MonotonicTime::now().nanoseconds());
+    }
+
+    /// The sequential focus navigation starting point of the document, if it has one.
+    #[inline(always)]
+    pub(crate) fn sequential_focus_navigation_starting_point(&self) -> Option<NodeRef> {
+        // SAFETY: The document keeps its starting point alive.
+        unsafe { NodeRef::from_member(&self.sequential_focus_navigation_starting_point) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_sequential_focus_navigation_starting_point(&self, node: Option<NodeRef>) {
+        self.sequential_focus_navigation_starting_point
+            .set(node.map(NodeRef::pointer));
     }
 
     #[inline(always)]
@@ -585,7 +1265,7 @@ impl DocumentCore {
     }
 
     #[inline(always)]
-    pub fn live_ranges(&self) -> &WeakCellRegistryField {
+    pub fn live_ranges(&self) -> &WeakCoreListField {
         &self.live_ranges
     }
 
@@ -612,6 +1292,12 @@ impl DocumentCore {
         }
     }
 
+    /// The version counters of the trees whose root is an element whose node document is the document.
+    #[inline(always)]
+    pub(super) fn element_rooted_tree_versions(&self) -> &TreeVersions {
+        &self.element_rooted_tree_versions
+    }
+
     #[inline(always)]
     pub fn collection_attribute_version(&self, attribute_type: usize) -> u64 {
         self.collection_attribute_versions[attribute_type].get()
@@ -623,8 +1309,8 @@ impl DocumentCore {
     }
 
     #[inline(always)]
-    pub(super) fn element_tree_positions_dom_tree_version(&self) -> &Cell<u64> {
-        &self.element_tree_positions_dom_tree_version
+    pub(super) fn element_tree_positions(&self) -> &ElementTreePositionsField {
+        &self.element_tree_positions
     }
 }
 
@@ -657,6 +1343,59 @@ impl StyleNodeField {
 #[repr(transparent)]
 pub struct CppNodeFlags(Cell<u8>);
 
+impl CppNodeFlags {
+    /// Whether the node has a layout box, as DOM::Node::has_layout_box() reads it: the first bit of the flags.
+    #[inline(always)]
+    pub(crate) fn has_layout_box(&self) -> bool {
+        self.0.get() & 1 != 0
+    }
+
+    /// Whether the element is in its document's set of elements with rendered text, the last bit of the flags.
+    /// https://w3c.github.io/paint-timing/#set-of-elements-with-rendered-text
+    #[inline(always)]
+    pub(crate) fn is_in_set_of_elements_with_rendered_text(&self) -> bool {
+        self.0.get() & 0x80 != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn append_to_set_of_elements_with_rendered_text(&self) {
+        self.0.set(self.0.get() | 0x80);
+    }
+
+    /// Takes the element out of the set, as it leaves the document.
+    #[inline(always)]
+    pub(super) fn remove_from_set_of_elements_with_rendered_text(&self) {
+        self.0.set(self.0.get() & !0x80);
+    }
+
+    /// Whether the node is rendered, as DOM::Node::is_rendered() reads it: the second bit of the flags.
+    #[inline(always)]
+    fn is_rendered(&self) -> bool {
+        self.0.get() & (1 << 1) != 0
+    }
+
+    /// Whether the CPP_NODE_* flag `flag` is set.
+    #[inline(always)]
+    pub(crate) fn has(&self, flag: u8) -> bool {
+        self.0.get() & flag != 0
+    }
+
+    /// Sets the CPP_NODE_* flag `flag` where `value` holds, and clears it otherwise.
+    #[inline(always)]
+    pub(crate) fn set(&self, flag: u8, value: bool) {
+        let flags = self.0.get();
+        self.0.set(if value { flags | flag } else { flags & !flag });
+    }
+}
+
+/// Whether the node and its subtree wait to arrive in the style engine, see DOM::Node::style_arrival_pending().
+pub(crate) const CPP_NODE_STYLE_ARRIVAL_PENDING: u8 = 1 << 4;
+/// Whether a shadow-including descendant waits to arrive, see DOM::Node::descendant_style_arrival_pending().
+pub(crate) const CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING: u8 = 1 << 5;
+/// Whether the children of an element in a display:none subtree wait to arrive after it, see
+/// DOM::Node::child_style_arrivals_wait().
+pub(crate) const CPP_NODE_CHILD_STYLE_ARRIVALS_WAIT: u8 = 1 << 6;
+
 // The flags of a node's core, a bit each in its flags byte, which C++ reads and writes as well.
 
 /// Whether the node is connected.
@@ -675,6 +1414,13 @@ pub const NODE_IS_CLOSED_SHADOW_ROOT: u8 = 1 << 3;
 /// Whether the node has joined a connected tree in an insertion that has yet to run the insertion steps or the
 /// post-connection steps with it, see insert.rs. A node that leaves a connected tree loses the flag.
 pub const NODE_AWAITS_CONNECTION_STEPS: u8 = 1 << 4;
+/// Whether the node is a Text node that holds the value of a password input, which only C++ reads and writes.
+pub const NODE_IS_PASSWORD_INPUT_TEXT: u8 = 1 << 5;
+/// Whether the node is a source element that was inserted into its picture parent and hasn't been removed from it
+/// since, see source.rs.
+pub const NODE_IS_SOURCE_IN_PICTURE: u8 = 1 << 6;
+/// Whether the node is a Text node that holds spelling markers, which Rust keeps, see editing/spelling.rs.
+pub const NODE_HAS_SPELLING_MARKERS: u8 = 1 << 7;
 
 /// The type of a node, laid out as C++'s DOM::NodeType, which is what C++ sees it as.
 /// https://dom.spec.whatwg.org/#dom-node-nodetype
@@ -731,8 +1477,10 @@ pub struct NodeCore {
 }
 
 impl NodeCore {
-    // The offsets of the compressed tree links in the core, which the engine follows itself for the direct getters of
-    // Node's attributes.
+    // The fields in the core that the engine reads for the direct getters of Node's attributes.
+    pub(super) const NODE_TYPE_OFFSET: usize = core::mem::offset_of!(NodeCore, node_type);
+    pub(super) const FLAGS_OFFSET: usize = core::mem::offset_of!(NodeCore, flags);
+    pub(super) const DOCUMENT_OFFSET: usize = core::mem::offset_of!(NodeCore, document);
     pub(super) const PARENT_OFFSET: usize = core::mem::offset_of!(NodeCore, parent);
     pub(super) const FIRST_CHILD_OFFSET: usize = core::mem::offset_of!(NodeCore, first_child);
     pub(super) const LAST_CHILD_OFFSET: usize = core::mem::offset_of!(NodeCore, last_child);
@@ -774,6 +1522,22 @@ impl NodeCore {
         self.has_flag(NODE_IS_CONNECTED)
     }
 
+    /// Whether the node is a Text node that holds the value of a password input, see NODE_IS_PASSWORD_INPUT_TEXT.
+    #[inline(always)]
+    pub fn is_password_input_text(&self) -> bool {
+        self.has_flag(NODE_IS_PASSWORD_INPUT_TEXT)
+    }
+
+    #[inline(always)]
+    pub(super) fn set_is_password_input_text(&self, value: bool) {
+        let flags = self.flags.get() & !NODE_IS_PASSWORD_INPUT_TEXT;
+        self.flags.set(if value {
+            flags | NODE_IS_PASSWORD_INPUT_TEXT
+        } else {
+            flags
+        });
+    }
+
     /// Sets or clears NODE_IS_CONNECTED, and clears NODE_AWAITS_CONNECTION_STEPS.
     #[inline(always)]
     pub(super) fn set_is_connected(&self, value: bool) {
@@ -800,6 +1564,35 @@ impl NodeCore {
         let flags = self.flags.get();
         self.flags.set(flags & !NODE_AWAITS_CONNECTION_STEPS);
         flags & NODE_AWAITS_CONNECTION_STEPS != 0
+    }
+
+    /// Whether the node holds spelling markers, see NODE_HAS_SPELLING_MARKERS.
+    #[inline(always)]
+    pub(crate) fn has_spelling_markers(&self) -> bool {
+        self.has_flag(NODE_HAS_SPELLING_MARKERS)
+    }
+
+    /// Sets or clears NODE_HAS_SPELLING_MARKERS.
+    #[inline(always)]
+    pub(crate) fn set_has_spelling_markers(&self, value: bool) {
+        let flags = self.flags.get();
+        self.flags.set(if value {
+            flags | NODE_HAS_SPELLING_MARKERS
+        } else {
+            flags & !NODE_HAS_SPELLING_MARKERS
+        });
+    }
+
+    /// Sets or clears NODE_IS_SOURCE_IN_PICTURE, and answers whether it was set.
+    #[inline(always)]
+    pub(crate) fn replace_is_source_in_picture(&self, is_source_in_picture: bool) -> bool {
+        let flags = self.flags.get();
+        if is_source_in_picture {
+            self.flags.set(flags | NODE_IS_SOURCE_IN_PICTURE);
+        } else {
+            self.flags.set(flags & !NODE_IS_SOURCE_IN_PICTURE);
+        }
+        flags & NODE_IS_SOURCE_IN_PICTURE != 0
     }
 
     #[inline(always)]
@@ -834,6 +1627,21 @@ impl NodeCore {
     #[inline(always)]
     pub fn style_node_id(&self) -> Option<StyleNodeID> {
         self.style_node_id.get()
+    }
+
+    pub(crate) fn set_style_node_id(&self, node: Option<StyleNodeID>) {
+        self.style_node_id.0.set(node.map_or(0, StyleNodeID::raw));
+    }
+
+    /// Whether the node has a layout box, as DOM::Node::has_layout_box() reads it.
+    #[inline(always)]
+    pub(crate) fn has_layout_box(&self) -> bool {
+        self.cpp_flags.has_layout_box()
+    }
+
+    #[inline(always)]
+    pub(crate) fn cpp_flags(&self) -> &CppNodeFlags {
+        &self.cpp_flags
     }
 
     #[inline(always)]
@@ -902,17 +1710,18 @@ impl NodeCore {
     }
 }
 
-/// The version counters of the tree a ParentNode heads, which C++ embeds in DOM::ParentNode as its only storage of them.
-/// See tree_version.rs.
+/// The version counters of the tree a document or a DocumentFragment heads, which C++ embeds in DOM::Document and
+/// DOM::DocumentFragment as their only storage of them, or of the trees whose root is an element of a document, which
+/// its DocumentCore keeps. An element keeps none. See tree_version.rs.
 #[derive(Trace)]
 #[repr(C)]
-pub struct ParentNodeCore {
+pub struct TreeVersions {
     dom_tree_version: Cell<u64>,
     character_data_version: Cell<u64>,
 }
 
-impl ParentNodeCore {
-    /// The core of a new ParentNode, whose children never changed.
+impl TreeVersions {
+    /// The counters of a new document or DocumentFragment, whose children never changed.
     #[inline(always)]
     pub(super) fn new() -> Self {
         Self {
@@ -939,13 +1748,6 @@ impl ParentNodeCore {
     #[inline(always)]
     pub(super) fn set_character_data_version(&self, version: u64) {
         self.character_data_version.set(version);
-    }
-}
-
-#[cfg(test)]
-impl NodeMember {
-    pub(crate) fn null_for_test() -> Self {
-        Self(Cell::new(0))
     }
 }
 
@@ -990,7 +1792,7 @@ impl DocumentFragmentCore {
 #[cfg(test)]
 impl DocumentCore {
     pub(crate) fn for_test() -> Self {
-        Self::new()
+        Self::new(core::ptr::null_mut())
     }
 
     pub(crate) fn set_flags_for_test(&self, flags: u8) {
@@ -1004,6 +1806,15 @@ impl DocumentCore {
 }
 
 impl NodeCore {
+    /// Sets the node document of the node, as adopting it does.
+    #[inline(always)]
+    pub(super) fn set_document(&self, document: NodePointer) {
+        // A layout node belongs to its document's layout node arena, so the node let go of any before it moves.
+        assert!(!self.cpp_flags.has_layout_box() && !self.cpp_flags.is_rendered());
+
+        self.document.set(document);
+    }
+
     /// Sets the node document of the node, an Attr node, for which that is all setting it does.
     #[inline(always)]
     pub(super) fn set_document_of_attr(&self, document: NodePointer) {
@@ -1015,10 +1826,6 @@ impl NodeCore {
 impl NodeCore {
     pub(crate) fn set_has_registered_observers_for_test(&self) {
         self.flags.set(self.flags.get() | NODE_HAS_REGISTERED_OBSERVERS);
-    }
-
-    pub(crate) fn set_style_node_id_for_test(&self, node: Option<StyleNodeID>) {
-        self.style_node_id.0.set(node.map_or(0, StyleNodeID::raw));
     }
 
     pub(crate) fn set_document_for_test(&self, document: NodePointer) {
@@ -1087,7 +1894,6 @@ impl TextCore {
         Self {
             assigned_slot: ElementMember::null_for_test(),
             max_length: Cell::new(TEXT_NO_MAX_LENGTH),
-            is_password_input: Cell::new(false),
         }
     }
 
@@ -1096,8 +1902,10 @@ impl TextCore {
     }
 }
 
+const _: () = assert!(size_of::<TextCore>() == 8 && align_of::<TextCore>() == 4);
+
 #[cfg(test)]
-impl ParentNodeCore {
+impl TreeVersions {
     pub(crate) fn for_test() -> Self {
         Self {
             dom_tree_version: Cell::new(0),

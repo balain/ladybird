@@ -30,7 +30,9 @@ use libwasm_engine::types::{AddressType, Limits, MemoryType};
 
 use crate::bindings::interface::{Ref, Wrappable, allocate, cell_if_abi};
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::with_call_context;
+use crate::bindings::{Exception, WebIdlResult};
 use crate::web_assembly::{Agent, EntityRef, PAGE_SIZE, host_object, set_host_object};
 
 /// https://webassembly.github.io/spec/js-api/#dictdef-memorydescriptor
@@ -58,7 +60,7 @@ fn detach_key(vm: &Vm) -> Value {
 
 impl Memory {
     // https://webassembly.github.io/spec/js-api/#dom-memory-memory
-    pub(crate) fn construct(cx: &mut CallContext, descriptor: MemoryDescriptor) -> WebIdlResult<Ref<Self>> {
+    pub(crate) fn construct(cx: &BrandedCallContext<'_>, descriptor: MemoryDescriptor) -> WebIdlResult<Ref<Self>> {
         // https://webassembly.github.io/threads/js-api/index.html#dom-memory-memory
         // 1. Let initial be descriptor["initial"].
         let initial = descriptor.initial;
@@ -276,7 +278,7 @@ impl Memory {
     }
 
     // https://webassembly.github.io/spec/js-api/#dom-memory-grow
-    pub(crate) fn grow(this: &Ref<Self>, cx: &mut CallContext, delta: u32) -> WebIdlResult<u32> {
+    pub(crate) fn grow(this: &Ref<Self>, cx: &BrandedCallContext<'_>, delta: u32) -> WebIdlResult<u32> {
         // 1. Let memaddr be this.[[Memory]].
         Self::grow_the_memory_buffer(*this, cx.vm(), u64::from(delta))
     }
@@ -299,7 +301,10 @@ impl Memory {
     }
 
     // https://webassembly.github.io/threads/js-api/index.html#dom-memory-tofixedlengthbuffer
-    pub(crate) fn to_fixed_length_buffer(this: &Ref<Self>, cx: &mut CallContext) -> WebIdlResult<Gc<ArrayBuffer>> {
+    pub(crate) fn to_fixed_length_buffer(
+        this: &Ref<Self>,
+        cx: &BrandedCallContext<'_>,
+    ) -> WebIdlResult<Gc<ArrayBuffer>> {
         let vm = cx.vm();
         let realm = cx.realm();
 
@@ -345,7 +350,7 @@ impl Memory {
     }
 
     // https://webassembly.github.io/spec/js-api/#dom-memory-toresizablebuffer
-    pub(crate) fn to_resizable_buffer(this: &Ref<Self>, cx: &mut CallContext) -> WebIdlResult<Gc<ArrayBuffer>> {
+    pub(crate) fn to_resizable_buffer(this: &Ref<Self>, cx: &BrandedCallContext<'_>) -> WebIdlResult<Gc<ArrayBuffer>> {
         let vm = cx.vm();
         let realm = cx.realm();
 
@@ -386,7 +391,7 @@ impl Memory {
     }
 
     // https://webassembly.github.io/threads/js-api/#dom-memory-buffer
-    pub(crate) fn buffer(this: &Ref<Self>, cx: &mut CallContext) -> WebIdlResult<Gc<ArrayBuffer>> {
+    pub(crate) fn buffer(this: &Ref<Self>, cx: &BrandedCallContext<'_>) -> WebIdlResult<Gc<ArrayBuffer>> {
         let vm = cx.vm();
         let realm = cx.realm();
 
@@ -501,7 +506,7 @@ fn grow_memory_of_buffer(vm: &Vm, buffer: Gc<ArrayBuffer>, new_length: usize) ->
     // 4. Let delta be lengthDelta ÷ 65536.
     let delta = (new_length - byte_length) as u64 / PAGE_SIZE;
 
-    let cx = CallContext::new(vm, buffer.shape().realm());
+    let realm = buffer.shape().realm();
 
     // AD-HOC: Another agent can grow a shared memory after the byte length was read above, and delta pages more would
     //         then give more than newLength. So a shared memory grows to newLength. If it has more than that by now,
@@ -509,16 +514,17 @@ fn grow_memory_of_buffer(vm: &Vm, buffer: Gc<ArrayBuffer>, new_length: usize) ->
     let shared = Agent::the(vm).store().memory(memory.address()).shared().cloned();
     if let Some(shared) = shared {
         if !shared.grow_to(new_length as u64 / PAGE_SIZE) {
-            return Err(
-                Exception::range_error("Cannot grow the buffer of the WebAssembly.Memory to this length").throw(&cx),
-            );
+            return Err(with_call_context(vm, realm, |cx| {
+                Exception::range_error("Cannot grow the buffer of the WebAssembly.Memory to this length").throw(cx)
+            }));
         }
         refresh_the_memory_buffer(vm, memory);
         return Ok(true);
     }
 
     // 5. Grow the memory buffer associated with memaddr by delta.
-    Memory::grow_the_memory_buffer(memory, vm, delta).map_err(|exception| exception.throw(&cx))?;
+    Memory::grow_the_memory_buffer(memory, vm, delta)
+        .map_err(|exception| with_call_context(vm, realm, |cx| exception.throw(cx)))?;
     Ok(true)
 }
 
@@ -658,7 +664,7 @@ impl Serializable for Memory {
     //          SharedArrayBuffer does. A memory that is not shared cannot be serialized.
     fn serialization_steps(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         serialized: &mut SerializationWriter,
         for_storage: bool,
     ) -> WebIdlResult<()> {
@@ -684,7 +690,10 @@ impl Serializable for Memory {
     }
 
     // INTEROP: See the serialization steps. Each deserialization creates a new Memory object for the memory.
-    fn deserialization_steps(cx: &mut CallContext, serialized: &mut SerializationReader) -> WebIdlResult<Ref<Self>> {
+    fn deserialization_steps(
+        cx: &BrandedCallContext<'_>,
+        serialized: &mut SerializationReader,
+    ) -> WebIdlResult<Ref<Self>> {
         let id = serialized.read_shared_web_assembly_memory_id()?;
         let has_fixed_length_buffer = serialized.read_bool()?;
         // NB: The memory of another process is out of reach, as its bytes do not leave that process.

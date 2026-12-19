@@ -211,6 +211,11 @@ public:
     [[nodiscard]] bool keepalive() const { return m_keepalive; }
     void set_keepalive(bool keepalive) { m_keepalive = keepalive; }
 
+    // NB: A random ID that the request keeps across its redirects, and that its clones share, so that the requests of
+    //     one redirect chain are known as one after they leave the process.
+    [[nodiscard]] u64 redirect_chain_id() const { return m_redirect_chain_id; }
+    void set_redirect_chain_id(u64 id) { m_redirect_chain_id = id; }
+
     [[nodiscard]] Optional<InitiatorType> const& initiator_type() const { return m_initiator_type; }
     void set_initiator_type(Optional<InitiatorType> initiator_type) { m_initiator_type = move(initiator_type); }
 
@@ -223,6 +228,29 @@ public:
     [[nodiscard]] Optional<Destination> const& destination() const { return m_destination; }
     void set_destination(Optional<Destination> destination) { m_destination = move(destination); }
 
+    // AD-HOC: The destination of the request that a Request object was created from.
+    [[nodiscard]] Optional<Destination> const& original_destination() const { return m_original_destination; }
+    void set_original_destination(Optional<Destination> destination) { m_original_destination = move(destination); }
+
+    // AD-HOC: The URLs that the request was redirected from before a service worker got it in a fetch event, whose
+    //         request has only the URL after them in its URL list.
+    //         https://github.com/whatwg/fetch/issues/1335
+    [[nodiscard]] Vector<URL::URL> const& redirect_chain() const { return m_redirect_chain; }
+    void set_redirect_chain(Vector<URL::URL> redirect_chain) { m_redirect_chain = move(redirect_chain); }
+
+    template<typename Callback>
+    void for_each_url_from_redirect_chain_on(Callback callback) const
+    {
+        for (auto const& url : m_redirect_chain) {
+            if (callback(url) == IterationDecision::Break)
+                return;
+        }
+        for (auto const& url : m_url_list) {
+            if (callback(url) == IterationDecision::Break)
+                return;
+        }
+    }
+
     [[nodiscard]] Priority const& priority() const { return m_priority; }
     void set_priority(Priority priority) { m_priority = priority; }
 
@@ -231,6 +259,7 @@ public:
 
     [[nodiscard]] HTTP::Cookie::SameSiteStatus same_site_status() const;
     [[nodiscard]] HTTP::Cookie::SameSiteContext same_site_context() const;
+    [[nodiscard]] URL::Origin const* initiator_origin_other_than_client() const;
     void set_reloaded_document_same_site_status(HTTP::Cookie::SameSiteStatus status) { m_reloaded_document_same_site_status = status; }
 
     [[nodiscard]] Optional<URL::Origin> const& top_level_navigation_initiator_origin() const { return m_top_level_navigation_initiator_origin; }
@@ -334,6 +363,7 @@ public:
     [[nodiscard]] bool destination_is_script_like() const;
 
     [[nodiscard]] bool is_subresource_request() const;
+    [[nodiscard]] bool is_non_subresource_request() const;
     [[nodiscard]] bool is_navigation_request() const;
 
     [[nodiscard]] RedirectTaint redirect_taint() const;
@@ -424,6 +454,8 @@ private:
     // "track", "video", "xmlhttprequest", or "other". Unless stated otherwise it is null. [RESOURCE-TIMING]
     Optional<InitiatorType> m_initiator_type;
 
+    u64 m_redirect_chain_id { 0 };
+
     // https://fetch.spec.whatwg.org/#request-service-workers-mode
     // A request has an associated service-workers mode, that is "all" or "none". Unless stated otherwise it is "all".
     ServiceWorkersMode m_service_workers_mode { ServiceWorkersMode::All };
@@ -441,6 +473,8 @@ private:
     // NOTE: These are reflected on RequestDestination except for "serviceworker" and "webidentity" as fetches with
     //       those destinations skip service workers.
     Optional<Destination> m_destination;
+    Optional<Destination> m_original_destination;
+    Vector<URL::URL> m_redirect_chain;
 
     // https://fetch.spec.whatwg.org/#request-priority
     // A request has an associated priority, which is "high", "low", or "auto". Unless stated otherwise it is "auto".

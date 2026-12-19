@@ -9,7 +9,7 @@
 #pragma once
 
 #include <AK/Format.h>
-#include <LibGfx/Orientation.h>
+#include <AK/Math.h>
 #include <LibGfx/Point.h>
 #include <LibGfx/Size.h>
 #include <math.h>
@@ -118,38 +118,6 @@ public:
         set_height(height() + top + bottom);
     }
 
-    void inflate(Size<T> const& size)
-    {
-        set_x(x() - size.width() / 2);
-        set_width(width() + size.width());
-        set_y(y() - size.height() / 2);
-        set_height(height() + size.height());
-    }
-
-    void shrink(T w, T h)
-    {
-        set_x(x() + w / 2);
-        set_width(width() - w);
-        set_y(y() + h / 2);
-        set_height(height() - h);
-    }
-
-    void shrink(T top, T right, T bottom, T left)
-    {
-        set_x(x() + left);
-        set_width(width() - (left + right));
-        set_y(y() + top);
-        set_height(height() - (top + bottom));
-    }
-
-    void shrink(Size<T> const& size)
-    {
-        set_x(x() + size.width() / 2);
-        set_width(width() - size.width());
-        set_y(y() + size.height() / 2);
-        set_height(height() - size.height());
-    }
-
     [[nodiscard]] Rect<T> translated(T dx, T dy) const
     {
         Rect<T> rect = *this;
@@ -192,48 +160,6 @@ public:
         return rect;
     }
 
-    [[nodiscard]] Rect<T> shrunken(T w, T h) const
-    {
-        Rect<T> rect = *this;
-        rect.shrink(w, h);
-        return rect;
-    }
-
-    [[nodiscard]] Rect<T> shrunken(T top, T right, T bottom, T left) const
-    {
-        Rect<T> rect = *this;
-        rect.shrink(top, right, bottom, left);
-        return rect;
-    }
-
-    [[nodiscard]] Rect<T> shrunken(Size<T> const& size) const
-    {
-        Rect<T> rect = *this;
-        rect.shrink(size);
-        return rect;
-    }
-
-    [[nodiscard]] Rect<T> inflated(T w, T h) const
-    {
-        Rect<T> rect = *this;
-        rect.inflate(w, h);
-        return rect;
-    }
-
-    [[nodiscard]] Rect<T> inflated(T top, T right, T bottom, T left) const
-    {
-        Rect<T> rect = *this;
-        rect.inflate(top, right, bottom, left);
-        return rect;
-    }
-
-    [[nodiscard]] Rect<T> inflated(Size<T> const& size) const
-    {
-        Rect<T> rect = *this;
-        rect.inflate(size);
-        return rect;
-    }
-
     [[nodiscard]] bool contains_vertically(T y) const
     {
         return y >= top() && y < bottom();
@@ -273,17 +199,6 @@ public:
         }
         return have_any;
     }
-
-    [[nodiscard]] ALWAYS_INLINE T primary_offset_for_orientation(Orientation orientation) const { return m_location.primary_offset_for_orientation(orientation); }
-    ALWAYS_INLINE void set_primary_offset_for_orientation(Orientation orientation, T value) { m_location.set_primary_offset_for_orientation(orientation, value); }
-    [[nodiscard]] ALWAYS_INLINE T secondary_offset_for_orientation(Orientation orientation) const { return m_location.secondary_offset_for_orientation(orientation); }
-    ALWAYS_INLINE void set_secondary_offset_for_orientation(Orientation orientation, T value) { m_location.set_secondary_offset_for_orientation(orientation, value); }
-    ALWAYS_INLINE void translate_primary_offset_for_orientation(Orientation orientation, T delta) { m_location.set_primary_offset_for_orientation(orientation, m_location.primary_offset_for_orientation(orientation) + delta); }
-
-    [[nodiscard]] ALWAYS_INLINE T primary_size_for_orientation(Orientation orientation) const { return m_size.primary_size_for_orientation(orientation); }
-    [[nodiscard]] ALWAYS_INLINE T secondary_size_for_orientation(Orientation orientation) const { return m_size.secondary_size_for_orientation(orientation); }
-    ALWAYS_INLINE void set_primary_size_for_orientation(Orientation orientation, T value) { m_size.set_primary_size_for_orientation(orientation, value); }
-    ALWAYS_INLINE void set_secondary_size_for_orientation(Orientation orientation, T value) { m_size.set_secondary_size_for_orientation(orientation, value); }
 
     [[nodiscard]] ALWAYS_INLINE T left() const { return x(); }
     [[nodiscard]] ALWAYS_INLINE T right() const { return x() + width(); }

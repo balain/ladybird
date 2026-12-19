@@ -17,24 +17,21 @@ use libgfx_rust::geometry::{FloatPoint, FloatRect};
 use libgfx_rust::matrix::AffineTransform;
 use libjs_rust::api::{Gc, Realm, Trace, Vm};
 
+use libweb_rust::dom::bindings::{EventTargetCell, OnMainThreadByContract};
+use libweb_rust::dom::cssom_view::{PendingScrollEventType, append_pending_scroll_event};
+use libweb_rust::dom::node::NodeCell;
+
+use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 
 unsafe extern "C" {
     fn web_css_visual_viewport_document_is_fully_active(document: *mut c_void) -> bool;
     fn web_css_visual_viewport_document_viewport_rect(document: *mut c_void) -> FfiCssPixelRect;
-    fn web_css_visual_viewport_append_pending_scroll_event(
-        document: *mut c_void,
-        event_target: *mut c_void,
-        r#type: ak::Span<'_, u8>,
-    );
     fn web_css_visual_viewport_did_change_offset_or_scale(document: *mut c_void);
 }
-
-const SCROLL: &str = "scroll";
-const SCROLLEND: &str = "scrollend";
 
 const MIN_ALLOWED_SCALE: f64 = 1.0;
 const MAX_ALLOWED_SCALE: f64 = 5.0;
@@ -96,19 +93,20 @@ impl VisualViewport {
         unsafe { web_css_visual_viewport_document_is_fully_active(self.document.as_ptr()) }
     }
 
-    fn viewport_rect(&self) -> CssPixelRect {
+    pub(crate) fn viewport_rect(&self) -> CssPixelRect {
         // SAFETY: The document is live.
         let rect = unsafe { web_css_visual_viewport_document_viewport_rect(self.document.as_ptr()) };
         CssPixelRect::new(rect.x, rect.y, rect.width, rect.height)
     }
 
-    fn append_pending_scroll_event(&self, event_type: &str) {
-        // SAFETY: The document and the EventTarget are live, and the type is lent for the call.
+    fn append_pending_scroll_event(&self, event_type: PendingScrollEventType) {
+        // SAFETY: The document and the EventTarget are live, and the visual viewport is only used on the main thread.
         unsafe {
-            web_css_visual_viewport_append_pending_scroll_event(
-                self.document.as_ptr(),
-                self.event_target.as_ptr(),
-                ak::Span::new(event_type.as_bytes()),
+            append_pending_scroll_event(
+                OnMainThreadByContract::new(),
+                &*self.document.as_ptr().cast::<NodeCell>(),
+                &*self.event_target.as_ptr().cast::<EventTargetCell>(),
+                event_type,
             );
         }
     }
@@ -190,31 +188,31 @@ impl VisualViewport {
         self.scale.get()
     }
 
-    pub(crate) fn offset_left(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn offset_left(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.offset_left_value())
     }
 
-    pub(crate) fn offset_top(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn offset_top(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.offset_top_value())
     }
 
-    pub(crate) fn page_left(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn page_left(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.page_left_value())
     }
 
-    pub(crate) fn page_top(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn page_top(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.page_top_value())
     }
 
-    pub(crate) fn width(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn width(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.width_value())
     }
 
-    pub(crate) fn height(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn height(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.height_value())
     }
 
-    pub(crate) fn scale(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn scale(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.scale_value())
     }
 
@@ -244,7 +242,7 @@ impl VisualViewport {
         // 2. Let doc be vv's associated document.
         // 3. If (vv, "scroll") is already in doc's pending scroll events, abort these steps.
         // 4. Append (vv, "scroll") to doc's pending scroll events.
-        self.append_pending_scroll_event(SCROLL);
+        self.append_pending_scroll_event(PendingScrollEventType::Scroll);
     }
 
     fn transform(&self) -> AffineTransform {
@@ -302,12 +300,12 @@ impl VisualViewport {
     pub(crate) fn map_to_layout_viewport(&self, position: CssPixelPoint) -> CssPixelPoint {
         let inverse = self.transform().inverse().unwrap_or_default();
         let mapped = inverse.map_point(FloatPoint {
-            x: position.x.to_int() as f32,
-            y: position.y.to_int() as f32,
+            x: position.x.to_float(),
+            y: position.y.to_float(),
         });
         CssPixelPoint::new(
-            CssPixels::from_integer(mapped.x.round_ties_even() as i64),
-            CssPixels::from_integer(mapped.y.round_ties_even() as i64),
+            CssPixels::nearest_value_for_f32(mapped.x),
+            CssPixels::nearest_value_for_f32(mapped.y),
         )
     }
 
@@ -344,7 +342,7 @@ impl VisualViewport {
         if old_offset != CssPixelPoint::default() {
             self.did_scroll();
             // Resetting performs an instant scroll, so its scrollend event is queued immediately.
-            self.append_pending_scroll_event(SCROLLEND);
+            self.append_pending_scroll_event(PendingScrollEventType::ScrollEnd);
         }
         self.did_change_offset_or_scale();
     }

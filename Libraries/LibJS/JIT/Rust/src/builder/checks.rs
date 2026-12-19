@@ -16,6 +16,7 @@ use super::Flow;
 use super::GenericInfo;
 use super::GraphBuilder;
 use super::SlotState;
+use super::environments::InitializationCheck;
 use crate::CompileFailure;
 use crate::bytecode::Instruction;
 use crate::bytecode::OpCode;
@@ -39,17 +40,12 @@ impl<'a> GraphBuilder<'a, '_> {
         info: GenericInfo,
     ) -> Result<Flow, CompileFailure> {
         match *instruction {
-            Instruction::GetBinding { .. }
-            | Instruction::GetInitializedBinding { .. }
-            | Instruction::GetCalleeAndThisFromEnvironment { .. }
-            | Instruction::SetLexicalBinding { .. }
-            | Instruction::SetVariableBinding { .. }
-            | Instruction::InitializeLexicalBinding { .. }
-            | Instruction::InitializeVariableBinding { .. }
-            | Instruction::CreateVariable { .. } => match self.try_build_binding(instruction)? {
-                Some(flow) => Ok(flow),
-                None => self.build_generic(instruction, info),
-            },
+            Instruction::GetBinding { dst, cache, .. } => {
+                self.build_get_binding(dst, cache, super::environments::BindingRead::Checked)
+            }
+            Instruction::SetLexicalBinding { src, cache } => {
+                self.build_store_binding(src, cache, InitializationCheck::Required)
+            }
             Instruction::ThrowIfTDZ { src } => {
                 let value = self.read(src)?;
                 let initialized = self.check_initialized(value)?;
@@ -78,60 +74,39 @@ impl<'a> GraphBuilder<'a, '_> {
                 self.build_conversion(BranchCondition::Object, false, dst, value)
             }
             Instruction::ResolveThisBinding => self.build_resolve_this_binding(),
-            Instruction::GetIterator {
-                dst_iterator_object,
-                dst_iterator_next,
-                dst_iterator_done,
-                iterable,
-                hint,
-                fast_array_mode_allowed,
-                ..
-            } => match self.try_build_get_iterator(
-                dst_iterator_object,
-                dst_iterator_next,
-                dst_iterator_done,
-                iterable,
-                hint,
-                fast_array_mode_allowed,
-            )? {
+            Instruction::GetIterator { iterable, mode, .. } => match self.try_build_get_iterator(iterable, mode)? {
                 Some(flow) => Ok(flow),
                 None => self.build_generic(instruction, info),
             },
+            Instruction::IteratorStep {
+                iterator_object,
+                iterator_next,
+                iterator_done,
+            } => self.build_iterator_step(iterator_object, iterator_next, iterator_done, |[_, iterator, done]| {
+                [iterator, done]
+            }),
             Instruction::IteratorNextUnpack {
-                dst_value,
-                dst_done,
                 iterator_object,
                 iterator_next,
                 iterator_done,
-            } => match self.try_build_iterator_next_unpack(
-                dst_value,
-                dst_done,
-                iterator_object,
-                iterator_next,
-                iterator_done,
-            )? {
-                Some(flow) => Ok(flow),
-                None => self.build_generic(instruction, info),
-            },
+                ..
+            } => self.build_iterator_step(iterator_object, iterator_next, iterator_done, |outputs| outputs),
+            Instruction::GetObjectPropertyIterator { object, .. } => self.build_get_object_property_iterator(object),
             Instruction::ObjectPropertyIteratorNext {
                 dst_value,
-                dst_done,
                 receiver,
                 keys,
                 cursor,
-            } => self.build_object_property_iterator_next(dst_value, dst_done, receiver, keys, cursor),
+                ..
+            } => self.build_object_property_iterator_next(dst_value, receiver, keys, cursor),
             Instruction::GetByValue { .. } => self.build_get_by_value(instruction, info),
             Instruction::PutByValue { .. } => self.build_put_by_value(instruction, info),
             Instruction::GetLength { .. } => self.build_get_length(instruction),
             Instruction::ConcatString { dst, src } => self.build_concat_string(instruction, info, dst, src),
             Instruction::GetById { .. } => self.build_get_by_id(instruction),
             Instruction::PutById { .. } => self.build_put_by_id(instruction),
+            Instruction::DefineField { .. } => self.build_define_field(instruction),
             Instruction::IteratorClose { .. } => self.build_iterator_close(instruction),
-            Instruction::GetCompletionFields {
-                type_dst,
-                value_dst,
-                completion,
-            } => self.build_get_completion_fields(type_dst, value_dst, completion),
             Instruction::GetGlobal { .. } => self.build_get_global(instruction),
             Instruction::SetGlobal { .. } => self.build_set_global(instruction),
             _ => match super::speculation::Operation::of(instruction) {
@@ -402,6 +377,17 @@ impl<'a> GraphBuilder<'a, '_> {
         true
     }
 
+    pub(super) fn start_cold_case(&mut self, slow_paths: &mut SlowPaths<'a>) -> bool {
+        for edge in &slow_paths.next_case {
+            self.graph.blocks[edge.index()].is_cold = true;
+        }
+        if !self.start_next_case(slow_paths) {
+            return false;
+        }
+        self.graph.blocks[self.block.index()].is_cold = true;
+        true
+    }
+
     /// The refinement of the first of `inputs`, at the head of the current
     /// block, which only the edge of a branch on `condition` of `inputs`
     /// where it is `holds` reaches (see `Op::Refine`).
@@ -590,6 +576,21 @@ impl<'a> GraphBuilder<'a, '_> {
         self.release_node_list(inputs);
         self.release_node_list(slow_paths.inputs);
         phis.into_slice()
+    }
+
+    /// Writes the values joined after a successful instruction in its declared output order.
+    pub(super) fn write_joined_outputs(&mut self, values: &[NodeId]) -> Result<Flow, CompileFailure> {
+        let instruction = &self.function.instructions[self.function.instruction_index].instruction;
+        let mut values = values.iter();
+        let mut result = Ok(());
+        instruction.for_each_operand(|operand, role| {
+            if role.is_written() {
+                let value = *values.next().expect("each output has a joined value");
+                result = result.and_then(|()| self.write(operand, value));
+            }
+        });
+        assert!(values.next().is_none(), "each joined value has an output");
+        result.map(|()| Flow::Continue)
     }
 
     /// The block running the slow path of `slow_paths`, which every cold

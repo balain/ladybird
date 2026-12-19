@@ -43,18 +43,6 @@ def wrapper_name(interface: Interface) -> str:
     return title_case_to_snake_case(f"{interface.implemented_name}Wrapper")
 
 
-def wrapper_host_class_name(interface: Interface) -> str:
-    return f"{wrapper_name(interface)}_host_class"
-
-
-def wrapper_legacy_platform_object_info_name(interface: Interface) -> str:
-    return f"{wrapper_name(interface)}_legacy_platform_object_info"
-
-
-def create_wrapper_function_name(interface: Interface) -> str:
-    return f"create_{wrapper_name(interface)}"
-
-
 def parent_interface(context: GenerationContext, interface: Interface) -> Optional[Interface]:
     if not interface.parent_name:
         return None
@@ -152,8 +140,6 @@ def wrapper_host_class_flags(context: GenerationContext, interface: Interface) -
     if is_location:
         flags.append("JS_HOST_CLASS_MAY_INTERFERE_WITH_INDEXED_PROPERTY_ACCESS")
         flags.append("JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS")
-    if any(interface_in_chain.name == "HTMLAllCollection" for interface_in_chain in interfaces):
-        flags.append("JS_HOST_CLASS_IS_HTMLDDA")
     if is_global:
         flags.append("JS_HOST_CLASS_IS_GLOBAL_OBJECT")
     if is_global:
@@ -165,22 +151,62 @@ def wrapper_host_class_flags(context: GenerationContext, interface: Interface) -
     return flags
 
 
+def wrapper_keeps_shape(context: GenerationContext, interface: Interface) -> bool:
+    """Whether the new wrappers of the interface in a realm share the shape that the realm keeps for them."""
+    # NB: Each wrapper of a class that is not cacheable across realms gets a shape of its own, and a [Global] wrapper
+    #     is created once per realm.
+    is_global = "Global" in interface.extended_attributes
+    flags = wrapper_host_class_flags(context, interface)
+    return not is_global and "JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS" not in flags
+
+
+def has_unforgeable_members(interface: Interface) -> bool:
+    """Whether the interface has unforgeable members, which the bindings define on each new wrapper."""
+    if any("LegacyUnforgeable" in attribute.extended_attributes for attribute in interface.regular_attributes):
+        return True
+    if any("LegacyUnforgeable" in operation.extended_attributes for operation in interface.regular_operations):
+        return True
+    return interface.stringifier is not None and "LegacyUnforgeable" in interface.stringifier.extended_attributes
+
+
+def interfaces_defining_unforgeable_members_on_wrapper(
+    context: GenerationContext, interface: Interface
+) -> list[Interface]:
+    """The interfaces, from the first ancestor down to the interface, whose unforgeable members the bindings define on
+    each new wrapper of the interface."""
+    # NB: The unforgeable attributes of a [Global] interface live on the global object, whose setup defines them.
+    return [
+        interface_in_chain
+        for interface_in_chain in reversed(interface_and_inherited_interfaces(context, interface))
+        if "Global" not in interface_in_chain.extended_attributes and has_unforgeable_members(interface_in_chain)
+    ]
+
+
+def wrapper_is_only_created_with_kept_shape(context: GenerationContext, interface: Interface) -> bool:
+    """Whether the function that creates a new wrapper of the interface does nothing beyond creating it with the shape
+    that its realm keeps for the wrappers of the interface, once the realm keeps one: so that the Rust bindings may
+    create the wrapper themselves then."""
+    return (
+        wrapper_keeps_shape(context, interface)
+        and not interfaces_defining_unforgeable_members_on_wrapper(context, interface)
+        and interface.name != "Location"
+    )
+
+
 # Location's internal methods are hooks that the Rust bindings define, in
-# Libraries/LibWeb/Bindings/Rust/src/html/location_internal_methods.rs.
+# Libraries/LibWeb/Bindings/Rust/src/html/location_internal_methods.rs. The hooks of the other wrappers are in
+# Libraries/LibWeb/Bindings/Rust/src/bindings/platform_object.rs.
 LOCATION_WRAPPER_HOOKS = "web_html_location_wrapper_hooks"
 
 
 def wrapper_host_class_hooks(context: GenerationContext, interface: Interface) -> str:
     if interface.name == "Location":
         return LOCATION_WRAPPER_HOOKS
-    interfaces = interface_and_inherited_interfaces(context, interface)
-    if any(interface_in_chain.name == "DOMException" for interface_in_chain in interfaces):
-        return "dom_exception_wrapper_hooks"
     legacy_platform_object_info_fields_of_wrapper = legacy_platform_object_info_fields(context, interface)
     if legacy_platform_object_info_fields_of_wrapper is None:
-        return "platform_object_hooks"
+        return "web_bindings_platform_object_hooks"
     if "has_global_interface_extended_attribute" in legacy_platform_object_info_fields_of_wrapper:
-        return "global_platform_object_hooks"
+        return "web_bindings_global_platform_object_hooks"
     if "supports_indexed_properties" in legacy_platform_object_info_fields_of_wrapper:
-        return "indexed_legacy_platform_object_hooks"
-    return "legacy_platform_object_hooks"
+        return "web_bindings_indexed_legacy_platform_object_hooks"
+    return "web_bindings_legacy_platform_object_hooks"

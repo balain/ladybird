@@ -14,15 +14,16 @@ use libweb_rust::FontFeatureValuesRuleKind;
 use super::css_font_feature_values_rule::CSSFontFeatureValuesRule;
 use crate::bindings::conversions::ToJs;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::maplike::context_of_map;
+use crate::bindings::maplike::with_context_of_map;
 use crate::bindings::maplike::{Maplike, WritableMaplike};
 use crate::bindings::setlike::WorldEntries;
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
 // NB: VibratePattern is the only typedef of (unsigned long or sequence<unsigned long>), so the bindings name the union
 //     after it.
 use crate::notifications_api::notification::VibratePattern;
 
-fn create_map_value(cx: &CallContext, values: &[u32]) -> Value {
+fn create_map_value(cx: &BrandedCallContext<'_>, values: &[u32]) -> Value {
     let list = MarkedVec::with_capacity(cx.vm(), values.len());
     for value in values {
         list.push(Value::from_f64(f64::from(*value)));
@@ -30,7 +31,7 @@ fn create_map_value(cx: &CallContext, values: &[u32]) -> Value {
     Value::from_object(Array::create_from(cx.vm(), cx.realm(), &list.values()).upcast::<Object>())
 }
 
-fn set_map_entry(cx: &CallContext, map: Gc<Map>, name: &Utf16String, values: &[u32]) {
+fn set_map_entry(cx: &BrandedCallContext<'_>, map: Gc<Map>, name: &Utf16String, values: &[u32]) {
     let key = name.clone().to_js(cx).expect("a string converts to a JS value");
     map.map_set(cx.vm(), key, create_map_value(cx, values));
 }
@@ -77,7 +78,7 @@ impl CSSFontFeatureValuesMap {
     // https://drafts.csswg.org/css-fonts-4/#cssfontfeaturevaluesmap
     pub(crate) fn set(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         feature_value_name: Utf16String,
         values: VibratePattern,
     ) -> WebIdlResult<()> {
@@ -119,14 +120,14 @@ impl CSSFontFeatureValuesMap {
             .set_font_feature_value(self.kind, &feature_value_name, values.clone());
         self.parent_rule.clear_caches();
         self.map_entries.for_each_live(cx.vm(), |map| {
-            set_map_entry(&context_of_map(cx, map), map, &feature_value_name, &values);
+            with_context_of_map(cx, map, |cx| set_map_entry(cx, map, &feature_value_name, &values));
         });
         Ok(())
     }
 }
 
 impl Maplike for CSSFontFeatureValuesMap {
-    fn map_entries(&self, cx: &CallContext) -> Gc<Map> {
+    fn map_entries(&self, cx: &BrandedCallContext<'_>) -> Gc<Map> {
         self.map_entries.get_or_create(cx, || {
             let map = Map::create(cx.vm(), cx.realm());
             for (name, values) in self.entries() {
@@ -137,7 +138,7 @@ impl Maplike for CSSFontFeatureValuesMap {
     }
 
     /// NB: Each get() converts the sequence of the entry to a new JS array.
-    fn map_value(&self, cx: &CallContext, key: &Utf16String) -> Option<Value> {
+    fn map_value(&self, cx: &BrandedCallContext<'_>, key: &Utf16String) -> Option<Value> {
         self.entries()
             .into_iter()
             .find(|(name, _)| name == key)
@@ -146,11 +147,11 @@ impl Maplike for CSSFontFeatureValuesMap {
 }
 
 impl WritableMaplike for CSSFontFeatureValuesMap {
-    fn map_set(&self, _: &CallContext, _: Utf16String, _: Value) {
+    fn map_set(&self, _: &BrandedCallContext<'_>, _: Utf16String, _: Value) {
         unreachable!("the interface declares its own set operation");
     }
 
-    fn map_remove(&self, cx: &CallContext, key: &Utf16String) -> bool {
+    fn map_remove(&self, cx: &BrandedCallContext<'_>, key: &Utf16String) -> bool {
         let removed = self
             .parent_rule
             .rule()
@@ -166,7 +167,7 @@ impl WritableMaplike for CSSFontFeatureValuesMap {
         removed
     }
 
-    fn map_clear(&self, cx: &CallContext) {
+    fn map_clear(&self, cx: &BrandedCallContext<'_>) {
         self.parent_rule
             .rule()
             .native_rule()

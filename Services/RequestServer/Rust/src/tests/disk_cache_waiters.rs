@@ -15,7 +15,8 @@ use super::harness::{
 };
 use super::scripted_http_server::{AfterLastPiece, ScriptedHttpServer, ServerResponse};
 use crate::ipc_types::{
-    HTTP_Cookie_IncludeCredentials, RequestServer_SiteBinding, Requests_CertificateError, request_server,
+    HTTP_CacheMode, HTTP_Cookie_IncludeCredentials, RequestServer_SiteBinding, Requests_CertificateError,
+    request_server, request_server_control, request_server_control_client,
 };
 use crate::server::Options;
 
@@ -562,7 +563,10 @@ fn stopped_revalidation_releases_its_cache_entry() {
         assert!(finished.is_err(), "the revalidation is never answered");
         assert_eq!(http_server.connection_count(), 2);
 
-        client.post(request_server::messages::StopRequest { request_id: 2 });
+        client.post(request_server::messages::StopRequest {
+            request_id: 2,
+            follows_redirect: false,
+        });
         let stopped = client
             .wait_for_response(|response| match response {
                 request_server::Message::StopRequestResponse(response) => Some(response),
@@ -606,5 +610,156 @@ fn request_waiting_on_a_trickling_cache_entry_writer_gives_up_after_the_maximum_
         expect_finished_without_error(&mut client, 2, "not-cached").await;
         assert!(started_at.elapsed() < Duration::from_secs(5));
         assert_eq!(http_server.connection_count(), 2);
+    });
+}
+
+#[test]
+fn response_from_the_cache_that_a_listener_cancels_releases_its_entry() {
+    // NB: Long enough that waiting it out can't be what finishes the last request.
+    let timeouts = Timeouts {
+        wait_for_cache: Duration::from_secs(60),
+        revalidation_stall: Duration::from_secs(60),
+    };
+    run_cache_test(with_timeouts(timeouts), async |mut service, mut client| {
+        let http_server =
+            ScriptedHttpServer::start(|_| Some(ServerResponse::at_once(http_response("max-age=60", "hello"))));
+        let url = http_server.url("/resource");
+        start(&client, 1, &url);
+        expect_finished_without_error(&mut client, 1, "written-to-cache").await;
+
+        // A webRequest listener cancels the response that the cache serves to a request with a transfer lease, which
+        // keeps the request alive after it failed.
+        service.post(request_server_control::messages::SetWebRequestInterception {
+            before_request: false,
+            before_send_headers: false,
+            headers_received: true,
+            finished: false,
+            request_body_url_patterns: Vec::new(),
+        });
+        client.post(request_server::messages::StartRequest {
+            request_headers: vec![header(TEST_CACHE_ENABLED_HEADER, "1")],
+            network_isolation_key: Some(network_isolation_key("http://localhost", Some("http://localhost"))),
+            include_credentials: HTTP_Cookie_IncludeCredentials::No,
+            create_transfer_lease: true,
+            web_request_type: ByteString(b"xmlhttprequest".to_vec()),
+            ..start_request(2, &url)
+        });
+        let web_request_id = service
+            .wait_for(|message| match message {
+                request_server_control_client::Message::WebRequestHeadersReceived(received) => {
+                    Some(received.web_request_id)
+                }
+                _ => None,
+            })
+            .await;
+        service.post(request_server_control::messages::DecidedWebRequest {
+            web_request_id,
+            cancel: true,
+            redirect_url: None,
+            response_body: None,
+            response_content_type: Default::default(),
+            replaces_headers: false,
+            headers: Vec::new(),
+            extension_request_id: 0,
+            supplied_username: None,
+            supplied_password: Default::default(),
+        });
+        assert!(client.wait_for_request_to_finish(2).await.network_error.is_some());
+
+        // A request that writes the entry again does not wait for the failed request to let go of it.
+        service.post(request_server_control::messages::SetWebRequestInterception {
+            before_request: false,
+            before_send_headers: false,
+            headers_received: false,
+            finished: false,
+            request_body_url_patterns: Vec::new(),
+        });
+        client.post(request_server::messages::StartRequest {
+            request_headers: vec![header(TEST_CACHE_ENABLED_HEADER, "1")],
+            network_isolation_key: Some(network_isolation_key("http://localhost", Some("http://localhost"))),
+            include_credentials: HTTP_Cookie_IncludeCredentials::No,
+            cache_mode: HTTP_CacheMode(libhttp_rust::cache::CacheMode::Reload),
+            ..start_request(3, &url)
+        });
+        expect_finished_without_error(&mut client, 3, "written-to-cache").await;
+    });
+}
+
+#[test]
+fn response_from_the_cache_that_an_unsafe_request_invalidates_while_a_listener_decides_comes_from_the_network() {
+    run_cache_test(with_timeouts(UNHURRIED), async |mut service, mut client| {
+        let http_server = ScriptedHttpServer::start(|connection_index| {
+            Some(ServerResponse::at_once(match connection_index {
+                0 => http_response("max-age=60", "stored"),
+                1 => "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_owned(),
+                _ => http_response("max-age=60", "fresh"),
+            }))
+        });
+        let url = http_server.url("/resource");
+        start(&client, 1, &url);
+        expect_finished_without_error(&mut client, 1, "written-to-cache").await;
+
+        service.post(request_server_control::messages::SetWebRequestInterception {
+            before_request: false,
+            before_send_headers: false,
+            headers_received: true,
+            finished: false,
+            request_body_url_patterns: Vec::new(),
+        });
+        client.post(request_server::messages::StartRequest {
+            request_headers: vec![header(TEST_CACHE_ENABLED_HEADER, "1")],
+            network_isolation_key: Some(network_isolation_key("http://localhost", Some("http://localhost"))),
+            include_credentials: HTTP_Cookie_IncludeCredentials::No,
+            web_request_type: ByteString(b"xmlhttprequest".to_vec()),
+            ..start_request(2, &url)
+        });
+        let stored_response_id = service
+            .wait_for(|message| match message {
+                request_server_control_client::Message::WebRequestHeadersReceived(received) => {
+                    Some(received.web_request_id)
+                }
+                _ => None,
+            })
+            .await;
+
+        // While the listener decides on the stored response, a PUT invalidates it.
+        start_request_with_method(&client, 3, &url, "PUT");
+        assert_eq!(client.wait_for_request_to_finish(3).await.network_error, None);
+
+        service.post(request_server_control::messages::DecidedWebRequest {
+            web_request_id: stored_response_id,
+            cancel: false,
+            redirect_url: None,
+            response_body: None,
+            response_content_type: Default::default(),
+            replaces_headers: false,
+            headers: Vec::new(),
+            extension_request_id: 0,
+            supplied_username: None,
+            supplied_password: Default::default(),
+        });
+        // NB: The listener sees the response from the network too.
+        let fresh_response_id = service
+            .wait_for(|message| match message {
+                request_server_control_client::Message::WebRequestHeadersReceived(received) => {
+                    Some(received.web_request_id)
+                }
+                _ => None,
+            })
+            .await;
+        service.post(request_server_control::messages::DecidedWebRequest {
+            web_request_id: fresh_response_id,
+            cancel: false,
+            redirect_url: None,
+            response_body: None,
+            response_content_type: Default::default(),
+            replaces_headers: false,
+            headers: Vec::new(),
+            extension_request_id: 0,
+            supplied_username: None,
+            supplied_password: Default::default(),
+        });
+        assert_eq!(client.read_whole_body(2).await, b"fresh");
+        expect_finished_without_error(&mut client, 2, "written-to-cache").await;
     });
 }

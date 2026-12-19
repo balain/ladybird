@@ -32,8 +32,6 @@ pub struct NativeStylePublication {
     /// The host of the document whose style engine the rules are published to.
     pub host: *const DocumentHost,
     pub sheet: u32,
-    /// The native identity of the published rule the rules go before, or 0 for the end of the sheet.
-    pub before: u64,
 }
 
 /// What the rules a traversal reaches are directly inside, as their nested declarations see it.
@@ -118,7 +116,7 @@ impl<'a> Publisher<'a> {
             // SAFETY: Guaranteed by the caller.
             host: Some(unsafe { document_host(publication.host) }),
             sheet: publication.sheet,
-            before: publication.before,
+            before: 0,
             rules: RefCell::default(),
         }
     }
@@ -247,7 +245,16 @@ impl<'a> Publisher<'a> {
                 }
                 _ => {}
             }
+            // NB: The value of a style() container query computes against the container, whose attributes an attr()
+            //     in it reads.
+            if matches!(kind, CompiledRuleKind::Style { .. }) {
+                for &container in &context.containers {
+                    // SAFETY: The rule the traversal borrows holds the container conditions, as an Arc.
+                    unsafe { &*container }.note_attr_names_read(host);
+                }
+            }
         }
+        let declares_style = matches!(kind, CompiledRuleKind::Style { .. });
         self.rules.borrow_mut().push(CompiledRule {
             identity: rule.identity(),
             kind,
@@ -256,6 +263,7 @@ impl<'a> Publisher<'a> {
             conditions_hold: context.conditions_hold,
             in_a_layer,
             layer_name: context.layer_name.clone(),
+            in_starting_style: context.in_starting_style && declares_style,
             containers: context
                 .containers
                 .iter()

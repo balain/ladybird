@@ -18,6 +18,7 @@ use crate::runtime::abstract_operations::{
 };
 use crate::runtime::array::Array;
 use crate::runtime::array_iterator::packed_array_iteration_is_unobservable;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -40,6 +41,8 @@ use crate::runtime::value_conversions::MAX_ARRAY_LIKE_INDEX;
 
 /// The getter of Array[@@species], which has_intrinsic_symbol_species_getter() looks for.
 static SYMBOL_SPECIES_GETTER: RawNativeFunctionPointer = raw_native!(ArrayConstructor::symbol_species_getter);
+
+pub(crate) static IS_ARRAY_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayConstructor::is_array);
 
 // OPTIMIZATION: Without a mapper, unobservable collection iteration can copy storage directly.
 fn array_from_array_set_or_map(
@@ -110,13 +113,13 @@ impl ArrayConstructor {
                 Self::CLASS,
                 realm,
                 realm.function_prototype(),
-                Some(vm.names.Array.as_string().clone()),
+                Some(NAMES.Array.as_string().clone()),
             ),
         })
     }
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 23.1.2.4 Array.prototype, https://tc39.es/ecma262/#sec-array.prototype
         object.define_direct_property(
@@ -143,15 +146,7 @@ impl ArrayConstructor {
             1,
             attributes,
         );
-        object.define_native_function(
-            vm,
-            realm,
-            &names.isArray,
-            raw_native!(ArrayConstructor::is_array),
-            1,
-            attributes,
-            None,
-        );
+        object.define_native_function(vm, realm, &names.isArray, IS_ARRAY_FUNCTION, 1, attributes, None);
         object.define_native_function(
             vm,
             realm,
@@ -191,88 +186,51 @@ impl ArrayConstructor {
     }
 
     // 23.1.1.1 Array ( ...values ), https://tc39.es/ecma262/#sec-array
-    fn construct(_: &NativeFunction, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
+    fn construct(function: &NativeFunction, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
         let realm = vm.current_realm().expect("a constructor runs in a realm");
 
         // 2. Let proto be ? GetPrototypeFromConstructor(newTarget, "%Array.prototype%").
-        let prototype = get_prototype_from_constructor(vm, new_target, Intrinsics::array_prototype)?;
+        // OPTIMIZATION: The intrinsic Array constructor's "prototype" is a non-writable,
+        //               non-configurable data property. ArrayCreate already uses it by default.
+        let prototype = if new_target == function.as_function_object_gc() {
+            None
+        } else {
+            Some(get_prototype_from_constructor(
+                vm,
+                new_target,
+                Intrinsics::array_prototype,
+            )?)
+        };
 
         // 3. Let numberOfArgs be the number of elements in values.
-        // 4. If numberOfArgs = 0, then
-        if vm.argument_count() == 0 {
-            // a. Return ! ArrayCreate(0, proto).
-            return Ok(Array::create(vm, realm, 0, Some(prototype)).must().upcast());
-        }
+        let values = vm.running_execution_context_ref().arguments();
 
-        // 5. Else if numberOfArgs = 1, then
-        if vm.argument_count() == 1 {
-            // a. Let len be values[0].
-            let length = vm.argument(0);
-
-            // b. Let array be ! ArrayCreate(0, proto).
-            let array = Array::create(vm, realm, 0, Some(prototype)).must();
-
-            let int_length;
-
-            // c. If len is not a Number, then
-            if !length.is_number() {
-                // i. Perform ! CreateDataPropertyOrThrow(array, "0", len).
-                array
-                    .create_data_property_or_throw(vm, &PropertyKey::from(0u32), length)
-                    .must();
-
-                // ii. Let intLen be 1𝔽.
-                int_length = 1;
-            }
-            // d. Else,
-            else {
+        // 4-6. Create the array with the requested prototype.
+        // OPTIMIZATION: The new array has a writable length and no indexed properties. We can
+        //               initialize its own elements and length directly, even with a custom prototype.
+        let array = Array::create(vm, realm, 0, prototype).must();
+        match values {
+            // 4. With no arguments the array is already complete.
+            [] => {}
+            // 5.d. A single number specifies a length.
+            [length] if length.get().is_number() => {
+                let length = length.get();
                 // i. Let intLen be ! ToUint32(len).
-                int_length = length.to_u32(vm).must();
+                let int_length = length.to_u32(vm).must();
 
                 // ii. If SameValueZero(intLen, len) is false, throw a RangeError exception.
                 if f64::from(int_length) != length.as_f64() {
                     return vm.throw_completion(ErrorKind::RangeError, ErrorType::InvalidLength, &[&"array"]);
                 }
+
+                // 5.e. Perform ! Set(array, "length", intLen, true).
+                array.set_indexed_array_like_size(int_length as usize);
             }
-
-            // e. Perform ! Set(array, "length", intLen, true).
-            array.set(
-                vm,
-                &vm.names.length,
-                Value::from_f64(f64::from(int_length)),
-                ShouldThrowExceptions::Yes,
-            )?;
-
-            // f. Return array.
-            return Ok(array.upcast());
+            // 5.c, 6. Otherwise each argument becomes an element.
+            _ => array.set_indexed_property_elements_from(values.iter().map(core::cell::Cell::get)),
         }
 
-        // 6. Else,
-
-        // a. Assert: numberOfArgs ≥ 2.
-        assert!(vm.argument_count() >= 2);
-
-        // b. Let array be ? ArrayCreate(numberOfArgs, proto).
-        let array = Array::create(vm, realm, vm.argument_count() as u64, Some(prototype))?;
-
-        // c. Let k be 0.
-        // d. Repeat, while k < numberOfArgs,
-        for k in 0..vm.argument_count() {
-            // i. Let Pk be ! ToString(𝔽(k)).
-            let property_key = PropertyKey::from_number(k as u64);
-
-            // ii. Let itemK be values[k].
-            let item_k = vm.argument(k);
-
-            // iii. Perform ! CreateDataPropertyOrThrow(array, Pk, itemK).
-            array.create_data_property_or_throw(vm, &property_key, item_k).must();
-
-            // iv. Set k to k + 1.
-        }
-
-        // e. Assert: The mathematical value of array's "length" property is numberOfArgs.
-
-        // f. Return array.
+        // 5.f, 6.f. Return array.
         Ok(array.upcast())
     }
 
@@ -362,12 +320,7 @@ impl ArrayConstructor {
                 // iv. If next is DONE, then
                 let Some(next) = next else {
                     // 1. Perform ? Set(A, "length", 𝔽(k), true).
-                    array.set(
-                        vm,
-                        &vm.names.length,
-                        Value::from_f64(k as f64),
-                        ShouldThrowExceptions::Yes,
-                    )?;
+                    array.set(vm, &NAMES.length, Value::from_f64(k as f64), ShouldThrowExceptions::Yes)?;
 
                     // 2. Return A.
                     return Ok(Value::from_object(array));
@@ -451,7 +404,7 @@ impl ArrayConstructor {
         // 13. Perform ? Set(A, "length", 𝔽(len), true).
         array.set(
             vm,
-            &vm.names.length,
+            &NAMES.length,
             Value::from_f64(length as f64),
             ShouldThrowExceptions::Yes,
         )?;
@@ -511,7 +464,7 @@ impl ArrayConstructor {
         }
 
         // 8. Perform ? Set(A, "length", lenNumber, true).
-        array.set(vm, &vm.names.length, length_number, ShouldThrowExceptions::Yes)?;
+        array.set(vm, &NAMES.length, length_number, ShouldThrowExceptions::Yes)?;
 
         // 9. Return A.
         Ok(Value::from_object(array))
@@ -526,7 +479,7 @@ impl ArrayConstructor {
         if !species.value.is_accessor() {
             return false;
         }
-        let Some(getter) = species.value.as_accessor().getter() else {
+        let Some(getter) = species.value.as_accessor().getter(vm) else {
             return false;
         };
         is_raw_native_function_running(vm, getter, SYMBOL_SPECIES_GETTER)

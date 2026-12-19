@@ -27,10 +27,9 @@
 #include <LibWeb/CSS/RustDeclarationBlock.h>
 #include <LibWeb/CSS/RustMediaList.h>
 #include <LibWeb/CSS/Selector.h>
-#include <LibWeb/CSS/SelectorMatching.h>
-#include <LibWeb/CSS/SharedCompiledStyleSheet.h>
 #include <LibWeb/CSS/StyleInvalidation.h>
 #include <LibWeb/CSS/StyleScope.h>
+#include <LibWeb/DOM/Element.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 
@@ -60,7 +59,7 @@ public:
     void update_root_element_font_metrics(ComputedValues const&);
     // The style of a pseudo-element the element holds no style for, as the style engine derives it for one read alone;
     // null where the engine leaves the read to C++.
-    [[nodiscard]] RefPtr<ComputedValues const> engine_transient_pseudo_element_style(Layout::BegunRead const& read, DOM::Element const&, StyleEngine::DemandedPseudoElement, StyleAtomID highlight_name = {});
+    [[nodiscard]] RefPtr<ComputedValues const> engine_transient_pseudo_element_style(Layout::BegunRead const& read, DOM::Element const&, StyleEngine::DemandedPseudoElement, StyleAtomID name_argument = {});
     [[nodiscard]] JsonArray collect_devtools_applied_style_rules(Layout::BegunRead const& read, DOM::AbstractElement, bool include_inherited, bool include_user_agent_styles);
 
     // The way back from a StyleEngine rule identity to what that rule contributes to the cascade.
@@ -68,7 +67,6 @@ public:
     // it sits in. Rust owns the rule data and per-document identities; this side resolves only
     // the source's document/loading state.
     // DevTools resolves native identities to CSSOM wrappers only when requested.
-    void register_style_engine_sheet_source(StyleSheetState const&);
     [[nodiscard]] Optional<StyleEngineRuleTarget> style_engine_rule_target(Layout::BegunRead const& read, StyleEngineRuleID rule_id) const;
 
     // Computes, for script reading the keyframes of a CSS animation, what the declarations `properties` of
@@ -108,7 +106,7 @@ public:
     // `publications`.
     struct SampledAnimationOverlay {
         DOM::AbstractElement element;
-        ComputedStyleWorkingSet const& style;
+        AnimationWorkingSet working_set;
 
         void visit_edges(GC::Cell::Visitor&) const;
     };
@@ -147,12 +145,12 @@ public:
     // environment the engine resolved them over. Nothing where `identity` is not an environment the engine resolved.
     [[nodiscard]] RefPtr<CustomPropertyData const> engine_custom_property_declarations_over(Layout::BegunRead const& read, u64 identity, RefPtr<CustomPropertyData const> const& inherited) const;
 
-    void collect_animations_into(Layout::BegunRead const& read, DOM::AbstractElement, ReadonlySpan<Animations::EffectRef>, ComputedStyleWorkingSet&) const;
+    void collect_animations_into(Layout::BegunRead const& read, DOM::AbstractElement, ReadonlySpan<Animations::EffectRef>, ComputedValuesFFI::AnimationWorkingSet&) const;
     // One element's animations, refreshed over the record it holds as `collect_animations_into()` refreshes them.
     struct AnimationRefreshRequest {
         DOM::AbstractElement abstract_element;
         ReadonlySpan<Animations::EffectRef> effects;
-        ComputedStyleWorkingSet& computed_properties;
+        ComputedValuesFFI::AnimationWorkingSet* working_set;
 
         void visit_edges(GC::Cell::Visitor&) const;
     };
@@ -168,27 +166,26 @@ public:
     [[nodiscard]] bool has_animations_to_compose(DOM::AbstractElement) const;
     void stop_publishing_animated_custom_properties(DOM::AbstractElement) const;
 
-    static NonnullRefPtr<StyleValue const> compute_font_size(NonnullRefPtr<StyleValue const> const& absolutized_value, int computed_math_depth, Optional<DOM::AbstractElement> const& inheritance_parent, CSSPixels initial_font_size = InitialValues::font_size());
     static NonnullRefPtr<StyleValue const> compute_font_style(NonnullRefPtr<StyleValue const> const& absolutized_value);
+    // The font slope a computed font-style selects.
+    static int font_slope(StyleValue const& computed_font_style);
     static NonnullRefPtr<StyleValue const> compute_font_weight(NonnullRefPtr<StyleValue const> const& absolutized_value, Optional<DOM::AbstractElement> const& inheritance_parent);
     static NonnullRefPtr<StyleValue const> compute_font_width(NonnullRefPtr<StyleValue const> const& absolutized_value);
 
-    [[nodiscard]] NonnullRefPtr<ComputedStyleWorkingSet> reconstruct_computed_properties(ComputedValues const&) const;
-    void apply_animated_properties_to_reconstruction(ComputedStyleWorkingSet&, ComputedValues const&) const;
-    [[nodiscard]] NonnullRefPtr<ComputedStyleWorkingSet> reconstruct_computed_properties_for_animation(InstalledStyle const&) const;
+    [[nodiscard]] AnimationWorkingSet create_animation_working_set(InstalledStyle const&) const;
 
-    [[nodiscard]] NonnullRefPtr<ComputedStyleWorkingSet> compute_style_for_animation_commit(Layout::BegunRead const&, DOM::AbstractElement, ReadonlySpan<Animations::EffectRef>) const;
+    [[nodiscard]] AnimationWorkingSet compute_style_for_animation_commit(Layout::BegunRead const&, DOM::AbstractElement, ReadonlySpan<Animations::EffectRef>) const;
 
     // https://drafts.csswg.org/css-transitions-2/#defining-before-change-style
     // Keeps `before_change_style` as the style a later pass of the stabilization epoch decides the element's
     // transitions against, unless a pass already kept one.
     void record_transition_stabilization_baseline(DOM::AbstractElement, InstalledStyle const& before_change_style) const;
-    // Keeps `before_change_style` that way where the element's style scope can run a later pass at all.
+    // Keeps `before_change_style` that way for a later pass of the stabilization epoch, should one run.
     void record_transition_baseline_for_later_passes(DOM::AbstractElement, InstalledStyle const& before_change_style) const;
-    // Runs the whole transition step for an installed record, against the record the element moved away from.
-    // Returns what publishing a started transition's values invalidates, which the caller reacts to like to the rest
-    // of the style change.
-    [[nodiscard]] RequiredInvalidationAfterStyleChange run_transition_step_for_installed_record(Layout::BegunRead const& read, DOM::AbstractElement, InstalledStyle const& before_change_style) const;
+    void record_first_pass_transition_baselines() const;
+    // Decide the transitions over the installed record and return a sample only if it changes the style.
+    [[nodiscard]] Optional<SampledAnimationOverlay> sample_transition_step_for_installed_record(Layout::BegunRead const& read, DOM::AbstractElement, InstalledStyle const& before_change_style) const;
+    [[nodiscard]] RequiredInvalidationAfterStyleChange publish_transition_steps(Layout::BegunRead const&, Span<SampledAnimationOverlay>) const;
     void commit_transition_stabilization_epoch();
     // AD-HOC: Runs the transitions the hover of the document's clock lane left elements running beside a task, which
     //         the screen showed, in place of those its steps ended, as the rendering update that takes them in begins.
@@ -203,97 +200,42 @@ private:
     [[nodiscard]] StyleRecordID install_computed_style_inputs(Layout::BegunRead const& read, Optional<DOM::AbstractElement>, ComputedValues const&) const;
 
 private:
-    // Samples over the record the element holds, which the working set was reconstructed from.
-    void collect_animation_effects_into(Layout::BegunRead const& read, DOM::AbstractElement, ReadonlySpan<Animations::EffectRef>, ComputedStyleWorkingSet&) const;
+    [[nodiscard]] static RequiredInvalidationAfterStyleChange install_transition_sample(Layout::BegunRead const&, DOM::AbstractElement, StyleEngineFFI::FfiAnimationOverlayPublication const&);
+
+    // Samples over the record the element holds, which the working set was created over.
+    ComputedValuesFFI::FfiHostAnimationSampleResult collect_animation_effects_into(Layout::BegunRead const& read, DOM::AbstractElement, ReadonlySpan<Animations::EffectRef>, ComputedValuesFFI::AnimationWorkingSet&) const;
     enum class AnimationSamplePurpose {
         Rendering,
         CommitStyles,
         KeyframeReflection,
     };
     struct AnimationSample;
-    [[nodiscard]] NonnullOwnPtr<AnimationSample> begin_animation_sample(Layout::BegunRead const& read, DOM::AbstractElement, ReadonlySpan<Animations::EffectRef>, ComputedStyleWorkingSet&, AnimationSamplePurpose = AnimationSamplePurpose::Rendering) const;
-    void finish_animation_sample(AnimationSample&, ComputedValuesFFI::FfiHostAnimationSampleResult const&) const;
-    void finish_animation_refresh(Layout::BegunRead const& read, DOM::AbstractElement, ComputedStyleWorkingSet&) const;
-    void publish_animated_custom_properties(ComputedStyleWorkingSet&, DOM::AbstractElement) const;
+    [[nodiscard]] NonnullOwnPtr<AnimationSample> begin_animation_sample(Layout::BegunRead const& read, DOM::AbstractElement, ReadonlySpan<Animations::EffectRef>, ComputedValuesFFI::AnimationWorkingSet&, AnimationSamplePurpose = AnimationSamplePurpose::Rendering) const;
+    void finish_animation_sample(Layout::BegunRead const&, AnimationSample&, ComputedValuesFFI::FfiHostAnimationSampleResult const&) const;
+    void finish_animation_refresh(Layout::BegunRead const& read, DOM::AbstractElement, ComputedValuesFFI::AnimationWorkingSet&, ComputedValuesFFI::FfiHostAnimationSampleResult const&) const;
+    void publish_animated_custom_properties(ComputedValuesFFI::AnimationWorkingSet const&, ComputedValuesFFI::FfiHostAnimationSampleResult const&, DOM::AbstractElement) const;
     [[nodiscard]] bool animated_custom_properties_may_move(DOM::AbstractElement, size_t animated_value_count) const;
     void invalidate_animated_custom_property_readers(DOM::AbstractElement, bool recompute_style) const;
-    RefPtr<ComputedStyleWorkingSet> start_needed_transitions(Layout::BegunRead const& read, DOM::AbstractElement, InstalledStyle const& before_change_style) const;
+    AnimationWorkingSet start_needed_transitions(Layout::BegunRead const& read, DOM::AbstractElement, InstalledStyle const& before_change_style) const;
     [[nodiscard]] bool has_provisional_transition_states(DOM::AbstractElement) const;
-    void finalize_animated_box_type(Layout::BegunRead const& read, ComputedStyleWorkingSet&, DOM::AbstractElement) const;
+    [[nodiscard]] InstalledStyle starting_style(Layout::BegunRead const&, DOM::AbstractElement) const;
 
 public:
     // The document's StyleEngine.
     [[nodiscard]] StyleEngine& style_engine() { return m_style_engine; }
     [[nodiscard]] StyleEngine const& style_engine() const { return m_style_engine; }
 
-    // The user-agent and user sheets attached to this document's StyleEngine. User-agent sheets are
-    // shared between documents, so a per-document identity cannot live on the sheet itself.
-    struct NonAuthorStyleSheet {
-        RefPtr<StyleSheetState> sheet;
-        SheetID sheet_id;
-    };
-    [[nodiscard]] Vector<NonAuthorStyleSheet>& non_author_style_sheets() { return m_non_author_style_sheets; }
-    // What decides which user-agent and user sheets a document holds, and the namespace its HTML elements are in.
-    struct NonAuthorStyleSheetsKey {
-        bool in_quirks_mode { false };
-        bool needs_mathml_and_svg_user_agent_style_sheets { false };
-        bool is_html_document { false };
-        StyleSheetState const* user_style_sheet { nullptr };
-        bool operator==(NonAuthorStyleSheetsKey const&) const = default;
-    };
-    // The key the recorded sheets were collected under, if any were.
-    [[nodiscard]] Optional<NonAuthorStyleSheetsKey>& non_author_style_sheets_key() { return m_non_author_style_sheets_key; }
-
     [[nodiscard]] StyleEngineRuleID style_engine_rule_id_for(Layout::BegunRead const& read, RustRule const&) const;
-    [[nodiscard]] SheetID style_engine_sheet_id_for(StyleSheetState const&) const;
-    void set_style_engine_sheet_id_for(StyleSheetState&, SheetID);
 
-    [[nodiscard]] HashMap<SharedCompiledStyleSheetKey, RefPtr<SharedCompiledStyleSheet>>& shared_compiled_style_sheets() { return m_shared_compiled_style_sheets; }
-    [[nodiscard]] Vector<SharedCompiledStyleSheetKey>& detached_shared_compiled_style_sheets() { return m_detached_shared_compiled_style_sheets; }
-    // How many shared compiled sheets a document keeps after no tree scope holds them.
-    static constexpr size_t max_detached_shared_compiled_style_sheets = 8;
-
-    // The reverse of a node's style node identity. StyleEngine plans in identities; turning a
-    // plan back into nodes needs this, and it is maintained at exactly the two points the
-    // identity itself is.
-    void register_style_node(StyleNodeID style_node_id, DOM::Node&);
-    void ensure_style_node_slot(StyleNodeID);
-    void unregister_style_node(StyleNodeID style_node_id);
-    [[nodiscard]] GC::Ptr<DOM::Element> element_for_style_node(StyleNodeID style_node_id) const;
-    // Every element holding a style node, in the order of the nodes.
-    template<typename Callback>
-    void for_each_element_with_style_node(Callback callback) const
-    {
-        for (auto const& node : m_element_style_nodes) {
-            if (auto* element = as_if<DOM::Element>(node.ptr()))
-                callback(*element);
-        }
-    }
-    [[nodiscard]] GC::Ptr<DOM::Node> node_for_style_node(StyleNodeID style_node_id) const;
-    // The node a style node id the render clock's lanes report names, or none where the id left its node since the
-    // rendering update the lanes follow took them in last: the id may name another node by now, which the lanes, on a
-    // fork of the render state from before, never saw.
-    [[nodiscard]] GC::Ptr<DOM::Node> node_for_lane_style_node(StyleNodeID style_node_id) const;
-    [[nodiscard]] GC::Ptr<DOM::Element> element_for_lane_style_node(StyleNodeID style_node_id) const;
-    // Forgets the style node ids that left their nodes, once a rendering update took in what the lanes reported.
-    void forget_style_nodes_retired_beside_lanes() { m_style_nodes_retired_beside_lanes.clear(); }
+    // The node a style node identity names, which the document's style engine host keeps.
+    [[nodiscard]] GC::Ptr<DOM::Node> node_for_style_node(StyleNodeID style_node_id) const { return StyleEngineFFI::style_engine_node_for_style_node(m_style_engine.host(), style_node_id.value()); }
+    [[nodiscard]] GC::Ptr<DOM::Element> element_for_style_node(StyleNodeID style_node_id) const { return as_if<DOM::Element>(node_for_style_node(style_node_id).ptr()); }
+    [[nodiscard]] GC::Ptr<DOM::Node> node_for_lane_style_node(StyleNodeID style_node_id) const { return StyleEngineFFI::style_engine_node_for_lane_style_node(m_style_engine.host(), style_node_id.value()); }
     void prepare_elements_for_style_computation();
 
-    // Style scopes are numbered per document, with zero naming the document's own scope. A scope is
-    // never reused, so a sheet detached with an identity that has been retired detaches nothing
-    // rather than something else.
-    [[nodiscard]] TreeScopeID allocate_tree_scope(DOM::ShadowRoot&);
-    // The shadow root a scope numbers, while it lives and still belongs to this document.
-    [[nodiscard]] DOM::ShadowRoot* shadow_root_for_tree_scope(TreeScopeID) const;
-    // Each shadow root a scope numbers, while it lives and still belongs to this document.
-    template<typename Callback>
-    void for_each_shadow_root(Callback&& callback) const
-    {
-        for (u32 scope = 1; scope <= m_shadow_roots_by_tree_scope.size(); ++scope) {
-            if (auto* shadow_root = shadow_root_for_tree_scope(TreeScopeID { scope }))
-                callback(*shadow_root);
-        }
-    }
+    // Each shadow root a tree scope numbers, while it lives and still belongs to this document, in the order of the
+    // scopes. A scope numbered during the walk is not visited.
+    void for_each_shadow_root(Function<void(DOM::ShadowRoot&)> const&) const;
 
 private:
     GC::Ref<DOM::Document> m_document;
@@ -322,14 +264,9 @@ private:
 
     // Whether the engine keeps a before-change style the current stabilization epoch recorded.
     mutable bool m_transition_baselines_recorded { false };
+    mutable HashMap<u64, InstalledStyle> m_first_pass_transition_baselines;
+    mutable Vector<u64> m_first_pass_targets_without_style;
 
-    // What a sampled element's lengths resolve against, by when in the cascade they compute.
-    enum class LengthResolutionPhase : u8 {
-        Font,
-        LineHeight,
-        Remaining,
-    };
-    Length::ResolutionContext make_length_resolution_context(LengthResolutionPhase, ComputedStyleWorkingSet const&, Optional<DOM::AbstractElement>) const;
     CSSPixelRect m_viewport_rect;
 
     mutable StyleEngine m_style_engine;
@@ -339,20 +276,6 @@ private:
     u64 m_subtree_style_generation { 0 };
     u64 m_installation_subtree_style_generation { 0 };
     mutable HashMap<u64, NonnullRefPtr<CustomPropertyData const>> m_custom_property_environments_noted_during_installation;
-    // Indexed by each kind's dense index; see style_node_is_text(). The element-kind table also
-    // holds shadow roots: a root gets no style, but it has a StyleNodeID of its own.
-    Vector<GC::Ptr<DOM::Node>> m_element_style_nodes;
-    Vector<GC::Ptr<DOM::Text>> m_text_style_nodes;
-    HashTable<StyleNodeID> m_style_nodes_retired_beside_lanes;
-    // The root each scope numbers, by scope minus one.
-    Vector<GC::Weak<DOM::ShadowRoot>> m_shadow_roots_by_tree_scope;
-    Vector<NonAuthorStyleSheet> m_non_author_style_sheets;
-    Optional<NonAuthorStyleSheetsKey> m_non_author_style_sheets_key;
-    HashMap<RefPtr<StyleSheetState const>, SheetID> m_constructed_sheet_ids;
-    HashMap<SharedCompiledStyleSheetKey, RefPtr<SharedCompiledStyleSheet>> m_shared_compiled_style_sheets;
-    // The shared compiled sheets that no tree scope holds any longer, least recently detached first.
-    Vector<SharedCompiledStyleSheetKey> m_detached_shared_compiled_style_sheets;
-    HashMap<u64, WeakPtr<StyleSheetState const>> m_style_engine_sheet_sources;
 };
 
 }

@@ -60,9 +60,22 @@ pub(crate) struct LayoutTreeUpdateMarks {
     /// build finds the child lists it plans again from, without walking down to them. A node whose mark was retired
     /// and set again is in it again, and one whose mark was retired since is in it still.
     dirty: Vec<StyleNodeID>,
+    /// A number that each write changes to one no marks had before, so marks with the same number hold the same. What
+    /// is found from the marks can be kept under it.
+    generation: u64,
 }
 
 impl LayoutTreeUpdateMarks {
+    /// See [`Self::generation`].
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn note_write(&mut self) {
+        static LAST_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        self.generation = LAST_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    }
+
     fn get(&self, node: StyleNodeID) -> u8 {
         let (column, index) = match node.text_index() {
             Some(index) => (&self.text, index as usize),
@@ -72,6 +85,9 @@ impl LayoutTreeUpdateMarks {
     }
 
     fn update(&mut self, node: StyleNodeID, update: impl FnOnce(u8) -> u8) {
+        // NB: A write that leaves the marks as they are counts too: it may come with a change that the marks do not
+        //     tell, such as a style that an element marked before publishes.
+        self.note_write();
         let (column, index) = match node.text_index() {
             Some(index) => (&mut self.text, index as usize),
             None => (&mut self.elements, node.element_slot()),
@@ -135,6 +151,11 @@ impl LayoutTreeUpdateMarks {
         !self.dirty.is_empty()
     }
 
+    /// The nodes whose own mark was set since the build took the list last.
+    pub(crate) fn dirty(&self) -> &[StyleNodeID] {
+        &self.dirty
+    }
+
     /// Fold one mark into the node's, answering whether its own bit changed, the reasons it holds changed, as where a
     /// reason it did not hold arrived or the box it marked for a narrower rebuild no longer stays, or the mark is for a
     /// restyle, whose change of the style the box still has is read again. That answer is what tells the mark site it
@@ -173,11 +194,13 @@ impl LayoutTreeUpdateMarks {
 
     /// Takes the nodes whose own mark was set since the list was taken last, see [`Self::dirty`].
     pub(crate) fn take_dirty(&mut self) -> Vec<StyleNodeID> {
+        self.note_write();
         std::mem::take(&mut self.dirty)
     }
 
     /// Gives back `dirty`, nodes taken with [`Self::take_dirty`] whose marks stay for the next build.
     pub(crate) fn keep_dirty(&mut self, dirty: Vec<StyleNodeID>) {
+        self.note_write();
         if self.dirty.is_empty() {
             self.dirty = dirty;
         } else {
@@ -194,6 +217,7 @@ impl LayoutTreeUpdateMarks {
     /// Fold in `other`, marks made from none by merges alone, as if each of them
     /// had been made to these: a node's reuse reasons combine the same in any order.
     pub(crate) fn fold(&mut self, other: Self) {
+        self.note_write();
         fold_column(&mut self.elements, other.elements);
         fold_column(&mut self.text, other.text);
         self.dirty.extend(other.dirty);
@@ -421,7 +445,7 @@ impl LayoutNodeArena {
         }
         let classification = self.classify_layout_tree_update(row, mark.is_structural_boundary_self_rebuild);
         if classification.marks_partial_relayout_boundary_self_only {
-            self.set_needs_layout_update(row, false);
+            self.relayout_boundary_contents(row);
         } else if mark.is_child_list_insertion {
             // NB: What a child entering or leaving the list invalidates depends on the boxes the build attaches or
             //     drops, which the build's change of the list invalidates.
@@ -469,7 +493,18 @@ impl LayoutNodeArena {
             let new_element = engine
                 .published_style_view(node, None)
                 .filter(|style| !style.display().is_none());
-            let mut change = change_of(style_of_row(row), new_element);
+            let old_element = style_of_row(row);
+            let mut change = change_of(old_element, new_element);
+            // NB: Style containment scopes the counters that the descendants increment and set, so turning it on or off
+            //     moves them where a descendant increments or sets one.
+            if change != GeneratedContentChange::CountersOrQuotes
+                && let (Some(old), Some(new)) = (old_element, new_element)
+                && crate::painting::style_queries::has_style_containment(old)
+                    != crate::painting::style_queries::has_style_containment(new)
+                && self.descendant_box_moves_counters(row)
+            {
+                change = GeneratedContentChange::CountersOrQuotes;
+            }
             for generated_for in [GENERATED_FOR_BEFORE, GENERATED_FOR_AFTER, GENERATED_FOR_MARKER] {
                 if change == GeneratedContentChange::CountersOrQuotes {
                     break;
@@ -487,6 +522,25 @@ impl LayoutNodeArena {
             }
             change
         })
+    }
+
+    /// Whether a box below the box `row` increments or sets a counter, or is a list item, which increments one.
+    fn descendant_box_moves_counters(&self, row: NodeSlotId) -> bool {
+        let mut stack = vec![self.data(row).first_child.get()];
+        while let Some(child) = stack.pop() {
+            if child.is_invalid() {
+                continue;
+            }
+            let data = self.data(child);
+            stack.push(data.next_sibling.get());
+            if crate::layout::node_facts::node_style_view(data)
+                .is_some_and(|style| !style.counter_properties_are_none() || style.display().is_list_item())
+            {
+                return true;
+            }
+            stack.push(data.first_child.get());
+        }
+        false
     }
 
     /// The element whose box lays out the box of the node `node` names among its children: the node's flat-tree parent,
@@ -675,11 +729,19 @@ impl FfiBoxMarks {
         };
         let is_text = super::node_facts::kind_is_text(kind);
         if self.text_data_changed && is_text {
-            if !arena.text_has_source_range(row) {
+            if arena.text_has_source_range(row) {
+                if let Some(owner) = arena.first_letter_owner_of_split_text(row) {
+                    arena.mark_layout_tree_update(Some(owner), FfiLayoutTreeUpdateMark::CHARACTER_DATA_REPLACE_DATA);
+                }
+            } else if !arena.node_needs_layout_update(row)
+                || arena
+                    .text_content(row)
+                    .is_none_or(|content| content.rendering_key.is_some())
+            {
+                // For unsplit text only a data change clears the key. Until the text is rendered again, the first
+                // such change already enrolled the row and invalidated its ancestors, including intrinsic sizes.
                 arena.invalidate_text_content(row);
                 arena.set_needs_layout_update(row, true);
-            } else if let Some(owner) = arena.first_letter_owner_of_split_text(row) {
-                arena.mark_layout_tree_update(Some(owner), FfiLayoutTreeUpdateMark::CHARACTER_DATA_REPLACE_DATA);
             }
         }
         if self.image_data_changed {
@@ -800,7 +862,7 @@ pub(crate) fn repaint(arena: &mut LayoutNodeArena, row: NodeSlotId, includes_hit
     }
 }
 
-fn queue_marks(host: &DocumentHost, target: MarkedBox, marks: FfiBoxMarks) {
+pub(crate) fn queue_marks(host: &DocumentHost, target: MarkedBox, marks: FfiBoxMarks) {
     if marks.is_empty() {
         return;
     }

@@ -23,6 +23,7 @@
 #include <LibCore/AccessBroker.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/EventLoopImplementationWindows.h>
+#include <LibCore/EventLoopTimer.h>
 #include <LibCore/Notifier.h>
 #include <LibCore/Process.h>
 #include <LibCore/System.h>
@@ -185,48 +186,6 @@ struct EventLoopMasterTimer final : CompletionPacket {
     bool wait_packet_associated { false };
 };
 
-class EventLoopTimer final : public EventLoopTimeout {
-public:
-    AK_ALLOC_WITH_KMALLOC;
-
-    EventLoopTimer() = default;
-
-    void reload(MonotonicTime const& now) { m_fire_time = now + interval; }
-
-    virtual void fire(TimeoutSet& timeout_set, MonotonicTime current_time) override
-    {
-        auto strong_owner = owner.strong_ref();
-
-        if (!strong_owner)
-            return;
-
-        if (should_reload) {
-            MonotonicTime next_fire_time = m_fire_time + interval;
-            if (next_fire_time <= current_time) {
-                next_fire_time = current_time + interval;
-            }
-            m_fire_time = next_fire_time;
-            if (next_fire_time != current_time) {
-                timeout_set.schedule_absolute(this);
-            } else {
-                // NOTE: Unfortunately we need to treat timeouts with the zero interval in a
-                //       special way. TimeoutSet::schedule_absolute for them will result in an
-                //       infinite loop. TimeoutSet::schedule_relative, on the other hand, will do a
-                //       correct thing of scheduling them for the next iteration of the loop.
-                m_duration = {};
-                timeout_set.schedule_relative(this);
-            }
-        }
-
-        ThreadEventQueue::current().post_timer_event(strong_owner, generation);
-    }
-
-    AK::Duration interval;
-    bool should_reload { false };
-    WeakPtr<EventReceiver> owner;
-    u64 generation { 0 };
-};
-
 // The Ancillary Function Driver's poll request, which select() and WSAPoll() are built on, is not in the Windows SDK.
 // https://github.com/piscisaureus/wepoll/blob/master/src/afd.h
 static constexpr DWORD IOCTL_AFD_POLL = 0x00012024;
@@ -374,6 +333,8 @@ static thread_local bool s_thread_data_was_destroyed;
 struct ThreadDataOwner {
     ~ThreadDataOwner()
     {
+        if (RtlDllShutdownInProgress())
+            return;
         ThreadEventQueue::destroy_current();
         s_thread_data_was_destroyed = true;
         delete exchange(s_thread_data, nullptr);

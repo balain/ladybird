@@ -7,38 +7,22 @@
 
 //! ResizeObserverEntry, https://drafts.csswg.org/resize-observer-1/#resize-observer-entry-interface
 
-use core::ffi::c_void;
+use crate::bindings::world::on_main_thread;
 use core::ptr::NonNull;
 
 use libjs_rust::api::{MarkedVec, Trace, Vm};
 
-use super::resize_observation::RawSize;
+use libweb_rust::dom::observer_geometry::{BoxSize, resize_observer_entry_geometry};
+
+use super::resize_observation::element_node_cell;
 use super::resize_observer_size::ResizeObserverSize;
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::dom_node::wrap_wrappable;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::geometry::dom_rect_read_only::DOMRectReadOnly;
-
-unsafe extern "C" {
-    /// What creating and populating a ResizeObserverEntry for the element reads from layout, see
-    /// ResizeObserver/ResizeObserver.cpp.
-    fn web_resize_observer_entry_geometry(read: *const c_void, element: *mut c_void, geometry: *mut EntryGeometry);
-}
-
-/// The box sizes and the content rect of an entry's target.
-#[derive(Default)]
-#[repr(C)]
-struct EntryGeometry {
-    border_box_size: RawSize,
-    content_box_size: RawSize,
-    device_pixel_content_box_size: RawSize,
-    content_rect_x: f64,
-    content_rect_y: f64,
-    content_rect_width: f64,
-    content_rect_height: f64,
-}
 
 // https://drafts.csswg.org/resize-observer-1/#resize-observer-entry-interface
 #[derive(Trace)]
@@ -53,7 +37,10 @@ pub(crate) struct ResizeObserverEntry {
 
 impl Wrappable for ResizeObserverEntry {}
 
-fn size_list<'vm>(cx: &CallContext<'vm>, size: Ref<ResizeObserverSize>) -> MarkedVec<'vm, Ref<ResizeObserverSize>> {
+fn size_list<'vm>(
+    cx: &BrandedCallContext<'vm>,
+    size: Ref<ResizeObserverSize>,
+) -> MarkedVec<'vm, Ref<ResizeObserverSize>> {
     let sizes = MarkedVec::with_capacity(cx.vm(), 1);
     sizes.push(size);
     sizes
@@ -61,11 +48,9 @@ fn size_list<'vm>(cx: &CallContext<'vm>, size: Ref<ResizeObserverSize>) -> Marke
 
 impl ResizeObserverEntry {
     // https://drafts.csswg.org/resize-observer-1/#create-and-populate-resizeobserverentry-h
-    pub(crate) fn create_and_populate(vm: &Vm, read: *const c_void, target: CppCell) -> Ref<Self> {
-        // NB: The C++ hook calculates the box sizes and the content rect, which steps 3 to 8 read from layout.
-        let mut geometry = EntryGeometry::default();
-        // SAFETY: The read is the one the caller lends, the cell is a live Element, and the geometry outlives the call.
-        unsafe { web_resize_observer_entry_geometry(read, target.as_ptr(), &raw mut geometry) };
+    pub(crate) fn create_and_populate(vm: &Vm, target: CppCell) -> Ref<Self> {
+        // NB: libweb_rust calculates the box sizes and the content rect, which steps 3 to 8 read from layout.
+        let geometry = resize_observer_entry_geometry(on_main_thread(vm), element_node_cell(&target));
 
         // 3. Set this.borderBoxSize slot to result of calculating box size given target and observedBox of "border-box".
         let border_box_size = ResizeObserverSize::create(vm, geometry.border_box_size);
@@ -97,34 +82,34 @@ impl ResizeObserverEntry {
         })
     }
 
-    pub(crate) fn border_box_size_value(&self) -> RawSize {
+    pub(crate) fn border_box_size_value(&self) -> BoxSize {
         self.border_box_size.size()
     }
 
-    pub(crate) fn content_box_size_value(&self) -> RawSize {
+    pub(crate) fn content_box_size_value(&self) -> BoxSize {
         self.content_box_size.size()
     }
 
-    pub(crate) fn device_pixel_content_box_size_value(&self) -> RawSize {
+    pub(crate) fn device_pixel_content_box_size_value(&self) -> BoxSize {
         self.device_pixel_content_box_size.size()
     }
 
     // https://drafts.csswg.org/resize-observer-1/#dom-resizeobserverentry-target
-    pub(crate) fn target(&self, cx: &mut CallContext) -> WebIdlResult<CppInterface> {
+    pub(crate) fn target(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
         let target = NonNull::new(self.target.as_ptr()).expect("an entry has a target");
         // SAFETY: The entry keeps its target alive, an Element, which is a Bindings::GCAllocatedWrappable.
         Ok(unsafe { CppInterface::from_wrapper(wrap_wrappable(cx, target)) })
     }
 
     // https://drafts.csswg.org/resize-observer-1/#dom-resizeobserverentry-contentrect
-    pub(crate) fn content_rect(&self, _: &mut CallContext) -> WebIdlResult<Ref<DOMRectReadOnly>> {
+    pub(crate) fn content_rect(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<DOMRectReadOnly>> {
         Ok(self.content_rect)
     }
 
     // https://drafts.csswg.org/resize-observer-1/#dom-resizeobserverentry-borderboxsize
     pub(crate) fn border_box_size<'vm>(
         &self,
-        cx: &mut CallContext<'vm>,
+        cx: &BrandedCallContext<'vm>,
     ) -> WebIdlResult<MarkedVec<'vm, Ref<ResizeObserverSize>>> {
         Ok(size_list(cx, self.border_box_size))
     }
@@ -132,7 +117,7 @@ impl ResizeObserverEntry {
     // https://drafts.csswg.org/resize-observer-1/#dom-resizeobserverentry-contentboxsize
     pub(crate) fn content_box_size<'vm>(
         &self,
-        cx: &mut CallContext<'vm>,
+        cx: &BrandedCallContext<'vm>,
     ) -> WebIdlResult<MarkedVec<'vm, Ref<ResizeObserverSize>>> {
         Ok(size_list(cx, self.content_box_size))
     }
@@ -140,7 +125,7 @@ impl ResizeObserverEntry {
     // https://drafts.csswg.org/resize-observer-1/#dom-resizeobserverentry-devicepixelcontentboxsize
     pub(crate) fn device_pixel_content_box_size<'vm>(
         &self,
-        cx: &mut CallContext<'vm>,
+        cx: &BrandedCallContext<'vm>,
     ) -> WebIdlResult<MarkedVec<'vm, Ref<ResizeObserverSize>>> {
         Ok(size_list(cx, self.device_pixel_content_box_size))
     }

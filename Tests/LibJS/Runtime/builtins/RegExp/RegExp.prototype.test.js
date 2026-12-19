@@ -182,3 +182,69 @@ test("a failed test leaves the legacy static properties alone", () => {
     expect(RegExp.lastMatch).toBe("a");
     expect(RegExp.leftContext).toBe("x");
 });
+
+test("repeated test calls preserve captures, lastIndex and observable conversions", () => {
+    function matches(pattern, value) {
+        return pattern.test(value);
+    }
+
+    const pattern = /(a)/;
+    for (let i = 0; i < 500; ++i) matches(pattern, "a");
+    expect(matches(/(b)/, "abc")).toBeTrue();
+    expect(matches(pattern, "xyz")).toBeFalse();
+    expect(RegExp.$1).toBe("b");
+    for (const re of [/a/g, /a/y]) {
+        expect(matches(re, "a")).toBeTrue();
+        expect(re.lastIndex).toBe(1);
+        expect(matches(re, "a")).toBeFalse();
+        expect(re.lastIndex).toBe(0);
+    }
+
+    const calls = [];
+    pattern.lastIndex = {
+        valueOf() {
+            calls.push("index");
+            return 0;
+        },
+    };
+    expect(matches(pattern, "a")).toBeTrue();
+    pattern.exec = value => {
+        calls.push(value);
+        return null;
+    };
+    expect(matches(pattern, "abc")).toBeFalse();
+    expect(matches(pattern, { toString: () => "xyz" })).toBeFalse();
+    expect(calls).toEqual(["index", "abc", "xyz"]);
+});
+
+test("character class searches honor start offsets, high bytes and partial final blocks", () => {
+    for (const length of [15, 16, 17, 31, 32, 33, 48, 63]) {
+        const filler = "x".repeat(length);
+        expect(/[A-W0-9\x7f]/.test(filler)).toBeFalse();
+        for (let i = 0; i < length; ++i) {
+            const prefix = filler.slice(0, i);
+            const suffix = filler.slice(i + 1);
+            const pattern = /[A-W0-9\x7f]/g;
+            pattern.lastIndex = 3;
+            expect(pattern.exec("Axx" + prefix + "\x7f" + suffix).index).toBe(3 + i);
+            expect(pattern.lastIndex).toBe(4 + i);
+            expect(/[^a-z]/.exec(prefix + "é" + suffix).index).toBe(i);
+            expect(/[A-W0-9]/.test(prefix + "Á" + suffix)).toBeFalse();
+            expect(/[éA-W]/.exec(prefix + "é" + suffix).index).toBe(i);
+        }
+    }
+});
+
+test("a non-ASCII code unit cannot match an ASCII class through its low byte", () => {
+    for (const length of [7, 15, 16, 17, 31, 32, 33]) {
+        const filler = "x".repeat(length);
+        for (const unit of ["\u0141", "\u8030", "\uff78", "\ud841", "\uff7f"]) {
+            const text = filler + unit + filler;
+            expect(/[A-W0-9\x7f]/.test(text)).toBeFalse();
+            expect(/[^a-z]/.exec(text).index).toBe(length);
+            const pattern = /[A-W0-9\x7f]/g;
+            pattern.lastIndex = 1;
+            expect(pattern.exec("A" + text + "Q").index).toBe(1 + text.length);
+        }
+    }
+});

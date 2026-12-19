@@ -454,7 +454,6 @@ mod macro_assembler {
     use super::super::super::DoubleCondition;
     use super::super::super::FprSet;
     use super::super::super::GprSet;
-    use super::super::super::NegativeZero;
     use super::super::super::PortableMacroAssembler;
     use super::*;
 
@@ -513,11 +512,10 @@ mod macro_assembler {
             "mov eax, ebx; shl eax, cl" => |m| m.shl32(RAX, RBX, RCX);
             "mov eax, eax" => |m| m.shl32_imm(RAX, RAX, 32);
             "cmp rbx, rcx; setl al; movzx eax, al" => |m| m.compare64_set(Condition::LessThan, RAX, RBX, RCX);
-            "cmp rdi, rsi; mov rax, rcx; cmovl rax, rdx" => |m| m.select64(Condition::LessThan, RDI, RSI, RAX, RDX, RCX);
-            "cmp rdi, rsi; cmovge rdx, rcx" => |m| m.select64(Condition::LessThan, RDI, RSI, RDX, RDX, RCX);
+            "cmp edi, esi; mov eax, ecx; cmovl eax, edx" => |m| m.select32(Condition::LessThan, RDI, RSI, RAX, RDX, RCX);
+            "cmp edi, esi; cmovge edx, ecx" => |m| m.select32(Condition::LessThan, RDI, RSI, RDX, RDX, RCX);
             "call qword ptr [8]" => |m| m.call_absolute(0x1234_5678_9abc);
-            "mov r11, qword ptr [0x10]; jmp r11" => |m| m.jump_absolute(0x1234_5678_9abc);
-            "mov r11, qword ptr [0x10]; cmp qword ptr [rdi+8], r11; je short 0" => |m| {
+            "mov r11, 0x10000000000; cmp qword ptr [rdi+8], r11; je short 0" => |m| {
                 let label = m.new_label();
                 m.bind(label);
                 m.branch64_memory_imm(Condition::Equal, &base(RDI, 8), 1 << 40, label);
@@ -545,7 +543,7 @@ mod macro_assembler {
             "cvttsd2si eax, xmm0; xorpd xmm15, xmm15; cvtsi2sd xmm15, eax; ucomisd xmm15, xmm0; jne short 0; jp short 0; test eax, eax; jne 0x2d; movmskpd r11d, xmm0; test r11d, 1; jne short 0" => |m| {
                 let fail = m.new_label();
                 m.bind(fail);
-                m.branch_convert_double_to_int32(RAX, XMM0, fail, NegativeZero::Fail);
+                m.branch_convert_double_to_int32(RAX, XMM0, fail);
             };
         });
     }

@@ -131,7 +131,13 @@ fn need(node: &Node, layout: &FrameLayout) -> Need {
         //     compiled function's frame, and only observe its slots through
         //     those frames, whose full translation initializes it.
         Op::CallSlowPath { .. } => Need::Published,
-        Op::CallDirect { executable, .. } | Op::CallNative { executable, .. } if *executable != 0 => Need::Published,
+        Op::CallDirect { executable, .. }
+        | Op::CallNative { executable, .. }
+        | Op::CallNativeAccessor { executable, .. }
+            if *executable != 0 =>
+        {
+            Need::Published
+        }
         // NB: The helpers only look at their arguments.
         Op::ToBoolean | Op::CallFloat64Function { .. } => Need::Nothing,
         // NB: The generator resumes in the frame, where the interpreter
@@ -162,7 +168,6 @@ pub fn run(graph: &mut Graph, layout: &FrameLayout, work: &Zone) {
         return;
     };
     graph.blocks[entry_block].body.retain(|node| *node != entry_node);
-    let entry_pc = graph.node(entry_node).pc;
 
     let block_count = graph.blocks.len();
     let osr_blocks = ZoneVec::from_iter_in(graph.osr_entries.iter().map(|(_, block)| *block), work);
@@ -238,7 +243,7 @@ pub fn run(graph: &mut Graph, layout: &FrameLayout, work: &Zone) {
     // initialization at most.
     insertions.sort_unstable_by_key(|(block, index, _)| (*block, *index));
     for (block, index, op) in insertions.into_iter().rev() {
-        let node = graph.add(op, &[], None, entry_pc);
+        let node = graph.add(op, &[], None);
         graph.blocks[block].body.insert(index, node);
     }
     graph.slow_paths_initializing_frame.assign(&slow_paths);

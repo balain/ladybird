@@ -17,51 +17,6 @@
 
 namespace Web::Animations {
 
-extern "C" {
-
-// Called from Bindings/Rust/src/animations/animatable.rs.
-void web_animation_for_each_associated_animation(DOM::Node* node, bool subtree, void* context, void (*on_animation)(void* context, RustFFI::AnimationCell const*));
-i32 web_animation_compare_elements_in_tree_order(void* first, void* second);
-}
-
-// The associated animations of `element`, and of its descendants where `subtree` is set.
-static void for_each_associated_animation(DOM::Element const& element, bool subtree, Function<void(AnimationRef const&)> const& callback)
-{
-    for (auto const& record : element.associated_animations_unordered())
-        callback(record);
-
-    if (subtree) {
-        element.for_each_child_of_type<DOM::Element>([&](auto const& child) {
-            for_each_associated_animation(child, true, callback);
-            return IterationDecision::Continue;
-        });
-    }
-}
-
-// NB: The Rust implementations of getAnimations() collect the associated animations of an element, or of the subtree
-//     of a node where `subtree` is set, with this, after the pending style changes are applied, and keep the relevant
-//     ones and sort them themselves.
-void web_animation_for_each_associated_animation(DOM::Node* node_pointer, bool subtree, void* context, void (*on_animation)(void* context, RustFFI::AnimationCell const*))
-{
-    auto& node = *node_pointer;
-    node.document().update_style();
-    Function<void(AnimationRef const&)> push = [&](AnimationRef const& animation) { on_animation(context, &animation.record()); };
-    if (auto const* element = as_if<DOM::Element>(node)) {
-        for_each_associated_animation(*element, subtree, push);
-        return;
-    }
-    VERIFY(subtree);
-    as<DOM::ParentNode>(node).for_each_child_of_type<DOM::Element>([&](auto const& child) {
-        for_each_associated_animation(child, true, push);
-        return IterationDecision::Continue;
-    });
-}
-
-i32 web_animation_compare_elements_in_tree_order(void* first, void* second)
-{
-    return compare_elements_in_tree_order_for_composite_order(first, second);
-}
-
 Optional<RustFFI::AnimationOwnerSlot> Animatable::owner_slot(Optional<CSS::PseudoElement> pseudo_element)
 {
     if (!pseudo_element.has_value())
@@ -71,15 +26,17 @@ Optional<RustFFI::AnimationOwnerSlot> Animatable::owner_slot(Optional<CSS::Pseud
     return RustFFI::AnimationOwnerSlot { static_cast<u8>(to_underlying(*pseudo_element) + 1) };
 }
 
+// NB: The element's own destructor has run by now, so the lists no longer have an element to forget.
 Animatable::~Animatable()
 {
-    finalize_animations();
+    if (auto* animations = exchange(m_animations, nullptr))
+        RustFFI::animations_element_animations_destroy(animations, nullptr);
 }
 
 void Animatable::finalize_animations()
 {
     if (auto* animations = exchange(m_animations, nullptr))
-        RustFFI::animations_element_animations_destroy(animations, as_if<DOM::Element>(*this));
+        RustFFI::animations_element_animations_destroy(animations, &static_cast<DOM::Element&>(*this));
 }
 
 RustFFI::ElementAnimations& Animatable::ensure_animations()
@@ -98,7 +55,7 @@ void Animatable::forget_published_effect_descriptions()
 ElementAnimationList Animatable::associated_animations_in_composite_order()
 {
     if (m_animations)
-        RustFFI::animations_element_animations_sort_in_composite_order(m_animations, compare_elements_in_tree_order_for_composite_order);
+        RustFFI::animations_element_animations_sort_in_composite_order(m_animations);
     return associated_animations_unordered();
 }
 
@@ -125,21 +82,21 @@ size_t Animatable::animation_record_memory_size(bool (*first_counted)(void*, Rus
 
 void Animatable::associate_with_animation(AnimationRef const& animation)
 {
-    auto& element = as<DOM::Element>(*this);
+    auto& element = static_cast<DOM::Element&>(*this);
     if (!RustFFI::animations_element_animations_associate(&ensure_animations(), &element.document().document_animations(), &animation.record(), element.document().is_in_style_stabilization_epoch()))
         return;
     // The style engine computes no record for an element whose animations compose its style.
-    CSS::record_element_animations_changed(element);
+    CSS::StyleEngineFFI::style_engine_record_element_facts(&element, CSS::StyleEngineFFI::ELEMENT_FACTS_ALL);
 
     DOM::RustFFI::rust_dom_change_associated_animation_count(&element, 1);
-    CSS::record_element_associated_with_animation(element);
+    CSS::StyleEngineFFI::style_engine_record_element_associated_with_animation(&element);
 }
 
 void Animatable::disassociate_with_animation(AnimationRef const& animation, Optional<EffectRef> const& effect)
 {
-    auto& element = as<DOM::Element>(*this);
+    auto& element = static_cast<DOM::Element&>(*this);
     auto was_associated = RustFFI::animations_element_animations_disassociate(m_animations, &element.document().document_animations(), &animation.record(), effect.has_value() ? &effect->record() : nullptr);
-    CSS::record_element_animations_changed(element);
+    CSS::StyleEngineFFI::style_engine_record_element_facts(&element, CSS::StyleEngineFFI::ELEMENT_FACTS_ALL);
 
     if (was_associated)
         DOM::RustFFI::rust_dom_change_associated_animation_count(&element, -1);
@@ -156,14 +113,12 @@ void Animatable::on_document_changed(DOM::Document& old_document, DOM::Document&
 // element by its identity there, as they change.
 static Layout::RustFFI::DocumentHost const* style_engine_host_of(Animatable& animatable)
 {
-    auto* element = as_if<DOM::Element>(animatable);
-    return element ? CSS::style_engine_host_for_identified(*element) : nullptr;
+    return CSS::style_engine_host_for_identified(static_cast<DOM::Element&>(animatable));
 }
 
 static u32 style_node_of(Animatable& animatable)
 {
-    auto* element = as_if<DOM::Element>(animatable);
-    return element ? element->style_node_id().value() : 0;
+    return static_cast<DOM::Element&>(animatable).style_node_id().value();
 }
 
 void Animatable::cancel_css_animations_and_transitions()
@@ -195,7 +150,7 @@ void Animatable::play_or_pause_css_animations_as_their_play_state_asks()
     struct Context {
         GC::RootVector<AnimationRef> animations;
         GC::Ref<DOM::Element> element;
-    } context { {}, as<DOM::Element>(*this) };
+    } context { {}, static_cast<DOM::Element&>(*this) };
     RustFFI::animations_element_animations_play_or_pause_css_animations(
         m_animations,
         [](void* context, RustFFI::AnimationCell const* animation) {

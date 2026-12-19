@@ -18,6 +18,7 @@
 #include <AK/kmalloc.h>
 #include <LibCore/Event.h>
 #include <LibCore/EventLoopImplementationUnix.h>
+#include <LibCore/EventLoopTimer.h>
 #include <LibCore/EventReceiver.h>
 #include <LibCore/Notifier.h>
 #include <LibCore/Platform/ScopedAutoreleasePool.h>
@@ -85,46 +86,8 @@ bool has_flag(int value, int flag)
     return (value & flag) == flag;
 }
 
-class EventLoopTimer final : public EventLoopTimeout {
+class EventLoopTimerUnix final : public EventLoopTimer {
 public:
-    AK_ALLOC_WITH_KMALLOC;
-
-    EventLoopTimer() = default;
-
-    void reload(MonotonicTime const& now) { m_fire_time = now + interval; }
-
-    virtual void fire(TimeoutSet& timeout_set, MonotonicTime current_time) override
-    {
-        auto strong_owner = owner.strong_ref();
-
-        if (!strong_owner)
-            return;
-
-        if (should_reload) {
-            MonotonicTime next_fire_time = m_fire_time + interval;
-            if (next_fire_time <= current_time) {
-                next_fire_time = current_time + interval;
-            }
-            m_fire_time = next_fire_time;
-            if (next_fire_time != current_time) {
-                timeout_set.schedule_absolute(this);
-            } else {
-                // NOTE: Unfortunately we need to treat timeouts with the zero interval in a
-                //       special way. TimeoutSet::schedule_absolute for them will result in an
-                //       infinite loop. TimeoutSet::schedule_relative, on the other hand, will do a
-                //       correct thing of scheduling them for the next iteration of the loop.
-                m_duration = {};
-                timeout_set.schedule_relative(this);
-            }
-        }
-
-        ThreadEventQueue::current().post_timer_event(strong_owner, generation);
-    }
-
-    AK::Duration interval;
-    bool should_reload { false };
-    WeakPtr<EventReceiver> owner;
-    u64 generation { 0 };
     AK::ThreadID owner_thread;
     Atomic<bool> is_being_deleted { false };
 };
@@ -530,6 +493,24 @@ void EventLoopManagerUnix::handle_signal(int signal_number)
     errno = saved_errno;
 }
 
+void EventLoopManagerUnix::did_fork()
+{
+    if (!s_this_thread_data)
+        return;
+    auto& thread_data = *s_this_thread_data;
+    // NB: Signals that were registered before the fork would still be sent to the pipe of the other process.
+    VERIFY(!thread_data.wake_pipe_is_signal_target);
+
+    // Two processes on one pipe would take the wake-ups of each other. The new pipe takes the descriptors of the old
+    // one, because an event loop of the thread remembers them.
+    auto wake_pipe = MUST(Core::System::pipe2(O_CLOEXEC | O_NONBLOCK));
+    // NB: Not dup3(), which macOS does not have. No other thread exists that could start a program in between.
+    for (size_t i = 0; i < 2; ++i) {
+        VERIFY(dup2(wake_pipe[i].fd(), thread_data.wake_pipe_fds[i]) >= 0);
+        VERIFY(fcntl(thread_data.wake_pipe_fds[i], F_SETFD, FD_CLOEXEC) == 0);
+    }
+}
+
 int EventLoopManagerUnix::register_signal(int signal_number, Function<void(int)> handler)
 {
     VERIFY(signal_number > 0 && signal_number < NSIG);
@@ -582,7 +563,7 @@ intptr_t EventLoopManagerUnix::register_timer(EventReceiver& object, AK::Duratio
     VERIFY(!interval.is_negative());
     auto& thread_data = ThreadData::the();
     MutexLocker locker(thread_data.mutex);
-    auto timer = new EventLoopTimer;
+    auto timer = new EventLoopTimerUnix;
     timer->owner_thread = thread_data.thread_id;
     timer->owner = object;
     timer->generation = object.timer_generation();
@@ -598,7 +579,7 @@ intptr_t EventLoopManagerUnix::register_timer(EventReceiver& object, AK::Duratio
 
 void EventLoopManagerUnix::unregister_timer(intptr_t timer_id)
 {
-    auto* timer = bit_cast<EventLoopTimer*>(timer_id);
+    auto* timer = bit_cast<EventLoopTimerUnix*>(timer_id);
     RWLockLocker<RWLock::Mode::Read> locker(thread_data_lock());
     auto* thread_data_ptr = ThreadData::for_thread(timer->owner_thread);
     if (!thread_data_ptr)

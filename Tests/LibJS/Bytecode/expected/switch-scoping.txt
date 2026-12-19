@@ -22,66 +22,62 @@ block0:
   [  52] End value:reg5
 
 
-switchWithBlockDecl$ea43eb57 switch-scoping.js:2:9
+switchWithBlockDecl$c88974ad switch-scoping.js:2:9
   Registers: 8
-  Blocks:    6
+  Blocks:    5
   Locals:    result~0
+  Environment layout 0:
+    [0] `a` Mutable = <Empty>
+    [1] `b` Mutable = <Empty>
   Constants:
     [0] = Undefined
-    [1] = Int32(1)
-    [2] = Int32(2)
-    [3] = String("one")
-    [4] = String("two")
+    [1] = String("one")
+    [2] = String("two")
 
 block0:
   [   0] Enter
   [   1] GetLexicalEnvironment dst:reg4
   [   3] Mov dst:result~0, src:Undefined
   [   6] Mov dst:reg5, src:arg0
-  [   9] CreateLexicalEnvironment dst:reg6, parent:reg4, capacity:2, is_catch_environment:false
-  [  15] CreateVariable `a`, is_immutable:false, is_global:false, is_strict:false
-  [  1c] CreateVariable `b`, is_immutable:false, is_global:false, is_strict:false
-  [  23] JumpStrictlyEquals arith_feedback:0, lhs:Int32(1), rhs:reg5, true_target:block3, false_target:block1
+  [   9] CreateLexicalEnvironment dst:reg6, parent:reg4, layout:0
+  [  10] JumpStrictlyEqualsRhsInt32 arith_feedback:0, lhs:reg5, rhs:1, true_target:block2, false_target:block1
 
 block1:
-  [  30] JumpStrictlyEquals arith_feedback:1, lhs:Int32(2), rhs:reg5, true_target:block4, false_target:block2
+  [  20] JumpStrictlyEqualsRhsInt32 arith_feedback:1, lhs:reg5, rhs:2, true_target:block3, false_target:block4
 
 block2:
-  [  3d] Jump target:block5
+  [  30] InitializeLexicalBinding `a`, src:String("one")
+  [  35] NewFunction dst:result~0, shared_function_data_index:0 (result)
+  [  3a] Jump target:block4
 
 block3:
-  [  42] InitializeLexicalBinding `a`, src:String("one")
-  [  49] NewFunction dst:result~0, shared_function_data_index:0 (result)
-  [  50] Jump target:block5
+  [  3f] InitializeLexicalBinding `b`, src:String("two")
+  [  44] NewFunction dst:result~0, shared_function_data_index:1 (result)
 
 block4:
-  [  55] InitializeLexicalBinding `b`, src:String("two")
-  [  5c] NewFunction dst:result~0, shared_function_data_index:1 (result)
-
-block5:
-  [  63] SetLexicalEnvironment environment:reg4
-  [  65] Call call_feedback:0, dst:reg5, callee:result~0, this_value:Undefined
-  [  6c] Return value:reg5
+  [  49] SetLexicalEnvironment environment:reg4
+  [  4b] Call call_feedback:0, dst:reg5, callee:result~0, this_value:Undefined
+  [  52] Return value:reg5
 
 
-result$7c25c1e0 switch-scoping.js:6:22
+result$5d2f3c46 switch-scoping.js:6:22
   Registers: 6
   Blocks:    1
 
 block0:
   [   0] Enter
-  [   1] GetBinding value_feedback:0, dst:reg5, `a`
-  [   a] Return value:reg5
+  [   1] GetInitializedBinding value_feedback:0, dst:reg5, `a`
+  [   8] Return value:reg5
 
 
-result$c70ef1ac switch-scoping.js:10:22
+result$26b6738a switch-scoping.js:10:22
   Registers: 6
   Blocks:    1
 
 block0:
   [   0] Enter
-  [   1] GetBinding value_feedback:0, dst:reg5, `b`
-  [   a] Return value:reg5
+  [   1] GetInitializedBinding value_feedback:0, dst:reg5, `b`
+  [   8] Return value:reg5
 
 
 "one"

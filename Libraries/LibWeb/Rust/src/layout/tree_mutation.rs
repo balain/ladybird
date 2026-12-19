@@ -6,17 +6,15 @@
 
 use crate::layout::LayoutNodeArena;
 use crate::layout::layout_node_arena::FreedSubtree;
+use crate::layout::layout_node_arena::SubtreeRemoval;
 use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::painting::paint_read::GeometryRead;
-use crate::painting::paintable_rows::PaintableRowReset;
 use crate::stage::MainThread;
 use std::cell::RefCell;
 
 mod host_calls;
 
-pub(crate) use host_calls::{
-    destroy_image_observers, destroy_owned_image_provider, destroy_shell, notify_owned_image_provider_of_detach,
-};
+pub(crate) use host_calls::destroy_shell;
 
 /// What the host calls a change to the layout tree makes go to: the host work the change owes, which its entry pays once
 /// the change is over (see [`OwedHostWork::resolve`]). Nothing that changes the layout tree calls the host itself.
@@ -25,26 +23,16 @@ pub(crate) struct HostCalls<'a>(pub(crate) &'a OwedHostWork);
 
 /// One host call owed for a change made to the layout tree.
 enum OwedHostCall {
-    /// A row left the layout tree: the image observers it holds are dropped, and the image
+    /// A row left the layout tree: the style images it holds are dropped, and the image
     /// provider it owns is told.
-    RowDetached {
-        row: NodeSlotId,
-        kind: NodeKind,
-    },
+    RowDetached { row: NodeSlotId, kind: NodeKind },
     /// What a freed subtree's rows held that the host owns the memory of.
     Freed(FreedSubtree),
-    PaintableRowReset(PaintableRowReset),
     /// A kept box, whose row's style changed. Its layout node, if something made one, hears the
     /// style the row has once the walk is over, and nothing if the row has gone by then.
-    ShellStyleChanged {
-        row: NodeSlotId,
-        attach_resources: bool,
-    },
+    ShellStyleChanged { row: NodeSlotId, attach_resources: bool },
     /// A kept box, whose row took a style the arena derived.
-    ShellStyleDamaged {
-        row: NodeSlotId,
-        damage: u32,
-    },
+    ShellStyleDamaged { row: NodeSlotId, damage: u32 },
 }
 
 /// What a tree build or a layout write owes the host, gathered while it runs and resolved as it ends (see
@@ -73,7 +61,6 @@ impl OwedHostWork {
                 Some(match call {
                     OwedHostCall::RowDetached { row, kind } => DueHostCall::RowDetached { row, kind },
                     OwedHostCall::Freed(freed) => DueHostCall::Freed(freed),
-                    OwedHostCall::PaintableRowReset(reset) => DueHostCall::PaintableRowReset(reset),
                     OwedHostCall::ShellStyleChanged { row, attach_resources } => {
                         let kind = arena.node_kind_if_live(row)?;
                         DueHostCall::ShellStyleChanged {
@@ -105,7 +92,6 @@ enum DueHostCall {
         kind: NodeKind,
     },
     Freed(FreedSubtree),
-    PaintableRowReset(PaintableRowReset),
     /// The layout node of the row, if something made one, hears the row's style record and payloads, and whether the
     /// arena derived the record.
     ShellStyleChanged {
@@ -132,6 +118,18 @@ pub(crate) struct HostWorkDue {
 }
 
 impl HostWorkDue {
+    /// The rows and records the work tells layout nodes of.
+    #[cfg(test)]
+    pub(crate) fn shell_styles(&self) -> Vec<(NodeSlotId, u64)> {
+        self.calls
+            .iter()
+            .filter_map(|call| match call {
+                DueHostCall::ShellStyleChanged { facts, record, .. } => Some((facts.id, *record)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Whether the host is owed nothing.
     pub(crate) fn is_empty(&self) -> bool {
         self.box_presence.is_empty() && self.calls.is_empty()
@@ -186,7 +184,6 @@ impl HostWorkDue {
                     crate::layout::layout_node_arena::tell_host_of_row_detach(main_thread, row, kind);
                 }
                 DueHostCall::Freed(freed) => freed.destroy_shells_and_invoke_callbacks(main_thread),
-                DueHostCall::PaintableRowReset(reset) => reset.tell(main_thread),
                 DueHostCall::ShellStyleChanged {
                     facts,
                     record,
@@ -264,18 +261,24 @@ fn tell_shell_of_style_damage(main_thread: &MainThread, facts: crate::layout::ho
 }
 
 impl HostCalls<'_> {
+    pub(super) fn retire_subtree(self, arena: &mut LayoutNodeArena, root: NodeSlotId) {
+        self.0
+            .owe(OwedHostCall::Freed(arena.remove_subtree(root, SubtreeRemoval::Detach)));
+    }
+
+    pub(super) fn retire_pseudo_element_subtree(self, arena: &mut LayoutNodeArena, root: NodeSlotId) {
+        self.0.owe(OwedHostCall::Freed(
+            arena.remove_subtree(root, SubtreeRemoval::DetachPseudoElement),
+        ));
+    }
+
     /// Frees the subtree `root` heads, and owes the host the destruction of what its rows held that the host owns the
     /// memory of.
     pub(crate) fn free_subtree(self, arena: &mut LayoutNodeArena, root: NodeSlotId) {
         self.0.owe(OwedHostCall::Freed(arena.free_subtree(root)));
     }
 
-    /// Owes the document's chrome state the news that a row's paint state was reset.
-    pub(crate) fn paintable_row_reset(self, reset: PaintableRowReset) {
-        self.0.owe(OwedHostCall::PaintableRowReset(reset));
-    }
-
-    /// Owes dropping the image observers a row leaving the layout tree holds, and telling the image provider it owns.
+    /// Owes dropping the style images a row leaving the layout tree holds, and telling the image provider it owns.
     pub(crate) fn row_detached(self, row: NodeSlotId, kind: NodeKind) {
         self.0.owe(OwedHostCall::RowDetached { row, kind });
     }
@@ -354,20 +357,11 @@ impl LayoutNodeArena {
 mod ffi_test_stubs {
     #[unsafe(no_mangle)]
     extern "C" fn ladybird_layout_node_shell_destroy(_shell: *mut std::ffi::c_void) {}
-
-    #[unsafe(no_mangle)]
-    extern "C" fn ladybird_layout_owned_image_provider_destroy(_provider: *mut std::ffi::c_void) {}
-
-    #[unsafe(no_mangle)]
-    extern "C" fn ladybird_layout_image_observers_destroy(_observers: *mut std::ffi::c_void) {}
-
-    #[unsafe(no_mangle)]
-    extern "C" fn ladybird_layout_owned_image_provider_notify_detach(_provider: *mut std::ffi::c_void) {}
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DueHostCall, HostCalls, HostWorkDue, MainThread, OwedHostWork, UnplacedLayoutNode};
+    use super::{HostCalls, MainThread, OwedHostWork, UnplacedLayoutNode};
     use crate::layout::LayoutNodeArena;
     use crate::layout::layout_node_arena::NodeAllocation;
     use crate::layout::node_data::NodeSlotId;
@@ -525,17 +519,6 @@ mod tests {
         let _ = UnplacedLayoutNode::new(node.slot);
     }
 
-    /// The rows and records `due` tells layout nodes of.
-    fn shell_styles(due: &HostWorkDue) -> Vec<(NodeSlotId, u64)> {
-        due.calls
-            .iter()
-            .filter_map(|call| match call {
-                DueHostCall::ShellStyleChanged { facts, record, .. } => Some((facts.id, *record)),
-                _ => None,
-            })
-            .collect()
-    }
-
     #[test]
     fn a_layout_node_hears_of_the_style_its_row_holds_as_the_job_ends() {
         let main_thread = MainThread::for_test();
@@ -550,7 +533,7 @@ mod tests {
         HostCalls(&work).shell_style_changed(moved, false);
         HostCalls(&work).shell_style_changed(freed, false);
         let mut due = work.resolve(&mut arena);
-        assert_eq!(shell_styles(&due), [(moved, 7), (freed, 7)]);
+        assert_eq!(due.shell_styles(), [(moved, 7), (freed, 7)]);
 
         // A later write of the same job moves one row on, and frees the other.
         arena.set_node_style(moved, 9, None);
@@ -558,7 +541,7 @@ mod tests {
             .free_subtree(freed)
             .destroy_shells_and_invoke_callbacks(&main_thread);
         due.follow_rows(&arena);
-        assert_eq!(shell_styles(&due), [(moved, 9)]);
+        assert_eq!(due.shell_styles(), [(moved, 9)]);
 
         arena
             .free_subtree(moved)
@@ -578,9 +561,9 @@ mod tests {
         HostCalls(&work).shell_style_damaged(row, 1);
         let mut due = work.resolve(&mut arena);
         let changes = due.take_shell_style_changes();
-        assert_eq!(shell_styles(&changes), [(row, 7)]);
+        assert_eq!(changes.shell_styles(), [(row, 7)]);
         assert_eq!(changes.calls.len(), 1);
-        assert!(shell_styles(&due).is_empty());
+        assert!(due.shell_styles().is_empty());
         assert_eq!(due.calls.len(), 1);
 
         arena

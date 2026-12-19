@@ -309,6 +309,7 @@ struct AnimationKeyframeValue {
 }
 
 struct AnimationValueInput<'a> {
+    smil_additive: bool,
     property_id: u16,
     custom_name_id: u32,
     result_of_transition: bool,
@@ -324,8 +325,49 @@ struct AnimationValueInput<'a> {
 /// effect is.
 #[derive(Clone)]
 pub(crate) struct SampledAnimationEffect {
+    pub(crate) accumulated_iterations: f64,
     pub(crate) description: std::sync::Arc<crate::css::style::effect_descriptions::EffectDescription>,
     pub(crate) current_key: f64,
+}
+
+impl SampledAnimationEffect {
+    /// A CSS transition carries two computed endpoints and runs linearly between them at the
+    /// already eased key. For absolute colors and opacity, interpolation needs no other inputs.
+    pub(crate) fn simple_transition_value(&self) -> Option<(u16, RetainedStyleValueData)> {
+        use crate::animations::keyframes::{KeyframeOrigin, offset_of_key};
+        use crate::css::property_metadata::property_id as prop;
+
+        let effect = &self.description;
+        let set = effect.keyframe_set.as_ref()?;
+        // Script can replace a transition's keyframes or change how it composites.
+        if !effect.is_transition()
+            || set.origin() != KeyframeOrigin::Transition
+            || effect.composite != FfiCompositeOperation::Replace
+            || self.accumulated_iterations != 0.0
+        {
+            return None;
+        }
+        let [first, last] = set.keyframes() else {
+            return None;
+        };
+        let ([start], [end]) = (set.declarations_of(first), set.declarations_of(last)) else {
+            return None;
+        };
+        let property = start.property_id;
+        let from = start.value.declared()?.data();
+        let to = end.value.declared()?.data();
+        match (property, from, to) {
+            (
+                prop::COLOR | prop::BACKGROUND_COLOR,
+                StyleValueData::ColorFunction(_),
+                StyleValueData::ColorFunction(_),
+            )
+            | (prop::OPACITY, StyleValueData::Number { .. }, StyleValueData::Number { .. }) => {}
+            _ => return None,
+        }
+        let value = interpolate_value(None, property, from, to, offset_of_key(self.current_key)).into_value()?;
+        Some((property, value))
+    }
 }
 
 /// The declarations an element's effects resolved to, and the computed value of each, which a
@@ -403,7 +445,6 @@ struct AnimationDeclaration {
     property_id: u16,
     custom_name_id: u32,
     custom_is_inherited: bool,
-    custom_is_important: bool,
     value: RetainedStyleValueData,
     style_sheet_resource_context: FfiAnimationStyleSheetResourceContext,
     use_initial: bool,
@@ -478,7 +519,9 @@ fn animation_specified_value_source(value: &StyleValueData, is_inherited: bool) 
     }
     if matches!(
         *keyword,
-        crate::css::style_compute::keyword::REVERT | crate::css::style_compute::keyword::REVERT_LAYER
+        crate::css::style_compute::keyword::REVERT
+            | crate::css::style_compute::keyword::REVERT_LAYER
+            | crate::css::style_compute::keyword::REVERT_RULE
     ) {
         return FfiAnimationSpecifiedValueSource::Underlying;
     }
@@ -554,12 +597,17 @@ fn substitution_marks_of(written: &StyleValueData) -> u8 {
     };
     let unresolved_payload: &UnresolvedPayload = unresolved_payload;
     let presence_var = &unresolved_payload.presence().var;
+    let presence_ident = &unresolved_payload.presence().ident;
+    let presence_random_item = &unresolved_payload.presence().random_item;
     let presence_attr = &unresolved_payload.presence().attr;
     let presence_if = &unresolved_payload.presence().if_;
     let presence_inherit = &unresolved_payload.presence().inherit;
     let presence_dashed_function = &unresolved_payload.presence().dashed_function;
     [
-        (*presence_var, SUBSTITUTION_MARK_VAR),
+        (
+            *presence_var || *presence_ident || *presence_random_item,
+            SUBSTITUTION_MARK_VAR,
+        ),
         (*presence_attr, SUBSTITUTION_MARK_ATTR),
         (*presence_if, SUBSTITUTION_MARK_IF),
         (*presence_inherit, SUBSTITUTION_MARK_INHERIT),
@@ -604,7 +652,8 @@ fn resolve_animation_declarations(
                 style_sheet_resource_context: declaration.style_sheet_resource_context,
                 use_initial: declaration.use_initial,
                 is_transition: declaration.is_transition,
-                suppressed_by_important: !declaration.is_transition && declaration.custom_is_important,
+                // NB: Custom properties already passed the importance check when selecting intervals.
+                suppressed_by_important: false,
             });
             continue;
         }
@@ -2754,10 +2803,20 @@ fn interpolate_basic_shape(
                     )
                 })
                 .collect();
+            let radius = if from_v0.optional_data().is_none() && to_v0.optional_data().is_none() {
+                empty()
+            } else {
+                clamp_negative_length_to_zero(interpolate_basic_shape_component(
+                    property_id,
+                    &polygon_radius(from_v0),
+                    &polygon_radius(to_v0),
+                    delta,
+                ))
+            };
             Some(StyleValueData::BasicShape {
                 shape: OwnedBasicShapeData::new(BasicShapeData {
                     kind: *from_kind,
-                    v0: empty(),
+                    v0: radius,
                     v1: empty(),
                     v2: empty(),
                     v3: empty(),
@@ -3055,10 +3114,19 @@ fn composite_basic_shape(
                     ))
                 })
                 .collect::<Option<Vec<_>>>()?;
+            let radius = if underlying_v0.optional_data().is_none() && animated_v0.optional_data().is_none() {
+                empty()
+            } else {
+                clamp_negative_length_to_zero(composite_retained_value(
+                    &polygon_radius(underlying_v0),
+                    &polygon_radius(animated_v0),
+                    operation,
+                )?)
+            };
             Some(StyleValueData::BasicShape {
                 shape: OwnedBasicShapeData::new(BasicShapeData {
                     kind: *underlying_kind,
-                    v0: empty(),
+                    v0: radius,
                     v1: empty(),
                     v2: empty(),
                     v3: empty(),
@@ -3582,6 +3650,174 @@ fn combine_tuples(
     })
 }
 
+fn add_paths(base: &StyleValueData, value: &StyleValueData, count: f64) -> Option<StyleValueArc> {
+    let base = base.basic_shape()?.path.parsed()?;
+    let value = value.basic_shape()?.path.parsed()?;
+    let absolute_base = base.to_absolute();
+    let absolute_value = value.to_absolute();
+    let path = absolute_base
+        .as_ref()
+        .unwrap_or(base)
+        .add(absolute_value.as_ref().unwrap_or(value), count)?;
+    crate::css::parser::positions_shapes_parser::path_value(path, 0).map(StyleValueArc::new)
+}
+
+pub(crate) fn dash_array_lengths_differ(a: &StyleValueData, b: &StyleValueData) -> bool {
+    matches!(
+        (a, b),
+        (StyleValueData::ValueList { values: a, .. }, StyleValueData::ValueList { values: b, .. }) if a.len() != b.len()
+    )
+}
+
+// https://svgwg.org/svg2-draft/painting.html#StrokeDashing
+// AD-HOC: SVG 2 makes stroke-dasharray non-additive, but SVG animations on the web add dashes with zero padding.
+fn add_dash_arrays(base: &StyleValueData, delta: &StyleValueData, implicit_start: bool) -> Option<StyleValueArc> {
+    let StyleValueData::ValueList {
+        values: offsets,
+        separator,
+        collapsible,
+    } = delta
+    else {
+        return None;
+    };
+    let offsets = offsets.as_slice();
+    let values = match base {
+        StyleValueData::ValueList { values, .. } => values.as_slice(),
+        _ if crate::css::style_value::is_none_keyword(base) => &[],
+        _ => return None,
+    };
+    if implicit_start && values.len() >= offsets.len() {
+        return None;
+    }
+    let mut sums = Vec::with_capacity(values.len().max(offsets.len()));
+    if implicit_start {
+        sums.extend_from_slice(values);
+        sums.resize_with(offsets.len(), retained_zero_px);
+    } else {
+        for (value, offset) in values.iter().zip(offsets) {
+            sums.push(composite_scalar_value(value.data(), offset.data(), FfiCompositeOperation::Add).into_value()?);
+        }
+        let longer = if values.len() > offsets.len() { values } else { offsets };
+        sums.extend_from_slice(&longer[sums.len()..]);
+    }
+    Some(StyleValueArc::new(StyleValueData::ValueList {
+        values: RetainedStyleValueDataList::from_retained_values(sums),
+        separator: *separator,
+        collapsible: *collapsible,
+    }))
+}
+
+pub(crate) fn add_animation_values(from: &StyleValueData, by: &StyleValueData) -> Option<StyleValueArc> {
+    if let StyleValueData::Transformation(transform) = from
+        && transform.property == crate::css::property_metadata::property_id::TRANSLATE
+    {
+        return composite_translate(from, by, FfiCompositeOperation::Add).map(StyleValueArc::new);
+    }
+    if from.basic_shape().is_some() {
+        return add_paths(from, by, 1.0);
+    }
+    composite_scalar_value(from, by, FfiCompositeOperation::Add)
+        .into_value()
+        .map(RetainedStyleValueData::into_arc)
+}
+
+fn scaled_smil_value(value: &StyleValueData, count: f64) -> Option<StyleValueData> {
+    use crate::css::calc::{BASE_TYPE_ANGLE, BASE_TYPE_LENGTH, BASE_TYPE_PERCENT, CalcNode, CalcNodeHandle, ResolveAs};
+
+    Some(match *value {
+        StyleValueData::Length { unit, value } => StyleValueData::Length {
+            unit,
+            value: value * count,
+        },
+        StyleValueData::Percentage { value } => StyleValueData::Percentage { value: value * count },
+        StyleValueData::Number { value } => StyleValueData::Number { value: value * count },
+        StyleValueData::Angle { value, unit } => StyleValueData::Angle {
+            unit: 0,
+            value: angle_to_degrees(value, unit)? * count,
+        },
+        StyleValueData::OpacityValue { value: ref endpoint } => {
+            let StyleValueData::Number { value } = *endpoint.data() else {
+                return None;
+            };
+            StyleValueData::OpacityValue {
+                value: retained_number(value * count),
+            }
+        }
+        StyleValueData::Calculated(ref calculation) => {
+            let ty = calculation.resolved_type.to_calc();
+            if !ty.matches_number(Some(ResolveAs::Number))
+                && !matches!(
+                    ty.entry_with_value_1_while_all_others_are_0(),
+                    Some(BASE_TYPE_LENGTH | BASE_TYPE_ANGLE | BASE_TYPE_PERCENT)
+                )
+            {
+                return None;
+            }
+            let product = CalcNode::Product(vec![
+                calculation.rust_calculation.node_arc(),
+                numeric_calculation_node(&StyleValueData::Number { value: count })?,
+            ]);
+            let mut scaled = calculation.clone();
+            scaled.rust_calculation = CalcNodeHandle::from_arc(Arc::new(product));
+            StyleValueData::Calculated(scaled)
+        }
+        StyleValueData::Transformation(ref transform)
+            if transform.property == crate::css::property_metadata::property_id::TRANSLATE =>
+        {
+            let values = transform
+                .values
+                .as_slice()
+                .iter()
+                .map(|component| scaled_smil_value(component.data(), count).map(RetainedStyleValueData::from_owned))
+                .collect::<Option<Vec<_>>>()?;
+            let mut scaled = transform.clone();
+            scaled.values = RetainedStyleValueDataList::from_retained_values(values);
+            StyleValueData::Transformation(scaled)
+        }
+        _ => return None,
+    })
+}
+
+fn accumulate_smil_value(
+    context: &FfiAnimationContext,
+    value: &StyleValueData,
+    last: &StyleValueData,
+    count: f64,
+) -> Option<RetainedStyleValueData> {
+    use crate::css::color_resolution::{ColorResolutionInput, EMPTY_INPUT, resolve_color_for_interpolation};
+
+    match (value, last) {
+        (StyleValueData::Integer { value }, StyleValueData::Integer { value: endpoint }) => {
+            Some(RetainedStyleValueData::from_owned(StyleValueData::Integer {
+                value: (f64::from(*value) + f64::from(*endpoint) * count) as i32,
+            }))
+        }
+        (_, StyleValueData::BasicShape { .. }) => add_paths(value, last, count).map(RetainedStyleValueData::from_arc),
+        (
+            _,
+            StyleValueData::ColorFunction(_)
+            | StyleValueData::ColorMix(_)
+            | StyleValueData::LightDark(_)
+            | StyleValueData::ContrastColor { .. }
+            | StyleValueData::Keyword { .. },
+        ) => {
+            let input = ColorResolutionInput {
+                current_color_value: context.current_color.and_then(|color| color.optional_data()),
+                ..EMPTY_INPUT
+            };
+            let srgb = |color| {
+                let color = resolve_color_for_interpolation(color, &input)?;
+                crate::css::color_conversion::convert(color.color_type, COLOR_TYPE_SRGB, color.components)
+            };
+            let sample = srgb(value)?;
+            let endpoint = srgb(last)?;
+            let channel = |i: usize| ((f64::from(sample[i]) + f64::from(endpoint[i]) * count) * 255.0).round() as u8;
+            Some(retained_legacy_color(channel(0), channel(1), channel(2), channel(3)))
+        }
+        _ => add_animation_values(value, &scaled_smil_value(last, count)?).map(RetainedStyleValueData::from_arc),
+    }
+}
+
 fn composite_scalar_value(
     underlying: &StyleValueData,
     animated: &StyleValueData,
@@ -3607,9 +3843,12 @@ fn composite_scalar_value(
         return handled_retained_value(retained_calculation(calculation, resolved_type, &context));
     }
 
-    if (matches!(underlying, StyleValueData::Calculated { .. })
-        || matches!(animated, StyleValueData::Calculated { .. })
-        || std::mem::discriminant(underlying) != std::mem::discriminant(animated))
+    let needs_calculation = match (underlying, animated) {
+        (StyleValueData::Calculated(_), _) | (_, StyleValueData::Calculated(_)) => true,
+        (StyleValueData::Length { unit: a, .. }, StyleValueData::Length { unit: b, .. }) => a != b,
+        _ => std::mem::discriminant(underlying) != std::mem::discriminant(animated),
+    };
+    if needs_calculation
         && let (Some(underlying), Some(animated)) = (
             length_percentage_calculation_node(underlying),
             length_percentage_calculation_node(animated),
@@ -5189,6 +5428,23 @@ fn retained_number(value: f64) -> RetainedStyleValueData {
     RetainedStyleValueData::from_arc(StyleValueArc::new(StyleValueData::Number { value }))
 }
 
+/// A polygon's rounding radius, which is zero when omitted.
+fn polygon_radius(radius: &RetainedStyleValueData) -> RetainedStyleValueData {
+    if radius.optional_data().is_some() {
+        radius.clone_retained()
+    } else {
+        retained_zero_px()
+    }
+}
+
+/// Clamps a length that only accepts non-negative values, such as one extrapolated past an endpoint.
+fn clamp_negative_length_to_zero(value: RetainedStyleValueData) -> RetainedStyleValueData {
+    match value.optional_data() {
+        Some(StyleValueData::Length { value: length, .. }) if *length < 0.0 => retained_zero_px(),
+        _ => value,
+    }
+}
+
 fn retained_zero_px() -> RetainedStyleValueData {
     RetainedStyleValueData::from_arc(StyleValueArc::new(StyleValueData::Length {
         value: 0.0,
@@ -5357,6 +5613,15 @@ fn convert_transform_pair_to_common_primitive(
         )
     ) {
         return None;
+    }
+    // A pair of one-argument translates or scales already uses the same primitive. Expanding
+    // both would make the sample at progress zero compare unequal to the transition's start
+    // value when the style changes back before the next animation frame.
+    if from_function == to_function
+        && matches!(from_function, TRANSFORM_FUNCTION_TRANSLATE | TRANSFORM_FUNCTION_SCALE)
+        && let ([from], [to]) = (from_arguments.as_slice(), to_arguments.as_slice())
+    {
+        return Some((from_function, vec![from.clone_retained()], vec![to.clone_retained()]));
     }
     // https://drafts.csswg.org/css-transforms-2/#interpolation-of-transform-functions
     // If both transform functions share a primitive in the two-dimensional space, both transform functions get
@@ -7919,6 +8184,75 @@ fn interpolate_gap_decoration_list(
     }
 }
 
+/// The interpolation of two computed colors of a custom property, where at least one reads currentcolor, at `delta`.
+/// The element's color isn't known while its custom properties animate, so the result keeps currentcolor in a mix of
+/// the two, which the value resolves against the element's color wherever it is used.
+fn current_color_interpolation_mix(from: &StyleValueData, to: &StyleValueData, delta: f64) -> Option<StyleValueData> {
+    // NB: Only a single color is mixed. Lists of colors, which a mix can't hold, keep the discrete swap.
+    let is_computed_color = |value: &StyleValueData| match value {
+        StyleValueData::Keyword { keyword } => *keyword == crate::css::style_compute::current_color_keyword(),
+        StyleValueData::ColorFunction(_)
+        | StyleValueData::ColorMix(_)
+        | StyleValueData::LightDark(_)
+        | StyleValueData::ContrastColor { .. } => true,
+        _ => false,
+    };
+    if !is_computed_color(from)
+        || !is_computed_color(to)
+        || !(crate::css::style_value::value_depends_on_current_color(from)
+            || crate::css::style_value::value_depends_on_current_color(to))
+    {
+        return None;
+    }
+    // NB: A mix only takes percentages from 0% to 100%, so an easing that overshoots falls back to the discrete swap.
+    if !(0.0..=1.0).contains(&delta) {
+        return None;
+    }
+    // https://drafts.csswg.org/css-color-4/#interpolation-space
+    // Legacy colors interpolate in sRGB, and the result is a legacy color too. Other colors interpolate in Oklab by
+    // default. The mix records which in its syntax, taking currentcolor as legacy, since its used value is.
+    let is_legacy = |value: &StyleValueData| match value {
+        StyleValueData::Keyword { .. } => true,
+        StyleValueData::ColorFunction(payload) => payload.color_base.color_syntax == COLOR_SYNTAX_LEGACY,
+        // NB: A mix that an earlier interpolation made, which a retargeted transition starts from.
+        StyleValueData::ColorMix(payload) => payload.color_base.color_syntax == COLOR_SYNTAX_LEGACY,
+        _ => false,
+    };
+    let (color_syntax, color_space) = if is_legacy(from) && is_legacy(to) {
+        // Gfx::RectangularColorSpace::Srgb.
+        (COLOR_SYNTAX_LEGACY, 0)
+    } else {
+        (
+            COLOR_SYNTAX_MODERN,
+            crate::css::color_resolution::RECTANGULAR_COLOR_SPACE_OKLAB,
+        )
+    };
+    let percentage =
+        |value: f64| RetainedStyleValueData::from_owned(StyleValueData::Percentage { value: value * 100.0 });
+    Some(StyleValueData::ColorMix(StyleValueBox::new(
+        crate::css::style_value::ColorMixPayload {
+            color_base: ColorBase {
+                has_color_type: false,
+                color_type: 0,
+                color_syntax,
+            },
+            color_interpolation_method: RetainedStyleValueData::from_owned(StyleValueData::ColorInterpolationMethod {
+                is_polar: false,
+                color_space,
+                hue_interpolation_method: 0,
+            }),
+            colors: RetainedStyleValueDataList::from_retained_values(vec![
+                RetainedStyleValueData::from_owned(from.clone()),
+                RetainedStyleValueData::from_owned(to.clone()),
+            ]),
+            percentages: RetainedStyleValueDataList::from_retained_values(vec![
+                percentage(1.0 - delta),
+                percentage(delta),
+            ]),
+        },
+    )))
+}
+
 pub(crate) fn interpolate_value(
     context: Option<&FfiAnimationContext>,
     property_id: u16,
@@ -7930,6 +8264,11 @@ pub(crate) fn interpolate_value(
         // https://drafts.css-houdini.org/css-properties-values-api/#animation-behavior-of-custom-properties
         // When referenced by animations and transitions, custom property values interpolate by computed value, in accordance with the type that they parsed as.
         let result = interpolate_scalar_value(property_id, from, to, delta, &[]);
+        if !result.handled
+            && let Some(mix) = current_color_interpolation_mix(from, to, delta)
+        {
+            return owned(mix);
+        }
         if !result.handled || result.value.is_none() && context.is_some_and(|context| context.allow_discrete) {
             return discrete_value(context, from, to, delta);
         }
@@ -8321,6 +8660,14 @@ fn composite_batch_value<'a>(
             composite_scalar_value(underlying, animated, operation)
         })
         .unwrap_or_else(handled_without_value)
+    } else if matches!(
+        property_id,
+        crate::css::property_metadata::property_id::FILL | crate::css::property_metadata::property_id::STROKE
+    ) && let (Some(underlying), Some(animated)) = (
+        resolve_root_animation_color(Some(context), underlying),
+        resolve_root_animation_color(Some(context), animated),
+    ) {
+        composite_scalar_value(underlying.data(), animated.data(), operation)
     } else if property_id == crate::css::property_metadata::property_id::STROKE_DASHARRAY {
         // https://svgwg.org/svg2-draft/painting.html#StrokeDashing
         // stroke-dasharray values are not additive.
@@ -8361,7 +8708,11 @@ fn composite_batch_value<'a>(
 }
 
 /// The endpoint indices in a property's keyframe sequence for the current sample.
-fn keyframe_interval(keyframe_count: usize, current_key: f64, key_at: impl Fn(usize) -> i64) -> (usize, usize) {
+pub(crate) fn keyframe_interval(
+    keyframe_count: usize,
+    current_key: f64,
+    key_at: impl Fn(usize) -> i64,
+) -> (usize, usize) {
     assert!(keyframe_count >= 2);
     // https://drafts.csswg.org/web-animations-1/#the-effect-value-of-a-keyframe-animation-effect
     // 1. Let interval endpoints be an empty sequence of keyframes.
@@ -8453,17 +8804,38 @@ fn evaluate_animation_value(
     // NB: Steps 8 and 9 generate implicit endpoints with "a property value set to underlying value, a
     //     keyframe-specific composite operation of replace". Take the current underlying value, including
     //     the effects already composed beneath this one, rather than the value captured during preparation.
-    let start = if start_keyframe.is_implicit {
+    let smil_dashes =
+        input.smil_additive && input.property_id == crate::css::property_metadata::property_id::STROKE_DASHARRAY;
+    let composite = |value, operation| {
+        if input.smil_additive && matches!(operation, FfiCompositeOperation::Add) {
+            if smil_dashes {
+                return add_dash_arrays(underlying, value, false)
+                    .map_or(BatchAnimationValue::Borrowed(value), BatchAnimationValue::Owned);
+            }
+            return add_paths(underlying, value, 1.0)
+                .map_or(BatchAnimationValue::Borrowed(underlying), BatchAnimationValue::Owned);
+        }
+        composite_batch_value(context, input.property_id, underlying, value, operation)
+    };
+    let start = if start_keyframe.is_implicit && smil_dashes && matches!(end_plan.composite, FfiCompositeOperation::Add)
+    {
+        add_dash_arrays(underlying, end, true)
+            .map_or(BatchAnimationValue::Borrowed(underlying), BatchAnimationValue::Owned)
+    } else if start_keyframe.is_implicit {
         BatchAnimationValue::Borrowed(underlying)
     } else {
-        composite_batch_value(context, input.property_id, underlying, start, start_plan.composite)
+        composite(start, start_plan.composite)
     };
     let end = if end_keyframe.is_implicit {
         BatchAnimationValue::Borrowed(underlying)
     } else {
-        composite_batch_value(context, input.property_id, underlying, end, end_plan.composite)
+        composite(end, end_plan.composite)
     };
-    let result = interpolate_value(Some(context), input.property_id, start.data(), end.data(), progress);
+    let result = if smil_dashes && dash_array_lengths_differ(start.data(), end.data()) {
+        discrete_value(Some(context), start.data(), end.data(), progress)
+    } else {
+        interpolate_value(Some(context), input.property_id, start.data(), end.data(), progress)
+    };
     assert!(result.handled);
     AnimatedProperty {
         value: result.value,
@@ -8493,8 +8865,6 @@ pub(crate) struct KeyframeStores {
     /// The store of the element the sampled one inherits from, which a keyframe saying `inherit`
     /// takes from.
     pub(crate) inheritance: *const std::ffi::c_void,
-    /// Whether the element declares custom properties of its own, which may be important.
-    pub(crate) element_declares_custom_properties: bool,
 }
 
 impl KeyframeStores {
@@ -8741,19 +9111,6 @@ impl AnimatedCustomProperties {
         &self.units[name_id as usize - 1]
     }
 
-    /// Whether the element declares the name `!important` itself, which keeps an animation from
-    /// animating it.
-    fn is_important(&self, name_id: u32) -> bool {
-        let name_raw = self.name(name_id).raw();
-        self.stores.element_declares_custom_properties
-            && unsafe { KeyframeStores::store(self.stores.base) }.is_some_and(|store| {
-                store
-                    .own_values
-                    .get(&name_raw)
-                    .is_some_and(|entry| entry.declared.is_some() && entry.important)
-            })
-    }
-
     fn initial_value(&self, registry: &Registry, name_id: u32) -> RetainedStyleValueData {
         registry.initial_value(self.units(name_id))
     }
@@ -8878,6 +9235,8 @@ pub unsafe extern "C" fn rust_substitute_compositor_keyframe_value(
             &[],
             &written,
             &style_query_references,
+            // NB: The main thread drew the keys when it sampled the same value.
+            None,
         );
         StyleValueArc::into_raw(substituted.into_arc())
     })
@@ -8953,6 +9312,7 @@ fn select_contributing_custom_property_intervals(
     selected: &[SelectedEffect<'_>],
     custom_properties: &mut AnimatedCustomProperties,
     registry: &Registry,
+    is_important: impl Fn(usize) -> bool,
 ) -> Vec<Vec<CustomPropertyInterval>> {
     let mut intervals_by_effect = Vec::with_capacity(selected.len());
     // NB: A replacing interval hides lower effects for its property. Neutral and additive
@@ -8962,7 +9322,9 @@ fn select_contributing_custom_property_intervals(
         let effect = selection.effect;
         let mut intervals = Vec::new();
         for (name_id, keyframe_lookups) in build_custom_property_keyframe_lookups(effect, custom_properties) {
-            if keyframe_lookups.len() < 2 || custom_properties.is_important(name_id) && !effect.is_transition() {
+            if keyframe_lookups.len() < 2
+                || (!effect.is_transition() && is_important(custom_properties.name(name_id).raw()))
+            {
                 continue;
             }
             if replaced_names.contains(&name_id) {
@@ -9008,7 +9370,7 @@ fn select_contributing_custom_property_intervals(
 /// Resolve the declarations of the effects an element samples from their descriptions: each
 /// keyframe's easing and each value written as a token stream substituted against the element, a
 /// keyframe holding the element's own value given it, and every custom property minted into a
-/// number.
+/// number. The random caching keys a value needs that are not drawn yet go to `random_requests`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_published_animation_declarations(
     engine: &crate::css::style::StyleEngine,
@@ -9021,6 +9383,7 @@ pub(crate) fn resolve_published_animation_declarations(
     direction: u8,
     important_property_bitmap: &[u8],
     conversions: &std::cell::RefCell<KeyframeConversionCache>,
+    random_requests: &std::cell::RefCell<Vec<crate::css::style::random_bases::RandomBaseRequest>>,
 ) -> PublishedAnimationDeclarations {
     use crate::animations::keyframes::KeyframeEasing;
     use crate::css::style::effect_descriptions::easing_from_computed_timing_function;
@@ -9047,6 +9410,7 @@ pub(crate) fn resolve_published_animation_declarations(
                 root_name,
                 written,
                 &style_query_references,
+                Some(random_requests),
             )
         })
     };
@@ -9055,7 +9419,11 @@ pub(crate) fn resolve_published_animation_declarations(
     let mut effects = Vec::new();
     let mut declarations = Vec::new();
     let mut base_urls = Vec::new();
-    let intervals_by_effect = select_contributing_custom_property_intervals(selected, &mut custom_properties, registry);
+    let important_names = std::cell::LazyCell::new(|| longhands.important_custom_property_names(engine));
+    let intervals_by_effect =
+        select_contributing_custom_property_intervals(selected, &mut custom_properties, registry, |name| {
+            important_names.contains(&name)
+        });
     for (selection, intervals) in selected.iter().zip(intervals_by_effect) {
         let effect = selection.effect;
         let is_transition = effect.is_transition();
@@ -9176,7 +9544,6 @@ pub(crate) fn resolve_published_animation_declarations(
                                             property_id: longhand,
                                             custom_name_id: 0,
                                             custom_is_inherited: false,
-                                            custom_is_important: false,
                                             value: data.clone_retained(),
                                             style_sheet_resource_context,
                                             use_initial: false,
@@ -9203,7 +9570,6 @@ pub(crate) fn resolve_published_animation_declarations(
                     property_id: declaration.property_id,
                     custom_name_id: 0,
                     custom_is_inherited: false,
-                    custom_is_important: false,
                     value,
                     style_sheet_resource_context,
                     use_initial,
@@ -9213,7 +9579,6 @@ pub(crate) fn resolve_published_animation_declarations(
         }
         for mut interval in intervals {
             let name_id = interval.custom_name_id;
-            let important = custom_properties.is_important(name_id);
             let name = custom_properties.units(name_id);
             let (retained_interval_values, can_retain_interval_values) = effect
                 .retained_custom_property_interval_values(
@@ -9253,7 +9618,6 @@ pub(crate) fn resolve_published_animation_declarations(
                     property_id: crate::css::property_metadata::property_id::CUSTOM,
                     custom_name_id: name_id,
                     custom_is_inherited,
-                    custom_is_important: important,
                     value,
                     style_sheet_resource_context,
                     use_initial: matches!(declaration.value, KeyframeValue::ElementValue),
@@ -9338,6 +9702,11 @@ pub(crate) struct PreparedAnimationBatch {
 }
 
 impl PreparedAnimationBatch {
+    /// Whether the preparation substituted keyframe values against the element's custom properties.
+    pub(crate) fn reads_custom_properties(&self) -> bool {
+        self.key.custom_property_environments.is_some()
+    }
+
     /// Replace cyclic intervals' keyframe values and report whether recomposition is needed.
     pub(crate) fn replace_cyclic_custom_property_endpoints(
         &mut self,
@@ -9571,6 +9940,7 @@ pub(crate) fn evaluate_prepared_animations(
     //     next effect affecting the same property.
     let mut custom_final_values = std::collections::BTreeMap::<u32, RetainedStyleValueData>::new();
     let mut previous_values = Vec::<(u16, u32, RetainedStyleValueData)>::with_capacity(resolved.value_plans.len());
+    let mut first_smil_transform = None;
     for (plan, keyframes) in resolved.value_plans.iter().zip(&preparation.keyframes_by_value) {
         assert!(plan.effect_index < sampled.len());
         let (underlying, initial) = if plan.custom_name_id != 0 {
@@ -9589,6 +9959,11 @@ pub(crate) fn evaluate_prepared_animations(
             )
         };
         let input = AnimationValueInput {
+            smil_additive: sampled[plan.effect_index]
+                .description
+                .keyframe_set
+                .as_ref()
+                .is_some_and(|set| set.smil_additive()),
             property_id: plan.property_id,
             custom_name_id: plan.custom_name_id,
             result_of_transition: plan.result_of_transition,
@@ -9605,7 +9980,42 @@ pub(crate) fn evaluate_prepared_animations(
                 *property_id == input.property_id && *custom_name_id == input.custom_name_id
             })
             .and_then(|(_, _, value)| value.optional_data());
-        let result = evaluate_animation_value(&context, &input, previous_value);
+        let sample = &sampled[plan.effect_index];
+        if let Some(set) = &sample.description.keyframe_set
+            && let Some(transform) = set.smil_transform()
+        {
+            let sampled_transform = transform.sample(
+                set,
+                sample.current_key,
+                sample.accumulated_iterations,
+                first_smil_transform,
+            );
+            let value = sampled_transform.style_value();
+            let value = if set.has_additive_keyframe()
+                && let Some(base) = previous_value.or(underlying)
+                && let Some(sum) = composite_transform_list(&context, base, &value, FfiCompositeOperation::Add)
+            {
+                if transform_list_values(base).is_some_and(|(items, _, _)| items.is_empty()) {
+                    first_smil_transform = Some(sampled_transform);
+                }
+                RetainedStyleValueData::from_owned(sum)
+            } else {
+                first_smil_transform = Some(sampled_transform);
+                RetainedStyleValueData::from_arc(value)
+            };
+            previous_values.push((input.property_id, 0, value.clone()));
+            overlay.set_owned(input.property_id, value, false, false);
+            continue;
+        }
+        let mut result = evaluate_animation_value(&context, &input, previous_value);
+        let count = sampled[plan.effect_index].accumulated_iterations;
+        if count > 0.0
+            && let Some(value) = &result.value
+            && let Some(last) = keyframes.last().and_then(|frame| frame.value.optional_data())
+            && let Some(sum) = accumulate_smil_value(&context, value.data(), last, count)
+        {
+            result.value = Some(sum);
+        }
         if !result.apply {
             assert!(result.value.is_none());
             continue;
@@ -9681,7 +10091,6 @@ mod tests {
                 substitution: std::ptr::null(),
                 base: std::ptr::null(),
                 inheritance: std::ptr::null(),
-                element_declares_custom_properties: false,
             },
             names: Vec::new(),
             units: Vec::new(),
@@ -9699,7 +10108,8 @@ mod tests {
                 .iter()
                 .map(|effect| SelectedEffect { effect, current_key })
                 .collect::<Vec<_>>();
-            let intervals = select_contributing_custom_property_intervals(&selected, &mut custom_properties, registry);
+            let intervals =
+                select_contributing_custom_property_intervals(&selected, &mut custom_properties, registry, |_| false);
             assert_eq!(intervals[1][0].declaration_indices(), expected_span);
             assert_eq!(intervals[0].len(), lower_count, "lower effect count at {current_key}");
         }
@@ -9845,7 +10255,6 @@ mod tests {
             AnimationDeclaration {
                 custom_name_id: 0,
                 custom_is_inherited: false,
-                custom_is_important: false,
                 keyframe_index: 0,
                 property_id: property_id::OPACITY,
                 value: RetainedStyleValueData::from_arc(values[0].clone()),
@@ -9856,7 +10265,6 @@ mod tests {
             AnimationDeclaration {
                 custom_name_id: 0,
                 custom_is_inherited: false,
-                custom_is_important: false,
                 keyframe_index: 1,
                 property_id: property_id::COLOR,
                 value: RetainedStyleValueData::from_arc(values[1].clone()),
@@ -9867,7 +10275,6 @@ mod tests {
             AnimationDeclaration {
                 custom_name_id: 0,
                 custom_is_inherited: false,
-                custom_is_important: false,
                 keyframe_index: 2,
                 property_id: property_id::OPACITY,
                 value: RetainedStyleValueData::from_arc(values[2].clone()),
@@ -9911,7 +10318,6 @@ mod tests {
             property_id: crate::css::property_metadata::property_id::BORDER,
             custom_name_id: 0,
             custom_is_inherited: false,
-            custom_is_important: false,
             value: RetainedStyleValueData::from_arc(pending),
             style_sheet_resource_context: FfiAnimationStyleSheetResourceContext::empty(),
             use_initial: false,
@@ -10058,6 +10464,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let input = AnimationValueInput {
+            smil_additive: false,
             property_id: crate::css::property_metadata::property_id::FLEX_GROW,
             custom_name_id: 0,
             result_of_transition: false,
@@ -10095,6 +10502,7 @@ mod tests {
             .collect::<Vec<_>>();
         let evaluate = |current_key| {
             let input = AnimationValueInput {
+                smil_additive: false,
                 property_id: crate::css::property_metadata::property_id::FLEX_GROW,
                 custom_name_id: 0,
                 result_of_transition: false,
@@ -10150,6 +10558,7 @@ mod tests {
                 },
             ];
             let input = AnimationValueInput {
+                smil_additive: false,
                 property_id: crate::css::property_metadata::property_id::FLEX_GROW,
                 custom_name_id: 0,
                 result_of_transition: false,

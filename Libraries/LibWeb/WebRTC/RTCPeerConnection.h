@@ -13,7 +13,6 @@
 #include <AK/Utf16String.h>
 #include <LibAudio/Forward.h>
 #include <LibMedia/Forward.h>
-#include <LibMediaCodecs/Codecs/StreamFormatTracker.h>
 #include <LibWeb/Bindings/Forward.h>
 #include <LibWeb/Bindings/MediaStreamTrack.h>
 #include <LibWeb/Bindings/RTCPeerConnection.h>
@@ -22,6 +21,8 @@
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/MediaCapture/MediaStreamTrack.h>
+#include <LibWeb/MediaClient/AudioDecoder.h>
+#include <LibWeb/MediaClient/StreamFormatTracker.h>
 #include <LibWeb/WebIDL/Promise.h>
 #include <LibWeb/WebRTC/EncodedFrame.h>
 
@@ -56,12 +57,11 @@ class RTCPeerConnection final : public DOM::EventTarget {
     GC_DECLARE_ALLOCATOR(RTCPeerConnection);
 
 public:
-    static WebIDL::ExceptionOr<GC::Ref<RTCPeerConnection>> create_for_constructor(JS::Object& relevant_global_object, RTCConfiguration const& = {});
+    static WebIDL::ExceptionOr<GC::Ref<RTCPeerConnection>> create_for_constructor(HTML::EnvironmentSettingsObject&, RTCConfiguration const& = {});
 
     virtual void finalize() override;
 
-    JS::Realm& relevant_realm() const;
-    JS::Object& relevant_global_object() const;
+    HTML::EnvironmentSettingsObject& relevant_settings_object() const;
     virtual GC::Ptr<Bindings::Wrappable> relevant_global_impl() const override { return m_global_object; }
 
     Bindings::RTCSignalingState signaling_state() const { return m_signaling_state; }
@@ -76,6 +76,7 @@ public:
     GC::Ref<WebIDL::Promise> create_offer(RTCOfferOptions const&);
     GC::Ref<WebIDL::Promise> create_an_offer();
     RTCConfiguration const& get_configuration() const { return m_configuration; }
+    WebIDL::ExceptionOr<void> set_configuration(RTCConfiguration const&);
     void restart_ice();
     bool m_restart_ice { false };
     GC::Ref<WebIDL::Promise> create_answer(RTCAnswerOptions const&);
@@ -142,7 +143,7 @@ public:
 private:
     explicit RTCPeerConnection(GC::Ref<DOM::EventTarget> relevant_global_object, RTCConfiguration);
 
-    virtual void visit_edges(JS::Cell::Visitor&) override;
+    virtual void visit_edges(Cell::Visitor&) override;
 
     void close_the_connection_algorithm(bool disappear);
     GC::Ref<WebIDL::Promise> chain_operation(GC::Ref<WebIDL::ReactionSteps>);
@@ -169,6 +170,7 @@ private:
     Bindings::RTCPeerConnectionState m_connection_state { Bindings::RTCPeerConnectionState::New };
     // [[IsClosed]]
     bool m_is_closed { false };
+    bool m_set_local_description_was_called { false };
     // [[SctpTransport]]
     GC::Ptr<RTCSctpTransport> m_sctp;
     // [[Transceivers]]
@@ -201,12 +203,14 @@ private:
     HashMap<u64, PendingDescription> m_pending_description_payloads;
     bool is_setting_local_description() const;
     void settle_local_description(u64 request_id, bool ok, String const& error_message);
+    void apply_held_signaling_state();
     void update_transceivers(Vector<WebRTCClient::TransceiverState> const&);
     static void apply_transceiver_state(RTCRtpTransceiver&, WebRTCClient::TransceiverState const&);
     // Where the transceivers that a remote description made stand, until their tracks make them known here.
     HashMap<u64, WebRTCClient::TransceiverState> m_states_of_unknown_transceivers;
     // ICE events the helper sent before the local description they follow was set; see on_ice_candidate_received().
     Vector<Function<void()>> m_held_ice_events;
+    Optional<Bindings::RTCSignalingState> m_held_signaling_state;
     // [[LastCreatedAnswer]]
     Utf16String m_last_created_answer;
     // [[CurrentLocalDescription]]
@@ -236,7 +240,7 @@ private:
     // WebAudio, or another peer connection.
     struct ReceiverAudioDecoder {
         Media::CodecID codec { Media::CodecID::Unknown };
-        NonnullOwnPtr<Media::AudioDecoder> decoder;
+        NonnullOwnPtr<MediaClient::AudioDecoder> decoder;
         ReceivedMediaTiming timing;
     };
     HashMap<u64, ReceiverAudioDecoder> m_receiver_audio_decoders;
@@ -313,7 +317,7 @@ private:
         bool has_warned_about_codec { false };
         u64 pipeline { 0 };
         // Follows the track's key frames for the size of their pictures, which black frames are sent at.
-        OwnPtr<Media::Codecs::StreamFormatTracker> key_frame_format_tracker;
+        OwnPtr<MediaClient::StreamFormatTracker> key_frame_format_tracker;
         // While the track's output is disabled, or the track has ended, black frames are sent instead of its own. The
         // encoder starts once there is a size to send them at.
         bool sends_black { false };

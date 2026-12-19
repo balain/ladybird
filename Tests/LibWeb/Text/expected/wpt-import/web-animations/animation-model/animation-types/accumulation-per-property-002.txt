@@ -1,8 +1,8 @@
 Harness status: OK
 
-Found 359 tests
+Found 380 tests
 
-349 Pass
+370 Pass
 10 Fail
 Pass	Setup
 Pass	isolation (type: discrete) has testAccumulation function
@@ -54,6 +54,15 @@ Pass	math-shift: "normal" onto "compact"
 Pass	math-style (type: discrete) has testAccumulation function
 Pass	math-style: "compact" onto "normal"
 Pass	math-style: "normal" onto "compact"
+Pass	marker-end (type: discrete) has testAccumulation function
+Pass	marker-end: "url("http://localhost/test-2")" onto "url("http://localhost/test-1")"
+Pass	marker-end: "url("http://localhost/test-1")" onto "url("http://localhost/test-2")"
+Pass	marker-mid (type: discrete) has testAccumulation function
+Pass	marker-mid: "url("http://localhost/test-2")" onto "url("http://localhost/test-1")"
+Pass	marker-mid: "url("http://localhost/test-1")" onto "url("http://localhost/test-2")"
+Pass	marker-start (type: discrete) has testAccumulation function
+Pass	marker-start: "url("http://localhost/test-2")" onto "url("http://localhost/test-1")"
+Pass	marker-start: "url("http://localhost/test-1")" onto "url("http://localhost/test-2")"
 Pass	mask (type: discrete) has testAccumulation function
 Pass	mask: "url("http://localhost/test-2")" onto "url("http://localhost/test-1")"
 Pass	mask: "url("http://localhost/test-1")" onto "url("http://localhost/test-2")"
@@ -178,6 +187,12 @@ Pass	quotes: ""“" "”" "‘" "’"" onto ""‘" "’" "“" "”""
 Pass	resize (type: discrete) has testAccumulation function
 Pass	resize: "horizontal" onto "both"
 Pass	resize: "both" onto "horizontal"
+Pass	ruby-align (type: discrete) has testAccumulation function
+Pass	ruby-align: "center" onto "start"
+Pass	ruby-align: "start" onto "center"
+Pass	ruby-position (type: discrete) has testAccumulation function
+Pass	ruby-position: "over" onto "under"
+Pass	ruby-position: "under" onto "over"
 Pass	scroll-behavior (type: discrete) has testAccumulation function
 Pass	scroll-behavior: "smooth" onto "auto"
 Pass	scroll-behavior: "auto" onto "smooth"
@@ -255,6 +270,12 @@ Pass	text-align-last: "start" onto "end"
 Pass	text-anchor (type: discrete) has testAccumulation function
 Pass	text-anchor: "end" onto "middle"
 Pass	text-anchor: "middle" onto "end"
+Pass	text-box-edge (type: discrete) has testAccumulation function
+Pass	text-box-edge: "text" onto "auto"
+Pass	text-box-edge: "auto" onto "text"
+Pass	text-box-trim (type: discrete) has testAccumulation function
+Pass	text-box-trim: "trim-start" onto "none"
+Pass	text-box-trim: "none" onto "trim-start"
 Pass	text-decoration (type: discrete) has testAccumulation function
 Fail	text-decoration: "overline" onto "underline"
 Fail	text-decoration: "underline" onto "overline"

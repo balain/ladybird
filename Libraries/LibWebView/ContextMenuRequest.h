@@ -11,7 +11,6 @@
 #include <AK/Utf16String.h>
 #include <AK/Vector.h>
 #include <LibGfx/Point.h>
-#include <LibGfx/ShareableBitmap.h>
 #include <LibWebCommon/HTML/PreparedNavigationDescriptor.h>
 #include <LibWebCommon/Page/MediaContextMenu.h>
 #include <LibWebCommon/WebView/DictionaryLookup.h>
@@ -23,6 +22,24 @@ enum class ContextMenuKind : u8 {
     Link,
     Image,
     Media,
+};
+
+// An item that an extension adds to a context menu. The ID names the item to the Hub until the next menu opens.
+struct ExtensionMenuItem {
+    u64 id { 0 };
+    Optional<u64> parent_id;
+    // "normal", "checkbox", "radio" or "separator".
+    String type;
+    String title;
+    bool enabled { true };
+    bool checked { false };
+};
+
+// The items of one extension in a context menu, in their order, each after its parent.
+struct ExtensionMenu {
+    String extension_id;
+    String extension_name;
+    Vector<ExtensionMenuItem> items;
 };
 
 // What the user asked for a context menu on. The view finds this out, and the application decides what to offer.
@@ -43,9 +60,11 @@ struct ContextMenuRequest {
 
     Optional<Web::HTML::PreparedNavigationDescriptor> link_navigation;
     Optional<Web::HTML::PreparedNavigationDescriptor> navigation;
-    Optional<Gfx::ShareableBitmap> image_bitmap;
+    // The image has pixels, which the page copies when asked to.
+    bool image_can_be_copied { false };
     Optional<String> image_mime_type;
     Optional<Web::MediaContextMenu> media;
+    Vector<ExtensionMenu> extension_menus;
 };
 
 enum class ContextMenuMediaAction : u8 {

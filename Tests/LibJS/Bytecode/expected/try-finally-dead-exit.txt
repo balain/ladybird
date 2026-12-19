@@ -1,0 +1,211 @@
+$556e13d1 try-finally-dead-exit.js:11:1
+  Registers: 9
+  Blocks:    1
+  Constants:
+    [0] = Undefined
+    [1] = Bool(true)
+
+block0:
+  [   0] Enter
+  [   1] Mov dst:reg5, src:Undefined
+  [   4] GetGlobal value_feedback:0, dst:reg6, `deadReturn`
+  [   c] Call call_feedback:0, dst:reg5, callee:reg6, this_value:Undefined, arguments:[Bool(true)]
+  [  14] GetGlobal value_feedback:1, dst:reg6, `deadBreakAfterReturn`
+  [  1c] NewFunction dst:reg7, shared_function_data_index:0
+  [  21] NewFunction dst:reg8, shared_function_data_index:1
+  [  26] Call call_feedback:1, dst:reg5, callee:reg6, this_value:Undefined, arguments:[reg7, reg8]
+  [  2f] GetGlobal value_feedback:2, dst:reg6, `deadBreakOuter`
+  [  37] Call call_feedback:2, dst:reg5, callee:reg6, this_value:Undefined
+  [  3e] GetGlobal value_feedback:3, dst:reg6, `deadBreakInForOf`
+  [  46] NewPrimitiveArray dst:reg7, elements:[1]
+  [  54] Call call_feedback:3, dst:reg5, callee:reg6, this_value:Undefined, arguments:[reg7]
+  [  5c] End value:reg5
+
+
+deadReturn$2357ff5e try-finally-dead-exit.js:2:13
+  Registers: 7
+  Blocks:    7
+  Constants:
+    [0] = Int32(2)
+    [1] = Int32(1)
+    [2] = Int32(0)
+    [3] = Undefined
+
+block0:
+  [   0] Enter
+  [   1] JumpFalse condition:arg0, target:block6
+
+block1:
+  [   7] Mov dst:reg5, src:Int32(2)
+  [   a] Jump target:block3
+
+block2:
+  [   f] Catch value_feedback:0, dst:reg6
+  [  13] Mov dst:reg5, src:Int32(1)
+
+block3:
+  [  16] Mov dst:arg0, src:Int32(0)
+  [  19] JumpStrictlyEqualsRhsInt32 arith_feedback:0, lhs:reg5, rhs:2, true_target:block4, false_target:block5
+
+block4:
+  [  29] Jump target:block6
+
+block5:
+  [  2e] Throw src:reg6
+
+block6:
+  [  30] End value:Undefined
+
+Exception handlers:
+  [   7 ..    f] => handler block2
+
+
+deadBreakAfterReturn$469f5cf4 try-finally-dead-exit.js:15:13
+  Registers: 8
+  Blocks:    6
+  Constants:
+    [0] = Int32(1)
+    [1] = Int32(2)
+    [2] = Undefined
+
+block0:
+  [   0] Enter
+
+block1:
+  [   1] Mov dst:reg6, src:Int32(1)
+  [   4] Mov dst:reg5, src:Int32(2)
+  [   7] Jump target:block3
+
+block2:
+  [   c] Catch value_feedback:0, dst:reg6
+  [  10] Mov dst:reg5, src:Int32(1)
+
+block3:
+  [  13] Call call_feedback:0, dst:reg7, callee:arg0, this_value:Undefined
+  [  1a] JumpStrictlyEqualsRhsInt32 arith_feedback:0, lhs:reg5, rhs:2, true_target:block4, false_target:block5
+
+block4:
+  [  2a] Return value:reg6
+
+block5:
+  [  2c] Throw src:reg6
+
+Exception handlers:
+  [   1 ..    c] => handler block2
+
+
+$9bc23426
+  Registers: 5
+  Blocks:    1
+  Constants:
+    [0] = Undefined
+
+block0:
+  [   0] Enter
+  [   1] End value:Undefined
+
+
+deadBreakOuter$a84d6da5 try-finally-dead-exit.js:28:13
+  Registers: 10
+  Blocks:    10
+  Constants:
+    [0] = Int32(1)
+    [1] = Int32(2)
+    [2] = Bool(true)
+
+block0:
+  [   0] Enter
+
+block1:
+  [   1] Mov dst:reg8, src:Int32(1)
+  [   4] Mov dst:reg7, src:Int32(2)
+  [   7] Jump target:block3
+
+block2:
+  [   c] Catch value_feedback:0, dst:reg8
+  [  10] Mov dst:reg7, src:Int32(1)
+
+block3:
+  [  13] GetGlobal value_feedback:1, dst:reg9, `deadBreakOuter`
+  [  1b] PutById base:reg9, `inner`, src:Bool(true), kind:Normal
+  [  23] JumpStrictlyEqualsRhsInt32 arith_feedback:0, lhs:reg7, rhs:2, true_target:block4, false_target:block5
+
+block4:
+  [  33] Mov dst:reg6, src:reg8
+  [  36] Mov dst:reg5, src:Int32(2)
+  [  39] Jump target:block7
+
+block5:
+  [  3e] Throw src:reg8
+
+block6:
+  [  40] Catch value_feedback:2, dst:reg6
+  [  44] Mov dst:reg5, src:Int32(1)
+
+block7:
+  [  47] GetGlobal value_feedback:3, dst:reg7, `deadBreakOuter`
+  [  4f] PutById base:reg7, `outer`, src:Bool(true), kind:Normal
+  [  57] JumpStrictlyEqualsRhsInt32 arith_feedback:1, lhs:reg5, rhs:2, true_target:block8, false_target:block9
+
+block8:
+  [  67] Return value:reg6
+
+block9:
+  [  69] Throw src:reg6
+
+Exception handlers:
+  [   1 ..    c] => handler block2
+  [   c ..   40] => handler block6
+
+
+deadBreakInForOf$9bec35d4 try-finally-dead-exit.js:43:16
+  Registers: 10
+  Blocks:    8
+  Locals:    item~0
+  Constants:
+    [0] = <Empty>
+    [1] = Int32(2)
+    [2] = Int32(1)
+    [3] = Int32(0)
+    [4] = Undefined
+
+block0:
+  [   0] Enter
+  [   1] Mov dst:item~0, src:<Empty>
+  [   4] Mov dst:reg5, src:arg0
+  [   7] GetIterator dst_iterator_object:reg5, dst_iterator_next:reg6, dst_iterator_done:reg7, iterable:reg5, mode:SyncAllowFastArray
+  [   f] IteratorNextUnpack dst_value:item~0, iterator_object:reg5, iterator_next:reg6, iterator_done:reg7
+  [  14] JumpTrue condition:reg7, target:block7
+
+block1:
+  [  1a] Mov dst:reg9, src:item~0
+  [  1d] Mov dst:reg8, src:Int32(2)
+  [  20] Jump target:block3
+
+block2:
+  [  25] Catch value_feedback:0, dst:reg9
+  [  29] Mov dst:reg8, src:Int32(1)
+
+block3:
+  [  2c] PutById base:arg0, `length`, src:Int32(0), kind:Normal
+  [  34] JumpStrictlyEqualsRhsInt32 arith_feedback:0, lhs:reg8, rhs:2, true_target:block4, false_target:block5
+
+block4:
+  [  44] IteratorClose iterator_object:reg5, iterator_next:reg6
+  [  4a] Return value:reg9
+
+block5:
+  [  4c] Throw src:reg9
+
+block6:
+  [  4e] Catch value_feedback:1, dst:reg8
+  [  52] IteratorClose iterator_object:reg5, iterator_next:reg6, exception:reg8
+  [  58] Throw src:reg8
+
+block7:
+  [  5a] End value:Undefined
+
+Exception handlers:
+  [  1a ..   25] => handler block2
+  [  25 ..   44] => handler block6
+  [  4c ..   4e] => handler block6

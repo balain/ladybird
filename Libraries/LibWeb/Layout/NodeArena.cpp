@@ -4,13 +4,14 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Assertions.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/HTML/HTMLEmbedElement.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Layout/NodeArena.h>
+#include <LibWeb/Layout/RenderDocument.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/PaintingRustBridge.h>
 
@@ -24,9 +25,18 @@ NodeArena::NodeArena(RenderDocument& render_document)
 
 NodeArena::~NodeArena() = default;
 
-void NodeArena::free_subtree(Layout::BegunRead const& read, Compositing::RustFFI::NodeSlotId root)
+Optional<CSSPixelSize> NodeArena::size_of_content() const
 {
-    RustFFI::render_state_drop_subtree(host(), &read, root);
+    if (!m_document)
+        return {};
+    auto const* document_element = m_document->document_element();
+    if (!document_element)
+        return {};
+    ForcedReadScope read { *m_document };
+    CSSPixelSize size;
+    if (!RustFFI::render_state_size_of_content(host(), read, document_element->style_node_id().value(), &size))
+        return {};
+    return size;
 }
 
 Node* NodeArena::node_if_live(Layout::BegunRead const& read, Compositing::RustFFI::NodeSlotId slot) const

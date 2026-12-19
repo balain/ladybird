@@ -8,7 +8,7 @@
 
 use super::form_controls::refresh_disabled_state_of_descendant_form_controls;
 use super::presentational_hints::has_attribute;
-use crate::dom::hooks;
+use crate::dom::element_steps::ChildrenChangeKind;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
@@ -17,9 +17,9 @@ use crate::stage::MainThread;
 
 /// The insertion steps of a fieldset element, which tell its node document that it has one, as the invalidation of the
 /// validity pseudo-classes needs to know.
-pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, field_set: NodeRef) {
+pub(crate) fn insertion_steps(_main_thread: &mut MainThread<'_>, field_set: NodeRef) {
     if field_set.is_connected() {
-        hooks::set_has_form_or_fieldset_element(main_thread, field_set.document());
+        field_set.document_core().set_has_form_or_fieldset_element();
     }
 }
 
@@ -44,6 +44,7 @@ pub(crate) fn attribute_change_steps(
 pub(crate) fn children_changed_steps(
     main_thread: &mut MainThread<'_>,
     field_set: NodeRef,
+    _: ChildrenChangeKind,
     removed_child: Option<NodeRef>,
 ) {
     let removed_legend = removed_child.is_some_and(|child| child.class_id().is_a(NodeClassId::HTMLLegendElement));
@@ -53,7 +54,7 @@ pub(crate) fn children_changed_steps(
     let is_disabled = field_set
         .read(main_thread)
         .as_element()
-        .is_some_and(|field_set| has_attribute(field_set, "disabled"));
+        .is_some_and(|field_set| has_attribute(field_set, ak::fly_string_raw!("disabled")));
     if is_disabled {
         refresh_disabled_state_of_descendant_form_controls(main_thread, field_set);
     }

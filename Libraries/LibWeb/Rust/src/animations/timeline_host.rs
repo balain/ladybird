@@ -10,15 +10,14 @@
 use super::animation::AnimationCell;
 use super::document_animations::DocumentAnimations;
 use super::effect::EffectFlag;
-use super::ffi::{FfiKeepAlive, FfiScrollTimelineSource, FfiTimelineDescription, HostEffectPerformer, run_procedure};
+use super::ffi::{FfiKeepAlive, HostEffectPerformer, run_procedure};
 use super::procedures::update_leaves_animation_as_it_is;
 use super::rendering_trace::note_rendering_trace_event;
 use super::throttling::can_skip_per_frame_animation_tick;
-use super::timeline::{ScrollTimelineBoxes, TimelineCell, TimelineHandle, TimelineKind, TimelineUpdate};
-use super::timing::TimeValue;
-use crate::css::style::tree::StyleNodeID;
-use crate::layout::node_data::NodeSlotId;
-use crate::render_state::{BegunRead, DocumentHost};
+use super::timeline::{ScrollTimelineSource, TimelineCell, TimelineHandle, TimelineKind, TimelineUpdate};
+use super::timeline_source::{FoundBoxes, find_scroll_timeline_boxes, source_for_observation};
+use super::timing::{TimeValue, is_at_timeline_boundary};
+use crate::dom::cssom_view::forced_read;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
@@ -33,39 +32,11 @@ pub struct FfiDocumentClock {
     pub timeline_start_time: f64,
 }
 
-/// The boxes a scroll timeline follows, as the host found them from its source in the render state of `host`'s
-/// document, which it reads in `read`: the box of the scroll container, if any, the viewport's where the source is the
-/// root element, its scroll node, where `has_scroll_node`, and the style node of the element whose box scrolls, or 0
-/// for the viewport. For a view timeline, the box of its subject, if any, and the style node by which a clock tick finds
-/// it, or 0 where the subject is a pseudo-element. `host` and `read` are null where the source has no box.
-#[repr(C)]
-pub struct FfiScrollTimelineBoxes {
-    pub host: *const DocumentHost,
-    pub read: *const BegunRead,
-    pub scroller: NodeSlotId,
-    pub has_scroll_node: bool,
-    pub scroll_node: super::timeline::ScrollNodeStableId,
-    pub scroller_style_node: u32,
-    pub subject: NodeSlotId,
-    pub subject_style_node: u32,
-}
-
 unsafe extern "C" {
     /// What the host's `DOM::Document` `document` knows of animations.
     fn web_animation_document_animations(document: NonNull<c_void>) -> NonNull<c_void>;
     /// The clock of the host's `DOM::Document` `document`.
     fn web_animation_document_clock(document: NonNull<c_void>) -> FfiDocumentClock;
-    /// Finds the boxes the scroll timeline of `source`, a view timeline's where `is_view`, follows, and calls `measure`
-    /// with `context` and them, while it reads the render state they are in.
-    fn web_animation_find_scroll_timeline_boxes(
-        source: &FfiScrollTimelineSource,
-        is_view: bool,
-        context: *mut c_void,
-        measure: unsafe extern "C" fn(context: *mut c_void, boxes: &FfiScrollTimelineBoxes),
-    );
-    /// The host's `DOM::Element` that is the source of the scroll timeline of `source`, as script observes it, a view
-    /// timeline's where `is_view`, or null.
-    fn web_animation_scroll_timeline_source(source: &FfiScrollTimelineSource, is_view: bool) -> *mut c_void;
 }
 
 /// What the host's `DOM::Document` `document` knows of animations, which lives as long as the document.
@@ -120,7 +91,7 @@ extern "C" fn perform_nothing(_: &super::ffi::FfiHostEffect) {
 
 /// https://drafts.csswg.org/web-animations-1/#animation-frame-loop
 /// Updates the animations associated with `timeline` as its current time changed.
-fn update_associated_animations(timeline: &TimelineCell, host: &TimelineUpdateHost<'_>) {
+fn update_associated_animations(timeline: &TimelineCell, host: &TimelineUpdateHost<'_>, boundary_changed: bool) {
     // Note: Due to the hierarchical nature of the timing model, updating the current time of a timeline also involves:
     // - Updating the current time of any animations associated with the timeline.
     // - Running the update an animation's finished state procedure for any animations whose current time has been
@@ -141,7 +112,9 @@ fn update_associated_animations(timeline: &TimelineCell, host: &TimelineUpdateHo
     for animation in &animations {
         let is_associated = timeline.associated_animations().borrow().contains(animation);
         if is_associated {
-            run_procedure(animation, host.perform, |procedures| procedures.update());
+            run_procedure(animation, host.perform, |procedures| {
+                procedures.update(boundary_changed);
+            });
         }
         if !is_associated || update_leaves_animation_as_it_is(animation) {
             timeline.animations_needing_update().borrow_mut().remove(animation);
@@ -149,81 +122,70 @@ fn update_associated_animations(timeline: &TimelineCell, host: &TimelineUpdateHo
     }
 }
 
-/// What measuring the boxes a scroll timeline follows hands back.
-struct LayoutUpdate<'a> {
-    timeline: &'a TimelineCell,
+/// Updates the current time of `timeline` from the boxes it follows, if its source has any, and its associated
+/// animations with it, unless that leaves it as it was where `only_if_stale`. Answers whether it updated it.
+fn update_from_boxes(
+    timeline: &TimelineCell,
+    found: Option<FoundBoxes>,
     task_generation: u64,
     only_if_stale: bool,
-    host: &'a TimelineUpdateHost<'a>,
-    updated: bool,
-}
-
-unsafe extern "C" fn update_from_boxes(context: *mut c_void, boxes: &FfiScrollTimelineBoxes) {
-    // SAFETY: The context is the update that asked the host to find the boxes.
-    let update = unsafe { &mut *context.cast::<LayoutUpdate<'_>>() };
-    let timeline = update.timeline;
-    let subject_style_node = StyleNodeID::from_raw(boxes.subject_style_node);
-    // SAFETY: The host hands a live document host and a read it began of its render state, or nulls.
-    let (scroller, subject) = match unsafe { (boxes.host.as_ref(), boxes.read.as_ref()) } {
-        (Some(host), Some(read)) => {
-            let found = ScrollTimelineBoxes {
-                scroller: boxes.scroller,
-                scroll_node: boxes.has_scroll_node.then_some(boxes.scroll_node),
-                scroller_style_node: boxes.scroller_style_node,
-                subject: boxes.subject,
-            };
+    host: &TimelineUpdateHost<'_>,
+) -> bool {
+    let subject_style_node = found.as_ref().and_then(|found| found.subject_style_node);
+    let (scroller, subject) = match found {
+        Some(found) => {
             let record = timeline.borrow();
             let scroll = record.scroll().expect("the host lays out scroll timelines");
-            host.ask(read, |state| {
+            found.host.ask(forced_read(), |state| {
                 let arena = state.arena_mut();
                 arena.settle_scrollable_overflow();
-                scroll.measure(arena, &found)
+                scroll.measure(arena, &found.boxes)
             })
         }
-        _ => (None, None),
+        None => (None, None),
     };
-    update.updated = timeline.update_current_time(
+    let previous_sample = subject.is_some().then(|| timeline.sample());
+    timeline.update_current_time(
         TimelineUpdate::Layout {
             scroller: scroller.as_ref(),
             subject: subject.as_ref(),
             subject_style_node,
         },
-        update.task_generation,
-        update.only_if_stale,
-        || update_associated_animations(timeline, update.host),
-    );
+        task_generation,
+        only_if_stale,
+        || {
+            let boundary_changed = previous_sample.is_some_and(|previous| {
+                let current = timeline.sample();
+                previous.current_time == current.current_time
+                    && is_at_timeline_boundary(Some(&previous)) != is_at_timeline_boundary(Some(&current))
+            });
+            update_associated_animations(timeline, host, boundary_changed);
+        },
+    )
 }
 
-/// The source of the scroll timeline `timeline` as the host names it, and whether it is a view timeline.
-fn host_source(timeline: &TimelineCell) -> (FfiScrollTimelineSource, bool) {
+/// The source of the scroll timeline `timeline`, and whether it is a view timeline.
+fn source_of(timeline: &TimelineCell) -> (ScrollTimelineSource, bool) {
     let record = timeline.borrow();
     let scroll = record.scroll().expect("a scroll timeline has a source");
-    (scroll.source.into(), scroll.view.is_some())
+    (scroll.source, scroll.view.is_some())
 }
 
 /// Updates the current time of the scroll timeline `timeline` from where the render state lays out the boxes it
 /// follows, unless that leaves it as it was where `only_if_stale`, answering whether it updated it.
-fn update_current_time_from_layout(
+pub(crate) fn update_current_time_from_layout(
     timeline: &TimelineCell,
     only_if_stale: bool,
     host: &TimelineUpdateHost<'_>,
 ) -> bool {
     let task_generation = document_clock(timeline.document()).task_generation;
-    let (source, is_view) = host_source(timeline);
-    let mut update = LayoutUpdate {
-        timeline,
-        task_generation,
-        only_if_stale,
-        host,
-        updated: false,
-    };
-    // NB: The host measures the boxes the timeline follows where the render state of the document whose viewport or
-    //     element the source propagates to lays them out.
-    // SAFETY: The host calls back synchronously with the update.
-    unsafe {
-        web_animation_find_scroll_timeline_boxes(&source, is_view, (&raw mut update).cast(), update_from_boxes);
-    }
-    update.updated
+    let (source, is_view) = source_of(timeline);
+    // NB: The boxes are measured where the render state of the document whose viewport or element the source
+    //     propagates to lays them out.
+    // SAFETY: Timelines are updated on the main thread, and the elements the source names are live while the timeline
+    //         is.
+    let found = unsafe { find_scroll_timeline_boxes(source, is_view) };
+    update_from_boxes(timeline, found, task_generation, only_if_stale, host)
 }
 
 /// Updates the current time of `timeline`: a document timeline's from the now timestamp `timestamp`, and a scroll
@@ -242,7 +204,7 @@ pub(crate) fn update_current_time(
     }
     let task_generation = document_clock(timeline.document()).task_generation;
     timeline.update_current_time(TimelineUpdate::Timestamp(timestamp), task_generation, false, || {
-        update_associated_animations(timeline, host);
+        update_associated_animations(timeline, host, false);
     })
 }
 
@@ -284,9 +246,10 @@ pub(crate) fn current_time_for_observation(timeline: &TimelineCell) -> Option<Ti
 
 /// The host's `DOM::Element` that is the source of the scroll timeline `timeline` as script observes it, or none.
 pub(crate) fn scroll_timeline_source(timeline: &TimelineCell) -> Option<NonNull<c_void>> {
-    let (source, is_view) = host_source(timeline);
-    // SAFETY: The elements the source names are live while the timeline's object is.
-    NonNull::new(unsafe { web_animation_scroll_timeline_source(&source, is_view) })
+    let (source, is_view) = source_of(timeline);
+    // SAFETY: Script observes the source on the main thread, and the elements the source names are live while the
+    //         timeline's object is.
+    unsafe { source_for_observation(source, is_view) }
 }
 
 /// Associates the new timeline `timeline` with its document, and gives it its first current time.
@@ -324,7 +287,7 @@ pub(crate) fn set_internal_time(
     let task_generation = document_clock(timeline.document()).task_generation;
     let host = TimelineUpdateHost { keep_alive, perform };
     timeline.set_internal_time(time, for_observation, task_generation, || {
-        update_associated_animations(timeline, &host);
+        update_associated_animations(timeline, &host, false);
     });
 }
 
@@ -466,42 +429,6 @@ pub extern "C" fn animations_document_animations_timeline_at(
     })
 }
 
-/// A new timeline associated with the host's `DOM::Document` `document`, as `description` describes it, which the
-/// document keeps alive.
-///
-/// # Safety
-/// The calculations of a view timeline's inset must be null or live style values.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn animations_document_create_timeline(
-    document: NonNull<c_void>,
-    description: &FfiTimelineDescription,
-) -> *const TimelineCell {
-    // SAFETY: Guaranteed by the caller.
-    let timeline = unsafe { super::ffi::timeline_of_description(document, description) };
-    associate_new_timeline(&timeline);
-    // NB: The document keeps the timeline alive.
-    std::ptr::from_ref::<TimelineCell>(&*timeline)
-}
-
-/// Sets the axis of the scroll timeline `timeline` to `axis`, the host's `ScrollAxis`, and the inset of a view
-/// timeline to `inset`, updating its current time through `host` where that changed either.
-///
-/// # Safety
-/// The calculations of `inset` must be null or live style values.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn animations_scroll_timeline_set_axis_and_inset(
-    timeline: &TimelineCell,
-    axis: u8,
-    inset: Option<&super::ffi::FfiViewTimelineInset>,
-    host: &FfiTimelineAnimationsHost,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let inset = inset.map(|inset| unsafe { inset.retained() });
-    if timeline.set_axis_and_inset(axis, inset) {
-        host.with(|host| update_current_time_from_layout(timeline, false, host));
-    }
-}
-
 /// Runs `run` with `context`, with the timelines associated with a document whose animations are `animations` that
 /// script observed ahead of their current time in this task at the times it observed.
 ///
@@ -537,23 +464,5 @@ mod ffi_test_stubs {
     #[unsafe(no_mangle)]
     extern "C" fn web_animation_document_clock(_document: NonNull<c_void>) -> FfiDocumentClock {
         unreachable!("the tests observe no document clocks")
-    }
-
-    #[unsafe(no_mangle)]
-    extern "C" fn web_animation_find_scroll_timeline_boxes(
-        _source: &FfiScrollTimelineSource,
-        _is_view: bool,
-        _context: *mut c_void,
-        _measure: unsafe extern "C" fn(context: *mut c_void, boxes: &FfiScrollTimelineBoxes),
-    ) {
-        unreachable!("the tests lay out no scroll timelines")
-    }
-
-    #[unsafe(no_mangle)]
-    extern "C" fn web_animation_scroll_timeline_source(
-        _source: &FfiScrollTimelineSource,
-        _is_view: bool,
-    ) -> *mut c_void {
-        unreachable!("the tests observe no scroll timeline sources")
     }
 }

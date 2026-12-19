@@ -16,13 +16,23 @@ pub(crate) trait SnapAreaDomRelations {
     fn element_of_area_is_ancestor_of_element_of(&self, area: SnapAreaIdentity, other_area: SnapAreaIdentity) -> bool;
 }
 
-fn resnap_offset_for_candidate(candidate: &SnapPositionCandidate, axis_current_offset: CssPixels) -> CssPixels {
+fn resnap_offset_for_candidate(
+    candidate: &SnapPositionCandidate,
+    axis_candidates: &[SnapPositionCandidate],
+    axis_current_offset: CssPixels,
+    cross_axis_offset: CssPixels,
+) -> Option<CssPixels> {
     // A scroll container resting at one of its snapped area's valid snap positions is still snapped to that area and
     // stays where it is.
-    if candidate_has_snap_position_at(candidate, axis_current_offset) {
-        return axis_current_offset;
+    if candidate_offers_snap_position_at(candidate, axis_candidates, axis_current_offset, cross_axis_offset) {
+        return Some(axis_current_offset);
     }
-    candidate.offset
+    // NB: A snap area covering the snapport was snapped to at an offset it no longer offers, which isn't its aligned
+    //     snap position, so the axis re-snaps afresh rather than jumping to that edge of the area.
+    if candidate_covers_snapport(candidate) && candidate.offset != axis_current_offset {
+        return None;
+    }
+    Some(candidate.offset)
 }
 
 // The box each axis is snapped to, as an index into that axis's candidate list.
@@ -47,28 +57,45 @@ fn select_between_multiple_aligned_snap_areas(
     // 2. Let inline be the set of boxes whose scroll snap areas are aligned at this scroll position in the inline axis.
     // 3. Let block be the set of boxes whose scroll snap areas are aligned at this scroll position in the block axis.
     // AD-HOC: Only the snap areas the container was snapped to before the content change take part, since a re-snap
-    //         must return the container to those same areas rather than to whichever areas the change left aligned. An
-    //         area whose snap position would leave it outside the snapport in the other axis no longer offers a valid
-    //         snap position and does not take part either.
+    //         must return the container to those same areas rather than to whichever areas the change left aligned.
+    //         An area whose snap position would leave it outside the snapport in the other axis no longer offers a
+    //         valid snap position and does not take part either, unless it has a snap position in that axis too,
+    //         which the re-snap below can move that axis to. Where the two axes cannot both be snapped to, it prefers
+    //         the focused or targeted one.
     // NB: A box is held as the index of its snap position candidate in its axis's candidate list, which holds its
     //     candidates in tree order.
     let aligned_boxes = |axis_candidates: &[SnapPositionCandidate],
                          snapped_areas: &[SnapAreaIdentity],
+                         cross_axis_candidates: &[SnapPositionCandidate],
                          cross_axis_offset: CssPixels| {
         let mut boxes = Vec::new();
         for (candidate_index, candidate) in axis_candidates.iter().enumerate() {
             if !candidate.area.is_valid() || !snapped_areas.contains(&candidate.area) {
                 continue;
             }
-            if !snap_area_is_visible_at_cross_axis_offset(candidate, cross_axis_offset) {
+            if !snap_area_is_visible_at_cross_axis_offset(candidate, cross_axis_offset)
+                && !cross_axis_candidates
+                    .iter()
+                    .any(|cross_axis_candidate| cross_axis_candidate.area == candidate.area)
+            {
                 continue;
             }
             boxes.push(candidate_index);
         }
         boxes
     };
-    let mut x_boxes = aligned_boxes(&candidates.x_candidates, &selection.x, scroll_position.y);
-    let mut y_boxes = aligned_boxes(&candidates.y_candidates, &selection.y, scroll_position.x);
+    let mut x_boxes = aligned_boxes(
+        &candidates.x_candidates,
+        &selection.x,
+        &candidates.y_candidates,
+        scroll_position.y,
+    );
+    let mut y_boxes = aligned_boxes(
+        &candidates.y_candidates,
+        &selection.y,
+        &candidates.x_candidates,
+        scroll_position.x,
+    );
 
     // 4. For each list of block and inline:
     let remove_superseded_boxes = |boxes: &mut Vec<usize>, axis_candidates: &[SnapPositionCandidate]| {
@@ -206,6 +233,7 @@ pub(crate) fn select_resnap_destination(
             axis_snapport_size,
             geometry.strictness,
             Some(cross_axis_offset),
+            cross_axis_offset,
             None,
         );
         choice.map(|axis_choice| axis_choice.offset)
@@ -216,16 +244,30 @@ pub(crate) fn select_resnap_destination(
     let mut x_offset = None;
     let mut y_offset = None;
     if let Some(index) = x_chosen_candidate {
-        x_offset = Some(resnap_offset_for_candidate(
+        x_offset = resnap_offset_for_candidate(
             &candidates.x_candidates[index],
+            &candidates.x_candidates,
             current_offset.x,
-        ));
+            current_offset.y,
+        );
+        if x_offset.is_none() {
+            x_chosen_candidate = None;
+        }
     }
     if let Some(index) = y_chosen_candidate {
-        y_offset = Some(resnap_offset_for_candidate(
+        y_offset = resnap_offset_for_candidate(
             &candidates.y_candidates[index],
+            &candidates.y_candidates,
             current_offset.y,
-        ));
+            current_offset.x,
+        );
+        if y_offset.is_none() {
+            y_chosen_candidate = None;
+        }
+    }
+    // NB: When neither axis is still snapped to its area, the container re-snaps afresh in both together.
+    if x_chosen_candidate.is_none() && y_chosen_candidate.is_none() {
+        return resnap_afresh();
     }
     if snap_axes.x && x_chosen_candidate.is_none() {
         x_offset = fallback_offset_for_axis(
@@ -243,6 +285,22 @@ pub(crate) fn select_resnap_destination(
             x_offset.unwrap_or(current_offset.x),
         );
     }
+    // NB: An area covering the snapport was kept at the other axis's offset from before the re-snap, so it is checked
+    //     again at the offset that axis re-snapped to, where other areas may lie inside the snapport instead.
+    if let (Some(x), Some(y), Some(index)) = (x_offset, y_offset, x_chosen_candidate)
+        && !candidate_offers_snap_position_at(&candidates.x_candidates[index], &candidates.x_candidates, x, y)
+    {
+        x_chosen_candidate = None;
+        x_offset = fallback_offset_for_axis(&candidates.x_candidates, current_offset.x, geometry.snapport.width, y);
+    } else if let (Some(x), Some(y), Some(index)) = (x_offset, y_offset, y_chosen_candidate)
+        && !candidate_offers_snap_position_at(&candidates.y_candidates[index], &candidates.y_candidates, y, x)
+    {
+        y_chosen_candidate = None;
+        y_offset = fallback_offset_for_axis(&candidates.y_candidates, current_offset.y, geometry.snapport.height, x);
+    }
+    if x_chosen_candidate.is_none() && y_chosen_candidate.is_none() {
+        return resnap_afresh();
+    }
 
     // https://drafts.csswg.org/css-scroll-snap-1/#re-snap
     // If it is not possible to snap to both (e.g. if snapping to one resulted in the other being offscreen), it must
@@ -250,8 +308,17 @@ pub(crate) fn select_resnap_destination(
     // targeted.
     // NB: The preferred box is snapped in both axes: the other axis takes the box's own snap position when it defines
     //     one, and otherwise re-snaps among the positions at which the preferred box remains visible.
+    // NB: The areas the axes were snapped to are the ones that must stay visible, whichever other areas would.
+    let chosen_area_is_visible = |axis_candidates: &[SnapPositionCandidate],
+                                  chosen_candidate: Option<usize>,
+                                  cross_axis_offset: CssPixels| {
+        chosen_candidate
+            .is_none_or(|index| snap_area_is_visible_at_cross_axis_offset(&axis_candidates[index], cross_axis_offset))
+    };
     if let (Some(x), Some(y)) = (x_offset, y_offset)
-        && !chosen_offsets_are_mutually_visible(&candidates, x, y)
+        && (!chosen_offsets_are_mutually_visible(&candidates, x, y)
+            || !chosen_area_is_visible(&candidates.x_candidates, x_chosen_candidate, y)
+            || !chosen_area_is_visible(&candidates.y_candidates, y_chosen_candidate, x))
     {
         let block_axis_is_y = geometry.horizontal_writing_mode;
 
@@ -306,11 +373,17 @@ pub(crate) fn select_resnap_destination(
             .candidates
             .iter()
             .position(|candidate| candidate.area == preferred_axis.area.unwrap());
-        if let Some(index) = preferred_area_candidate_in_other_axis {
-            *other_axis.offset = Some(resnap_offset_for_candidate(
+        let resnap_offset = preferred_area_candidate_in_other_axis.and_then(|index| {
+            resnap_offset_for_candidate(
                 &other_axis.candidates[index],
+                other_axis.candidates,
                 other_axis.current_offset,
-            ));
+                (*preferred_axis.offset).unwrap_or(preferred_axis.current_offset),
+            )
+            .map(|offset| (index, offset))
+        });
+        if let Some((index, offset)) = resnap_offset {
+            *other_axis.offset = Some(offset);
             *other_axis.chosen_candidate = Some(index);
         } else {
             *other_axis.offset = fallback_offset_for_axis(

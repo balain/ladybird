@@ -5,7 +5,6 @@
  */
 
 #include <LibGC/Heap.h>
-#include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
@@ -14,6 +13,7 @@
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
+#include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/PictureInPicture/PictureInPictureController.h>
 #include <LibWeb/PictureInPicture/PictureInPictureEvent.h>
@@ -48,24 +48,24 @@ void PictureInPictureController::WindowAwaitingOpen::visit_edges(GC::Cell::Visit
 
 static void resolve_promise(WebIDL::Promise& promise, GC::Ptr<PictureInPictureWindow> window = nullptr)
 {
-    auto& realm = WebIDL::promise_realm(promise);
-    HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+    auto& settings_object = WebIDL::promise_relevant_settings_object(promise);
+    HTML::TemporaryExecutionContext execution_context { settings_object, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
     if (window)
-        WebIDL::resolve_promise(promise, Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, GC::Ref { *window }));
+        WebIDL::resolve_promise(promise, GC::Ref { *window });
     else
         WebIDL::resolve_promise(promise);
 }
 
 static void reject_promise_with_invalid_state_error(WebIDL::Promise& promise, Utf16String const& message)
 {
-    auto& realm = WebIDL::promise_realm(promise);
-    HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+    auto& settings_object = WebIDL::promise_relevant_settings_object(promise);
+    HTML::TemporaryExecutionContext execution_context { settings_object, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
     WebIDL::reject_promise(promise, WebIDL::InvalidStateError::create(message));
 }
 
 static void fire_picture_in_picture_event(DOM::Element& element, Utf16FlyString const& event_name, PictureInPictureWindow& window)
 {
-    auto event = create_picture_in_picture_event(HTML::relevant_realm(element), event_name, { .bubbles = true }, window);
+    auto event = create_picture_in_picture_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(element)), event_name, { .bubbles = true }, window);
     element.dispatch_event(event);
 }
 
@@ -110,7 +110,7 @@ void PictureInPictureController::process_pending_operations()
                     // AD-HOC: There is no media element to take the task source from, so this uses the DOM
                     //         manipulation task source. The promise is rejected, as the overhaul's reviewers asked.
                     if (exit.promise) {
-                        HTML::queue_global_task(HTML::Task::Source::DOMManipulation, HTML::relevant_global_object(*exit.document), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *exit.promise }), [](auto& promise) {
+                        HTML::queue_global_task(HTML::Task::Source::DOMManipulation, HTML::relevant_settings_object(*exit.document), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *exit.promise }), [](auto& promise) {
                             reject_promise_with_invalid_state_error(promise, "There is no Picture-in-Picture element to exit"_utf16);
                         }));
                     }
@@ -165,7 +165,7 @@ void PictureInPictureController::run_request_steps(Request const& request)
     if (video.is_picture_in_picture_element()) {
         // 1. Queue a global task on the media element event task source given global to resolve p with the
         //    Picture-in-Picture window associated with this.
-        HTML::queue_global_task(video.media_element_event_task_source(), HTML::relevant_global_object(video), GC::create_function(GC::Heap::the(), GC::captures(request.video, request.promise), [](auto& video, auto& promise) {
+        HTML::queue_global_task(video.media_element_event_task_source(), HTML::relevant_settings_object(video), GC::create_function(GC::Heap::the(), GC::captures(request.video, request.promise), [](auto& video, auto& promise) {
             if (video->take_pending_picture_in_picture_promise(promise))
                 resolve_promise(promise, video->picture_in_picture_window());
         }));
@@ -191,7 +191,7 @@ void PictureInPictureController::run_request_steps(Request const& request)
     if (!new_web_view.page) {
         // 1. Queue a global task on the media element event task source given global to reject p with
         //    InvalidStateError DOMException.
-        HTML::queue_global_task(video.media_element_event_task_source(), HTML::relevant_global_object(video), GC::create_function(GC::Heap::the(), GC::captures(request.video, request.promise), [](auto& video, auto& promise) {
+        HTML::queue_global_task(video.media_element_event_task_source(), HTML::relevant_settings_object(video), GC::create_function(GC::Heap::the(), GC::captures(request.video, request.promise), [](auto& video, auto& promise) {
             if (video->take_pending_picture_in_picture_promise(promise))
                 reject_promise_with_invalid_state_error(promise, "Unable to open a Picture-in-Picture window"_utf16);
         }));
@@ -200,7 +200,7 @@ void PictureInPictureController::run_request_steps(Request const& request)
         return;
     }
 
-    auto traversable = HTML::LocalTraversableNavigable::create_for_new_web_view(move(new_web_view), nullptr);
+    auto traversable = HTML::LocalTraversableNavigable::create_for_new_web_view(move(new_web_view), nullptr, {});
     create_player(*traversable->active_document(), video);
     m_window_awaiting_open = WindowAwaitingOpen { request, traversable };
 }
@@ -214,7 +214,8 @@ void PictureInPictureController::did_open_window(Gfx::IntSize window_size)
     auto [request, traversable] = m_window_awaiting_open.release_value();
     auto& video = *request.video;
     auto& document = video.document();
-    auto& global = HTML::relevant_global_object(video);
+    // NB: queue_global_task() takes the relevant settings object of global.
+    auto& global_settings_object = HTML::relevant_settings_object(video);
 
     // 4. Let pipWindow be a new instance of PictureInPictureWindow that represents this's associated
     //    Picture-in-Picture window.
@@ -253,7 +254,7 @@ void PictureInPictureController::did_open_window(Gfx::IntSize window_size)
     }
 
     // 6. Queue a global task on the media element event task source given global, to perform the following steps:
-    HTML::queue_global_task(video.media_element_event_task_source(), global, GC::create_function(GC::Heap::the(), GC::captures(*this, request.video, request.promise, picture_in_picture_window), [](auto& self, auto& video, auto& promise, auto& picture_in_picture_window) {
+    HTML::queue_global_task(video.media_element_event_task_source(), global_settings_object, GC::create_function(GC::Heap::the(), GC::captures(*this, request.video, request.promise, picture_in_picture_window), [](auto& self, auto& video, auto& promise, auto& picture_in_picture_window) {
         auto& document = video->document();
 
         // NB: When the disable Picture-in-Picture steps rejected p while the window opened, it is closed again
@@ -280,7 +281,7 @@ void PictureInPictureController::did_open_window(Gfx::IntSize window_size)
         fire_picture_in_picture_event(video, HTML::EventNames::enterpictureinpicture, picture_in_picture_window);
 
         // 5. Resolve p with pipWindow.
-        resolve_promise(promise, picture_in_picture_window);
+        PictureInPicture::resolve_promise(promise, picture_in_picture_window);
     }));
 
     process_pending_operations();
@@ -295,7 +296,8 @@ void PictureInPictureController::run_exit_steps(DOM::Document& document, GC::Ptr
     // 1. Assert that these steps are running on the picture-in-picture parallel queue.
 
     // 2. Let global be doc's relevant global object.
-    auto& global = HTML::relevant_global_object(document);
+    // NB: queue_global_task() takes the relevant settings object of global.
+    auto& global_settings_object = HTML::relevant_settings_object(document);
 
     // 3. Run the close window algorithm with the Picture-in-Picture window associated with doc's Picture-in-Picture
     //    element.
@@ -303,7 +305,7 @@ void PictureInPictureController::run_exit_steps(DOM::Document& document, GC::Ptr
     close_window(*video.picture_in_picture_window(), window_is_open_in_user_interface);
 
     // 4. Queue a global task on the media element event task source given global, to perform the following steps:
-    HTML::queue_global_task(video.media_element_event_task_source(), global, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { document }, promise), [](auto& document, auto& promise) {
+    HTML::queue_global_task(video.media_element_event_task_source(), global_settings_object, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { document }, promise), [](auto& document, auto& promise) {
         // 1. If doc is not fully active or doc's Picture-in-Picture element is null:
         if (!document->is_fully_active() || !document->picture_in_picture_element()) {
             // 1. If p is not null, resolve p with undefined.
@@ -362,8 +364,8 @@ void PictureInPictureController::window_did_resize(Gfx::IntSize window_size)
     // When the size of a Picture-in-Picture window pipWindow changes, the user agent MUST queue a task to fire an
     // event named resize at pipWindow.
     auto& video = m_open_window->video();
-    HTML::queue_global_task(video.media_element_event_task_source(), HTML::relevant_global_object(video), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *m_open_window }), [](auto& window) {
-        window->dispatch_event(DOM::Event::create(HTML::relevant_global_object(window->video()), HTML::EventNames::resize));
+    HTML::queue_global_task(video.media_element_event_task_source(), HTML::relevant_settings_object(video), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *m_open_window }), [](auto& window) {
+        window->fire_resize_event();
     }));
 }
 

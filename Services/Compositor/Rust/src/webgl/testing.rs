@@ -12,8 +12,8 @@ use libcompositing_rust::webgl::ImageSource;
 use libgfx_rust::{IntRect, IntSize};
 
 use super::host::{
-    ContextOptions, DefaultBuffers, ImageConversion, ImageConversionOutcome, MappedMemory, PresentOutcome,
-    VideoFrameCopy, WebGLHost,
+    ContextOptions, DefaultBuffers, ImageConversion, ImageConversionOutcome, ImageCopy, MappedMemory, PresentOutcome,
+    WebGLHost,
 };
 use crate::host::WebContentClientId;
 
@@ -91,6 +91,7 @@ impl Default for FakeHost {
             defaults: Cell::new(DefaultBuffers {
                 framebuffer: 100,
                 renderbuffer: 200,
+                resolve_framebuffer: 0,
             }),
             can_copy_images_into_textures: Cell::new(false),
             held_video_frame_size: Cell::new(None),
@@ -104,7 +105,7 @@ impl Default for FakeHost {
 impl WebGLHost for FakeHost {
     type Pixels = Vec<u8>;
     type VideoFrame = u64;
-    type VideoFrameImage = u64;
+    type Image = u64;
 
     fn gl_proc_address(&self, _: &CStr) -> *const c_void {
         core::ptr::null()
@@ -129,6 +130,10 @@ impl WebGLHost for FakeHost {
     fn make_webgl_context_current(&self, _: WebContentClientId, _: CanvasId) -> DefaultBuffers {
         record("host.make_current".into());
         self.defaults.get()
+    }
+
+    fn resolve_webgl_drawing_buffer(&self, _: WebContentClientId, _: CanvasId) {
+        record("host.resolve".into());
     }
 
     fn set_webgl_drawing_buffer_size(&self, _: WebContentClientId, _: CanvasId, size: IntSize) {
@@ -183,18 +188,17 @@ impl WebGLHost for FakeHost {
         self.held_video_frame_size.get().map(|size| (sink_handle.0, size))
     }
 
+    fn canvas_2d_image(&self, _: WebContentClientId, canvas_id: CanvasId) -> Option<(u64, IntSize)> {
+        record(format!("host.canvas_2d_image({})", canvas_id.0));
+        Some((canvas_id.0, IntSize { width: 2, height: 2 }))
+    }
+
     fn video_frame_image(&self, frame: &u64) -> Option<u64> {
         record(format!("host.video_frame_image({frame})"));
         Some(*frame)
     }
 
-    fn copy_video_frame_image_into_bound_texture(
-        &self,
-        _: WebContentClientId,
-        _: CanvasId,
-        image: &u64,
-        copy: VideoFrameCopy,
-    ) -> bool {
+    fn copy_image_into_bound_texture(&self, _: WebContentClientId, _: CanvasId, image: &u64, copy: ImageCopy) -> bool {
         record(format!("host.copy({image}, {}x{})", copy.size.width, copy.size.height));
         self.copy_succeeds.get()
     }

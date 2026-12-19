@@ -41,11 +41,12 @@
 //! without the entries: the frame already looping stays in the interpreter,
 //! and every later call runs without an arguments object.
 
+use libjs_abi::ArgumentsKind;
+
 use super::GraphBuilder;
 use super::inlining::InlineValue;
 use crate::CompileFailure;
 use crate::bytecode::Instruction;
-use crate::bytecode::MAPPED_ARGUMENTS;
 use crate::bytecode::OpCode;
 use crate::bytecode::Operand;
 use crate::bytecode::SlotKind;
@@ -68,13 +69,10 @@ pub(super) fn may_write_parameter_bindings(opcode: OpCode) -> bool {
         O::NewFunction
             | O::NewFunctionWide
             | O::NewClass
-            | O::InitializeVariableBinding
             | O::DynamicInitializeLexicalBinding
-            | O::DynamicInitializeVariableBinding
             | O::SetLexicalBinding
-            | O::SetVariableBinding
+            | O::SetInitializedBinding
             | O::DynamicSetLexicalBinding
-            | O::DynamicSetVariableBinding
             | O::SetResolvedBinding
             | O::DeleteVariable
             | O::EnterObjectEnvironment
@@ -87,20 +85,12 @@ pub(super) fn may_write_parameter_bindings(opcode: OpCode) -> bool {
 /// Whether `instruction` of `function` is a `CreateArguments` that can build a
 /// virtual arguments object, as far as the function itself can tell.
 pub(super) fn can_create_virtual_arguments(function: &super::Function<'_>, instruction: &Instruction) -> bool {
-    let Instruction::CreateArguments {
-        dst,
-        kind,
-        creates_parameter_bindings,
-        ..
-    } = *instruction
-    else {
+    let Instruction::CreateArguments { dst, kind } = *instruction else {
         return false;
     };
-    // NB: Creating the parameter bindings is a side effect that a virtual arguments object would skip.
     dst.is_some()
-        && !creates_parameter_bindings
         && !function.writes_arguments
-        && !(kind == MAPPED_ARGUMENTS
+        && !(kind == ArgumentsKind::Mapped as u8
             && function.executable.mapped_arguments_alias_parameters
             && function.may_write_parameter_bindings)
 }
@@ -138,6 +128,9 @@ pub(super) fn reads_argument_not_passed(function: &super::Function<'_>, passed_a
 /// Whether a node of `graph` takes a virtual arguments object as an input,
 /// which only a real object can be.
 pub(super) fn uses_virtual_arguments(graph: &Graph) -> bool {
+    if !graph.has_virtual_arguments {
+        return false;
+    }
     graph.nodes.iter().any(|node| {
         node.inputs.iter().any(|input| {
             graph
@@ -151,10 +144,12 @@ pub(super) fn uses_virtual_arguments(graph: &Graph) -> bool {
 impl<'a> GraphBuilder<'a, '_> {
     /// Whether `node` is the virtual arguments object.
     pub(super) fn is_virtual_arguments(&self, node: NodeId) -> bool {
-        self.graph
-            .constant_value(node)
-            .and_then(value::virtual_arguments_kind)
-            .is_some()
+        self.graph.has_virtual_arguments
+            && self
+                .graph
+                .constant_value(node)
+                .and_then(value::virtual_arguments_kind)
+                .is_some()
     }
 
     /// Whether `operand` holds the virtual arguments object, without
@@ -169,10 +164,7 @@ impl<'a> GraphBuilder<'a, '_> {
     /// Builds `CreateArguments` as a virtual arguments object, if it can be
     /// one. Returns false, having built nothing, otherwise.
     pub(super) fn try_build_virtual_arguments(&mut self, instruction: &Instruction) -> Result<bool, CompileFailure> {
-        let Instruction::CreateArguments {
-            dst: Some(dst), kind, ..
-        } = *instruction
-        else {
+        let Instruction::CreateArguments { dst: Some(dst), kind } = *instruction else {
             return Ok(false);
         };
         let virtualization = self.virtualize_arguments;
@@ -185,7 +177,7 @@ impl<'a> GraphBuilder<'a, '_> {
         if self.function.is_virtual() {
             virtualization.inlined_callees_virtualized.set(true);
         }
-        let bits = if kind == MAPPED_ARGUMENTS {
+        let bits = if kind == ArgumentsKind::Mapped as u8 {
             value::VIRTUAL_MAPPED_ARGUMENTS
         } else {
             value::VIRTUAL_UNMAPPED_ARGUMENTS
@@ -262,7 +254,7 @@ impl<'a> GraphBuilder<'a, '_> {
             self.write(dst, count)?;
             return Ok(true);
         }
-        let count = self.emit(Op::ArgumentCount, &[], Some(Repr::Tagged));
+        let count = self.emit(Op::ArgumentCount, &[], Some(Repr::Int32));
         self.write(dst, count)?;
         Ok(true)
     }
@@ -291,11 +283,29 @@ impl<'a> GraphBuilder<'a, '_> {
         if !self.may_speculate(ExitKind::ArgumentsIndex) {
             return Ok(false);
         }
-        let index = self.read(property)?;
+        let Some(index) = self.argument_index(property)? else {
+            return Ok(false);
+        };
         let arguments_base = self.function.layout.arguments_base();
         let argument = self.emit_checked(Op::LoadArgument { arguments_base }, &[index], Some(Repr::Tagged));
         self.write(dst, argument)?;
         Ok(true)
+    }
+
+    /// The `Repr::Int32` index in `operand` for a `LoadArgument`, checked to
+    /// be an int32 unless it is known to be one, or `None` where that check
+    /// exited before.
+    fn argument_index(&mut self, operand: Operand) -> Result<Option<NodeId>, CompileFailure> {
+        let index = self.read_value(operand)?;
+        let known_int32 = self.int32_value_of(index).is_some()
+            || self
+                .graph
+                .constant_value(index)
+                .is_some_and(|bits| value::as_int32(bits).is_some());
+        if !known_int32 && !self.may_speculate(ExitKind::NotInt32) {
+            return Ok(None);
+        }
+        Ok(Some(self.int32(index)))
     }
 
     /// Builds `dst = arguments[index]` of a function that reads its arguments
@@ -324,7 +334,9 @@ impl<'a> GraphBuilder<'a, '_> {
         if self.function.writes_arguments || !self.may_speculate(ExitKind::ArgumentsIndex) {
             return Ok(false);
         }
-        let index = self.read(index)?;
+        let Some(index) = self.argument_index(index)? else {
+            return Ok(false);
+        };
         let arguments_base = self.function.layout.arguments_base();
         let argument = self.emit_checked(Op::LoadArgument { arguments_base }, &[index], Some(Repr::Tagged));
         self.write(dst, argument)?;
@@ -460,7 +472,7 @@ impl<'a> GraphBuilder<'a, '_> {
             || !in_one_block
             || !array_dies
             || !self.holds_virtual_arguments(src)
-            || !self.instruction_has_run(call_pc)
+            || !self.instruction_has_run(call)
         {
             return Ok(None);
         }

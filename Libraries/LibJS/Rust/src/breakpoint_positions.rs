@@ -8,7 +8,6 @@
 
 use crate::ast::ProgramType;
 use crate::bytecode::executable_data::ExecutableData;
-use crate::bytecode::executable_data::PendingSharedFunctionData;
 use crate::compile::FunctionPayload;
 use crate::compile::compile_function;
 use crate::compile::compile_parsed_program_off_thread;
@@ -41,14 +40,14 @@ pub fn breakpoint_positions_for_source(
             let script = compiled.into_script();
             add_positions_of_executable(&script.executable, &mut positions);
             for function in &script.declarations.functions_to_initialize {
-                add_positions_of_function(&function.shared_function_data, &mut positions);
+                add_positions_of_payload(&function.payload, &mut positions);
             }
         }
         ProgramType::Module => {
             let module = compiled.into_module();
             add_positions_of_executable(&module.executable, &mut positions);
-            for function in &module.declarations.functions_to_initialize {
-                add_positions_of_payload(&function.description.payload, &mut positions);
+            for (_, function) in &module.declarations.functions_to_initialize {
+                add_positions_of_payload(&function.payload, &mut positions);
             }
         }
     }
@@ -67,14 +66,6 @@ fn add_positions_of_executable(executable: &ExecutableData, positions: &mut Vec<
         }
     }
     for function in &executable.shared_function_data {
-        add_positions_of_function(function, positions);
-    }
-}
-
-fn add_positions_of_function(function: &PendingSharedFunctionData, positions: &mut Vec<BreakpointPosition>) {
-    if let Some(precompiled) = &function.precompiled_function {
-        add_positions_of_executable(&precompiled.executable, positions);
-    } else {
         add_positions_of_payload(&function.description.payload, positions);
     }
 }

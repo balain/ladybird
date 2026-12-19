@@ -1,5 +1,5 @@
 // https://wicg.github.io/speech-api/#speechrecognition
-[SecureContext, Exposed=Window, ImplementedIn=Rust]
+[SecureContext, Exposed=Window, LegacyWindowAlias=webkitSpeechRecognition, ImplementedIn=Rust]
 interface SpeechRecognition : EventTarget {
     constructor();
 
@@ -9,9 +9,9 @@ interface SpeechRecognition : EventTarget {
     attribute boolean interimResults;
     attribute unsigned long maxAlternatives;
 
-    [FIXME] undefined start();
-    [FIXME] undefined stop();
-    [FIXME] undefined abort();
+    undefined start();
+    undefined stop();
+    undefined abort();
 
     attribute EventHandler onaudiostart;
     attribute EventHandler onsoundstart;

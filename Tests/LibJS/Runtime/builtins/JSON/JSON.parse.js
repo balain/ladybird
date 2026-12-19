@@ -251,6 +251,19 @@ test("objects with the same keys", () => {
     expect(JSON.parse('{"é":1,"b":2,"b":3}')).toEqual({ é: 1, b: 3 });
 });
 
+test("separators between repeated object keys", () => {
+    const text = '[{"a":1 ,\n "b":2},{"a":3 ,\n "b":4},{"a":5,"b":6},{"a":7},{"a":8,"c":9}]';
+    expect(JSON.parse(text)).toEqual([{ a: 1, b: 2 }, { a: 3, b: 4 }, { a: 5, b: 6 }, { a: 7 }, { a: 8, c: 9 }]);
+
+    // A different key after a matching prefix can duplicate one we already read.
+    expect(JSON.parse('[{"a":1,"b":2,"c":3},{"a":4,"b":5,"\\u0061":6}]')[1]).toEqual({ a: 6, b: 5 });
+
+    for (const separator of ["", " ", ",,", ",\f", ";"]) {
+        expect(() => JSON.parse(`[{"a":1,"b":2},{"a":3${separator}"b":4}]`)).toThrow(SyntaxError);
+    }
+    expect(() => JSON.parse('[{"a":1,"b":2},{"a":3,}]')).toThrow(SyntaxError);
+});
+
 test("repeated keys keep the place of their first value", () => {
     const parsed = JSON.parse('[{"a":1,"b":2,"a":3},{"a":1,"b":2,"a":3}]');
     expect(Object.keys(parsed[1])).toEqual(["a", "b"]);
@@ -258,7 +271,7 @@ test("repeated keys keep the place of their first value", () => {
 });
 
 test("objects with many keys", () => {
-    for (const count of [2, 3, 64, 65, 200]) {
+    for (const count of [2, 3, 128, 129, 200]) {
         const object = Object.fromEntries(Array.from({ length: count }, (_, i) => ["key" + i, i]));
         const text = JSON.stringify([object, object]);
         const parsed = JSON.parse(text);
@@ -308,4 +321,13 @@ test("deeply nested text", () => {
 test("text that is not valid in the middle of objects and arrays", () => {
     expect(() => JSON.parse('[{"a":1,"b":[1,2,{"c":}]}]')).toThrow(SyntaxError);
     expect(JSON.parse('[{"a":1,"b":[1,2,{"c":3}]}]')).toEqual([{ a: 1, b: [1, 2, { c: 3 }] }]);
+});
+
+test("repeated string values with identical prefixes and suffixes", () => {
+    const values = ["abcd水efgh", "abcd火efgh", "abcd🚀efgh", "abcd🌍efgh", "abcd水efgh", "abcdéefgh"];
+    const text = JSON.stringify(values);
+    for (let i = 0; i < 3; ++i) {
+        expect(JSON.parse('"abcdefgh"')).toBe("abcdefgh");
+        expect(JSON.parse(text)).toEqual(values);
+    }
 });

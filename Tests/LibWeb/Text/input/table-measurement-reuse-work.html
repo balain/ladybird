@@ -19,6 +19,7 @@
                 mutate: () => {
                     const control = document.createElement("span");
                     control.className = "control";
+                    control.textContent = "x";
                     cell.append(control);
                 },
                 expect: `
@@ -28,12 +29,12 @@
                           Box<DIV>#host/flex RUN (cache=miss)
                             Box<DIV>#item MEASURE max-content inline (cache=miss) FROM FLEX ITEMS
                               TableWrapper(anonymous) MEASURE min-content inline (cache=miss) FROM COLUMNS
-                              TableWrapper(anonymous) MEASURE min-content inline (cache=hit)
-                              TableWrapper(anonymous) MEASURE max-content inline (cache=hit)
                               TableWrapper(anonymous) MEASURE max-content inline (cache=hit)
                             Box<DIV>#item MEASURE min-content inline (cache=hit)
                             Box<DIV>#item MEASURE max-content block (cache=miss)
                               Box<DIV>#item/flex RUN (cache=miss)
+                                TableWrapper(anonymous) MEASURE max-content inline (cache=miss) FROM COLUMNS
+                                TableWrapper(anonymous) MEASURE max-content inline (cache=hit)
                                 TableWrapper(anonymous) MEASURE max-content block (cache=miss)
                                   TableWrapper(anonymous)/block RUN (cache=miss)
                                     Box<TABLE>#table/table RUN (cache=miss)
@@ -41,14 +42,14 @@
                                         BlockContainer<DIV> REUSE IN-FLOW SUBTREE
                                         BlockContainer<SPAN>.control/block RUN (cache=miss)
                                       BlockContainer<TD>/block REUSE SUBTREE
+                                TableWrapper(anonymous) MEASURE max-content inline (cache=hit)
                                 TableWrapper(anonymous) MEASURE max-content block (cache=hit)
-                                TableWrapper(anonymous) MEASURE max-content block (cache=hit)
-                                TableWrapper(anonymous) MEASURE max-content block (cache=hit)
-                                TableWrapper(anonymous)/block RUN (cache=miss)
-                                  Box<TABLE>#table/table REPLAY FRAGMENTS
                             Box<DIV>#item/flex RUN (cache=miss)
+                              TableWrapper(anonymous) MEASURE max-content inline (cache=hit)
                               TableWrapper(anonymous) MEASURE max-content block (cache=hit)
+                              TableWrapper(anonymous) MEASURE max-content inline (cache=hit)
                               TableWrapper(anonymous) MEASURE max-content block (cache=hit)
+                              TableWrapper(anonymous) MEASURE max-content inline (cache=hit)
                               TableWrapper(anonymous)/block RUN (cache=miss)
                                 Box<TABLE>#table/table REPLAY FRAGMENTS
                 `,

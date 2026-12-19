@@ -1,0 +1,20 @@
+FontFaceSet.ready: true, same promise: true
+FontFaceSet.ready fulfilled: true
+FontFace.loaded of the world: true, same promise: true
+FontFace.loaded: true, same promise: true
+FontFace.loaded rejected: SyntaxError, of the world: true
+Animation.ready: true, same promise: true
+Animation.finished: true, same promise: true
+Animation.ready fulfilled: true
+Animation.finished rejected: AbortError, of the world: true
+Animation.finished after cancel(): true, same promise: true
+ServiceWorkerContainer.ready: true, same promise: true
+Navigator.getBattery(): true, same promise: true
+ViewTransition.updateCallbackDone: true, same promise: true
+ViewTransition.ready: true, same promise: true
+ViewTransition.finished: true, same promise: true
+ViewTransition.updateCallbackDone fulfilled: true
+Animation.ready fulfilled before the read, with a then() of the world: true
+PromiseRejectionEvent.promise: true, rejected with the reason of the event: true
+FontFaceSet.ready of the main world: true, same promise: true
+Animation.finished of the main world: true, same promise: true

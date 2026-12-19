@@ -10,7 +10,7 @@ use libgc_api::Trace;
 use crate::ast;
 use crate::layout::cell::Gc;
 use crate::runtime::module::Module;
-use crate::utf16::Utf16View;
+use crate::utf16::{Utf16View, to_utf16_fly_string};
 
 // https://tc39.es/ecma262/#importattribute-record
 #[derive(Clone, PartialEq, Eq, Trace)]
@@ -72,29 +72,16 @@ impl ModuleRequest {
         self.attributes.push(ImportAttribute::new(key, value));
     }
 
-    /// The ModuleRequest a module request of the frontend stands for: the attributes of a request that has any are
-    /// sorted.
+    /// The frontend stores requests with their attributes in WithClauseToAttributes order.
     pub fn from_frontend(request: &ast::ModuleRequest) -> Self {
-        let specifier = Utf16View::of_string(&request.module_specifier).to_utf16_fly_string();
-        let attributes: Vec<ImportAttribute> = request
-            .attributes
-            .iter()
-            .map(|attribute| ImportAttribute::new(attribute.key.clone(), attribute.value.clone()))
-            .collect();
-        if attributes.is_empty() {
-            return Self::new(specifier);
+        Self {
+            module_specifier: to_utf16_fly_string(&request.module_specifier),
+            attributes: request
+                .attributes
+                .iter()
+                .map(|attribute| ImportAttribute::new(attribute.key.clone(), attribute.value.clone()))
+                .collect(),
         }
-        Self::new_with_attributes(specifier, attributes)
-    }
-
-    /// The [[ModuleRequest]] of an import or export entry the frontend describes. There is none for an empty specifier,
-    /// as if the entry had no module request.
-    pub fn of_entry_from_frontend(request: Option<&ast::ModuleRequest>) -> Option<Self> {
-        let request = request?;
-        if request.module_specifier.is_empty() {
-            return None;
-        }
-        Some(Self::from_frontend(request))
     }
 }
 

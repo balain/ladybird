@@ -13,6 +13,7 @@ use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::get_prototype_from_constructor;
 use crate::runtime::big_int_algorithms;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::intrinsics::Intrinsics;
@@ -21,6 +22,9 @@ use crate::runtime::number_object::NumberObject;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
+
+pub(crate) static IS_NAN_FUNCTION: crate::layout_forward::RawNativeFunctionPointer =
+    raw_native!(NumberConstructor::is_nan);
 
 const EPSILON_VALUE: f64 = f64::EPSILON;
 const MAX_SAFE_INTEGER_VALUE: f64 = 9_007_199_254_740_991.0;
@@ -70,13 +74,13 @@ impl NumberConstructor {
                 Self::CLASS,
                 realm,
                 realm.function_prototype(),
-                Some(vm.names.Number.as_string().clone()),
+                Some(NAMES.Number.as_string().clone()),
             ),
         })
     }
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 21.1.2.15 Number.prototype, https://tc39.es/ecma262/#sec-number.prototype
         object.define_direct_property(
@@ -105,15 +109,7 @@ impl NumberConstructor {
             attr,
             None,
         );
-        object.define_native_function(
-            vm,
-            realm,
-            &names.isNaN,
-            raw_native!(NumberConstructor::is_nan),
-            1,
-            attr,
-            None,
-        );
+        object.define_native_function(vm, realm, &names.isNaN, IS_NAN_FUNCTION, 1, attr, None);
         object.define_native_function(
             vm,
             realm,

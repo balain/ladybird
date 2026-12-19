@@ -141,7 +141,11 @@ pub enum ShiftOp {
 }
 
 /// The r/m operand of an instruction.
+///
+/// NB: Keep the tag separate from Address. The callers know which operand they have, so
+///     the encoder can discard the other modes without inspecting the index register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 enum Rm {
     Reg(u8),
     Mem(Address),
@@ -198,18 +202,18 @@ pub trait BranchGroups<'a>: Sized {
     ///
     /// NB: `emit` runs again after the padding, so it may not bind labels or have other effects.
     fn branch_group(&mut self, emit: impl Fn(&mut Self)) {
-        if self.branch_assembler().in_branch_group {
+        let assembler = self.branch_assembler();
+        if !assembler.pad_branches || assembler.in_branch_group {
             emit(self);
             return;
         }
-        let assembler = self.branch_assembler();
         assembler.in_branch_group = true;
         let checkpoint = assembler.buffer.checkpoint();
         emit(self);
         let assembler = self.branch_assembler();
         let (start, end) = (checkpoint.offset(), assembler.offset());
         let crosses = start / BRANCH_WINDOW != (end - 1) / BRANCH_WINDOW || end.is_multiple_of(BRANCH_WINDOW);
-        if assembler.pad_branches && end > start && end - start < BRANCH_WINDOW && crosses {
+        if end > start && end - start < BRANCH_WINDOW && crosses {
             assembler.buffer.rewind(checkpoint);
             assembler.nops(start.next_multiple_of(BRANCH_WINDOW) - start);
             emit(self);
@@ -312,7 +316,11 @@ impl<'a> Assembler<'a> {
 
     // Encoding helpers.
 
-    fn emit_rex(&mut self, w: bool, reg: u8, rm: &Rm, byte_registers: ByteRegisters) {
+    // OPTIMIZATION: The callers of emit_instruction() generally know the prefix, the length of the
+    //               opcode and which kind of operand they have. Inline the encoding helpers so the
+    //               opcode becomes a fixed-size store and the other addressing modes fall away.
+    #[inline(always)]
+    fn emit_opcode(&mut self, w: bool, reg: u8, rm: &Rm, byte_registers: ByteRegisters, opcode: &[u8]) {
         let mut rex = 0x40;
         if w {
             rex |= 0x08;
@@ -344,10 +352,22 @@ impl<'a> Assembler<'a> {
             _ => false,
         };
         if rex != 0x40 || needs_byte_rex {
-            self.buffer.emit_u8(rex);
+            // Emit the REX prefix with the opcode so we only have to grow the buffer once.
+            // The opcode length is a constant at the call sites.
+            match *opcode {
+                [op] => self.buffer.emit_bytes(&[rex, op]),
+                [first, second] => self.buffer.emit_bytes(&[rex, first, second]),
+                _ => {
+                    self.buffer.emit_u8(rex);
+                    self.buffer.emit_bytes(opcode);
+                }
+            }
+        } else {
+            self.buffer.emit_bytes(opcode);
         }
     }
 
+    #[inline(always)]
     fn emit_modrm_rm(&mut self, reg: u8, rm: &Rm, trailing_immediate_size: usize) {
         let reg = (reg & 7) << 3;
         match rm {
@@ -376,30 +396,34 @@ impl<'a> Assembler<'a> {
                 } else {
                     0b10
                 };
-                match address.index {
-                    None if base != 4 => {
-                        self.buffer.emit_u8((mode << 6) | reg | base);
-                    }
+                // Emit the displacement with the byte that precedes it, either the ModR/M or the SIB.
+                let modrm = (mode << 6) | reg;
+                let last = match address.index {
+                    None if base != 4 => modrm | base,
                     None => {
                         // [rsp]/[r12] as base need a SIB byte with no index.
-                        self.buffer.emit_u8((mode << 6) | reg | 0b100);
-                        self.buffer.emit_u8(0b00_100_100);
+                        self.buffer.emit_u8(modrm | 0b100);
+                        0b00_100_100
                     }
                     Some((index, scale)) => {
                         assert_ne!(index.0, 4, "rsp cannot be an index register");
-                        self.buffer.emit_u8((mode << 6) | reg | 0b100);
-                        self.buffer.emit_u8((scale.log2() << 6) | ((index.0 & 7) << 3) | base);
+                        self.buffer.emit_u8(modrm | 0b100);
+                        (scale.log2() << 6) | ((index.0 & 7) << 3) | base
                     }
-                }
+                };
                 match mode {
-                    0b01 => self.buffer.emit_u8(displacement as i8 as u8),
-                    0b10 => self.buffer.emit_u32(displacement as u32),
-                    _ => {}
+                    0b01 => self.buffer.emit_bytes(&[last, displacement as u8]),
+                    0b10 => {
+                        let [a, b, c, d] = displacement.to_le_bytes();
+                        self.buffer.emit_bytes(&[last, a, b, c, d]);
+                    }
+                    _ => self.buffer.emit_u8(last),
                 }
             }
         }
     }
 
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn emit_instruction(
         &mut self,
@@ -417,12 +441,11 @@ impl<'a> Assembler<'a> {
             Prefix::Rep => self.buffer.emit_u8(0xf3),
             Prefix::Repne => self.buffer.emit_u8(0xf2),
         }
-        self.emit_rex(w, reg, &rm, byte_registers);
-        self.buffer.emit_bytes(opcode);
+        self.emit_opcode(w, reg, &rm, byte_registers, opcode);
         self.emit_modrm_rm(reg, &rm, trailing_immediate_size);
     }
 
-    fn op_rr(&mut self, width: Width, opcode: &[u8], reg: Gpr, rm: Gpr) {
+    fn op_rr<const N: usize>(&mut self, width: Width, opcode: &[u8; N], reg: Gpr, rm: Gpr) {
         self.emit_instruction(
             Prefix::None,
             width == Width::W64,
@@ -434,7 +457,7 @@ impl<'a> Assembler<'a> {
         );
     }
 
-    fn op_rm(&mut self, width: Width, opcode: &[u8], reg: u8, address: &Address) {
+    fn op_rm<const N: usize>(&mut self, width: Width, opcode: &[u8; N], reg: u8, address: &Address) {
         self.emit_instruction(
             Prefix::None,
             width == Width::W64,
@@ -446,7 +469,7 @@ impl<'a> Assembler<'a> {
         );
     }
 
-    fn sse_rr(&mut self, prefix: Prefix, w: bool, opcode: &[u8], reg: u8, rm: u8) {
+    fn sse_rr<const N: usize>(&mut self, prefix: Prefix, w: bool, opcode: &[u8; N], reg: u8, rm: u8) {
         self.emit_instruction(prefix, w, opcode, reg, Rm::Reg(rm), ByteRegisters::No, 0);
     }
 
@@ -469,8 +492,7 @@ impl<'a> Assembler<'a> {
 
     /// `mov r32, imm32`, zero-extending into the upper half.
     pub fn mov_ri32(&mut self, dst: Gpr, imm: u32) {
-        self.emit_rex(false, 0, &Rm::Reg(dst.0), ByteRegisters::No);
-        self.buffer.emit_u8(0xb8 | (dst.0 & 7));
+        self.emit_opcode(false, 0, &Rm::Reg(dst.0), ByteRegisters::No, &[0xb8 | (dst.0 & 7)]);
         self.buffer.emit_u32(imm);
     }
 
@@ -482,8 +504,7 @@ impl<'a> Assembler<'a> {
 
     /// `movabs r64, imm64`.
     pub fn movabs(&mut self, dst: Gpr, imm: u64) {
-        self.emit_rex(true, 0, &Rm::Reg(dst.0), ByteRegisters::No);
-        self.buffer.emit_u8(0xb8 | (dst.0 & 7));
+        self.emit_opcode(true, 0, &Rm::Reg(dst.0), ByteRegisters::No, &[0xb8 | (dst.0 & 7)]);
         self.buffer.emit_u64(imm);
     }
 
@@ -961,16 +982,15 @@ impl<'a> Assembler<'a> {
             if a.backward_rel8_reaches(label, 2) {
                 a.jcc_short(cond, label);
             } else {
-                a.buffer.emit_bytes(&[0x0f, 0x80 | cond as u8]);
-                a.emit_rel32(label);
+                a.buffer.emit_bytes(&[0x0f, 0x80 | cond as u8, 0, 0, 0, 0]);
+                a.fixup_rel32(label);
             }
         });
     }
 
     /// `jcc rel8 label`. Fails at bind or finish time if out of range.
     pub fn jcc_short(&mut self, cond: Cond, label: Label) {
-        self.buffer.emit_u8(0x70 | cond as u8);
-        self.emit_rel8(label);
+        self.emit_rel8(label, 0x70 | cond as u8);
     }
 
     /// `jmp label`, rel8 when the label is bound and in range, rel32 otherwise.
@@ -979,23 +999,22 @@ impl<'a> Assembler<'a> {
             if a.backward_rel8_reaches(label, 2) {
                 a.jmp_short(label);
             } else {
-                a.buffer.emit_u8(0xe9);
-                a.emit_rel32(label);
+                a.buffer.emit_bytes(&[0xe9, 0, 0, 0, 0]);
+                a.fixup_rel32(label);
             }
         });
     }
 
     /// `jmp rel8 label`. Fails at bind or finish time if out of range.
     pub fn jmp_short(&mut self, label: Label) {
-        self.buffer.emit_u8(0xeb);
-        self.emit_rel8(label);
+        self.emit_rel8(label, 0xeb);
     }
 
     /// `call label` (rel32).
     pub fn call(&mut self, label: Label) {
         self.branch_group(|a| {
-            a.buffer.emit_u8(0xe8);
-            a.emit_rel32(label);
+            a.buffer.emit_bytes(&[0xe8, 0, 0, 0, 0]);
+            a.fixup_rel32(label);
         });
     }
 
@@ -1040,26 +1059,22 @@ impl<'a> Assembler<'a> {
             .is_some_and(|target| FixupKind::X86Rel8.reaches(self.offset() + instruction_size - 1, target))
     }
 
-    fn emit_rel8(&mut self, label: Label) {
-        let at = self.offset();
-        self.buffer.emit_u8(0);
+    fn emit_rel8(&mut self, label: Label, opcode: u8) {
+        let at = self.offset() + 1;
+        self.buffer.emit_bytes(&[opcode, 0]);
         self.buffer.add_fixup(label, at, FixupKind::X86Rel8);
     }
 
-    fn emit_rel32(&mut self, label: Label) {
-        let at = self.offset();
-        self.buffer.emit_u32(0);
-        self.buffer.add_fixup(label, at, FixupKind::X86Rel32);
+    fn fixup_rel32(&mut self, label: Label) {
+        self.buffer.add_fixup(label, self.offset() - 4, FixupKind::X86Rel32);
     }
 
     pub fn push(&mut self, reg: Gpr) {
-        self.emit_rex(false, 0, &Rm::Reg(reg.0), ByteRegisters::No);
-        self.buffer.emit_u8(0x50 | (reg.0 & 7));
+        self.emit_opcode(false, 0, &Rm::Reg(reg.0), ByteRegisters::No, &[0x50 | (reg.0 & 7)]);
     }
 
     pub fn pop(&mut self, reg: Gpr) {
-        self.emit_rex(false, 0, &Rm::Reg(reg.0), ByteRegisters::No);
-        self.buffer.emit_u8(0x58 | (reg.0 & 7));
+        self.emit_opcode(false, 0, &Rm::Reg(reg.0), ByteRegisters::No, &[0x58 | (reg.0 & 7)]);
     }
 
     pub fn ret(&mut self) {

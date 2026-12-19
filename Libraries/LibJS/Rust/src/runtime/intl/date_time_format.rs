@@ -10,7 +10,7 @@ use core::ops::Deref;
 use ak::Utf16String;
 use libgc_api::Trace;
 
-use crate::gc::class::{Finalize, GcCell, define_cell};
+use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
@@ -19,6 +19,7 @@ use crate::runtime::abstract_operations::{OptionType, big_floor};
 use crate::runtime::array::Array;
 use crate::runtime::big_int::SignedBigInteger;
 use crate::runtime::big_int_algorithms;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::date::{get_utc_epoch_nanoseconds, time_clip};
 use crate::runtime::error::ErrorKind;
@@ -109,7 +110,13 @@ pub struct DateTimeFormat {
     temporal_time_zone: RefCell<Utf16String>,
 }
 
-define_cell!(DateTimeFormat, Object, extends: [Object], finalize: finalize);
+define_cell!(
+    DateTimeFormat,
+    Object,
+    extends: [Object],
+    finalize: finalize,
+    external_memory_size: external_memory_size
+);
 
 impl Deref for DateTimeFormat {
     type Target = Object;
@@ -121,17 +128,18 @@ impl Deref for DateTimeFormat {
 
 impl Finalize for DateTimeFormat {
     fn finalize(&self) {
-        for formatter in [
-            &self.formatter,
-            &self.temporal_plain_date_formatter,
-            &self.temporal_plain_year_month_formatter,
-            &self.temporal_plain_month_day_formatter,
-            &self.temporal_plain_time_formatter,
-            &self.temporal_plain_date_time_formatter,
-            &self.temporal_instant_formatter,
-        ] {
+        for formatter in self.formatters() {
             drop(formatter.replace(None));
         }
+    }
+}
+
+impl ExternalMemorySize for DateTimeFormat {
+    fn external_memory_size(&self) -> usize {
+        self.formatters()
+            .iter()
+            .filter_map(|formatter| formatter.borrow().as_ref().map(unicode::DateTimeFormat::memory_size))
+            .sum()
     }
 }
 
@@ -259,8 +267,21 @@ impl DateTimeFormat {
         self.bound_format.set(bound_format);
     }
 
-    pub fn set_formatter(&self, formatter: unicode::DateTimeFormat) {
+    pub fn set_formatter(&self, vm: &Vm, formatter: unicode::DateTimeFormat) {
+        vm.heap().did_allocate_external_memory(formatter.memory_size());
         self.formatter.replace(Some(formatter));
+    }
+
+    fn formatters(&self) -> [&RefCell<Option<unicode::DateTimeFormat>>; 7] {
+        [
+            &self.formatter,
+            &self.temporal_plain_date_formatter,
+            &self.temporal_plain_year_month_formatter,
+            &self.temporal_plain_month_day_formatter,
+            &self.temporal_plain_time_formatter,
+            &self.temporal_plain_date_time_formatter,
+            &self.temporal_instant_formatter,
+        ]
     }
 
     pub fn set_temporal_plain_date_format(&self, format: Option<CalendarPattern>) {
@@ -324,7 +345,7 @@ impl DateTimeFormat {
 
     /// Creates the formatter of the Temporal type of `value_formatter` the first time it is needed, and returns whether
     /// there is one, which there is not when the type's format is null.
-    fn get_or_create_temporal_formatter(&self, value_formatter: ValueFormatter) -> bool {
+    fn get_or_create_temporal_formatter(&self, vm: &Vm, value_formatter: ValueFormatter) -> bool {
         let (format, formatter) = self.temporal_format_and_formatter(value_formatter);
         if formatter.borrow().is_some() {
             return true;
@@ -341,11 +362,13 @@ impl DateTimeFormat {
             Utf16String::from_utf8("GMT+00:00")
         };
         let icu_locale = self.icu_locale.borrow();
-        formatter.replace(Some(unicode::DateTimeFormat::create_for_pattern_options(
+        let new_formatter = unicode::DateTimeFormat::create_for_pattern_options(
             Utf16View::of_string(&icu_locale),
             Utf16View::of_string(&time_zone),
             format,
-        )));
+        );
+        vm.heap().did_allocate_external_memory(new_formatter.memory_size());
+        formatter.replace(Some(new_formatter));
         true
     }
 
@@ -367,6 +390,20 @@ impl DateTimeFormat {
                 .expect("a Value Format Record names a formatter the format has"),
         )
     }
+
+    /// Like with_formatter(), for a callback that formats a range, which the first range does with a new ICU formatter.
+    pub fn with_range_formatter<R>(
+        &self,
+        vm: &Vm,
+        value_formatter: ValueFormatter,
+        callback: impl FnOnce(&unicode::DateTimeFormat) -> R,
+    ) -> R {
+        let old_size = self.external_memory_size();
+        let result = self.with_formatter(value_formatter, callback);
+        vm.heap()
+            .account_external_memory_change(old_size, self.external_memory_size());
+        result
+    }
 }
 
 impl IntlObject for DateTimeFormat {
@@ -377,20 +414,20 @@ impl IntlObject for DateTimeFormat {
     }
 
     // 11.2.3 Internal slots, https://tc39.es/ecma402/#sec-intl.datetimeformat-internal-slots
-    fn resolution_option_descriptors<'vm>(&self, vm: &'vm Vm) -> Vec<ResolutionOptionDescriptor<'vm>> {
+    fn resolution_option_descriptors(&self) -> Vec<ResolutionOptionDescriptor> {
         // The value of the [[ResolutionOptionDescriptors]] internal slot is « { [[Key]]: "ca", [[Property]]: "calendar" }, { [[Key]]: "nu", [[Property]]: "numberingSystem" }, { [[Key]]: "hour12", [[Property]]: "hour12", [[Type]]: boolean }, { [[Key]]: "hc", [[Property]]: "hourCycle", [[Values]]: « "h11", "h12", "h23", "h24" » } ».
         vec![
-            ResolutionOptionDescriptor::string("ca", &vm.names.calendar),
-            ResolutionOptionDescriptor::string("nu", &vm.names.numberingSystem),
+            ResolutionOptionDescriptor::string("ca", &NAMES.calendar),
+            ResolutionOptionDescriptor::string("nu", &NAMES.numberingSystem),
             ResolutionOptionDescriptor {
                 key: "hour12",
-                property: &vm.names.hour12,
+                property: &NAMES.hour12,
                 type_: OptionType::Boolean,
                 values: &[],
             },
             ResolutionOptionDescriptor {
                 key: "hc",
-                property: &vm.names.hourCycle,
+                property: &NAMES.hourCycle,
                 type_: OptionType::String,
                 values: &["h11", "h12", "h23", "h24"],
             },
@@ -427,16 +464,15 @@ pub struct ValueFormat {
 
 /// A row of Table 16: the field, the property that holds it, and the values GetOption allows for it, which
 /// fractionalSecondDigits, a number, has none of.
-pub struct CalendarFieldRow<'vm> {
+pub struct CalendarFieldRow {
     pub field: CalendarPatternField,
-    pub property: &'vm PropertyKey,
+    pub property: &'static PropertyKey,
     pub values: &'static [&'static str],
 }
 
 /// Calls `callback` with each row of Table 16, in table order.
-pub fn for_each_calendar_field<'vm>(
-    vm: &'vm Vm,
-    mut callback: impl FnMut(&CalendarFieldRow<'vm>) -> ThrowCompletionOr<()>,
+pub fn for_each_calendar_field(
+    mut callback: impl FnMut(&CalendarFieldRow) -> ThrowCompletionOr<()>,
 ) -> ThrowCompletionOr<()> {
     const NARROW_SHORT_LONG: &[&str] = &["narrow", "short", "long"];
     const TWO_DIGIT_NUMERIC: &[&str] = &["2-digit", "numeric"];
@@ -450,7 +486,7 @@ pub fn for_each_calendar_field<'vm>(
         "longGeneric",
     ];
 
-    let names = &vm.names;
+    let names = &NAMES;
     let row = |field, property, values| CalendarFieldRow {
         field,
         property,
@@ -557,7 +593,7 @@ pub fn format_date_time_to_parts(
         object
             .create_data_property_or_throw(
                 vm,
-                &vm.names.type_,
+                &NAMES.type_,
                 Value::from_string(PrimitiveString::create(vm, part.type_)),
             )
             .must();
@@ -566,7 +602,7 @@ pub fn format_date_time_to_parts(
         object
             .create_data_property_or_throw(
                 vm,
-                &vm.names.value,
+                &NAMES.value,
                 Value::from_string(PrimitiveString::create(vm, part.value)),
             )
             .must();
@@ -610,7 +646,7 @@ pub fn partition_date_time_range_pattern(
     let end_format_record = handle_date_time_value(vm, date_time_format, end)?;
 
     Ok(
-        date_time_format.with_formatter(start_format_record.formatter, |formatter| {
+        date_time_format.with_range_formatter(vm, start_format_record.formatter, |formatter| {
             formatter.format_range_to_parts(
                 start_format_record.epoch_milliseconds,
                 end_format_record.epoch_milliseconds,
@@ -649,7 +685,7 @@ pub fn format_date_time_range(
     // 3. Let yFormatRecord be ? HandleDateTimeValue(dateTimeFormat, y).
     let end_format_record = handle_date_time_value(vm, date_time_format, end)?;
 
-    let result = date_time_format.with_formatter(start_format_record.formatter, |formatter| {
+    let result = date_time_format.with_range_formatter(vm, start_format_record.formatter, |formatter| {
         formatter.format_range(
             start_format_record.epoch_milliseconds,
             end_format_record.epoch_milliseconds,
@@ -686,7 +722,7 @@ pub fn format_date_time_range_to_parts(
         object
             .create_data_property_or_throw(
                 vm,
-                &vm.names.type_,
+                &NAMES.type_,
                 Value::from_string(PrimitiveString::create(vm, part.type_)),
             )
             .must();
@@ -695,7 +731,7 @@ pub fn format_date_time_range_to_parts(
         object
             .create_data_property_or_throw(
                 vm,
-                &vm.names.value,
+                &NAMES.value,
                 Value::from_string(PrimitiveString::create(vm, part.value)),
             )
             .must();
@@ -704,7 +740,7 @@ pub fn format_date_time_range_to_parts(
         object
             .create_data_property_or_throw(
                 vm,
-                &vm.names.source,
+                &NAMES.source,
                 Value::from_string(PrimitiveString::create(vm, part.source)),
             )
             .must();
@@ -891,7 +927,6 @@ pub fn get_date_time_format(
 
 // 15.6.2 AdjustDateTimeStyleFormat ( formats, baseFormat, matcher, allowedOptions ), https://tc39.es/proposal-temporal/#sec-adjustdatetimestyleformat
 pub fn adjust_date_time_style_format(
-    vm: &Vm,
     base_format: &CalendarPattern,
     allowed_options: &[CalendarPatternField],
 ) -> CalendarPattern {
@@ -899,7 +934,7 @@ pub fn adjust_date_time_style_format(
     let mut any_conflicted_fields = false;
 
     // 2. For each row of Table 16, except the header row, in table order, do
-    for_each_calendar_field(vm, |row| {
+    for_each_calendar_field(|row| {
         // a. Let prop be the name given in the "Property" column of the current row.
         // b. If baseFormat has a [[<prop>]] field and allowedOptions does not contain prop, set anyConflictingFields to true.
         if base_format.has_field(row.field) && !allowed_options.contains(&row.field) {
@@ -1024,7 +1059,7 @@ fn plain_value_format(
 ) -> ThrowCompletionOr<ValueFormat> {
     // 4. Let format be dateTimeFormat.[[Temporal<Type>Format]].
     // 5. If format is null, throw a TypeError exception.
-    if !date_time_format.get_or_create_temporal_formatter(value_formatter) {
+    if !date_time_format.get_or_create_temporal_formatter(vm, value_formatter) {
         return vm.throw_completion(ErrorKind::TypeError, ErrorType::IntlTemporalFormatIsNull, &[&type_name]);
     }
 
@@ -1172,7 +1207,7 @@ pub fn handle_date_time_temporal_date_time(
     let epoch_nanoseconds = get_utc_epoch_nanoseconds(&date_time.iso_date_time());
 
     // 3. Let format be dateTimeFormat.[[TemporalPlainDateTimeFormat]].
-    let has_formatter = date_time_format.get_or_create_temporal_formatter(ValueFormatter::TemporalPlainDateTime);
+    let has_formatter = date_time_format.get_or_create_temporal_formatter(vm, ValueFormatter::TemporalPlainDateTime);
     assert!(has_formatter);
 
     // 4. Return Value Format Record { [[Format]]: format, [[EpochNanoseconds]]: epochNs, [[IsPlain]]: true  }.
@@ -1183,9 +1218,9 @@ pub fn handle_date_time_temporal_date_time(
 }
 
 // 15.6.20 HandleDateTimeTemporalInstant ( dateTimeFormat, instant ), https://tc39.es/proposal-temporal/#sec-temporal-handledatetimetemporalinstant
-pub fn handle_date_time_temporal_instant(date_time_format: &DateTimeFormat, instant: &Instant) -> ValueFormat {
+pub fn handle_date_time_temporal_instant(vm: &Vm, date_time_format: &DateTimeFormat, instant: &Instant) -> ValueFormat {
     // 1. Let format be dateTimeFormat.[[TemporalInstantFormat]].
-    let has_formatter = date_time_format.get_or_create_temporal_formatter(ValueFormatter::TemporalInstant);
+    let has_formatter = date_time_format.get_or_create_temporal_formatter(vm, ValueFormatter::TemporalInstant);
     assert!(has_formatter);
 
     // 2. Return Value Format Record { [[Format]]: format, [[EpochNanoseconds]]: instant.[[EpochNanoseconds]], [[IsPlain]]: false  }.
@@ -1249,7 +1284,7 @@ pub fn handle_date_time_value(
             handle_date_time_temporal_date_time(vm, date_time_format, &date_time)
         }
         // 7. If x has an [[InitializedTemporalInstant]] internal slot, return HandleDateTimeTemporalInstant(dateTimeFormat, x).
-        FormattableDateTime::Instant(instant) => Ok(handle_date_time_temporal_instant(date_time_format, &instant)),
+        FormattableDateTime::Instant(instant) => Ok(handle_date_time_temporal_instant(vm, date_time_format, &instant)),
         // 8. Assert: x has an [[InitializedTemporalZonedDateTime]] internal slot.
         FormattableDateTime::ZonedDateTime(_) => {
             // 9. Throw a TypeError exception.

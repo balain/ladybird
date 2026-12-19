@@ -149,3 +149,18 @@ impl Default for NamedCharacterReferenceMatcher {
         Self::new()
     }
 }
+
+/// Finds the named character reference whose name, between the "&" and the ";", is the given one, as XML documents
+/// may refer to them. Gives its first code point, and its second one or 0 if it has only one.
+pub fn named_character_reference_code_points(name: &[u8]) -> Option<(u32, u32)> {
+    let mut matcher = NamedCharacterReferenceMatcher::new();
+    for &c in name {
+        if !matcher.try_consume_code_point(u32::from(c)) {
+            return None;
+        }
+    }
+    if !matcher.try_consume_code_point(u32::from(b';')) {
+        return None;
+    }
+    matcher.code_points()
+}

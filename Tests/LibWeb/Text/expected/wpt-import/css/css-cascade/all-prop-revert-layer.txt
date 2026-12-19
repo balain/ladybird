@@ -1,8 +1,8 @@
 Harness status: OK
 
-Found 356 tests
+Found 361 tests
 
-356 Pass
+361 Pass
 Pass	accent-color
 Pass	border-collapse
 Pass	border-spacing
@@ -53,6 +53,9 @@ Pass	line-height
 Pass	list-style-image
 Pass	list-style-position
 Pass	list-style-type
+Pass	marker-end
+Pass	marker-mid
+Pass	marker-start
 Pass	math-depth
 Pass	math-shift
 Pass	math-style
@@ -61,6 +64,8 @@ Pass	overflow-wrap
 Pass	paint-order
 Pass	pointer-events
 Pass	quotes
+Pass	ruby-align
+Pass	ruby-position
 Pass	scrollbar-color
 Pass	shape-rendering
 Pass	stroke

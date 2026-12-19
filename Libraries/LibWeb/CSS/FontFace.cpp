@@ -10,67 +10,93 @@
 #include <AK/Diagnostics.h>
 #include <AK/Mutex.h>
 #include <AK/ScopeGuard.h>
-#include <LibCore/Promise.h>
 #include <LibGC/Heap.h>
 #include <LibGC/Weak.h>
 #include <LibGfx/Font/FontSupport.h>
 #include <LibGfx/Font/Typeface.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/Object.h>
-#include <LibJS/Runtime/Realm.h>
-#include <LibJS/Runtime/VM.h>
-#include <LibWeb/Bindings/FontFace.h>
-#include <LibWeb/Bindings/Wrappable.h>
-#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/CSS/CSSFontFaceRule.h>
 #include <LibWeb/CSS/ComputedStyleWorkingSet.h>
 #include <LibWeb/CSS/Enums.h>
 #include <LibWeb/CSS/FontComputer.h>
 #include <LibWeb/CSS/FontFace.h>
 #include <LibWeb/CSS/FontFaceSet.h>
+#include <LibWeb/CSS/FontFaceState.h>
 #include <LibWeb/CSS/FontLoading.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/StyleComputer.h>
+#include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/CSS/StyleValues/CalculatedStyleValue.h>
 #include <LibWeb/CSS/StyleValues/ComputationContext.h>
-#include <LibWeb/CSS/StyleValues/CustomIdentStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FontSourceStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FontStyleStyleValue.h>
 #include <LibWeb/CSS/StyleValues/NumberStyleValue.h>
 #include <LibWeb/CSS/StyleValues/PercentageStyleValue.h>
-#include <LibWeb/CSS/StyleValues/StringStyleValue.h>
 #include <LibWeb/CSS/StyleValues/StyleValueList.h>
-#include <LibWeb/CSS/StyleValues/UnicodeRangeStyleValue.h>
+#include <LibWeb/CSS/StyleValues/URLStyleValue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/Platform/Timer.h>
-#include <LibWeb/WebIDL/AbstractOperations.h>
-#include <LibWeb/WebIDL/Promise.h>
+#include <LibWeb/ValueParserRustFFI.h>
 
 namespace Web::CSS {
+
+extern "C" {
+
+// Defined in Bindings/Rust/src/css/exports.rs.
+void* web_font_face_create(void* state);
+void* web_font_face_state(void* font_face);
+void web_font_face_load(void* state);
+void web_font_face_did_load_urls(void* state, bool succeeded);
+void web_font_face_did_load_data(void* state, FlatPtr error_message);
+
+// Declared in Bindings/Rust/src/css/font_face.rs.
+void* web_css_font_face_create_state(void* environment);
+void web_css_font_face_ref(void* state);
+void web_css_font_face_unref(void* state);
+void web_css_font_face_visit_edges(void* state, void* visitor);
+void* web_css_font_face_cssom_font_face(void* state);
+void* web_css_font_face_existing_cssom_font_face(void* state);
+void* web_css_font_face_relevant_settings_object(void* state);
+bool web_css_font_face_is_css_connected(void* state);
+bool web_css_font_face_is_from_injected_style_sheet(void* state);
+bool web_css_font_face_css_rule_identity(void* state, u64* identity);
+u8 web_css_font_face_status(void* state);
+void web_css_font_face_set_status(void* state, u8 status);
+FlatPtr web_css_font_face_family_name(void* state);
+bool web_css_font_face_unicode_ranges_include_any_of(void* state, FlatPtr text);
+FlatPtr web_css_font_face_descriptor(void* state, u8 descriptor);
+void web_css_font_face_set_descriptor(void* state, u8 descriptor, void const* value);
+void web_css_font_face_apply_descriptor(void* state, u8 descriptor, void const* value);
+bool web_css_font_face_has_urls(void* state);
+void web_css_font_face_set_urls(void* state, void const* src);
+void web_css_font_face_load_urls(void* state);
+void web_css_font_face_did_finish_loading_urls(void* state);
+void web_css_font_face_load_data(void* state, ReadonlyBytes data);
+void web_css_font_face_register_with_font_computer(void* state);
+void web_css_font_face_invalidate_font_display(void* state);
+void web_css_font_face_for_each_containing_set(void* state, void* context, void (*callback)(void*, void*));
+void web_css_font_face_did_join_set(void* state, void* set);
+void web_css_font_face_did_leave_set(void* state, void* set);
+}
 
 // The sources of a src value a font can load from.
 static Vector<FontLoader::Source> loadable_sources_from_style_value(StyleValue const& value)
 {
     Vector<FontLoader::Source> sources;
     auto add_source = [&](StyleValue const& source_value) {
-        auto const& font_source = source_value.as_font_source();
-        font_source.source().visit(
-            [&](FontSourceStyleValue::Local const& local) {
-                sources.append(string_from_style_value(local.name));
-            },
-            [&](URL const& url) {
-                // In order to avoid conflicts with the old WinIE style of @font-face, if there is no format specified,
-                // we check to see if the URL ends with .eot. We will not try to load those.
-                // This matches the behavior of other engines (Blink, WebKit).
-                auto format = font_source.format();
-                if (format.has_value() ? !font_format_is_supported(*format) : Utf16View { url.url() }.ends_with(".eot"sv))
-                    return;
-                sources.append(url);
-            });
+        auto const& font_source = *source_value.rust_style_value_data()->font_source._0;
+        if (font_source.is_local) {
+            sources.append(string_from_style_value(StyleValue::wrap_rust_child(font_source.local_name)));
+            return;
+        }
+        // In order to avoid conflicts with the old WinIE style of @font-face, if there is no format specified,
+        // we check to see if the URL ends with .eot. We will not try to load those.
+        // This matches the behavior of other engines (Blink, WebKit).
+        auto url = url_from_rust_data(font_source.url, font_source.url_type, font_source.url_modifiers);
+        if (font_source.has_format ? !font_format_is_supported(css_string_from_rust(&font_source.format)) : Utf16View { url.url() }.ends_with(".eot"sv))
+            return;
+        sources.append(move(url));
     };
 
     if (value.is_font_source()) {
@@ -87,31 +113,27 @@ static Utf16String serialize_style_value_to_utf16(StyleValue const& value)
     return value.to_utf16_string(SerializationMode::Normal);
 }
 
-struct FontFaceAttribute {
-    DescriptorID descriptor;
-    StringView name;
-};
-
-// The FontFace attributes, each of which reflects an @font-face descriptor.
-static constexpr Array<FontFaceAttribute, FontFaceState::attribute_count> font_face_attributes { {
-    { DescriptorID::FontFamily, "family"sv },
-    { DescriptorID::FontStyle, "style"sv },
-    { DescriptorID::FontWeight, "weight"sv },
-    { DescriptorID::FontWidth, "stretch"sv },
-    { DescriptorID::UnicodeRange, "unicodeRange"sv },
-    { DescriptorID::FontFeatureSettings, "featureSettings"sv },
-    { DescriptorID::FontVariationSettings, "variationSettings"sv },
-    { DescriptorID::FontDisplay, "display"sv },
-    { DescriptorID::AscentOverride, "ascentOverride"sv },
-    { DescriptorID::DescentOverride, "descentOverride"sv },
-    { DescriptorID::LineGapOverride, "lineGapOverride"sv },
-    { DescriptorID::SizeAdjust, "sizeAdjust"sv },
+// The descriptors that the attributes of a FontFace reflect, in the order of FontFaceDescriptor in
+// Bindings/Rust/src/css/font_face.rs.
+static constexpr Array<DescriptorID, FontFaceState::attribute_count> font_face_attributes { {
+    DescriptorID::FontFamily,
+    DescriptorID::FontStyle,
+    DescriptorID::FontWeight,
+    DescriptorID::FontWidth,
+    DescriptorID::UnicodeRange,
+    DescriptorID::FontFeatureSettings,
+    DescriptorID::FontVariationSettings,
+    DescriptorID::FontDisplay,
+    DescriptorID::AscentOverride,
+    DescriptorID::DescentOverride,
+    DescriptorID::LineGapOverride,
+    DescriptorID::SizeAdjust,
 } };
 
 static size_t attribute_index(DescriptorID descriptor)
 {
     for (size_t index = 0; index < font_face_attributes.size(); ++index) {
-        if (font_face_attributes[index].descriptor == descriptor)
+        if (font_face_attributes[index] == descriptor)
             return index;
     }
     VERIFY_NOT_REACHED();
@@ -145,72 +167,83 @@ static int compute_slope(StyleValue const& value)
     if (value.to_keyword() == Keyword::Auto || value.to_keyword() == Keyword::Normal)
         return 0;
 
-    return StyleComputer::compute_font_style(value)->as_font_style().to_font_slope();
+    return StyleComputer::font_slope(StyleComputer::compute_font_style(value));
 }
 
-static int compute_width(StyleValue const& value)
+static int compute_one_width(StyleValue const& value)
 {
     if (value.to_keyword() == Keyword::Auto || value.to_keyword() == Keyword::Normal)
         return 100;
 
-    return static_cast<int>(StyleComputer::compute_font_width(value)->as_percentage().raw_value());
+    // NB: Truncate as a matching key, after keeping the percentage within the range of int.
+    auto percentage = StyleComputer::compute_font_width(value)->as_percentage().raw_value();
+    return static_cast<int>(clamp(percentage, static_cast<double>(NumericLimits<int>::min()), static_cast<double>(NumericLimits<int>::max())));
 }
 
-static NonnullRefPtr<Core::Promise<NonnullRefPtr<Gfx::Typeface const>>> load_vector_font(ByteBuffer data)
+static int compute_width(StyleValue const& value)
 {
-    auto promise = Core::Promise<NonnullRefPtr<Gfx::Typeface const>>::construct();
+    if (!value.is_value_list())
+        return compute_one_width(value);
+    auto const& width_values = value.as_value_list().values();
+    if (width_values.size() == 1)
+        return compute_one_width(width_values[0]);
+    if (width_values.size() == 2) {
+        // FIXME: Match against the whole range. Until then, use the width of a normal face clamped into it.
+        auto first = compute_one_width(width_values[0]);
+        auto second = compute_one_width(width_values[1]);
+        return clamp(100, min(first, second), max(first, second));
+    }
+    return 100;
+}
 
+static Optional<FontWidthRange> compute_width_descriptor(StyleValue const& value)
+{
+    if (value.to_keyword() == Keyword::Auto)
+        return {};
+    auto width_of = [](StyleValue const& width) {
+        return static_cast<float>(StyleComputer::compute_font_width(width)->as_percentage().raw_value());
+    };
+    if (!value.is_value_list()) {
+        auto width = width_of(value);
+        return FontWidthRange { width, width };
+    }
+    auto const& width_values = value.as_value_list().values();
+    if (width_values.size() == 1) {
+        auto width = width_of(width_values[0]);
+        return FontWidthRange { width, width };
+    }
+    if (width_values.size() == 2) {
+        auto first = width_of(width_values[0]);
+        auto second = width_of(width_values[1]);
+        return FontWidthRange { min(first, second), max(first, second) };
+    }
+    return {};
+}
+
+static void load_vector_font(ByteBuffer data, Function<void(ErrorOr<NonnullRefPtr<Gfx::Typeface const>>)> on_complete)
+{
     if (!requires_off_thread_vector_font_preparation(data)) {
-        auto result = try_load_vector_font(data);
-        if (result.is_error()) {
-            promise->reject(result.release_error());
-            return promise;
-        }
-
-        promise->resolve(result.release_value());
-        return promise;
+        on_complete(try_load_vector_font(data));
+        return;
     }
 
-    prepare_vector_font_data_off_thread(move(data), [promise](auto prepared_font_data) {
+    prepare_vector_font_data_off_thread(move(data), [on_complete = move(on_complete)](auto prepared_font_data) {
         if (prepared_font_data.is_error()) {
-            promise->reject(prepared_font_data.release_error());
+            on_complete(prepared_font_data.release_error());
             return;
         }
-
-        auto prepared = prepared_font_data.release_value();
-        auto result = Gfx::Typeface::try_load_from_anonymous_buffer(move(prepared));
-        if (result.is_error()) {
-            promise->reject(result.release_error());
-            return;
-        }
-
-        promise->resolve(result.release_value());
+        on_complete(Gfx::Typeface::try_load_from_anonymous_buffer(prepared_font_data.release_value()));
     });
-
-    return promise;
 }
-
-GC_DEFINE_ALLOCATOR(FontFace);
 
 GC::Ref<FontFace> FontFace::create(FontFaceState& state)
 {
-    return GC::Heap::the().allocate<FontFace>(state);
+    return *static_cast<FontFace*>(web_font_face_create(&state));
 }
 
-GC::Ref<FontFace> FontFace::create_for_constructor(JS::Object& global, Utf16String family, FontFaceSource source, Bindings::FontFaceDescriptors const& descriptors)
+FontFaceState& FontFace::state() const
 {
-    return FontFaceState::create_for_constructor(global, move(family), move(source), descriptors);
-}
-
-FontFace::FontFace(FontFaceState& state)
-    : m_state(state)
-{
-}
-
-void FontFace::visit_edges(GC::Cell::Visitor& visitor)
-{
-    Base::visit_edges(visitor);
-    visitor.visit(m_state);
+    return *static_cast<FontFaceState*>(web_font_face_state(const_cast<FontFace*>(this)));
 }
 
 FontFace& FontFaceState::cssom_font_face() const
@@ -227,164 +260,26 @@ GC::Ref<GC::HeapVector<NonnullRefPtr<FontFaceState>>> FontFaceState::keep_alive_
     return root;
 }
 
-static void resolve_font_face_promise(JS::Realm& realm, WebIDL::Promise const& promise, FontFaceState& font_face)
+NonnullRefPtr<FontFaceState> FontFaceState::create(HTML::EnvironmentSettingsObject& environment)
 {
-    WebIDL::resolve_promise(promise, Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, GC::Ref { font_face.cssom_font_face() }));
-}
-
-// https://drafts.csswg.org/css-font-loading/#font-face-constructor
-GC::Ref<FontFace> FontFaceState::create_for_constructor(JS::Object& relevant_global_object, Utf16String family, FontFaceSource source, Bindings::FontFaceDescriptors const& descriptors)
-{
-    auto& global_scope = HTML::relevant_window_or_worker_global_scope(relevant_global_object);
-    auto& environment = HTML::relevant_settings_object(global_scope);
-    auto& vm = relevant_global_object.vm();
-
-    // 1. Let font face be a fresh FontFace object. Set font face’s status attribute to "unloaded",
-    //    Set its internal [[FontStatusPromise]] slot to a fresh pending Promise object.
-    // NB: The state's GC edges are only visited through an owner, so create its FontFace before anything that the GC
-    //     could collect is stored in the state.
-    auto font_face = adopt_ref(*new FontFaceState(GC::Ref { environment }));
-    GC::Ref cssom_font_face = font_face->cssom_font_face();
-    font_face->m_font_status_promise = WebIDL::create_promise_for(environment);
-
-    //    Parse the family argument, and the members of the descriptors argument,
-    //    according to the grammars of the corresponding descriptors of the CSS @font-face rule.
-    //    If the source argument is a CSSOMString, parse it according to the grammar of the CSS src descriptor of the @font-face rule.
-    //    If any of them fail to parse correctly, reject font face’s [[FontStatusPromise]] with a DOMException named "SyntaxError",
-    //    set font face’s corresponding attributes to the empty string, and set font face’s status attribute to "error".
-    //    Otherwise, set font face’s corresponding attributes to the serialization of the parsed values.
-
-    Parser::ParsingParams parsing_params {};
-    auto try_set_descriptor = [&](DescriptorID descriptor_id, Utf16String const& string) {
-        auto result = parse_css_descriptor(parsing_params, AtRuleID::FontFace, DescriptorNameAndID::from_id(descriptor_id), string.utf16_view());
-        if (!result) {
-            font_face->reject_status_promise(WebIDL::SyntaxError::create(Utf16String::formatted("FontFace constructor: Invalid {}", to_string(descriptor_id))));
-            return;
-        }
-        font_face->apply_descriptor(descriptor_id, *result);
-    };
-    try_set_descriptor(DescriptorID::FontFamily, family);
-    try_set_descriptor(DescriptorID::FontStyle, descriptors.style);
-    try_set_descriptor(DescriptorID::FontWeight, descriptors.weight);
-    try_set_descriptor(DescriptorID::FontWidth, descriptors.width.value_or(descriptors.stretch));
-    try_set_descriptor(DescriptorID::UnicodeRange, descriptors.unicode_range);
-    try_set_descriptor(DescriptorID::FontFeatureSettings, descriptors.feature_settings);
-    try_set_descriptor(DescriptorID::FontVariationSettings, descriptors.variation_settings);
-    try_set_descriptor(DescriptorID::FontDisplay, descriptors.display);
-    try_set_descriptor(DescriptorID::AscentOverride, descriptors.ascent_override);
-    try_set_descriptor(DescriptorID::DescentOverride, descriptors.descent_override);
-    try_set_descriptor(DescriptorID::LineGapOverride, descriptors.line_gap_override);
-    try_set_descriptor(DescriptorID::SizeAdjust, descriptors.size_adjust);
-    RefPtr<StyleValue const> parsed_source;
-    if (auto* source_string = source.get_pointer<Utf16String>()) {
-        parsed_source = parse_css_descriptor(parsing_params, AtRuleID::FontFace, DescriptorNameAndID::from_id(DescriptorID::Src), source_string->utf16_view());
-        if (!parsed_source) {
-            font_face->reject_status_promise(WebIDL::SyntaxError::create(Utf16String::formatted("FontFace constructor: Invalid {}", to_string(DescriptorID::Src))));
-        }
-    }
-    //    Return font face. If font face’s status is "error", terminate this algorithm;
-    //    otherwise, complete the rest of these steps asynchronously.
-    // FIXME: Do the rest of this asynchronously.
-    if (font_face->status() == FontFaceLoadStatus::Error)
-        return cssom_font_face;
-
-    // 2. If the source argument was a CSSOMString, set font face’s internal [[Urls]] slot to the string.
-    //    If the source argument was a BinaryData, set font face’s internal [[Data]] slot to the passed argument.
-    if (source.has<Utf16String>()) {
-        font_face->m_urls = loadable_sources_from_style_value(*parsed_source);
-    } else {
-        auto& maybe_buffer = source.get<ErrorOr<ByteBuffer>>();
-        if (maybe_buffer.is_error()) {
-            VERIFY(maybe_buffer.error().code() == ENOMEM);
-            auto throw_completion = vm.throw_completion<JS::InternalError>(vm.error_message(JS::VM::ErrorMessage::OutOfMemory));
-            font_face->reject_status_promise(move(throw_completion));
-        } else {
-            font_face->m_binary_data = maybe_buffer.release_value();
-        }
-    }
-
-    if (font_face->m_binary_data.is_empty() && font_face->m_urls.is_empty())
-        font_face->reject_status_promise(WebIDL::SyntaxError::create("FontFace constructor: Invalid font source"_utf16));
-
-    // 3. If font face’s [[Data]] slot is not null, queue a task to run the following steps synchronously:
-    if (font_face->m_binary_data.is_empty())
-        return cssom_font_face;
-
-    HTML::queue_global_task(HTML::Task::Source::FontLoading, font_face->task_global_object(), GC::create_function(GC::Heap::the(), GC::captures(font_face->keep_alive_during_load()), [](auto& font_root) {
-        auto font_face = font_root->elements().first();
-        HTML::TemporaryExecutionContext context(*font_face->m_environment, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
-        // 1.  Set font face’s status attribute to "loading".
-        font_face->m_status = FontFaceLoadStatus::Loading;
-
-        // 2. For each FontFaceSet font face is in:
-        for (auto& font_face_set : font_face->m_containing_sets) {
-            // 1. If the FontFaceSet’s [[LoadingFonts]] list is empty, switch the FontFaceSet to loading.
-            // 2. Append font face to the FontFaceSet’s [[LoadingFonts]] list.
-            font_face_set->font_started_loading(*font_face);
-        }
-
-        // 3. Asynchronously, attempt to parse the data in it as a font.
-        //    When this is completed, successfully or not, queue a task to run the following steps synchronously:
-        font_face->m_font_load_promise = load_vector_font(move(font_face->m_binary_data));
-
-        font_face->m_font_load_promise->when_resolved([font_root = GC::make_root(font_face->keep_alive_during_load())](auto const& vector_font) -> ErrorOr<void> {
-            auto font = font_root->elements().first();
-            HTML::queue_global_task(HTML::Task::Source::FontLoading, font->task_global_object(), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *font_root }, vector_font), [](auto& font_root, auto& vector_font) {
-                auto font = font_root->elements().first();
-                HTML::TemporaryExecutionContext context(*font->m_environment, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
-                // 1. If the load was successful, font face now represents the parsed font;
-                //    fulfill font face’s [[FontStatusPromise]] with font face, and set its status attribute to "loaded".
-
-                // FIXME: Are we supposed to set the properties of the FontFace based on the loaded vector font?
-                font->set_parsed_font(vector_font);
-                font->m_status = FontFaceLoadStatus::Loaded;
-                auto& realm = font->m_environment->realm();
-                if (font->m_font_status_promise)
-                    resolve_font_face_promise(realm, *font->m_font_status_promise, *font);
-
-                if (auto font_computer = font->font_computer(); font_computer.has_value())
-                    font_computer->register_font_face(*font);
-
-                font->did_finish_loading_in_containing_sets(true);
-
-                font->m_font_load_promise = nullptr;
-            }));
-            return {};
-        });
-        font_face->m_font_load_promise->when_rejected([font_root = GC::make_root(font_face->keep_alive_during_load())](auto const& error) {
-            auto font = font_root->elements().first();
-            HTML::queue_global_task(HTML::Task::Source::FontLoading, font->task_global_object(), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *font_root }, Utf16String::formatted("Failed to load font: {}", error)), [](auto& font_root, auto& message) {
-                auto font = font_root->elements().first();
-                HTML::TemporaryExecutionContext context(*font->m_environment, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
-                // 2. Otherwise, reject font face’s [[FontStatusPromise]] with a DOMException named "SyntaxError"
-                //    and set font face’s status attribute to "error".
-                font->reject_status_promise(WebIDL::SyntaxError::create(message));
-
-                font->did_finish_loading_in_containing_sets(false);
-
-                font->m_font_load_promise = nullptr;
-            }));
-        });
-    }));
-
-    return cssom_font_face;
+    return adopt_ref(*new FontFaceState(GC::Ref { environment }));
 }
 
 // https://drafts.csswg.org/css-font-loading/#font-face-css-connection
-NonnullRefPtr<FontFaceState> FontFaceState::create_css_connected(JS::Realm& realm, u64 rule_identity, StyleSheetState& sheet)
+NonnullRefPtr<FontFaceState> FontFaceState::create_css_connected(HTML::EnvironmentSettingsObject& environment, u64 rule_identity, StyleSheetState& sheet)
 {
-    auto& global_scope = HTML::relevant_window_or_worker_global_scope(realm.global_object());
-    auto& environment = HTML::relevant_settings_object(global_scope);
     HTML::TemporaryExecutionContext execution_context { environment };
 
     auto font_face = adopt_ref(*new FontFaceState(environment));
 
     font_face->m_css_font_face_rule_identity = rule_identity;
     font_face->m_source_style_sheet = &sheet;
+    for (auto const* ancestor = &sheet; ancestor; ancestor = ancestor->parent_style_sheet())
+        font_face->m_is_from_injected_style_sheet |= ancestor->is_injected();
     font_face->reparse_connected_css_font_face_rule_descriptors();
 
     // NB: A change to the rule's src connects a new FontFace, so the sources stay the rule's for this one's lifetime.
-    if (auto src_value = font_face->connected_descriptors().descriptor(DescriptorNameAndID::from_id(DescriptorID::Src)))
+    if (auto src_value = font_face->connected_descriptors().descriptor(DescriptorID::Src))
         font_face->m_urls = loadable_sources_from_style_value(*src_value);
 
     sheet.set_css_connected_font_face(rule_identity, font_face);
@@ -395,9 +290,8 @@ NonnullRefPtr<FontFaceState> FontFaceState::create_css_connected(JS::Realm& real
 void FontFaceState::reparse_connected_css_font_face_rule_descriptors()
 {
     auto descriptors = connected_descriptors();
-    for (auto const& attribute : font_face_attributes) {
-        auto id = attribute.descriptor;
-        if (auto specified = descriptors.descriptor(DescriptorNameAndID::from_id(id))) {
+    for (auto id : font_face_attributes) {
+        if (auto specified = descriptors.descriptor(id)) {
             apply_descriptor(id, *specified);
             continue;
         }
@@ -462,9 +356,7 @@ void FontFaceState::visit_edges(GC::Cell::Visitor& visitor)
     ScopeGuard finish_visiting = [&] { m_visiting_edges = false; };
 
     visitor.visit(m_cssom_font_face.ptr());
-    visitor.visit(m_load_error);
     visitor.visit(m_environment);
-    visitor.visit(m_font_status_promise);
     visitor.visit(m_source_style_sheet);
     visitor.visit(m_font_loader);
     visitor.visit(m_font_download_timer);
@@ -472,58 +364,13 @@ void FontFaceState::visit_edges(GC::Cell::Visitor& visitor)
         visitor.visit(font_face_set);
 }
 
-JS::Object& FontFaceState::task_global_object() const
-{
-    return m_environment->global_object();
-}
-
-GC::Ref<WebIDL::Promise> FontFaceState::loaded() const
-{
-    if (!m_font_status_promise) {
-        auto& realm = m_environment->realm();
-        HTML::TemporaryExecutionContext context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-        m_font_status_promise = WebIDL::create_promise(realm);
-        if (m_status == FontFaceLoadStatus::Loaded)
-            resolve_font_face_promise(realm, *m_font_status_promise, const_cast<FontFaceState&>(*this));
-        else if (m_status == FontFaceLoadStatus::Error) {
-            VERIFY(m_load_error);
-            WebIDL::reject_promise_with_exception(realm, *m_font_status_promise, GC::Ref { *m_load_error });
-            WebIDL::mark_promise_as_handled(*m_font_status_promise);
-        }
-    }
-    return *m_font_status_promise;
-}
-
-void FontFaceState::reject_status_promise(WebIDL::Exception reason)
-{
-    if (m_status != FontFaceLoadStatus::Error) {
-        if (m_font_status_promise) {
-            WebIDL::reject_promise_with_exception(m_environment->realm(), *m_font_status_promise, move(reason));
-            WebIDL::mark_promise_as_handled(*m_font_status_promise);
-        } else {
-            m_load_error = reason.get<GC::Ref<WebIDL::DOMException>>();
-        }
-        m_status = FontFaceLoadStatus::Error;
-    }
-}
-
 Optional<FontComputer&> FontFaceState::font_computer() const
 {
     for (auto& font_face_set : m_containing_sets) {
-        if (auto font_computer = font_computer_for_font_source(font_face_set->relevant_settings_object().global_object()); font_computer.has_value())
+        if (auto font_computer = font_computer_for_font_source(font_face_set->relevant_settings_object()); font_computer.has_value())
             return font_computer;
     }
     return {};
-}
-
-// NB: Switching a FontFaceSet to loaded can run script that adds the font face to or deletes it from sets. Callers
-//     skip the sets it was deleted from.
-GC::RootVector<GC::Ref<FontFaceSet>> FontFaceState::containing_sets() const
-{
-    GC::RootVector<GC::Ref<FontFaceSet>> sets;
-    for (auto& font_face_set : m_containing_sets)
-        sets.append(font_face_set);
-    return sets;
 }
 
 ComputationContext FontFaceState::computation_context() const
@@ -581,7 +428,7 @@ Gfx::PendingFontState FontFaceState::resolve_for_rendering()
 
     // https://drafts.csswg.org/css-font-loading/#font-face-load
     // When this happens, they must act as if they had called the corresponding FontFace’s load() method described here.
-    load_for_style();
+    web_font_face_load(this);
 
     // At the moment the user agent first attempts to use a given downloaded font face on a page,
     // the font face's font download timer is started.
@@ -727,7 +574,10 @@ i64 FontFaceState::font_download_elapsed_time() const
 
 bool FontFaceState::has_pending_rendering() const
 {
-    return m_font_download_timer_start.has_value() && m_status == FontFaceLoadStatus::Loading && !m_font_display_failed;
+    return m_font_download_timer_start.has_value()
+        && !m_font_download_completed
+        && m_status == FontFaceLoadStatus::Loading
+        && !m_font_display_failed;
 }
 
 bool FontFaceState::is_pending_rendering_from_cache() const
@@ -754,18 +604,14 @@ void FontFaceState::set_parsed_font(RefPtr<Gfx::Typeface const> typeface)
     m_rendering_typeface->set(m_font_display_failed ? nullptr : m_parsed_font);
 }
 
-// https://drafts.csswg.org/css-font-loading/#fontface-interface
-WebIDL::ExceptionOr<void> FontFaceState::set_descriptor(DescriptorID descriptor, Utf16View string)
+void FontFaceState::set_descriptor(DescriptorID descriptor, StyleValue const& value)
 {
-    // On setting, parse the string according to the grammar for the corresponding @font-face descriptor.
-    // If it does not match the grammar, throw a SyntaxError; otherwise, set the attribute to the serialization of the
-    // parsed value.
-    auto value = parse_css_descriptor(Parser::ParsingParams(), AtRuleID::FontFace, DescriptorNameAndID::from_id(descriptor), string);
-    if (!value)
-        return WebIDL::SyntaxError::create(Utf16String::formatted("FontFace.{} setter: Invalid descriptor value", font_face_attributes[attribute_index(descriptor)].name));
-
-    if (m_css_font_face_rule_identity.has_value())
-        TRY(cssom_rule().descriptors()->set_property(to_string(descriptor), string, {}));
+    if (m_css_font_face_rule_identity.has_value()) {
+        auto& rule = cssom_rule();
+        flush_deferred_style_change_events_for_rule(rule);
+        RustDescriptorBlock { Parser::ValueParserFFI::rust_descriptor_block_retain(rule.native_rule().payload().descriptors) }.set(descriptor, value);
+        rule.handle_descriptor_change(descriptor == DescriptorID::Src, first_is_one_of(descriptor, DescriptorID::FontFamily, DescriptorID::FontStyle, DescriptorID::FontWeight, DescriptorID::FontWidth));
+    }
 
     auto registered_font_computer = [&] -> Optional<FontComputer&> {
         if (!should_be_registered_with_font_computer())
@@ -780,15 +626,14 @@ WebIDL::ExceptionOr<void> FontFaceState::set_descriptor(DescriptorID descriptor,
             font_computer->unregister_font_face(*this);
     }
 
-    apply_descriptor(descriptor, *value);
+    apply_descriptor(descriptor, value);
 
     if (auto font_computer = registered_font_computer(); font_computer.has_value()) {
         if (changes_matching_key)
             font_computer->register_font_face(*this);
-        else if (first_is_one_of(descriptor, DescriptorID::UnicodeRange, DescriptorID::SizeAdjust))
+        else if (first_is_one_of(descriptor, DescriptorID::UnicodeRange, DescriptorID::SizeAdjust, DescriptorID::AscentOverride, DescriptorID::DescentOverride, DescriptorID::LineGapOverride, DescriptorID::FontFeatureSettings, DescriptorID::FontVariationSettings))
             font_computer->did_load_font(m_family);
     }
-    return {};
 }
 
 void FontFaceState::apply_descriptor(DescriptorID descriptor, StyleValue const& value)
@@ -815,14 +660,17 @@ void FontFaceState::apply_descriptor(DescriptorID descriptor, StyleValue const& 
         break;
     case DescriptorID::FontWidth:
         m_cached_width = compute_width(*absolutized());
+        m_width_descriptor = compute_width_descriptor(*absolutized());
         break;
     case DescriptorID::UnicodeRange: {
         text = serialize_style_value_to_utf16(value);
         auto const& ranges = value.as_value_list().values();
         m_unicode_ranges.clear_with_capacity();
         m_unicode_ranges.ensure_capacity(ranges.size());
-        for (auto const& range : ranges)
-            m_unicode_ranges.unchecked_append(range->as_unicode_range().unicode_range());
+        for (auto const& range : ranges) {
+            auto const& data = range->rust_style_value_data()->unicode_range;
+            m_unicode_ranges.unchecked_append(Gfx::UnicodeRange(data.min_code_point, data.max_code_point));
+        }
         break;
     }
     case DescriptorID::SizeAdjust: {
@@ -832,6 +680,45 @@ void FontFaceState::apply_descriptor(DescriptorID descriptor, StyleValue const& 
             : computed_value->as_calculated().resolve_percentage({}).value().as_fraction();
         break;
     }
+    case DescriptorID::AscentOverride:
+    case DescriptorID::DescentOverride:
+    case DescriptorID::LineGapOverride: {
+        auto computed_value = absolutized();
+        Optional<float> fraction;
+        if (computed_value->is_percentage())
+            fraction = computed_value->as_percentage().percentage().as_fraction();
+        else if (computed_value->is_calculated())
+            fraction = computed_value->as_calculated().resolve_percentage({}).value().as_fraction();
+        // AD-HOC: A calc() that resolves to infinity would clamp to the largest value, but a metric that large has no
+        //         use, so an infinite or NaN override counts as normal.
+        if (fraction.has_value() && !isfinite(*fraction))
+            fraction = {};
+        auto& override = descriptor == DescriptorID::AscentOverride ? m_metrics_overrides.ascent
+            : descriptor == DescriptorID::DescentOverride           ? m_metrics_overrides.descent
+                                                                    : m_metrics_overrides.line_gap;
+        override = fraction;
+        break;
+    }
+    case DescriptorID::FontFeatureSettings:
+        text = serialize_style_value_to_utf16(value);
+        m_feature_settings.clear();
+        Parser::ValueParserFFI::rust_font_feature_settings(value.absolutized(computation_context())->rust_style_value_data(), &m_feature_settings, [](void* features, u32 tag, u32 setting) {
+            auto four_cc = Gfx::FourCC::from_u32(tag);
+            auto& feature_list = *static_cast<Gfx::ShapeFeatures*>(features);
+            // https://drafts.csswg.org/css-fonts-4/#font-feature-settings-prop
+            // If the same feature tag appears more than once, the value associated with the last appearance supersedes
+            // any previous value for that axis.
+            feature_list.remove_all_matching([&](auto const& feature) { return memcmp(feature.tag, four_cc.cc, 4) == 0; });
+            feature_list.append({ { four_cc.cc[0], four_cc.cc[1], four_cc.cc[2], four_cc.cc[3] }, setting });
+        });
+        break;
+    case DescriptorID::FontVariationSettings:
+        text = serialize_style_value_to_utf16(value);
+        m_variation_settings = {};
+        Parser::ValueParserFFI::rust_font_variation_axes(value.absolutized(computation_context())->rust_style_value_data(), &m_variation_settings, [](void* variations, u32 tag, double axis_value) {
+            static_cast<Gfx::FontVariationSettings*>(variations)->axes.set(Gfx::FourCC::from_u32(tag), axis_value);
+        });
+        break;
     case DescriptorID::FontDisplay:
         text = serialize_style_value_to_utf16(value);
         m_font_display = keyword_to_font_display(value.to_keyword()).value_or(FontDisplay::Auto);
@@ -843,46 +730,13 @@ void FontFaceState::apply_descriptor(DescriptorID descriptor, StyleValue const& 
     }
 }
 
-// https://drafts.csswg.org/css-font-loading/#dom-fontface-load
-GC::Ref<WebIDL::Promise> FontFaceState::load()
+void FontFaceState::set_urls(StyleValue const& src)
 {
-    load_for_style();
-    return loaded();
+    m_urls = loadable_sources_from_style_value(src);
 }
 
-void FontFaceState::load_for_style()
+void FontFaceState::load_urls()
 {
-    // OPTIMIZATION: Styling can initiate the load without exposing a FontFace or its promise.
-    //               load() materializes the promise when this algorithm is invoked from JavaScript.
-    //  1. Let font face be the FontFace object on which this method was called.
-    auto& font_face = *this;
-
-    // 2. If font face’s [[Urls]] slot is null, or its status attribute is anything other than "unloaded",
-    //    return font face’s [[FontStatusPromise]] and abort these steps.
-    if (font_face.m_urls.is_empty() || font_face.m_status != FontFaceLoadStatus::Unloaded)
-        return;
-
-    // 3. Otherwise, set font face’s status attribute to "loading", return font face’s [[FontStatusPromise]],
-    //    and continue executing the rest of this algorithm asynchronously.
-    m_status = FontFaceLoadStatus::Loading;
-
-    // AD-HOC: Switch the containing FontFaceSets to "loading" for URL-backed fonts too, mirroring the step the
-    //         constructor performs for BufferSource-backed fonts.
-    // Spec issue: https://github.com/w3c/csswg-drafts/issues/13235
-    {
-        HTML::TemporaryExecutionContext context(*m_environment, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
-        for (auto& font_face_set : m_containing_sets)
-            font_face_set->font_started_loading(*this);
-    }
-
-    // AD-HOC: The remaining steps run on the current task rather than truly async. So the fetch is observably in flight
-    //         by the time load() returns. Style computation depends on that: When computing a style wants a font
-    //         loaded, the in-flight fetch must engage the document-load-event delayer within the same task. Only the
-    //         fetch kickoff happens sync; the load operation itself, and the completion steps below, remain async.
-    // 4. Using the value of font face’s [[Urls]] slot, attempt to load a font as defined in [CSS-FONTS-3],
-    //     as if it was the value of a @font-face rule’s src descriptor.
-
-    // 5. When the load operation completes, successfully or not, queue a task to run the following steps synchronously:
     auto on_load = GC::create_function(GC::Heap::the(), GC::captures(keep_alive_during_load()), [](auto& font_root, RefPtr<Gfx::Typeface const> maybe_typeface) {
         auto& font = *font_root->elements().first();
         // NB: A resident typeface is available to synchronous layout immediately. Keep the
@@ -899,62 +753,14 @@ void FontFaceState::load_for_style()
             if (auto font_computer = font.font_computer(); font_computer.has_value())
                 font_computer->did_load_font(font.matching_key());
         }
-        HTML::queue_global_task(HTML::Task::Source::FontLoading, font.task_global_object(), GC::create_function(GC::Heap::the(), GC::captures(font_root, maybe_typeface), [](auto& font_root, auto& maybe_typeface) {
-            font_root->elements().first()->did_load(maybe_typeface);
-        }));
+        web_font_face_did_load_urls(&font, !maybe_typeface.is_null());
     });
 
-    if (auto font_computer = font_computer_for_font_source(m_environment->global_object()); font_computer.has_value()) {
+    if (auto font_computer = font_computer_for_font_source(*m_environment); font_computer.has_value()) {
         if (auto loader = font_computer->load_font_face(m_urls, m_source_style_sheet, move(on_load))) {
             m_font_loader = loader;
             loader->start_loading_next_source();
         }
-    }
-}
-
-void FontFaceState::did_load(RefPtr<Gfx::Typeface const> maybe_typeface)
-{
-    HTML::TemporaryExecutionContext context(*m_environment, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
-    // 1. If the attempt to load fails, reject font face’s [[FontStatusPromise]] with a DOMException whose name
-    //    is "NetworkError" and set font face’s status attribute to "error".
-    if (!maybe_typeface) {
-        // NB: reject_status_promise() also marks the promise as handled: A font that fails to load must not
-        //     surface an unhandled rejection on a page that never looks at the FontFace API.
-        reject_status_promise(WebIDL::NetworkError::create("Failed to load font"_utf16));
-        invalidate_font_display();
-
-        did_finish_loading_in_containing_sets(false);
-    }
-
-    // 2. Otherwise, font face now represents the loaded font; fulfill font face’s [[FontStatusPromise]] with font face
-    //    and set font face’s status attribute to "loaded".
-    else {
-        auto& realm = m_environment->realm();
-        set_parsed_font(maybe_typeface);
-        m_status = FontFaceLoadStatus::Loaded;
-        if (m_font_status_promise)
-            resolve_font_face_promise(realm, *m_font_status_promise, *this);
-
-        if (auto font_computer = this->font_computer(); font_computer.has_value())
-            font_computer->register_font_face(*this);
-
-        did_finish_loading_in_containing_sets(true);
-    }
-
-    m_font_loader = nullptr;
-}
-
-void FontFaceState::did_finish_loading_in_containing_sets(bool succeeded)
-{
-    // For each FontFaceSet font face is in:
-    for (auto& font_face_set : containing_sets()) {
-        if (!m_containing_sets.contains(font_face_set))
-            continue;
-
-        // 1. Add font face to the FontFaceSet’s [[LoadedFonts]] list, or to its [[FailedFonts]] list.
-        // 2. Remove font face from the FontFaceSet’s [[LoadingFonts]] list. If font was the last item in that list
-        //    (and so the list is now empty), switch the FontFaceSet to loaded.
-        font_face_set->font_finished_loading(*this, succeeded);
     }
 }
 
@@ -994,112 +800,185 @@ bool font_format_is_supported(Utf16View name)
     return font_format_is_supported_impl(name);
 }
 
-}
-
-// NB: The exports for the Rust bindings of FontFace, declared on the Rust side in
-//     Libraries/LibWeb/Bindings/Rust/src/css/font_face.rs.
-namespace Web::CSS {
-
-enum class FontFaceDescriptor : u8 {
-    Family,
-    Style,
-    Weight,
-    Stretch,
-    UnicodeRange,
-    FeatureSettings,
-    VariationSettings,
-    Display,
-    AscentOverride,
-    DescentOverride,
-    LineGapOverride,
-    SizeAdjust,
-};
-
-enum class FontFacePromise : u8 {
-    Load,
-    Loaded,
-};
-
-extern "C" {
-FlatPtr web_css_font_face_descriptor(JSObject* font_face_wrapper, FontFaceDescriptor);
-bool web_css_font_face_set_descriptor(DOM::RustFFI::HookException*, JSObject* font_face_wrapper, FontFaceDescriptor, FlatPtr value);
-u8 web_css_font_face_status(JSObject* font_face_wrapper);
-WebIDL::Promise* web_css_font_face_promise(JSObject* font_face_wrapper, FontFacePromise);
-}
-
-static FontFaceState& state_of(JSObject* font_face_wrapper)
+static FontFaceState& state_from_abi(void* state)
 {
-    return Bindings::impl_from<FontFace>(JS::HostABI::object_from_abi(font_face_wrapper))->state();
+    return *static_cast<FontFaceState*>(state);
 }
 
-static DescriptorID descriptor_id(FontFaceDescriptor descriptor)
+void* web_css_font_face_create_state(void* environment)
 {
-    switch (descriptor) {
-    case FontFaceDescriptor::Family:
-        return DescriptorID::FontFamily;
-    case FontFaceDescriptor::Style:
-        return DescriptorID::FontStyle;
-    case FontFaceDescriptor::Weight:
-        return DescriptorID::FontWeight;
-    case FontFaceDescriptor::Stretch:
-        return DescriptorID::FontWidth;
-    case FontFaceDescriptor::UnicodeRange:
-        return DescriptorID::UnicodeRange;
-    case FontFaceDescriptor::FeatureSettings:
-        return DescriptorID::FontFeatureSettings;
-    case FontFaceDescriptor::VariationSettings:
-        return DescriptorID::FontVariationSettings;
-    case FontFaceDescriptor::Display:
-        return DescriptorID::FontDisplay;
-    case FontFaceDescriptor::AscentOverride:
-        return DescriptorID::AscentOverride;
-    case FontFaceDescriptor::DescentOverride:
-        return DescriptorID::DescentOverride;
-    case FontFaceDescriptor::LineGapOverride:
-        return DescriptorID::LineGapOverride;
-    case FontFaceDescriptor::SizeAdjust:
-        return DescriptorID::SizeAdjust;
+    return &FontFaceState::create(*static_cast<HTML::EnvironmentSettingsObject*>(static_cast<GC::Cell*>(environment))).leak_ref();
+}
+
+void web_css_font_face_ref(void* state)
+{
+    state_from_abi(state).ref();
+}
+
+void web_css_font_face_unref(void* state)
+{
+    state_from_abi(state).unref();
+}
+
+void web_css_font_face_visit_edges(void* state, void* visitor)
+{
+    state_from_abi(state).visit_edges(*static_cast<GC::Cell::Visitor*>(visitor));
+}
+
+void* web_css_font_face_cssom_font_face(void* state)
+{
+    return &state_from_abi(state).cssom_font_face();
+}
+
+void* web_css_font_face_existing_cssom_font_face(void* state)
+{
+    return state_from_abi(state).existing_cssom_font_face().ptr();
+}
+
+void* web_css_font_face_relevant_settings_object(void* state)
+{
+    return static_cast<GC::Cell*>(&state_from_abi(state).relevant_settings_object());
+}
+
+bool web_css_font_face_is_css_connected(void* state)
+{
+    return state_from_abi(state).is_css_connected();
+}
+
+bool web_css_font_face_is_from_injected_style_sheet(void* state)
+{
+    return state_from_abi(state).is_from_injected_style_sheet();
+}
+
+bool web_css_font_face_css_rule_identity(void* state, u64* identity)
+{
+    auto rule_identity = state_from_abi(state).css_rule_identity();
+    if (!rule_identity.has_value())
+        return false;
+    *identity = *rule_identity;
+    return true;
+}
+
+u8 web_css_font_face_status(void* state)
+{
+    return to_underlying(state_from_abi(state).status());
+}
+
+void web_css_font_face_set_status(void* state, u8 status)
+{
+    state_from_abi(state).set_status(static_cast<FontFaceLoadStatus>(status));
+}
+
+FlatPtr web_css_font_face_family_name(void* state)
+{
+    return state_from_abi(state).family_name().to_utf16_string().into_raw();
+}
+
+bool web_css_font_face_unicode_ranges_include_any_of(void* state, FlatPtr raw_text)
+{
+    auto text = Utf16String::adopt_raw(raw_text);
+    auto const& ranges = state_from_abi(state).unicode_ranges();
+    for (auto code_point : text.utf16_view()) {
+        for (auto const& range : ranges) {
+            if (range.contains(code_point))
+                return true;
+        }
     }
-    VERIFY_NOT_REACHED();
+    return false;
 }
 
-FlatPtr web_css_font_face_descriptor(JSObject* font_face_wrapper, FontFaceDescriptor descriptor)
+FlatPtr web_css_font_face_descriptor(void* state, u8 descriptor)
 {
-    return Utf16String { state_of(font_face_wrapper).descriptor_text(descriptor_id(descriptor)) }.into_raw();
+    return Utf16String { state_from_abi(state).descriptor_text(font_face_attributes[descriptor]) }.into_raw();
 }
 
-bool web_css_font_face_set_descriptor(DOM::RustFFI::HookException* exception, JSObject* font_face_wrapper, FontFaceDescriptor descriptor, FlatPtr value)
+static NonnullRefPtr<StyleValue const> adopt_style_value(void const* value)
 {
-    auto string = Utf16String::from_raw(value);
-    auto result = state_of(font_face_wrapper).set_descriptor(descriptor_id(descriptor), string);
-    return DOM::completed_normally(*exception, result);
+    return StyleValue::adopt_rust_style_value_data(static_cast<StyleValueFFI::StyleValueData const*>(value));
 }
 
-u8 web_css_font_face_status(JSObject* font_face_wrapper)
+void web_css_font_face_set_descriptor(void* state, u8 descriptor, void const* value)
 {
-    switch (state_of(font_face_wrapper).status()) {
-    case FontFaceLoadStatus::Unloaded:
-        return 0;
-    case FontFaceLoadStatus::Loading:
-        return 1;
-    case FontFaceLoadStatus::Loaded:
-        return 2;
-    case FontFaceLoadStatus::Error:
-        return 3;
+    state_from_abi(state).set_descriptor(font_face_attributes[descriptor], adopt_style_value(value));
+}
+
+void web_css_font_face_apply_descriptor(void* state, u8 descriptor, void const* value)
+{
+    state_from_abi(state).apply_descriptor(font_face_attributes[descriptor], adopt_style_value(value));
+}
+
+bool web_css_font_face_has_urls(void* state)
+{
+    return state_from_abi(state).has_urls();
+}
+
+void web_css_font_face_set_urls(void* state, void const* src)
+{
+    state_from_abi(state).set_urls(adopt_style_value(src));
+}
+
+void web_css_font_face_load_urls(void* state)
+{
+    state_from_abi(state).load_urls();
+}
+
+void web_css_font_face_did_finish_loading_urls(void* state)
+{
+    state_from_abi(state).did_finish_loading_urls();
+}
+
+void web_css_font_face_load_data(void* state, ReadonlyBytes data)
+{
+    // NB: Copying the data fails only when out of memory.
+    load_vector_font(MUST(ByteBuffer::copy(data)), [font_root = GC::make_root(state_from_abi(state).keep_alive_during_load())](auto typeface_or_error) {
+        auto& font = *font_root->elements().first();
+        if (typeface_or_error.is_error()) {
+            web_font_face_did_load_data(&font, Utf16String::formatted("Failed to load font: {}", typeface_or_error.error()).into_raw());
+            return;
+        }
+        font.set_parsed_font(typeface_or_error.release_value());
+        web_font_face_did_load_data(&font, 0);
+    });
+}
+
+void web_css_font_face_register_with_font_computer(void* state)
+{
+    auto& font_face = state_from_abi(state);
+    if (auto font_computer = font_face.font_computer(); font_computer.has_value())
+        font_computer->register_font_face(font_face);
+}
+
+void web_css_font_face_invalidate_font_display(void* state)
+{
+    state_from_abi(state).invalidate_font_display();
+}
+
+void web_css_font_face_for_each_containing_set(void* state, void* context, void (*callback)(void*, void*))
+{
+    for (auto& set : state_from_abi(state).containing_sets())
+        callback(context, set.ptr());
+}
+
+void web_css_font_face_did_join_set(void* state, void* raw_set)
+{
+    auto& font_face = state_from_abi(state);
+    auto& set = *static_cast<FontFaceSet*>(raw_set);
+    font_face.add_to_set(set);
+    if (font_face.should_be_registered_with_font_computer()) {
+        if (auto font_computer = font_computer_for_font_source(set.relevant_settings_object()); font_computer.has_value())
+            font_computer->register_font_face(font_face);
     }
-    VERIFY_NOT_REACHED();
 }
 
-WebIDL::Promise* web_css_font_face_promise(JSObject* font_face_wrapper, FontFacePromise promise)
+void web_css_font_face_did_leave_set(void* state, void* raw_set)
 {
-    auto& state = state_of(font_face_wrapper);
-    switch (promise) {
-    case FontFacePromise::Load:
-        return state.load().ptr();
-    case FontFacePromise::Loaded:
-        return state.loaded().ptr();
+    auto& font_face = state_from_abi(state);
+    auto& set = *static_cast<FontFaceSet*>(raw_set);
+    if (font_face.should_be_registered_with_font_computer()) {
+        if (auto font_computer = font_computer_for_font_source(set.relevant_settings_object()); font_computer.has_value())
+            font_computer->unregister_font_face(font_face);
     }
-    VERIFY_NOT_REACHED();
+    font_face.remove_from_set(set);
 }
 
 }

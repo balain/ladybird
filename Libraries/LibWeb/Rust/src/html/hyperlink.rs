@@ -45,23 +45,30 @@ use crate::dom::rare_extras::rare_extras;
 use crate::dom::rooted_nodes::with_rooted_node_list;
 use crate::dom::strings::BorrowedString;
 use crate::dom::strings::StringField;
-use crate::dom::strings::units_equal_ascii;
 use crate::dom::trace::WrappableMember;
+use crate::dom::tree::for_each_shadow_including_descendant;
+use crate::html::body::changed_attribute_value;
 use crate::html::microsyntaxes::code_units;
 use crate::html::microsyntaxes::parse_list_of_floating_point_numbers;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::html::presentational_hints::equals_ignoring_case;
+use crate::layout::node_data::NodeSlotId;
+use crate::layout::row_reads::RowIdentities;
+use crate::painting::image_map_areas::{AreaCoverage, AreaShape, PublishedImageMapArea};
+use crate::painting::paint_changes::publish_image_map_areas;
+use crate::render_state::BegunRead;
+use crate::render_state::DocumentHost;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
-/// The href attribute, a short string, which is its own interned string.
-const HREF: usize = ak::utf16_short_string_raw("href").expect("href is a short string");
-/// The xlink prefix, a short string, which is its own interned string.
-const XLINK: usize = ak::utf16_short_string_raw("xlink").expect("xlink is a short string");
+/// The raw word of the interned string of the href attribute.
+const HREF: usize = ak::fly_string_raw!("href");
+/// The raw word of the interned string of the xlink prefix.
+const XLINK: usize = ak::fly_string_raw!("xlink");
 /// https://infra.spec.whatwg.org/#xlink-namespace
-const XLINK_NAMESPACE: &str = "http://www.w3.org/1999/xlink";
+pub(crate) const XLINK_NAMESPACE: &str = "http://www.w3.org/1999/xlink";
 
 /// The url of an element that creates hyperlinks, and whether setting it invalidates style.
 pub(crate) struct HyperlinkUrl {
@@ -241,7 +248,7 @@ fn as_element<'a>(main_thread: &'a MainThread<'_>, element: NodeRef) -> Element<
 }
 
 /// The value of the xlink:href attribute of `element`, its href attribute in the XLink namespace.
-fn xlink_href_value(element: Element<'_>) -> Option<&StringField> {
+pub(crate) fn xlink_href_value(element: Element<'_>) -> Option<&StringField> {
     element
         .attributes()
         .iter()
@@ -249,10 +256,39 @@ fn xlink_href_value(element: Element<'_>) -> Option<&StringField> {
             attribute
                 .name()
                 .namespace()
-                .is_some_and(|namespace| units_equal_ascii(namespace.units(), XLINK_NAMESPACE))
-                && units_equal_ascii(attribute.name().local_name().units(), "href")
+                .is_some_and(|namespace| namespace.raw_identity() == crate::namespace::XLINK.raw_identity())
+                && attribute.name().local_name().raw_identity() == ak::fly_string_raw!("href")
         })
         .map(|attribute| attribute.value())
+}
+
+/// The value of the href attribute of `element`, or of its xlink:href attribute if it has none.
+pub(crate) fn href_or_xlink_href_value(element: Element<'_>) -> Option<&StringField> {
+    attribute_in_no_namespace(element, ak::fly_string_raw!("href")).or_else(|| xlink_href_value(element))
+}
+
+/// The href that the SVG element `element` has after its href attribute `name` changed, or None if the change is ignored.
+// https://svgwg.org/svg2-draft/linking.html#XLinkRefAttrs
+pub(crate) fn svg_href_after_change(
+    main_thread: &MainThread<'_>,
+    element: NodeRef,
+    name: &QualifiedNameImpl,
+) -> Option<Option<ak::Utf16String>> {
+    // For backwards compatibility, elements with an ‘href’ attribute also recognize an ‘href’ attribute in the XLink
+    // namespace. When the ‘href’ attribute is present in both the XLink namespace and without a namespace, the value of
+    // the attribute without a namespace shall be used. The attribute in the XLink namespace shall be ignored.
+    let element_view = as_element(main_thread, element);
+    let Some(namespace) = name.namespace() else {
+        return Some(href_or_xlink_href_value(element_view).map(|value| value.to_utf16_string()));
+    };
+    if namespace.raw_identity() == crate::namespace::XLINK.raw_identity()
+        && attribute_in_no_namespace(element_view, ak::fly_string_raw!("href")).is_some()
+    {
+        return None;
+    }
+    Some(changed_attribute_value(main_thread, element, name, |value| {
+        value.to_utf16_string()
+    }))
 }
 
 /// The value of the attribute of `element` that its url comes from: its href attribute, or for an SVG a element without
@@ -260,16 +296,16 @@ fn xlink_href_value(element: Element<'_>) -> Option<&StringField> {
 fn href_value<'a>(main_thread: &'a MainThread<'_>, element: NodeRef) -> Option<&'a StringField> {
     let element_view = as_element(main_thread, element);
     if element.class_id() != NodeClassId::SVGAElement {
-        return attribute(element_view, "href");
+        return attribute(element_view, ak::fly_string_raw!("href"));
     }
     // AD-HOC: The URL of an SVG a element comes from its href attribute, or from the deprecated xlink:href attribute if
     //         href is absent, so that the HyperlinkElementUtils members agree with the link the element follows.
-    attribute_in_no_namespace(element_view, "href").or_else(|| xlink_href_value(element_view))
+    href_or_xlink_href_value(element_view)
 }
 
 /// Whether `element` has an href attribute, which an a or area element needs to create a hyperlink.
 fn has_href_attribute(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
-    attribute(as_element(main_thread, element), "href").is_some()
+    attribute(as_element(main_thread, element), ak::fly_string_raw!("href")).is_some()
 }
 
 /// https://html.spec.whatwg.org/multipage/links.html#concept-hyperlink-url-set
@@ -331,10 +367,15 @@ fn update_href(main_thread: &mut MainThread<'_>, element: NodeRef) {
     //         attribute is present, in which case that attribute is written instead.
     if element.class_id() == NodeClassId::SVGAElement {
         let element_view = as_element(main_thread, element);
-        if attribute(element_view, "href").is_none() && xlink_href_value(element_view).is_some() {
-            let namespace =
-                ak::Utf16FlyString::from_utf16_string(&ak::Utf16String::from_ascii(XLINK_NAMESPACE.as_bytes()));
-            set_an_attribute_value(main_thread, element, HREF, serialized, XLINK, namespace.raw_identity());
+        if attribute(element_view, ak::fly_string_raw!("href")).is_none() && xlink_href_value(element_view).is_some() {
+            set_an_attribute_value(
+                main_thread,
+                element,
+                HREF,
+                serialized,
+                XLINK,
+                crate::namespace::XLINK.raw_identity(),
+            );
             return;
         }
     }
@@ -384,7 +425,7 @@ pub(crate) fn href(main_thread: &mut MainThread<'_>, element: NodeRef) -> ak::Ut
 
     // 3. If url is null and this element has no href content attribute, return the empty string.
     // 4. Otherwise, if url is null, return this element's href content attribute's value.
-    attribute(as_element(main_thread, element), "href")
+    attribute(as_element(main_thread, element), ak::fly_string_raw!("href"))
         .map(StringField::to_utf16_string)
         .unwrap_or_default()
 }
@@ -764,10 +805,26 @@ pub(crate) fn text(main_thread: &MainThread<'_>, anchor: NodeRef) -> ak::Utf16St
 /// https://html.spec.whatwg.org/multipage/text-level-semantics.html#dom-a-text
 pub(crate) fn set_text(main_thread: &mut MainThread<'_>, anchor: NodeRef, value: &ak::Utf16String) {
     // The text attribute's setter must string replace all with the given value within this element.
-    // SAFETY: The string lives for the call.
-    let value = unsafe { BorrowedString::from_raw(value.raw_identity()) };
+    let value = BorrowedString::of(value);
     // SAFETY: The list lives for the call.
     unsafe { with_rooted_node_list(|list| string_replace_all(main_thread, anchor, value, list)) };
+}
+
+/// The attribute change steps of an SVG a element.
+pub(crate) fn svg_a_attribute_change_steps(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    name: &QualifiedNameImpl,
+    _old_value: Option<BorrowedString>,
+    _value_changed: bool,
+) {
+    if name.local_name().raw_identity() == ak::fly_string_raw!("href")
+        && name
+            .namespace()
+            .is_none_or(|namespace| namespace.raw_identity() == crate::namespace::XLINK.raw_identity())
+    {
+        href_attribute_changed(main_thread, element);
+    }
 }
 
 /// The attribute change steps of an a or area element.
@@ -778,21 +835,35 @@ pub(crate) fn attribute_change_steps(
     _old_value: Option<BorrowedString>,
     _value_changed: bool,
 ) {
-    let local_name = name.local_name().units();
-    if units_equal_ascii(local_name, "href") {
+    let local_name = name.local_name().raw_identity();
+    if local_name == ak::fly_string_raw!("href") {
         href_attribute_changed(main_thread, element);
     } else if name.namespace().is_none()
-        && units_equal_ascii(local_name, "rel")
+        && local_name == ak::fly_string_raw!("rel")
         && let Some(list) = hyperlink_core(element).rel_list.get()
     {
         hooks::dom_token_list_attribute_changed(main_thread, list);
     }
     if element.class_id() == NodeClassId::HTMLAreaElement
-        && (units_equal_ascii(local_name, "coords") || units_equal_ascii(local_name, "shape"))
+        && (local_name == ak::fly_string_raw!("coords") || local_name == ak::fly_string_raw!("shape"))
     {
         hooks::area_shape_changed(main_thread, element);
-        hooks::image_map_areas_need_publication(main_thread, element.document());
+        element
+            .read(main_thread)
+            .document_core()
+            .set_image_map_areas_need_publication();
     }
+}
+
+/// Whether `element` creates a hyperlink: an a, area or MathML a element with an href attribute.
+/// https://html.spec.whatwg.org/multipage/links.html#hyperlink
+pub(crate) fn creates_a_hyperlink(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
+    // NB: The href attribute on a and area elements is not required; when those elements do not have href attributes
+    //     they do not create hyperlinks.
+    matches!(
+        element.class_id(),
+        NodeClassId::HTMLAnchorElement | NodeClassId::HTMLAreaElement | NodeClassId::MathMLAnchorElement
+    ) && has_href_attribute(main_thread, element)
 }
 
 /// Whether `element`, an element that creates hyperlinks, has activation behavior: an a, area or MathML a element has
@@ -833,9 +904,20 @@ fn activate_the_hyperlink(
         return;
     }
 
-    // AD-HOC: Do not activate the element for clicks with the ctrl/cmd modifier present. This lets the browser process
-    //         open the link in a new tab.
-    if facts.is_mouse_event && facts.platform_ctrl_key {
+    // AD-HOC: Do not activate the element for clicks of the user with the ctrl/cmd modifier present. This lets the
+    //         browser process open the link in a new tab.
+    // INTEROP: Other browsers open the link in a new tab for such a click that script dispatched, as a popup that
+    //          script opens, so it is followed as if it had target="_blank" and rel="noopener". That tab opens in the
+    //          background for the same modifier keys as the user's own click, but only if script of another world
+    //          dispatched the click, or the page handles such a click of the user.
+    let in_new_top_level_traversable = if !(facts.is_mouse_event && facts.platform_ctrl_key) {
+        hooks::InNewTopLevelTraversable::No
+    } else if facts.opens_in_background_tab {
+        hooks::InNewTopLevelTraversable::InBackground
+    } else {
+        hooks::InNewTopLevelTraversable::InForeground
+    };
+    if in_new_top_level_traversable != hooks::InNewTopLevelTraversable::No && event.is_trusted() {
         return;
     }
 
@@ -847,7 +929,7 @@ fn activate_the_hyperlink(
         && event
             .target_node()
             .filter(|target| target.class_id() == NodeClassId::HTMLImageElement)
-            .is_some_and(|target| attribute(as_element(main_thread, target), "ismap").is_some())
+            .is_some_and(|target| attribute(as_element(main_thread, target), ak::fly_string_raw!("ismap")).is_some())
     {
         // 1. Let x and y be 0.
         // 2. If event's isTrusted attribute is initialized to true, then set x to the distance in CSS pixels from the
@@ -879,110 +961,177 @@ fn activate_the_hyperlink(
     // 6. If element has a download attribute, or if the user has expressed a preference to download the hyperlink,
     //    then download the hyperlink created by element with hyperlinkSuffix set to hyperlinkSuffix and
     //    userInvolvement set to userInvolvement.
-    if attribute(as_element(main_thread, element), "download").is_some() {
+    if attribute(as_element(main_thread, element), ak::fly_string_raw!("download")).is_some() {
         hooks::download_the_hyperlink(main_thread, element, hyperlink_suffix.as_ref(), user_involvement);
         return;
     }
 
     // 7. Otherwise, follow the hyperlink created by element with hyperlinkSuffix set to hyperlinkSuffix and
     //    userInvolvement set to userInvolvement.
-    hooks::follow_the_hyperlink(main_thread, element, hyperlink_suffix.as_ref(), user_involvement);
+    hooks::follow_the_hyperlink(
+        main_thread,
+        element,
+        hyperlink_suffix.as_ref(),
+        user_involvement,
+        in_new_top_level_traversable,
+    );
 }
 
 /// The states of the shape attribute of an area element, in the order painting::image_map_areas::AreaShape::from_raw()
 /// reads them.
 /// https://html.spec.whatwg.org/multipage/image-maps.html#attr-area-shape
-#[derive(Clone, Copy)]
-#[repr(u8)]
-enum ShapeState {
-    Circle,
-    Default,
-    Polygon,
-    Rectangle,
-}
-
 /// The state of the shape attribute of `area`, an area element.
 /// https://html.spec.whatwg.org/multipage/image-maps.html#attr-area-shape
-fn shape_state(area: Element<'_>) -> ShapeState {
+fn shape_state(area: Element<'_>) -> AreaShape {
     // The shape attribute is an enumerated attribute with the following keywords and states:
     // circle, circ: Circle state
     // default: Default state
     // poly, polygon: Polygon state
     // rect, rectangle: Rectangle state
-    if let Some(shape) = attribute(area, "shape") {
+    if let Some(shape) = attribute(area, ak::fly_string_raw!("shape")) {
         let shape = shape.units();
         if equals_ignoring_case(shape, "circle") || equals_ignoring_case(shape, "circ") {
-            return ShapeState::Circle;
+            return AreaShape::Circle;
         }
         if equals_ignoring_case(shape, "default") {
-            return ShapeState::Default;
+            return AreaShape::Default;
         }
         if equals_ignoring_case(shape, "poly") || equals_ignoring_case(shape, "polygon") {
-            return ShapeState::Polygon;
+            return AreaShape::Polygon;
         }
     }
 
     // The attribute's missing value default and invalid value default are both the rectangle state.
-    ShapeState::Rectangle
+    AreaShape::Rectangle
 }
 
-/// Hands the area elements of the image map `map` to `on_area`, with `context`, in tree order: each with its style node,
-/// the state of its shape attribute, and its coords. The image whose map lists an area carries its shape, as an area is
-/// never rendered.
+/// Publishes the area elements of the image map `map`, or none where there is no map, onto the row of the image
+/// `node`, in tree order: each with its style node, and the shape its shape attribute and coords give it. The image
+/// whose map lists an area carries its shape, as an area is never rendered.
 /// https://html.spec.whatwg.org/multipage/image-maps.html#image-map-processing-model
+///
+/// NB: The areas of the map of an image with a box have style nodes.
+fn publish_image_map_areas_of_map(
+    main_thread: &MainThread<'_>,
+    host: &DocumentHost,
+    node: NodeSlotId,
+    map: Option<NodeRef>,
+) {
+    let mut areas = Vec::new();
+    if let Some(map) = map {
+        // 3. Otherwise, the user agent must collect all the area elements that are descendants of the map. Let areas
+        //    be that list.
+        let mut current = map.next_in_subtree(map);
+        while let Some(node) = current {
+            current = node.next_in_subtree(map);
+            if node.class_id() != NodeClassId::HTMLAreaElement {
+                continue;
+            }
+            let area = as_element(main_thread, node);
+            // 2. Use the rules for parsing a list of floating-point numbers to parse the element's coords attribute,
+            //    if it is present, and let the coords list be the result. If the attribute is absent, let the coords
+            //    list be the empty list.
+            let coords = attribute(area, ak::fly_string_raw!("coords"))
+                .map(|value| parse_list_of_floating_point_numbers(&code_units(value.units())))
+                .unwrap_or_default();
+            let style_node = node
+                .read(main_thread)
+                .core()
+                .style_node_id()
+                .expect("the areas of the map of an image with a box have style nodes")
+                .raw();
+            areas.push(PublishedImageMapArea {
+                style_node,
+                coverage: AreaCoverage::new(shape_state(area), &coords),
+            });
+        }
+    }
+    publish_image_map_areas(host, node, areas);
+}
+
+/// Publishes the areas of the image map the img element `img` is associated with onto `node`, the row of its box,
+/// where it is associated with one. A row starts out with no areas.
 ///
 /// # Safety
 ///
-/// The map must be live, the areas of the map must have style nodes, `on_area` must leave the tree as it is, and the
-/// call must be made on the main thread.
+/// The img element must be live and have a box, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_for_each_image_map_area(
-    map: &NodeCell,
-    context: *mut c_void,
-    on_area: unsafe extern "C" fn(
-        context: *mut c_void,
-        style_node: u32,
-        shape: u8,
-        coords: *const f64,
-        coords_count: usize,
-    ),
+pub unsafe extern "C" fn rust_html_publish_associated_image_map_areas(
+    host: &DocumentHost,
+    node: NodeSlotId,
+    img: &NodeCell,
 ) {
     // SAFETY: Guaranteed by the caller.
     let main_thread = unsafe { main_thread() };
-    // SAFETY: The map is live.
-    let map = unsafe { NodeRef::from_cell(map, &main_thread) };
-    // 3. Otherwise, the user agent must collect all the area elements that are descendants of the map. Let areas be that
-    //    list.
-    let mut current = map.next_in_subtree(map);
-    while let Some(node) = current {
-        current = node.next_in_subtree(map);
-        if node.class_id() != NodeClassId::HTMLAreaElement {
-            continue;
-        }
-        let area = as_element(&main_thread, node);
-        // 2. Use the rules for parsing a list of floating-point numbers to parse the element's coords attribute, if it
-        //    is present, and let the coords list be the result. If the attribute is absent, let the coords list be the
-        //    empty list.
-        let coords = attribute(area, "coords")
-            .map(|value| parse_list_of_floating_point_numbers(&code_units(value.units())))
-            .unwrap_or_default();
-        let style_node = node
-            .read(&main_thread)
-            .core()
-            .style_node_id()
-            .expect("the areas of the map of an image with a box have style nodes")
-            .raw();
-        // SAFETY: The coords live for the call, which leaves the tree as it is.
-        unsafe {
-            on_area(
-                context,
-                style_node,
-                shape_state(area) as u8,
-                coords.as_ptr(),
-                coords.len(),
-            );
-        }
+    // SAFETY: Guaranteed by the caller.
+    let img = unsafe { NodeRef::from_cell(img, &main_thread) };
+    if let Some(map) = crate::html::image::associated_map_element(&main_thread, img) {
+        publish_image_map_areas_of_map(&main_thread, host, node, Some(map));
     }
+}
+
+/// The row of the box of `node`, as of every write `host` made, spending `read`, or none where it has none. It makes no
+/// layout node.
+pub(crate) fn row_of_box(
+    main_thread: &MainThread<'_>,
+    identities: &RowIdentities,
+    node: NodeRef,
+) -> Option<NodeSlotId> {
+    let style_node = node.read(main_thread).core().style_node_id()?;
+    identities
+        .bound_row(style_node)
+        .filter(|&row| identities.shell_facts(row).is_some())
+}
+
+// Which map an image is associated with is a hash-name reference resolved against the image's root, so any map or area
+// of the document can decide any image's areas and there is no smaller funnel than the document. The funnels only mark
+// the document, and this runs before the next hit test, after layout, so the association it reads is current and a
+// map that gains many areas is walked once. Nearly every page has no image map at all, and never marks it.
+/// Publishes the areas of the image maps of the images of `document`, whose host is `host`, onto the rows of their
+/// boxes, as of every write the host made, spending `read`, where the document is to publish them again.
+///
+/// # Safety
+///
+/// `host` must be the live document host of the live document `document`, and the call must be made on the main
+/// thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_publish_image_map_areas_if_needed(
+    document: &NodeCell,
+    host: &DocumentHost,
+    read: &BegunRead,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: Guaranteed by the caller.
+    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    publish_image_map_areas_if_needed(&main_thread, document, host, read);
+}
+
+/// See [`rust_html_publish_image_map_areas_if_needed`].
+pub(crate) fn publish_image_map_areas_if_needed(
+    main_thread: &MainThread<'_>,
+    document: NodeRef,
+    host: &DocumentHost,
+    read: &BegunRead,
+) {
+    if !document
+        .read(main_thread)
+        .document_core()
+        .take_image_map_areas_need_publication()
+    {
+        return;
+    }
+    let identities = host.row_identities(read);
+    for_each_shadow_including_descendant(document, &mut |node| {
+        if node.class_id() != NodeClassId::HTMLImageElement {
+            return;
+        }
+        // NB: Any box an image has answers for its map, including the one it takes when it renders as its alt text.
+        if let Some(row) = row_of_box(main_thread, &identities, node) {
+            let map = crate::html::image::associated_map_element(main_thread, node);
+            publish_image_map_areas_of_map(main_thread, host, row, map);
+        }
+    });
 }
 
 /// The href of `element`, an element that creates hyperlinks, as the href IDL attribute returns it, as a reference to

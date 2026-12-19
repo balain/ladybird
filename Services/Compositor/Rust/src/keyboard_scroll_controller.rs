@@ -22,6 +22,8 @@ pub struct KeyStep {
     pub keyboard_scroll_target: AsyncScrollNodeStableID,
     pub delta: FloatPoint,
     pub scrolls_to_extent: bool,
+    // Whether the step is a page, whose distance comes from the scrollport of the box it scrolls.
+    pub is_page_step: bool,
     pub snap_selection_intent: SnapSelectionStrategyType,
 }
 
@@ -131,6 +133,7 @@ impl KeyboardScrollController {
             keyboard_scroll_target: self.state.target.unwrap(),
             delta,
             scrolls_to_extent,
+            is_page_step: !scrolls_to_extent && !is_arrow,
             snap_selection_intent,
         })
     }

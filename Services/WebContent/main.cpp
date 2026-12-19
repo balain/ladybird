@@ -20,19 +20,23 @@
 #include <LibCore/StatsLog.h>
 #include <LibCore/System.h>
 #include <LibCore/TimeZone.h>
+#if defined(AK_OS_LINUX)
+#    include <LibCore/Zygote.h>
+#endif
 #include <LibCrypto/OpenSSL.h>
 #include <LibCrypto/OpenSSLForward.h>
 #include <LibFetch/Loader/GeneratedPagesLoader.h>
+#include <LibGC/Heap.h>
 #include <LibGfx/Font/SystemFallbackFonts.h>
 #include <LibIPC/ConnectionFromClient.h>
 #include <LibIPC/TransportHandle.h>
 #include <LibMain/Main.h>
-#include <LibMediaClient/Client.h>
 #include <LibMediaCodecs/FFmpeg/BundledFFmpeg.h>
 #include <LibRequests/RequestClient.h>
 #include <LibURL/Parser.h>
 #include <LibUnicode/TimeZone.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
+#include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
@@ -41,9 +45,11 @@
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
 #include <LibWeb/Internals/Internals.h>
 #include <LibWeb/Loader/ResourceLoader.h>
+#include <LibWeb/MediaClient/Client.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Platform/RemoteImageCodecPlugin.h>
+#include <LibWeb/WebAudio/AudioServerConnection.h>
 #include <LibWeb/WebRTC/WebRTCAgent.h>
 #include <LibWebCommon/WebView/Utilities.h>
 #include <Services/RendererSandbox.h>
@@ -84,6 +90,10 @@ static void crash_signal_handler(int signo)
     }
     warnln("\n\033[31;1mCRASH\033[0m: Received signal {} ({})", name, signo);
     dump_backtrace(2, 100);
+#    if defined(LADYBIRD_PGO_GENERATE)
+    // Writing the profile is not safe in a signal handler.
+    Core::Process::stop_writing_profile_counters();
+#    endif
     Core::Process::terminate_immediately((WebWorker::is_worker_thread() ? WebView::worker_thread_crash_exit_status : 128) + signo);
 }
 
@@ -175,7 +185,7 @@ struct ProcessState {
 //     stays on the stack for the life of the process, below every collection. A collection from the outermost turn of
 //     the event loop takes no roots from the stack, so no frame that is still on the stack then may hold the only
 //     reference to a cell. Keep ladybird_main() down to what has to outlive the event loop, and never a cell.
-NEVER_INLINE static ErrorOr<ProcessState> initialize_process(Main::Arguments arguments)
+NEVER_INLINE NO_STACK_PROTECTOR static ErrorOr<ProcessState> initialize_process(Main::Arguments arguments)
 {
     WebView::platform_init();
 
@@ -235,30 +245,27 @@ NEVER_INLINE static ErrorOr<ProcessState> initialize_process(Main::Arguments arg
 
     args_parser.parse(arguments);
 
-    auto stats_log = TRY(Core::StatsLog::create(stats_log_directory, "ladybird-render"sv));
-
+    // NB: A renderer that starts from its executable has its crash report from the start, so that a crash in the work
+    //     below is reported too. A zygote has none, and each copy of it gets its own once it exists.
+    auto install_crash_report_handler = [&] {
 #if defined(AK_OS_WINDOWS)
-    if (auto crash_report = Core::take_inherited_handle("crash-report"sv); !crash_report.is_error()) {
-        if (auto result = Core::CrashHandler::initialize(crash_report.value()); result.is_error())
-            warnln("Could not install crash report handler: {}", result.error());
-        (void)crash_report.release_value().release();
-    }
+        if (auto crash_report = Core::take_inherited_handle("crash-report"sv); !crash_report.is_error()) {
+            if (auto result = Core::CrashHandler::initialize(crash_report.value()); result.is_error())
+                warnln("Could not install crash report handler: {}", result.error());
+            (void)crash_report.release_value().release();
+        }
 #else
-    if (crash_report_fd >= 0) {
-        if (auto result = Core::CrashHandler::initialize(crash_report_fd); result.is_error())
-            warnln("Could not install crash report handler: {}", result.error());
-    }
+#    if defined(AK_OS_LINUX)
+        if (auto crash_report = Core::take_inherited_handle("crash-report"sv); !crash_report.is_error())
+            crash_report_fd = crash_report.release_value().release();
+#    endif
+        if (crash_report_fd >= 0) {
+            if (auto result = Core::CrashHandler::initialize(crash_report_fd); result.is_error())
+                warnln("Could not install crash report handler: {}", result.error());
+        }
 #endif
-
-    if (wait_for_debugger) {
-        Core::Process::wait_for_debugger_and_break();
-    }
-
-    if (auto result = Core::Platform::adopt_foreground_application_task_role(); result.is_error())
-        warnln("Could not adopt the foreground application task role: {}", result.error());
-    // Match the UI process, but let its main thread win a tie, as WebKit does for its WebContent process.
-    if (auto result = Core::Platform::set_current_thread_qos(Core::Platform::ThreadQoS::UserInteractive, -1); result.is_error())
-        warnln("Could not set main thread QoS: {}", result.error());
+    };
+    install_crash_report_handler();
 
     if (!default_time_zone.is_empty()) {
         if (auto result = Core::TimeZone::set_current_time_zone(default_time_zone); result.is_error())
@@ -300,17 +307,41 @@ NEVER_INLINE static ErrorOr<ProcessState> initialize_process(Main::Arguments arg
     auto& agent = Web::HTML::surrounding_agent();
     agent.fetch_executor = Web::Fetch::Fetching::create_inline_fetch_executor(agent.network_activity_observers);
     // See initialize_process() and ladybird_main() for what keeps this true.
-    Web::Bindings::main_thread_vm().heap().set_outermost_event_loop_turn_holds_no_cells(true);
-    if (stats_log)
-        Web::Bindings::main_thread_vm().heap().enable_stats();
+    GC::Heap::the().set_outermost_event_loop_turn_holds_no_cells(true);
 
     if (log_all_js_exceptions) {
-        JS::set_log_all_js_exceptions(true);
+        Web::Bindings::set_log_all_javascript_exceptions(true);
     }
 
     // WebRTC and Web Audio encode and convert audio through FFmpeg, whose libraries load before the sandbox would keep
     // them from reading their files.
     TRY(Media::FFmpeg::load_bundled_ffmpeg());
+
+    // Everything up to here is the same in every renderer of this Browser, and starts no thread. A zygote now waits to
+    // be asked for renderers, and each one carries on from here as a copy of it, which shares the memory of that work.
+    // What follows belongs to one renderer.
+#if defined(AK_OS_LINUX)
+    auto started_from = Core::Zygote::serve_if_started_as_zygote([] {
+        Web::CSS::StyleScope::prepare_user_agent_rules_before_any_document();
+    });
+    if (started_from == Core::Zygote::StartedFrom::Zygote)
+        install_crash_report_handler();
+#endif
+
+    auto stats_log = TRY(Core::StatsLog::create(stats_log_directory, "ladybird-render"sv));
+
+    if (wait_for_debugger) {
+        Core::Process::wait_for_debugger_and_break();
+    }
+
+    if (auto result = Core::Platform::adopt_foreground_application_task_role(); result.is_error())
+        warnln("Could not adopt the foreground application task role: {}", result.error());
+    // Match the UI process, but let its main thread win a tie, as WebKit does for its WebContent process.
+    if (auto result = Core::Platform::set_current_thread_qos(Core::Platform::ThreadQoS::UserInteractive, -1); result.is_error())
+        warnln("Could not set main thread QoS: {}", result.error());
+
+    if (stats_log)
+        GC::Heap::the().enable_stats();
 
     Core::CrashHandler::refresh_loaded_images();
 
@@ -319,7 +350,7 @@ NEVER_INLINE static ErrorOr<ProcessState> initialize_process(Main::Arguments arg
 
     auto webcontent_client = TRY(IPC::take_over_accepted_client_from_system_server<WebContent::ConnectionFromClient>(mach_server_name, enable_test_mode));
 
-    auto& heap = Web::Bindings::main_thread_vm().heap();
+    auto& heap = GC::Heap::the();
     webcontent_client->on_request_server_connection = [&heap](auto const& handle, auto client_id, auto const& top_level_site) {
         if (auto result = connect_to_resource_loader(heap, handle, client_id, top_level_site); result.is_error())
             dbgln("Failed to connect to resource loader: {}", result.error());
@@ -332,11 +363,15 @@ NEVER_INLINE static ErrorOr<ProcessState> initialize_process(Main::Arguments arg
         [webcontent_client] { webcontent_client->async_did_release_image_decoder(); }));
 
     MediaClient::Client::set_transport_factory([webcontent_client] {
-        return webcontent_client->request_media_server_transport();
+        return webcontent_client->request_media_server_transport_handle();
     });
-    // WebAudio's output plays through the AudioServer; this process never reaches a device itself.
-    Audio::ClientConnection::set_transport_factory([webcontent_client] {
-        return webcontent_client->request_audio_server_transport();
+    // Microphones and the list of devices are reached through the AudioServer; this process never opens a device.
+    Audio::ClientConnection::set_transport_factory([webcontent_client](auto callback) {
+        callback(webcontent_client->request_audio_server_transport());
+    });
+    // Likewise for WebAudio's output, which plays through a connection of its own.
+    Web::WebAudio::set_audio_server_transport_factory([webcontent_client] {
+        return webcontent_client->request_audio_server_transport_handle();
     });
     // Likewise for cameras, which the CameraServer opens.
     Camera::ClientConnection::set_transport_factory([webcontent_client] {
@@ -359,7 +394,8 @@ NEVER_INLINE static ErrorOr<ProcessState> initialize_process(Main::Arguments arg
     return ProcessState { move(webcontent_client), move(stats_log) };
 }
 
-ErrorOr<int> ladybird_main(Main::Arguments arguments)
+// NB: NO_STACK_PROTECTOR, as is initialize_process(): see Core::Zygote::serve_if_started_as_zygote().
+NO_STACK_PROTECTOR ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
 #if !defined(AK_OS_WINDOWS)
     MUST(Core::System::signal(SIGPIPE, SIG_IGN));

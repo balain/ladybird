@@ -18,6 +18,7 @@ use super::emitter::{
     SimpleInstruction, SimpleOperand, emit_file_header, emit_handlers, emit_label, emit_program,
     emit_simple_instruction, integer, native, simple, w, word,
 };
+use super::frame_links::FrameLinks;
 use super::ir::{
     MachineCondition as Condition, MachineFunction as Handler, MachineInstruction, MachineMemoryAddress,
     MachineOperand as Operand, MachineProgram as Program, RuntimeConstants,
@@ -377,6 +378,7 @@ define_machine_opcodes! {
     [SignExtendRaxToRdx] => Self::SignExtendRaxToRdx => [[]] printing simple!("cqo");
     [SignedDivide64Register] => Self::SignedDivide64Register => [[R]] printing simple!("idiv"; native(0));
     [SignedDivide32Register] => Self::SignedDivide32Register => [[R]] printing simple!("idiv"; integer(0, IntegerWidth::U32));
+    [AndCageOffsetMask] => Self::AndCageOffsetMask => [[R]] printing simple!("and"; native(0), SimpleOperand::Literal("QWORD PTR [rip + asm_cage_offset_mask]"));
     [LoadSecondaryDispatchTable(u8)] => Self::LoadSecondaryDispatchTable(prefix) => [[R]] printing simple!("lea"; native(0), SimpleOperand::Literal(match prefix {
         0xfb => "[rip + asm_dispatch_table_fb]",
         0xfc => "[rip + asm_dispatch_table_fc]",
@@ -585,6 +587,8 @@ impl X86_64Abi {
     }
 }
 
+const DWARF_RBP: u8 = 6;
+
 const SYSV_SAVED_REGISTERS: [(&str, i32); 5] = [("rbx", -24), ("r12", -32), ("r13", -40), ("r14", -48), ("r15", -56)];
 const WIN64_SAVED_REGISTERS: [&str; 7] = ["rbx", "rsi", "rdi", "r12", "r13", "r14", "r15"];
 
@@ -601,7 +605,9 @@ const _: () = assert!(
     "UWOP_SET_FPREG encodes the offset in units of 16 bytes, up to 240"
 );
 
-fn emit_saved_registers(out: &mut String, abi: X86_64Abi) {
+/// Pushes the registers that a function saves. In a System V frame, they are below `space_above` bytes that the frame
+/// keeps under its frame record.
+fn emit_saved_registers(out: &mut String, abi: X86_64Abi, space_above: i64) {
     if abi.is_win64() {
         for register in WIN64_SAVED_REGISTERS {
             w!(out, "    push {register}");
@@ -609,6 +615,7 @@ fn emit_saved_registers(out: &mut String, abi: X86_64Abi) {
         }
     } else {
         for (register, offset) in SYSV_SAVED_REGISTERS {
+            let offset = i64::from(offset) - space_above;
             w!(out, "    push {register}");
             w!(out, "    .cfi_offset {register}, {offset}");
         }
@@ -618,7 +625,7 @@ fn emit_saved_registers(out: &mut String, abi: X86_64Abi) {
 fn emit_restored_registers(out: &mut String, fmt: ObjectFormat, abi: X86_64Abi) {
     let mut restore = |register| {
         w!(out, "    pop {register}");
-        if fmt == ObjectFormat::Elf {
+        if fmt != ObjectFormat::Coff {
             w!(out, "    .cfi_restore {register}");
         }
     };
@@ -664,7 +671,7 @@ pub(crate) fn generate(program: &Program, options: &CompileOptions) -> String {
                     |_| {},
                 )
             },
-            |out| generate_wasm_exit_point(out, object_format),
+            |out| generate_wasm_exit_point(out, program, object_format),
         );
     }
 
@@ -689,11 +696,9 @@ pub(crate) fn generate(program: &Program, options: &CompileOptions) -> String {
 }
 
 fn generate_exit_point(out: &mut String, fmt: ObjectFormat, abi: X86_64Abi) {
-    // Shared exit path: restore callee-saved registers and return.
-    // Keep this at the end of the proc so its CFI state does not affect
-    // later handler PCs. Mach-O's assembler rejects epilogue CFI directives,
-    // and x86_64 Windows unwinders recognize epilogues by instruction pattern,
-    // so only emit explicit epilogue annotations for ELF.
+    // Shared exit path: restore callee-saved registers and return. Keep this at the end of the proc so its CFI state
+    // does not affect later handler PCs. x86_64 Windows unwinders recognize epilogues by instruction pattern, so COFF
+    // has no explicit epilogue annotations.
     w!(out, ".Lexit:");
     if abi.is_win64() {
         w!(out, "    add rsp, {WIN64_STACK_ALLOCATION}");
@@ -702,7 +707,7 @@ fn generate_exit_point(out: &mut String, fmt: ObjectFormat, abi: X86_64Abi) {
     }
     emit_restored_registers(out, fmt, abi);
     w!(out, "    pop rbp");
-    if matches!(fmt, ObjectFormat::Elf) {
+    if fmt != ObjectFormat::Coff {
         w!(out, "    .cfi_restore rbp");
         w!(out, "    .cfi_def_cfa rsp, 8");
     }
@@ -718,7 +723,13 @@ fn generate_exit_point(out: &mut String, fmt: ObjectFormat, abi: X86_64Abi) {
 /// `vsp`, and dispatches. Handlers build the frames of WebAssembly functions
 /// below it and must restore `fp` to this frame before they `exit`. If the
 /// runtime has a spill area, the frame keeps it free above the stack pointer,
-/// for the first handler to spill to before it moves the stack pointer.
+/// for the first handler to spill to before it moves the stack pointer. If the
+/// runtime's frames have links, this frame has them between its frame record
+/// and the saved registers, and the unwind information follows them from `fp`
+/// (see frame_links.rs).
+///
+/// The interpreter's body, which runs with this frame set up, links included,
+/// starts where the entry point ends.
 ///
 /// The interpreter and the runtime functions its handlers call use the System V
 /// calling convention on Windows too, so that calls need no shadow space below
@@ -741,7 +752,16 @@ fn generate_wasm_entry_point(out: &mut String, program: &Program, object_format:
         }
     } else {
         w!(out, "    .cfi_def_cfa_register rbp");
-        emit_saved_registers(out, X86_64Abi::SysV);
+        let frame_links = FrameLinks::of(runtime(program), object_format);
+        if let Some(links) = frame_links {
+            let saved_frame_pointer = format_x86_address("rbp", links.saved_frame_pointer);
+            let return_address = format_x86_address("rbp", links.return_address);
+            w!(out, "    sub rsp, {}", links.size());
+            w!(out, "    mov QWORD PTR {saved_frame_pointer}, rbp");
+            w!(out, "    mov QWORD PTR {return_address}, 0");
+            w!(out, "{}", links.canonical_frame_address(DWARF_RBP, 16));
+        }
+        emit_saved_registers(out, X86_64Abi::SysV, frame_links.map_or(0, FrameLinks::size));
     }
     let spill_area = match (
         runtime(program).get(KnownLayoutConstant::SpillAreaOffset),
@@ -755,6 +775,7 @@ fn generate_wasm_entry_point(out: &mut String, program: &Program, object_format:
         w!(out, "    .seh_stackalloc {}", 8 + spill_area);
         w!(out, "    .seh_endprologue");
     }
+    w!(out, ".Lbody:");
     w!(out, "    mov r13, rdi                  # ip");
     w!(out, "    mov rbx, rsi                  # vsp = argument");
     w!(out, "    lea r12, [rip + asm_dispatch_table]");
@@ -763,12 +784,19 @@ fn generate_wasm_entry_point(out: &mut String, program: &Program, object_format:
     w!(out);
 }
 
-fn generate_wasm_exit_point(out: &mut String, fmt: ObjectFormat) {
+fn generate_wasm_exit_point(out: &mut String, program: &Program, fmt: ObjectFormat) {
+    let frame_links_size = FrameLinks::of(runtime(program), fmt).map_or(0, FrameLinks::size);
+    let saved_registers_size = 8 * SYSV_SAVED_REGISTERS.len() as i64;
     w!(out, ".Lexit:");
-    w!(out, "    lea rsp, [rbp - 40]");
+    w!(out, "    lea rsp, [rbp - {}]", frame_links_size + saved_registers_size);
     emit_restored_registers(out, fmt, X86_64Abi::SysV);
+    if frame_links_size != 0 {
+        // The frame gives up its links here, so its address comes from `fp`, which handlers have restored to it.
+        w!(out, "    .cfi_def_cfa rbp, 16");
+        w!(out, "    mov rsp, rbp");
+    }
     w!(out, "    pop rbp");
-    if matches!(fmt, ObjectFormat::Elf) {
+    if fmt != ObjectFormat::Coff {
         w!(out, "    .cfi_restore rbp");
         w!(out, "    .cfi_def_cfa rsp, 8");
     }
@@ -786,14 +814,14 @@ fn generate_entry_point(out: &mut String, program: &Program, abi: X86_64Abi) {
     }
     w!(out, "    mov rbp, rsp");
     if abi.is_win64() {
-        emit_saved_registers(out, abi);
+        emit_saved_registers(out, abi, 0);
         w!(out, "    sub rsp, {WIN64_STACK_ALLOCATION}");
         w!(out, "    .seh_stackalloc {WIN64_STACK_ALLOCATION}");
         w!(out, "    .seh_setframe rbp, {WIN64_FRAME_REGISTER_OFFSET}");
         w!(out, "    .seh_endprologue");
     } else {
         w!(out, "    .cfi_def_cfa_register rbp");
-        emit_saved_registers(out, abi);
+        emit_saved_registers(out, abi, 0);
         w!(out, "    sub rsp, 8");
     }
 

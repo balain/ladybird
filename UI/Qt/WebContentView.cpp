@@ -14,6 +14,7 @@
 #include <AK/GenericShorthands.h>
 #include <AK/LexicalPath.h>
 #include <AK/NonnullOwnPtr.h>
+#include <AK/QuickSort.h>
 #include <AK/ScopeGuard.h>
 #include <AK/Types.h>
 #include <AK/kmalloc.h>
@@ -45,6 +46,7 @@
 #include <UI/Qt/ScreenshotViewer.h>
 #include <UI/Qt/WebCompatReportReview.h>
 #ifdef AK_OS_MACOS
+#    include <Carbon/Carbon.h>
 #    include <UI/Qt/MacWindow.h>
 #endif
 #include <UI/Qt/InputMethodUtils.h>
@@ -55,15 +57,18 @@
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/SystemAppearance.h>
 #include <UI/Qt/Theme.h>
+#include <UI/Qt/WaylandPointerLock.h>
 #include <UI/Qt/WebContentView.h>
-#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
-#    include <UI/Qt/WaylandPageSurface.h>
-#endif
+#include <UI/Qt/WheelInput.h>
 
 #if defined(Q_OS_MACOS)
 #    include "WebContentViewAccessibility.h"
-#elif !defined(Q_OS_WIN)
+#else
 #    include "AccessibilityInterface.h"
+#endif
+
+#if defined(AK_OS_WINDOWS)
+#    include <UI/Qt/TouchpadGesturesWindows.h>
 #endif
 
 #include <QAction>
@@ -73,6 +78,7 @@
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QInputDevice>
+#include <QInputMethod>
 #include <QKeySequence>
 #include <QLabel>
 #include <QMainWindow>
@@ -97,6 +103,13 @@
 #include <QVBoxLayout>
 #include <QWheelEvent>
 #include <QWindow>
+
+#if defined(AK_OS_MACOS) && __has_include(<QtGui/private/qkeymapper_p.h>)
+#    define LADYBIRD_QT_HAS_KEY_MAPPER
+#    include <QtGui/private/qkeymapper_p.h>
+#elif defined(AK_OS_WINDOWS)
+#    include <AK/Windows.h>
+#endif
 
 template<>
 constexpr bool AllocatedWithSystemAllocator<QKeyEvent> = true;
@@ -146,13 +159,14 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
               .system_theme = make_system_theme_from_qt_palette(*this, PaletteMode::Default),
               .screen_rects = screen_rects_from_qt(),
               .owner_view_id = initial_state.owner_view_id,
+              .page_host_id = initial_state.id_of_page_host_in_hub,
               .websites_prefer_dark = websites_prefer_dark(),
               .is_tab = initial_state.is_tab,
           })
 {
 #if defined(LADYBIRD_QT_USE_IOSURFACE_LAYER)
-    // The page is shown by a layer of this widget's own native view, and Qt paints the widget only while that layer does
-    // not cover it (see update_whether_qt_paints_view()).
+    // The page is shown by a layer that the view's page host puts under this widget's own native view, and Qt paints the
+    // widget only while that layer does not show the page (see update_whether_qt_paints_view()).
     setAttribute(Qt::WA_DontCreateNativeAncestors);
     setAttribute(Qt::WA_NativeWindow);
     setAttribute(Qt::WA_OpaquePaintEvent);
@@ -166,6 +180,7 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
     // after one character.
     on_input_method_state_change = [this] {
         updateMicroFocus();
+        update_input_panel();
     };
 
     setMouseTracking(true);
@@ -173,16 +188,10 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
 
     setFocusPolicy(Qt::FocusPolicy::StrongFocus);
 
-#ifdef LADYBIRD_QT_USE_VULKAN_WINDOW
-#    ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
-    if (!create_page_surface())
-#    endif
-        create_vulkan_window();
-#endif
-
 #ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER
     on_page_background_color_change = [this](Gfx::Color) {
-        update_iosurface_layer_background_color();
+        if (is_shown_by_page_host())
+            m_page_host->update_page_layer_background_color();
     };
 #endif
 
@@ -223,8 +232,10 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
     m_accessibility_manager = make<WebView::AccessibilityTreeManager>();
 
 #if defined(Q_OS_MACOS)
+    if (QGuiApplication::platformName() == "cocoa")
+        createWinId();
     install_accessibility(this);
-#elif !defined(Q_OS_WIN)
+#else
     static bool accessibility_factory_installed = false;
     if (!accessibility_factory_installed) {
         QAccessible::installFactory(accessibility_factory);
@@ -232,8 +243,6 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
     }
 #endif
 
-    // Windows has no bridge for the tree, so it never fetches one.
-#if !defined(Q_OS_WIN)
     // A navigation listener rather than on_load_finish: Tab installs its own on_load_finish handler on the view right
     // after constructing it, which would replace one set here and leave the accessibility tree never requested.
     NavigationListener navigation_listener;
@@ -247,8 +256,9 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
         m_report_accessibility_focus_with_next_tree = false;
         // Fetch the new page's tree only for an assistive technology: Qt's accessibility is active once one is running
         // (on Linux, AT-SPI's org.a11y.Status reports IsEnabled or ScreenReaderEnabled, which Gecko's a11y::
-        // ShouldA11yBeEnabled() checks too) or has queried a window (-[QNSView activateQtAccessibility] on macOS). One
-        // that turns up later gets the tree from accessibilityActiveChanged().
+        // ShouldA11yBeEnabled() checks too) or has queried a window (-[QNSView activateQtAccessibility] on macOS, and a
+        // request for a window's UI Automation provider on Windows). One that turns up later gets the tree from
+        // accessibilityActiveChanged().
         if (!QAccessible::isActive())
             return;
         // Once asked for the tree, WebContent sends every change to it, a new document's whole tree included, and sends
@@ -264,7 +274,6 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
     };
     add_navigation_listener(AK::move(navigation_listener));
     QAccessible::installActivationObserver(this);
-#endif
 
     on_accessibility_tree_received = [this](u64 sequence, auto const& tree) {
         auto nodes = tree.decode();
@@ -273,8 +282,14 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
             return;
         }
         m_accessibility_whole_tree_pending = false;
+#if defined(Q_OS_MACOS)
+        auto changes = text_control_changes(*m_accessibility_manager, nodes.value());
+#endif
         m_accessibility_manager->update_tree(nodes.release_value(), sequence);
         did_update_accessibility_tree({});
+#if defined(Q_OS_MACOS)
+        post_text_control_changes(this, changes);
+#endif
     };
 
     on_accessibility_tree_changed = [this](u64 base_sequence, u64 sequence, auto const& encoded_delta) {
@@ -282,6 +297,11 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
         if (m_accessibility_whole_tree_pending)
             return;
         auto delta = encoded_delta.decode();
+#if defined(Q_OS_MACOS)
+        Vector<TextControlChange> changes;
+        if (!delta.is_error())
+            changes = text_control_changes(*m_accessibility_manager, delta.value().changed_nodes);
+#endif
         auto removed_ids = delta.is_error() ? Optional<Vector<i64>> {} : m_accessibility_manager->apply_delta(delta.value(), base_sequence, sequence);
         if (!removed_ids.has_value()) {
             // A change to a tree this view doesn't hold (one it dropped while it didn't display the tab, e.g.), or one
@@ -290,7 +310,13 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
             request_accessibility_tree();
             return;
         }
+#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
+        announce_accessibility_objects_arriving();
+#endif
         did_update_accessibility_tree(removed_ids.release_value());
+#if defined(Q_OS_MACOS)
+        post_text_control_changes(this, changes);
+#endif
     };
 
     on_accessibility_focus_changed = [this](i64 node_id) {
@@ -299,7 +325,7 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
         m_accessibility_manager->set_focused_node(node_id);
 #if defined(Q_OS_MACOS)
         Ladybird::post_accessibility_focus_changed(this, node_id);
-#elif !defined(Q_OS_WIN)
+#else
         // Focus leaving every element lands on the document root, as in Gecko, WebKit, and Blink. Post that the way the
         // load-time focus is posted, so a hidden tab's page can't pull Orca to its root.
         if (auto const* root = m_accessibility_manager->root(); root && node_id == root->id) {
@@ -309,8 +335,13 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
         // A hidden tab's element focus stays quiet too: its page can still call focus() (from a timer, e.g.), and
         // posting that would pull Orca into a tab the user isn't looking at, through an interface hideEvent() had
         // deregistered. The tree keeps the focus, and focusInEvent() re-announces it once the tab is back.
+#    if defined(Q_OS_WIN)
+        if (!hasFocus())
+            return;
+#    else
         if (!isVisible())
             return;
+#    endif
         auto* iface = accessibility_interface_for_node(node_id);
         if (iface) {
             QAccessibleEvent focus_event(iface, QAccessible::Focus);
@@ -319,9 +350,23 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
 #endif
     };
 
+#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
+    m_accessibility_manager->before_applying_delta = [this](auto const& delta, auto const& node_after, auto const& parent_after) {
+        announce_accessibility_objects_leaving(delta, node_after, parent_after);
+    };
+#endif
+
 #if defined(Q_OS_MACOS)
     m_accessibility_manager->on_live_region_changed = [](auto text, auto live_value) {
         Ladybird::post_accessibility_announcement(text, live_value);
+    };
+#elif defined(Q_OS_WIN)
+    m_accessibility_manager->on_live_region_changed = [this](auto text, auto live_value) {
+        if (text.is_empty() || !isVisible())
+            return;
+        QAccessibleAnnouncementEvent event(this, qstring_from_ak_string(text));
+        event.setPoliteness(live_value == "assertive"sv ? QAccessible::AnnouncementPoliteness::Assertive : QAccessible::AnnouncementPoliteness::Polite);
+        QAccessible::updateAccessibility(&event);
     };
 #endif
 
@@ -336,7 +381,19 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
     };
 
     on_cursor_change = [this](auto cursor) {
+        // NB: The cursor stays hidden while the pointer is locked, and shows what the page asked for afterwards.
+        if (pointer_is_locked()) {
+            m_cursor_requested_while_pointer_locked = cursor;
+            return;
+        }
         update_cursor(cursor);
+    };
+
+    on_pointer_lock_change = [this](bool locked, String const& host) {
+        if (locked)
+            lock_pointer(qstring_from_ak_string(host));
+        else
+            unlock_pointer();
     };
 
     on_crash_overlay_state_change = [this](bool active) {
@@ -364,11 +421,16 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
     on_request_dictionary_lookup = [this](auto const& lookup, auto position) {
         show_appkit_dictionary_lookup(*this, lookup, position);
     };
+#endif
+
     on_finish_handling_mouse_event = [this](Web::MouseEvent const& event, Web::EventResult result) {
+#ifdef AK_OS_MACOS
         if (result == Web::EventResult::NothingToScroll && event.browser_data)
             track_scroll_gesture_as_swipe(event, as<AppKitScrollGestureData>(*event.browser_data).gesture);
-    };
 #endif
+        if (event.type == Web::MouseEvent::Type::MouseUp && event.button == Web::UIEvents::MouseButton::Primary && result != Web::EventResult::Dropped)
+            show_input_panel_for_click();
+    };
 
     on_enter_tooltip_area = [this](auto const& tooltip) {
         m_tooltip_text = tooltip;
@@ -387,8 +449,8 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
     };
 
     m_select_dropdown = new SelectDropdown(this);
-    m_select_dropdown->on_closed = [this](Optional<u32> const& selected_item_id) {
-        select_dropdown_closed(selected_item_id);
+    m_select_dropdown->on_closed = [this](u64 request_id, Optional<u32> const& selected_item_id) {
+        select_dropdown_closed(request_id, selected_item_id);
     };
 
     on_show_validation_message = [this](Gfx::IntPoint position, Utf16String const& message) {
@@ -396,18 +458,51 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
             show_tooltip(map_point_to_global_position(position), qstring_from_utf16_string(message), *this);
     };
 
-    on_request_select_dropdown = [this](Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items) {
+    on_request_select_dropdown = [this](u64 request_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items) {
+        if (!items.is_empty() && items.first().has<Web::HTML::DataListSuggestion>()) {
+            if (!m_data_list_popup) {
+                m_data_list_popup = new DataListPopup(this);
+                m_data_list_popup->on_closed = [this](u64 id, Optional<u32> const& choice) {
+                    select_dropdown_closed(id, choice);
+                };
+            }
+            auto position = mapToGlobal(QPointF(select_rect.x(), select_rect.y()) / device_pixel_ratio());
+            auto size = QSizeF(select_rect.width(), select_rect.height()) / device_pixel_ratio();
+            m_data_list_popup->open(request_id, QRectF(position, size).toAlignedRect(), items);
+            return;
+        }
         // NB: Showing the dropdown runs a nested event loop, which may destroy this view along with this callback. So it
         //     runs with nothing of the request on the stack.
-        QTimer::singleShot(0, m_select_dropdown, [this, content_position, minimum_width, items = AK::move(items), crash_count = m_select_dropdown_crash_count] {
-            // NB: A request from a page that crashed since doesn't open.
+        QTimer::singleShot(0, m_select_dropdown, [this, request_id, select_rect, item_font_size, items = AK::move(items), crash_count = m_select_dropdown_crash_count, refreshes_showing_menu = m_select_dropdown->isVisible() && m_select_dropdown_closes_queued == 0] {
+            // NB: A request from a page that crashed since doesn't open, and neither do new options for a menu the user
+            //     has closed since. The page hears that the request closed without a choice, as it can be another
+            //     select's.
             if (crash_count != m_select_dropdown_crash_count)
                 return;
+            if (refreshes_showing_menu && !m_select_dropdown->isVisible()) {
+                select_dropdown_closed(request_id, {});
+                return;
+            }
             // NB: The view has a native window of its own, which Qt refuses as the transient parent of a popup. The
             //     dropdown opens from the top-level window instead, which can change when the tab moves to another one.
             if (m_select_dropdown->parentWidget() != this->window())
                 m_select_dropdown->setParent(this->window(), m_select_dropdown->windowFlags());
-            m_select_dropdown->open(map_point_to_global_position(content_position), minimum_width, items);
+            auto top_left = map_point_to_global_position(select_rect.top_left());
+            auto bottom_left = map_point_to_global_position(select_rect.bottom_left());
+            auto size = QSize(qRound(select_rect.width() / device_pixel_ratio()), bottom_left.y() - top_left.y());
+            m_select_dropdown->open(request_id, { top_left, size }, item_font_size, items);
+        });
+    };
+
+    // NB: The close comes after any request still queued above, so it closes the menu that request shows. And a request
+    //     that comes after it is for a menu of its own, not new options for the menu it closes.
+    on_close_select_dropdown = [this] {
+        if (m_data_list_popup)
+            m_data_list_popup->close_without_reporting();
+        ++m_select_dropdown_closes_queued;
+        QTimer::singleShot(0, m_select_dropdown, [this] {
+            --m_select_dropdown_closes_queued;
+            m_select_dropdown->close_without_reporting();
         });
     };
 }
@@ -417,39 +512,27 @@ WebContentView::~WebContentView()
 #if defined(Q_OS_MACOS)
     // An assistive technology can still hold elements of this view's accessibility tree, which goes away with it.
     uninstall_accessibility(this);
+    release_cursor_from_pointer_lock();
 #endif
 
-#ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER
-    destroy_iosurface_layer();
-#elif defined(LADYBIRD_QT_USE_VULKAN_WINDOW)
-#    ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
-    // NB: The page can outlive the view, and must get back the backing stores the compositor of the desktop held.
-    if (m_page_surface)
-        destroy_page_surface();
-#    endif
-    destroy_vulkan_window();
-#    ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
-    release_all_retired_backing_stores();
-#    endif
+#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
+    // NB: The page can outlive the view, and must get back the backing store that the compositor of the desktop holds
+    //     for as long as a page surface shows the view's last frame.
+    if (auto paintable = current_paintable(); paintable.has_value() && paintable->bitmap_id >= 0)
+        PageHost::keeps_backing_store_until_desktop_compositor_releases_it(paintable->page_id, paintable->bitmap_id);
 #endif
+    m_page_host_of_its_own = nullptr;
+    if (m_page_host)
+        m_page_host->remove_view(*this);
 
     // NB: The dropdown can belong to the top-level window, which outlives the view.
     delete m_select_dropdown;
 
-#if !defined(Q_OS_WIN)
     QAccessible::removeActivationObserver(this);
-#endif
 
-#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
+#if !defined(Q_OS_MACOS)
     // A view can be destroyed without a hide event, so deregister the accessibility interfaces here too.
     deregister_accessibility_interfaces();
-#endif
-}
-
-void WebContentView::prepare_for_window_move()
-{
-#ifdef LADYBIRD_QT_USE_VULKAN_WINDOW
-    release_vulkan_window_surface_for_move();
 #endif
 }
 
@@ -458,13 +541,6 @@ void WebContentView::finish_window_move()
     // NB: The dropdown moves to the new top-level window too, because the old one can close and delete it.
     if (m_select_dropdown->parentWidget() != window())
         m_select_dropdown->setParent(window(), m_select_dropdown->windowFlags());
-
-#ifdef LADYBIRD_QT_USE_WIN32_PAGE_WINDOW
-    update_whether_view_hosts_remote_layer();
-#elif defined(LADYBIRD_QT_USE_VULKAN_WINDOW)
-    if (m_vulkan_window && QGuiApplication::platformName().startsWith(QStringLiteral("wayland")))
-        schedule_vulkan_window_update();
-#endif
 }
 
 static Web::UIEvents::MouseButton get_button_from_qt_mouse_button(Qt::MouseButton button)
@@ -498,7 +574,7 @@ static Web::UIEvents::MouseButton get_buttons_from_qt_mouse_buttons(Qt::MouseBut
     return result;
 }
 
-static Web::UIEvents::KeyModifier get_modifiers_from_qt_keyboard_modifiers(Qt::KeyboardModifiers modifiers)
+Web::UIEvents::KeyModifier get_modifiers_from_qt_keyboard_modifiers(Qt::KeyboardModifiers modifiers)
 {
     auto result = Web::UIEvents::KeyModifier::Mod_None;
     if (modifiers.testFlag(Qt::AltModifier))
@@ -519,119 +595,42 @@ static Web::UIEvents::KeyModifier get_modifiers_from_qt_keyboard_modifiers(Qt::K
     return result;
 }
 
-static Web::UIEvents::KeyModifier get_modifiers_from_qt_key_event(QKeyEvent const& event)
+static bool is_keypad_key(QKeyEvent const& event)
+{
+#ifdef AK_OS_MACOS
+    // AppKit also sets the numeric-pad flag on the standalone arrow keys.
+    static constexpr auto keypad_keys = to_array<u32>({
+        kVK_ANSI_Keypad0,
+        kVK_ANSI_Keypad1,
+        kVK_ANSI_Keypad2,
+        kVK_ANSI_Keypad3,
+        kVK_ANSI_Keypad4,
+        kVK_ANSI_Keypad5,
+        kVK_ANSI_Keypad6,
+        kVK_ANSI_Keypad7,
+        kVK_ANSI_Keypad8,
+        kVK_ANSI_Keypad9,
+        kVK_ANSI_KeypadPlus,
+        kVK_ANSI_KeypadMinus,
+        kVK_ANSI_KeypadMultiply,
+        kVK_ANSI_KeypadDivide,
+        kVK_ANSI_KeypadEquals,
+        kVK_ANSI_KeypadDecimal,
+        kVK_JIS_KeypadComma,
+        kVK_ANSI_KeypadEnter,
+    });
+    return keypad_keys.contains_slow(event.nativeVirtualKey());
+#else
+    return event.modifiers().testFlag(Qt::KeypadModifier);
+#endif
+}
+
+Web::UIEvents::KeyModifier get_modifiers_from_qt_key_event(QKeyEvent const& event)
 {
     auto modifiers = get_modifiers_from_qt_keyboard_modifiers(event.modifiers());
-    if (event.modifiers().testFlag(Qt::KeypadModifier))
+    if (is_keypad_key(event))
         modifiers |= Web::UIEvents::KeyModifier::Mod_Keypad;
     return modifiers;
-}
-
-static constexpr double wheel_scroll_line_size = 40;
-static constexpr double wheel_tick_120ths_per_tick = 120;
-
-struct WheelDelta {
-    QPointF delta;
-    QPointF tick_120ths;
-    Web::WheelDeltaPrecision precision { Web::WheelDeltaPrecision::Discrete };
-};
-
-static WheelDelta precise_wheel_delta(QPointF pixel_delta)
-{
-    auto precise_tick_120ths = [](double pixel_step) {
-        return Web::wheel_tick_120ths_from_pixel_delta(pixel_step, Web::WheelDeltaPrecision::Precise);
-    };
-    return { pixel_delta, { precise_tick_120ths(pixel_delta.x()), precise_tick_120ths(pixel_delta.y()) }, Web::WheelDeltaPrecision::Precise };
-}
-
-// Qt counts a wheel's angle delta in 120ths of a notch, as wheel input counts its ticks.
-static_assert(static_cast<double>(QWheelEvent::DefaultDeltasPerStep) == wheel_tick_120ths_per_tick);
-
-static WheelDelta wheel_delta_from_angle_delta(QPoint angle_delta)
-{
-    QPointF notch_120ths { -static_cast<double>(angle_delta.x()), static_cast<double>(angle_delta.y()) };
-    auto pixels_per_notch = static_cast<double>(QApplication::wheelScrollLines()) * wheel_scroll_line_size;
-    return { notch_120ths * (pixels_per_notch / wheel_tick_120ths_per_tick), notch_120ths, Web::WheelDeltaPrecision::Discrete };
-}
-
-#if defined(AK_OS_MACOS)
-// NB: Qt reports every macOS mouse-wheel event as exactly one notch of angle delta, which drops the scroll
-//     acceleration that macOS applies to fast wheel spins. The accelerated line count survives in the pixel delta,
-//     which Qt computes by multiplying it with an estimated line height.
-// INTEROP: Blink and WebKit count each accelerated line of a macOS mouse wheel as one wheel tick.
-static constexpr double qt_macos_mouse_wheel_pixel_delta_per_line = 20;
-
-static WheelDelta mouse_wheel_delta_with_macos_scroll_acceleration(QPoint angle_delta, QPoint qt_pixel_delta)
-{
-    auto notch = wheel_delta_from_angle_delta(angle_delta);
-    // A slow click is accelerated to only a tenth of a line, so a click scrolls at least one line.
-    auto accelerated_line_count = [](double notch_step, int qt_pixel_step) -> double {
-        if (notch_step == 0)
-            return 0;
-        auto line_count = max(AK::abs(qt_pixel_step) / qt_macos_mouse_wheel_pixel_delta_per_line, 1.0);
-        return notch_step < 0 ? -line_count : line_count;
-    };
-    QPointF line_counts { accelerated_line_count(notch.tick_120ths.x(), qt_pixel_delta.x()), accelerated_line_count(notch.tick_120ths.y(), qt_pixel_delta.y()) };
-    return { line_counts * wheel_scroll_line_size, line_counts * wheel_tick_120ths_per_tick, Web::WheelDeltaPrecision::Discrete };
-}
-#endif
-
-static bool is_running_on_wayland()
-{
-    static bool const is_wayland = QGuiApplication::platformName().startsWith(QStringLiteral("wayland"));
-    return is_wayland;
-}
-
-bool wheel_event_scrolls_continuously(QWheelEvent const& wheel_event)
-{
-    if (wheel_event.phase() != Qt::NoScrollPhase)
-        return true;
-    // Qt on Wayland reports every pointer device as a touchpad, but marks touchpad and continuous scrolling as
-    // synthesized by the system.
-    if (is_running_on_wayland())
-        return wheel_event.source() != Qt::MouseEventNotSynthesized;
-    // Some platforms deliver touchpad scrolling without scroll phases, so fall back to the type of the device.
-    auto const* pointing_device = wheel_event.pointingDevice();
-    return pointing_device && pointing_device->type() == QInputDevice::DeviceType::TouchPad;
-}
-
-// Qt on Wayland gives touchpad scroll distances in axis units, at 1 pixel per unit. This scrolls too slowly, so we
-// multiply the distance by this gain.
-static constexpr double wayland_touchpad_scroll_gain = 4;
-
-static QPointF wayland_touchpad_delta(QWheelEvent const& wheel_event)
-{
-    // NB: Qt rounds each pixel delta to whole units. After the gain, this causes visible jumps. For a touchpad, Qt's
-    //     angle delta gives the same distance with 12 times more resolution.
-    static constexpr double angle_delta_units_per_axis_unit = 12;
-    auto angle_delta = -wheel_event.angleDelta();
-    if (!angle_delta.isNull())
-        return QPointF { angle_delta } * (wayland_touchpad_scroll_gain / angle_delta_units_per_axis_unit);
-    return QPointF { -wheel_event.pixelDelta() } * wayland_touchpad_scroll_gain;
-}
-
-static WheelDelta wheel_delta_from_qt_event(QWheelEvent const& wheel_event)
-{
-    // NB: A slow touchpad movement can have a pixel delta of zero. It is still precise input, not a wheel step.
-    if (is_running_on_wayland() && wheel_event_scrolls_continuously(wheel_event))
-        return precise_wheel_delta(wayland_touchpad_delta(wheel_event));
-
-    auto pixel_delta = -wheel_event.pixelDelta();
-    // NB: macOS can report a tiny pixel delta for mouse-wheel ticks. Use it only for continuous scrolling so physical
-    //     wheels continue through the line-step conversion below.
-    if (!pixel_delta.isNull() && wheel_event_scrolls_continuously(wheel_event))
-        return precise_wheel_delta(pixel_delta);
-
-    auto angle_delta = -wheel_event.angleDelta();
-    if (!angle_delta.isNull()) {
-#if defined(AK_OS_MACOS)
-        return mouse_wheel_delta_with_macos_scroll_acceleration(angle_delta, wheel_event.pixelDelta());
-#else
-        return wheel_delta_from_angle_delta(angle_delta);
-#endif
-    }
-
-    return precise_wheel_delta(pixel_delta);
 }
 
 static Web::ScrollGesturePhase scroll_gesture_phase_from_qt_event(QWheelEvent const& wheel_event)
@@ -650,7 +649,7 @@ static Web::ScrollGesturePhase scroll_gesture_phase_from_qt_event(QWheelEvent co
     return Web::ScrollGesturePhase::None;
 }
 
-static Web::UIEvents::KeyCode get_keycode_from_qt_key_event(QKeyEvent const& event)
+static Web::UIEvents::KeyCode get_keycode_from_qt_key(Qt::Key key)
 {
     struct Mapping {
         constexpr Mapping(Qt::Key q, Web::UIEvents::KeyCode s)
@@ -700,6 +699,8 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key_event(QKeyEvent const& eve
         { Qt::Key_Colon, Web::UIEvents::Key_Colon },
         { Qt::Key_Comma, Web::UIEvents::Key_Comma },
         { Qt::Key_Control, Web::UIEvents::Key_LeftControl },
+        { Qt::Key_Copy, Web::UIEvents::Key_Copy },
+        { Qt::Key_Cut, Web::UIEvents::Key_Cut },
         { Qt::Key_D, Web::UIEvents::Key_D },
         { Qt::Key_Delete, Web::UIEvents::Key_Delete },
         { Qt::Key_Dollar, Web::UIEvents::Key_Dollar },
@@ -748,6 +749,7 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key_event(QKeyEvent const& eve
         { Qt::Key_PageUp, Web::UIEvents::Key_PageUp },
         { Qt::Key_ParenLeft, Web::UIEvents::Key_LeftParen },
         { Qt::Key_ParenRight, Web::UIEvents::Key_RightParen },
+        { Qt::Key_Paste, Web::UIEvents::Key_Paste },
         { Qt::Key_Percent, Web::UIEvents::Key_Percent },
         { Qt::Key_Period, Web::UIEvents::Key_Period },
         { Qt::Key_Plus, Web::UIEvents::Key_Plus },
@@ -780,6 +782,16 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key_event(QKeyEvent const& eve
         { Qt::Key_Z, Web::UIEvents::Key_Z },
     };
 
+    for (auto const& mapping : mappings) {
+        if (key == mapping.qt_key)
+            return mapping.serenity_key;
+    }
+    return Web::UIEvents::Key_Invalid;
+}
+
+static Web::UIEvents::KeyCode get_keycode_from_qt_key_event(QKeyEvent const& event)
+{
+
 #if defined(AK_OS_MACOS)
     // Qt reports the Command key as Key_Control and the Control key as Key_Meta on macOS, just as it swaps their
     // modifiers (see get_modifiers_from_qt_keyboard_modifiers()), so swap them back.
@@ -789,11 +801,7 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key_event(QKeyEvent const& eve
         return Web::UIEvents::Key_LeftControl;
 #endif
 
-    for (auto const& mapping : mappings) {
-        if (event.key() == mapping.qt_key)
-            return mapping.serenity_key;
-    }
-    return Web::UIEvents::Key_Invalid;
+    return get_keycode_from_qt_key(static_cast<Qt::Key>(event.key()));
 }
 
 static bool is_menu_bar_mnemonic(QKeyEvent const& event, QWidget const& window)
@@ -842,6 +850,15 @@ static bool is_browser_reserved_shortcut(QKeyEvent const& event, QWidget const& 
     if (modifiers == (Qt::ControlModifier | Qt::ShiftModifier) && (key == Qt::Key_Tab || key == Qt::Key_Backtab))
         return true;
 
+    if (key >= Qt::Key_1 && key <= Qt::Key_9) {
+        if (modifiers == Qt::ControlModifier)
+            return true;
+#if !defined(AK_OS_MACOS) && !defined(AK_OS_WINDOWS)
+        if (modifiers == Qt::AltModifier)
+            return true;
+#endif
+    }
+
 #if defined(AK_OS_MACOS)
     if (modifiers == Qt::ControlModifier && key == Qt::Key_H)
         return true;
@@ -878,6 +895,13 @@ static bool is_browser_reserved_shortcut(QKeyEvent const& event, QWidget const& 
 
 void WebContentView::keyPressEvent(QKeyEvent* event)
 {
+    // NB: Escape is the default unlock gesture of a locked pointer, which the view takes ahead of the shortcuts below.
+    if (pointer_is_locked() && event->key() == Qt::Key_Escape) {
+        enqueue_native_event(Web::KeyEvent::Type::KeyDown, *event);
+        event->accept();
+        return;
+    }
+
     if (m_compositor_layer_picker.has_value()) {
         if (event->key() == Qt::Key_Escape) {
             auto picker = m_compositor_layer_picker.release_value();
@@ -937,8 +961,25 @@ QVariant WebContentView::inputMethodQuery(Qt::InputMethodQuery query) const
     return WebContentViewBase::inputMethodQuery(query);
 }
 
+void WebContentView::enterEvent(QEnterEvent* event)
+{
+    WebContentViewBase::enterEvent(event);
+    // A pointer that enters a child, such as an overlay covering the page, enters this view too.
+    if (childAt(event->position().toPoint()))
+        return;
+    // Synthesize a move event when the content is entered so that the window being focused on macOS triggers a hover
+    // change.
+    QMouseEvent move_event { QEvent::MouseMove, event->position(), event->globalPosition(), Qt::NoButton, QGuiApplication::mouseButtons(), QGuiApplication::keyboardModifiers() };
+    mouseMoveEvent(&move_event);
+}
+
 void WebContentView::leaveEvent(QEvent* event)
 {
+    // NB: A locked pointer does not leave, even as the cursor is moved back to the middle of the view.
+    if (pointer_is_locked()) {
+        WebContentViewBase::leaveEvent(event);
+        return;
+    }
     handle_pointer_leave();
     WebContentViewBase::leaveEvent(event);
 }
@@ -965,8 +1006,200 @@ void WebContentView::cancel_mouse_press()
     enqueue_native_event(Web::MouseEvent::Type::MouseCancel, mouse_event);
 }
 
+static bool cursor_can_be_moved()
+{
+    // NB: Wayland does not let a client move the cursor.
+    static bool const is_wayland = QGuiApplication::platformName().startsWith(QStringLiteral("wayland"));
+    return !is_wayland;
+}
+
+void WebContentView::lock_pointer(QString host)
+{
+    if (pointer_is_locked())
+        return;
+    // NB: A view that lost the focus while the page asked for the lock does not take the pointer.
+    if (!hasFocus()) {
+        exit_pointer_lock();
+        return;
+    }
+
+    m_pointer_lock_host = AK::move(host);
+    ++m_pointer_lock_number;
+    m_pointer_lock_global_position = QCursor::pos();
+    m_pointer_lock_position = mapFromGlobal(m_pointer_lock_global_position);
+    m_pointer_lock_reference_position = m_pointer_lock_global_position;
+    m_pointer_lock_recentered_position = {};
+    m_cursor_before_pointer_lock = cursor();
+    m_cursor_requested_while_pointer_locked = {};
+    // NB: A tooltip that the last move before the lock asked for does not show up while the pointer is locked.
+    m_tooltip_hover_timer.stop();
+    hide_tooltip();
+    setCursor(Qt::BlankCursor);
+
+    if (auto* window = this->window()->windowHandle()) {
+        m_wayland_pointer_lock = WaylandPointerLock::create(
+            *window,
+            [this] { did_capture_pointer(); },
+            [this](double dx, double dy) { send_locked_pointer_move({ dx, dy }); },
+            [this] {
+                // NB: The compositor ended the lock, as when the window lost focus. The lock is destroyed after the
+                //     event that told of it, unless it ended already.
+                QTimer::singleShot(0, this, [this, lock_number = m_pointer_lock_number] {
+                    if (pointer_is_locked() && m_pointer_lock_number == lock_number)
+                        give_up_pointer_lock();
+                });
+            });
+    }
+    // NB: A Wayland compositor that cannot lock the pointer leaves nothing to keep it in the view.
+    if (!m_wayland_pointer_lock && !cursor_can_be_moved()) {
+        give_up_pointer_lock();
+        return;
+    }
+    // NB: The presses, releases and wheel turns of the locked pointer come to the view wherever the cursor is, as one
+    //     the Wayland compositor holds in place over the toolbar or the toast would otherwise go to them.
+    grabMouse();
+    // NB: A Wayland compositor tells when it holds the pointer. Elsewhere the view holds it now: the cursor is moved back
+    //     to the middle of the view once it moves far from there, so that it never reaches the edge of the screen. On
+    //     macOS the cursor then stays where it is, over the view, and AppKit reports how far the pointer moves.
+    if (!m_wayland_pointer_lock) {
+        recenter_locked_cursor(m_pointer_lock_global_position);
+#if defined(Q_OS_MACOS)
+        hold_cursor_for_pointer_lock();
+#endif
+        did_capture_pointer();
+    }
+    if (on_pointer_lock_notice)
+        on_pointer_lock_notice();
+}
+
+// NB: The cursor lands on a whole device pixel, which can be a fraction of a logical pixel away from where it was sent.
+static bool is_where_the_cursor_was_moved(QPointF position, QPointF target)
+{
+    return (position - target).manhattanLength() <= 1;
+}
+
+// NB: The cursor cannot leave the screen, so it goes to the middle of the part of the view that the screen shows. It goes
+//     there only once it is far from there, so that a move near the middle is one that the pointer made after the move
+//     back, and a move near where the cursor was is one that the pointer made before it.
+void WebContentView::recenter_locked_cursor(QPointF cursor_position)
+{
+    auto visible_rect = QRect(mapToGlobal(QPoint(0, 0)), size());
+    if (auto* screen = this->screen())
+        visible_rect = visible_rect.intersected(screen->geometry());
+    if (visible_rect.isEmpty())
+        return;
+    auto center = visible_rect.center();
+    auto distance_from_center = cursor_position - QPointF(center);
+    auto recentering_distance = min(visible_rect.width(), visible_rect.height()) / 4.0;
+    if (max(AK::abs(distance_from_center.x()), AK::abs(distance_from_center.y())) < recentering_distance)
+        return;
+    warp_cursor(center);
+    m_pointer_lock_recentered_position = QPointF(center);
+}
+
+#ifndef AK_OS_MACOS
+void WebContentView::warp_cursor(QPoint global_position)
+{
+    QCursor::setPos(global_position);
+}
+#endif
+
+void WebContentView::unlock_pointer()
+{
+    if (!pointer_is_locked())
+        return;
+    m_pointer_lock_host = {};
+    m_wayland_pointer_lock = nullptr;
+#if defined(Q_OS_MACOS)
+    release_cursor_from_pointer_lock();
+#endif
+    if (mouseGrabber() == this)
+        releaseMouse();
+
+    // https://w3c.github.io/pointerlock/#dfn-exit-pointer-lock
+    // The system mouse cursor must be displayed again and positioned at cursor position.
+    if (cursor_can_be_moved())
+        warp_cursor(m_pointer_lock_global_position.toPoint());
+    setCursor(m_cursor_before_pointer_lock);
+    if (auto cursor = m_cursor_requested_while_pointer_locked; cursor.has_value()) {
+        m_cursor_requested_while_pointer_locked = {};
+        update_cursor(cursor.release_value());
+    }
+    if (on_pointer_lock_notice)
+        on_pointer_lock_notice();
+}
+
+// NB: The view lets go of the pointer at once, as when it loses the focus, and the page hears of it later.
+void WebContentView::give_up_pointer_lock()
+{
+    unlock_pointer();
+    exit_pointer_lock();
+}
+
+// NB: A locked pointer stays where it was locked, and its events tell how far it moved, in logical pixels of the screen.
+void WebContentView::enqueue_locked_pointer_event(Web::MouseEvent event, QPointF movement)
+{
+    auto device_pixel_ratio = this->device_pixel_ratio();
+    event.position = { m_pointer_lock_position.x() * device_pixel_ratio, m_pointer_lock_position.y() * device_pixel_ratio };
+    event.screen_position = { m_pointer_lock_global_position.x() * device_pixel_ratio, m_pointer_lock_global_position.y() * device_pixel_ratio };
+    event.locked_pointer_movement = Gfx::FloatPoint { movement.x() * device_pixel_ratio, movement.y() * device_pixel_ratio };
+    enqueue_input_event(AK::move(event));
+}
+
+void WebContentView::send_locked_pointer_move(QPointF movement)
+{
+    auto buttons = get_buttons_from_qt_mouse_buttons(QGuiApplication::mouseButtons());
+    auto modifiers = get_modifiers_from_qt_keyboard_modifiers(QGuiApplication::keyboardModifiers());
+    enqueue_locked_pointer_event(Web::MouseEvent { Web::MouseEvent::Type::MouseMove, {}, {}, Web::UIEvents::MouseButton::None, buttons, modifiers, 0, 0, 0, 0, Web::WheelDeltaPrecision::Discrete, Web::ScrollGesturePhase::None, 0, nullptr }, movement);
+}
+
 void WebContentView::mouseMoveEvent(QMouseEvent* event)
 {
+    if (pointer_is_locked()) {
+        // NB: The Wayland lock reports the relative motion itself, also before the compositor engages the lock, so the
+        //     moves of the cursor until then are not counted twice.
+        //     On macOS, the cursor is held in place, and AppKit reports the relative motion.
+#if defined(Q_OS_MACOS)
+        bool const motion_is_reported_by_platform = true;
+#else
+        bool const motion_is_reported_by_platform = m_wayland_pointer_lock != nullptr;
+#endif
+        if (motion_is_reported_by_platform) {
+            event->accept();
+            return;
+        }
+        auto global_position = event->globalPosition();
+        if (m_pointer_lock_recentered_position.has_value()) {
+            auto recentered_position = *m_pointer_lock_recentered_position;
+            // NB: The move of the cursor back to the middle arrives after the moves that the pointer made before it, which
+            //     are measured from where the pointer was. The move back is not one of the pointer's.
+            if (is_where_the_cursor_was_moved(global_position, recentered_position)) {
+                m_pointer_lock_recentered_position = {};
+                m_pointer_lock_reference_position = global_position;
+                event->accept();
+                return;
+            }
+            // NB: The platform can fold the move back into the moves that the pointer made after it, as X11 folds moves
+            //     that come in faster than they are handled, and Windows reports only where the cursor is now. A move
+            //     nearer the middle than where the pointer was seen last is one of those, measured from the middle, see
+            //     recenter_locked_cursor().
+            if ((global_position - recentered_position).manhattanLength() < (global_position - m_pointer_lock_reference_position).manhattanLength()) {
+                m_pointer_lock_recentered_position = {};
+                m_pointer_lock_reference_position = recentered_position;
+            }
+        }
+        auto delta = global_position - m_pointer_lock_reference_position;
+        m_pointer_lock_reference_position = global_position;
+        if (!delta.isNull()) {
+            send_locked_pointer_move(delta);
+            // NB: The cursor is moved back again once the last move back arrived.
+            if (mouseGrabber() == this && !m_pointer_lock_recentered_position.has_value())
+                recenter_locked_cursor(global_position);
+        }
+        event->accept();
+        return;
+    }
+
     if (m_compositor_layer_picker.has_value()) {
         auto position = node_picker_position_for(*event);
         m_compositor_layer_picker->on_hover({ position.x().value(), position.y().value() });
@@ -1014,7 +1247,9 @@ void WebContentView::mousePressEvent(QMouseEvent* event)
     }
 
     auto elapsed = event->timestamp() - m_last_click_timestamp;
-    auto distance = (event->position() - m_last_click_position).manhattanLength();
+    // NB: A locked pointer stays where it was locked, however far the hidden cursor moves between two presses.
+    auto position = pointer_is_locked() ? m_pointer_lock_position : event->position();
+    auto distance = (position - m_last_click_position).manhattanLength();
 
     if (elapsed < static_cast<u64>(QApplication::doubleClickInterval()) && distance < QApplication::startDragDistance()) {
         ++m_click_count;
@@ -1024,7 +1259,7 @@ void WebContentView::mousePressEvent(QMouseEvent* event)
         m_click_count = 1;
     }
     m_last_click_timestamp = event->timestamp();
-    m_last_click_position = event->position();
+    m_last_click_position = position;
 
     enqueue_native_event(Web::MouseEvent::Type::MouseDown, *event);
 }
@@ -1149,7 +1384,7 @@ void WebContentView::dropEvent(QDropEvent* event)
 void WebContentView::focusInEvent(QFocusEvent*)
 {
     update_page_focus();
-#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
+#if !defined(Q_OS_MACOS)
     // Notify Orca that the document now has focus. This handles the case where the user navigates from the address bar
     // to the document area by tabbing or clicking. The 1000ms timer in on_accessibility_tree_received skips this
     // notification when another widget had focus — so we do it here instead.
@@ -1157,9 +1392,47 @@ void WebContentView::focusInEvent(QFocusEvent*)
 #endif
 }
 
+// Whether the focused field asks for an input panel, such as an on-screen keyboard. A field with inputmode=none asks
+// for no virtual keyboard.
+static bool wants_input_panel(WebView::ViewImplementation::InputMethodState const& state)
+{
+    return state.is_enabled && state.input_mode != Web::HTML::InputMode::None;
+}
+
 void WebContentView::focusOutEvent(QFocusEvent*)
 {
+    if (m_data_list_popup)
+        m_data_list_popup->dismiss();
+    // NB: The page hears of the focus only once the events of a change of focus have all arrived, and not at all if the
+    //     view has the focus again by then. So it is told to exit pointer lock, as the view lets go of the pointer.
+    if (pointer_is_locked())
+        give_up_pointer_lock();
     update_page_focus();
+
+    // NB: As QWidget::focusOutEvent() does, close the input panel of a field that loses the focus.
+    if (qApp->autoSipEnabled() && wants_input_panel(input_method_state()))
+        QGuiApplication::inputMethod()->hide();
+}
+
+// Closes the input panel when the focus moves from a field that wants one to something that does not, as a native text
+// field does when it loses the focus. Whether text input is enabled at all is Qt::ImEnabled, which updateMicroFocus()
+// has the platform read again.
+void WebContentView::update_input_panel()
+{
+    auto wants_panel = wants_input_panel(input_method_state());
+    auto wanted_panel = exchange(m_focused_field_wants_input_panel, wants_panel);
+    if (wanted_panel && !wants_panel && hasFocus() && qApp->autoSipEnabled())
+        QGuiApplication::inputMethod()->hide();
+}
+
+// Asks for the input panel when a click leaves a field that wants one focused, as a native text field does on each
+// click. A click on a field that has the focus already thus brings back a panel that the user closed.
+// NB: The page reports its input method state before it finishes handling the mouseup, so the state is the one the
+//     click left behind.
+void WebContentView::show_input_panel_for_click()
+{
+    if (hasFocus() && qApp->autoSipEnabled() && wants_input_panel(input_method_state()))
+        QGuiApplication::inputMethod()->show();
 }
 
 void WebContentView::update_page_focus()
@@ -1186,20 +1459,41 @@ Optional<WebContentView::Paintable> WebContentView::current_paintable() const
 
 void WebContentView::schedule_repaint()
 {
-#if defined(LADYBIRD_QT_USE_VULKAN_WINDOW)
-#    ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
-    release_retired_backing_stores_no_longer_painted();
-#    endif
+#if defined(LADYBIRD_QT_USE_VULKAN_WINDOW) || defined(LADYBIRD_QT_USE_IOSURFACE_LAYER)
+#    ifdef LADYBIRD_QT_USE_VULKAN_WINDOW
     m_frame_read_from_gpu = {};
-    ++m_page_window_content_serial;
-    schedule_vulkan_window_update();
-#elif defined(LADYBIRD_QT_USE_IOSURFACE_LAYER)
-    present_current_paintable_as_layer_contents();
+#    endif
+    if (is_shown_by_page_host())
+        m_page_host->present_frame_of_shown_view();
+    else
+        update();
 #else
 #    ifdef LADYBIRD_QT_USE_WIN32_PAGE_WINDOW
-    m_frame_read_from_gpu = {};
-    update_whether_view_hosts_remote_layer();
+    if (m_page_host)
+        m_page_host->overlays_of_view_may_have_changed(*this);
 #    endif
+    update();
+#endif
+}
+
+bool WebContentView::is_shown_by_page_host() const
+{
+    return m_page_host && m_page_host->shows(*this);
+}
+
+void WebContentView::show_in_page_host_of_its_own()
+{
+    m_page_host_of_its_own = make<PageHost>(*this);
+    m_page_host_of_its_own->add_view(*this);
+    m_page_host_of_its_own->show_view(this);
+}
+
+// Qt paints the view itself wherever its page host does not show its page.
+void WebContentView::did_change_whether_page_host_shows_view()
+{
+#ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER
+    update_whether_qt_paints_view();
+#else
     update();
 #endif
 }
@@ -1213,25 +1507,25 @@ void WebContentView::did_accept_presented_backing_store(i32, Gfx::IntRect damage
 void WebContentView::paintEvent(QPaintEvent*)
 {
 #    ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
-    // NB: Qt commits the browser window right after it paints it, which shows what the page surface committed while
-    //     synchronized. After that, the page surface can show each frame at once again, unless it committed more in
-    //     the meantime, which only the browser window's next commit may show.
-    if (m_page_surface && m_page_surface->is_synchronized()) {
-        QTimer::singleShot(0, this, [this, commit_count = m_page_surface->commit_count()] {
-            if (m_page_surface && m_page_surface->commit_count() == commit_count)
-                m_page_surface->set_synchronized(false);
-        });
-    }
+    if (is_shown_by_page_host())
+        m_page_host->browser_window_commits_after_painting_page();
 #    endif
 
     QPainter painter(this);
     painter.scale(1 / device_pixel_ratio(), 1 / device_pixel_ratio());
 
     auto paintable = current_paintable();
+    auto const* view_whose_frame_to_paint = this;
+    if (!paintable.has_value() && is_shown_by_page_host()) {
+        if (auto const* view_shown_before = m_page_host->view_shown_before_whose_frame_qt_paints()) {
+            view_whose_frame_to_paint = view_shown_before;
+            paintable = view_shown_before->current_paintable();
+        }
+    }
     RefPtr<Gfx::Bitmap const> bitmap;
     Gfx::IntSize bitmap_size;
     if (paintable.has_value()) {
-        bitmap = cpu_bitmap_to_paint(*paintable);
+        bitmap = view_whose_frame_to_paint->cpu_bitmap_to_paint(*paintable);
         bitmap_size = paintable->bitmap_size;
     }
 
@@ -1286,7 +1580,7 @@ void WebContentView::paintEvent(QPaintEvent*)
 }
 #endif
 
-#if !defined(LADYBIRD_QT_USE_VULKAN_WINDOW) && !defined(LADYBIRD_QT_USE_WIN32_PAGE_WINDOW)
+#ifndef LADYBIRD_QT_USE_VULKAN_WINDOW
 RefPtr<Gfx::Bitmap const> WebContentView::cpu_bitmap_of(Paintable const& paintable) const
 {
     if (!paintable.shared_image_buffer)
@@ -1296,6 +1590,11 @@ RefPtr<Gfx::Bitmap const> WebContentView::cpu_bitmap_of(Paintable const& paintab
 
 RefPtr<Gfx::Bitmap const> WebContentView::cpu_bitmap_to_paint(Paintable const& paintable) const
 {
+#    ifdef LADYBIRD_QT_USE_WIN32_PAGE_WINDOW
+    // The page's window covers the view while it shows the page, so there is nothing of the frame for Qt to paint then.
+    if (m_page_host && m_page_host->page_window_shows_page_of(*this))
+        return {};
+#    endif
     return cpu_bitmap_of(paintable);
 }
 #endif
@@ -1332,12 +1631,7 @@ QImage WebContentView::visible_snapshot() const
 bool WebContentView::holds_displayed_frame() const
 {
     auto paintable = current_paintable();
-#ifdef LADYBIRD_QT_USE_WIN32_PAGE_WINDOW
-    // A frame that lives in GPU memory is the Compositor's to read back.
-    return paintable.has_value() && paintable->shared_image_buffer && paintable->shared_image_buffer->bitmap_if_present();
-#else
     return paintable.has_value() && paintable->shared_image_buffer;
-#endif
 }
 
 void WebContentView::take_visible_snapshot(Function<void(QImage)> on_snapshot)
@@ -1524,6 +1818,8 @@ private:
 
 void WebContentView::close_select_dropdown_after_crash()
 {
+    if (m_data_list_popup)
+        m_data_list_popup->close_without_reporting();
     ++m_select_dropdown_crash_count;
     m_select_dropdown->close_without_reporting();
 }
@@ -1853,7 +2149,7 @@ private:
 
 }
 
-void WebContentView::add_floating_surface(QWidget& surface)
+void WebContentView::add_floating_surface(QWidget& surface, FloatingSurfaceStay stay)
 {
     if (any_of(m_floating_surfaces, [&](auto const& floating) { return floating.surface == &surface; }))
         return;
@@ -1861,7 +2157,7 @@ void WebContentView::add_floating_surface(QWidget& surface)
         if (view)
             view->schedule_repaint();
     });
-    m_floating_surfaces.append({ .surface = &surface, .watcher = watcher });
+    m_floating_surfaces.append({ .surface = &surface, .watcher = watcher, .stay = stay });
 
     // A surface that already shows gets no event of being shown over this view.
     if (surface.isVisible())
@@ -1891,6 +2187,16 @@ void WebContentView::set_suggestions_over_page(bool suggestions_over_page)
 bool WebContentView::has_floating_surface_over_page() const
 {
     return m_suggestions_over_page || any_of(m_floating_surfaces, [](auto const& floating) { return floating.surface && floating.surface->isVisible(); });
+}
+
+// Qt paints the page itself while something covers it, which is fastest from CPU memory. Switching costs the page all
+// its backing stores, so a page under a floating surface that comes and goes quickly keeps them, and Qt reads its
+// frames back from GPU memory meanwhile.
+bool WebContentView::presents_from_cpu_memory_while_covered() const
+{
+    return is_page_covered_by_overlay() || any_of(m_floating_surfaces, [](auto const& floating) {
+        return floating.stay == FloatingSurfaceStay::UntilDismissed && floating.surface && floating.surface->isVisible();
+    });
 }
 
 // Overlays are painted by Qt, underneath whatever presents the page on some platforms, which has to step aside for them.
@@ -1946,8 +2252,10 @@ void WebContentView::resizeEvent(QResizeEvent* event)
 {
     WebContentViewBase::resizeEvent(event);
 #ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER
-    update_iosurface_layer_frame();
-    synchronize_resize_with_remote_layer();
+    if (is_shown_by_page_host()) {
+        m_page_host->update_layer_frames();
+        m_page_host->synchronize_resize_with_remote_layer();
+    }
 #endif
 
     for (auto* overlay : overlays()) {
@@ -1955,14 +2263,6 @@ void WebContentView::resizeEvent(QResizeEvent* event)
             overlay->setGeometry(rect());
     }
 
-#ifdef LADYBIRD_QT_USE_VULKAN_WINDOW
-    update_vulkan_window_geometry();
-#endif
-#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
-    // NB: The page surface would stick out of a browser window that shrinks, so it is cropped to the view.
-    if (m_page_surface && !QRect { QPoint { 0, 0 }, size() * device_pixel_ratio() }.contains(m_page_surface_rect))
-        update_page_surface(PageSurfaceContent::Unchanged);
-#endif
     // One window resize reaches the view as several resize events in one turn of the event loop
     // (the chrome around it settles after it). The page gets one viewport size per turn: the size
     // the view has when the turn ends, pushed once.
@@ -1997,11 +2297,12 @@ void WebContentView::set_device_pixel_ratio(double device_pixel_ratio)
     set_device_pixel_ratio_and_viewport(device_pixel_ratio, viewport_size());
     update_viewport_size();
 #ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER
-    present_current_paintable_as_layer_contents();
+    schedule_repaint();
 #endif
 #ifdef LADYBIRD_QT_USE_WIN32_PAGE_WINDOW
     // The page's window is placed in device pixels, which the view may only now know the new size of.
-    update_remote_layer_window_position();
+    if (is_shown_by_page_host())
+        m_page_host->update_remote_layer_window_position();
 #endif
 }
 
@@ -2017,17 +2318,21 @@ void WebContentView::set_vertical_tab_overlay_insets([[maybe_unused]] int left, 
     m_vertical_tab_overlay_left = left;
     m_vertical_tab_overlay_right = right;
 
-    update_vulkan_window_mask();
+    if (is_shown_by_page_host())
+        m_page_host->shown_view_changed_hover_expanded_chrome();
     schedule_repaint();
 #endif
 }
 
-#ifndef LADYBIRD_QT_USE_IOSURFACE_LAYER
-void WebContentView::set_page_dim(qreal)
+void WebContentView::set_page_dim(qreal dim)
 {
+    m_page_dim = dim;
     // NB: Elsewhere, the dialog dims the page by painting over it.
-}
+#ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER
+    if (is_shown_by_page_host())
+        m_page_host->update_page_dim();
 #endif
+}
 
 #ifndef LADYBIRD_HAS_WAYLAND_GPU_QUERY
 bool WebContentView::show_image_over_page(QImage const&, QPoint)
@@ -2047,7 +2352,8 @@ void WebContentView::set_bookmarks_bar_overlay_height([[maybe_unused]] int heigh
         return;
 
     m_bookmarks_bar_overlay_height = height;
-    update_vulkan_window_mask();
+    if (is_shown_by_page_host())
+        m_page_host->shown_view_changed_hover_expanded_chrome();
     schedule_repaint();
 #endif
 }
@@ -2066,6 +2372,8 @@ void WebContentView::did_open_view()
         set_window_position({ top_level->x(), top_level->y() });
         set_window_size({ top_level->width(), top_level->height() });
     }
+    if (m_page_host)
+        m_page_host->view_was_opened_in_hub(*this);
     update_viewport_size();
     set_system_visibility_state(isVisible() ? Web::HTML::VisibilityState::Visible : Web::HTML::VisibilityState::Hidden);
     set_has_system_focus(hasFocus());
@@ -2089,20 +2397,16 @@ void WebContentView::showEvent(QShowEvent* event)
 {
     WebContentViewBase::showEvent(event);
     set_system_visibility_state(Web::HTML::VisibilityState::Visible);
+#if defined(AK_OS_WINDOWS)
+    take_touchpad_gestures_in_window_of(*this);
+#endif
 #ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER
-    // A frame may have arrived before this view had a native view to attach its layer to.
-    present_current_paintable_as_layer_contents();
-#endif
-#ifdef LADYBIRD_QT_USE_WIN32_PAGE_WINDOW
-    update_whether_view_hosts_remote_layer();
-#endif
-#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
-    if (m_page_surface)
-        schedule_vulkan_window_update();
+    // A frame may have arrived before this view had a native view for the page host to attach its layer to.
+    schedule_repaint();
 #endif
 }
 
-#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
+#if !defined(Q_OS_MACOS)
 void WebContentView::deregister_accessibility_interfaces()
 {
     // Deregister every accessibility interface this view registered, deleting each (which frees the QObject it owns).
@@ -2110,20 +2414,29 @@ void WebContentView::deregister_accessibility_interfaces()
     for (auto it = m_accessibility_elements.begin(); it != m_accessibility_elements.end(); ++it)
         QAccessible::deleteAccessibleInterface(QAccessible::uniqueId(it.value()));
     m_accessibility_elements.clear();
+    m_accessibility_node_ids.clear();
+}
+
+AccessibilityInterface* WebContentView::take_accessibility_interface(i64 node_id)
+{
+    auto* iface = m_accessibility_elements.take(node_id);
+    if (iface)
+        m_accessibility_node_ids.remove(iface);
+    return iface;
 }
 #endif
 
 void WebContentView::hideEvent(QHideEvent* event)
 {
+    if (m_data_list_popup)
+        m_data_list_popup->dismiss();
     WebContentViewBase::hideEvent(event);
     set_system_visibility_state(Web::HTML::VisibilityState::Hidden);
-#ifdef LADYBIRD_QT_USE_WIN32_PAGE_WINDOW
-    update_whether_view_hosts_remote_layer();
-#endif
-#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
-    if (m_page_surface)
-        hide_page_surface();
-#endif
+
+    // NB: A hidden view lets go of the pointer it has locked first, so the leave below goes to the page as one of a
+    //     pointer that is no longer locked, which the page does not drop.
+    if (pointer_is_locked())
+        give_up_pointer_lock();
 
     // Qt sends no Leave to a view hidden under the pointer (a tab switched away from with the keyboard, e.g.). So, tell
     // WebContent the pointer left. Otherwise, it keeps hovering the link under the pointer — and won't report the hover
@@ -2137,7 +2450,7 @@ void WebContentView::hideEvent(QHideEvent* event)
         enqueue_native_event(Web::MouseEvent::Type::MouseWheel, *wheel_end);
 #endif
 
-#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
+#if !defined(Q_OS_MACOS)
     // When this tab becomes inactive, deregister all its accessibility interfaces from Qt's global registry.
     deregister_accessibility_interfaces();
 #endif
@@ -2231,14 +2544,19 @@ void WebContentView::update_palette(PaletteMode mode)
     update_interface_color_scheme();
 }
 
-#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
+#if !defined(Q_OS_MACOS)
 void WebContentView::notify_accessibility_focus_on_document_root()
 {
     // A background tab must not post document focus: the 1s singleShot timer that schedules this is not cancelled when
     // the tab is hidden, so a tab finishing its load after the user switched away would yank the screen reader to its
     // document root. The other caller, focusInEvent, only runs with Qt focus, so the widget is visible there anyway.
+#    if defined(Q_OS_WIN)
+    if (!hasFocus())
+        return;
+#    else
     if (!isVisible())
         return;
+#    endif
 
     if (m_accessibility_manager && !m_accessibility_manager->is_empty()) {
         auto const* root = m_accessibility_manager->root();
@@ -2255,7 +2573,309 @@ void WebContentView::notify_accessibility_focus_on_document_root()
         }
     }
 }
+#endif
 
+#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
+// Qt's AT-SPI2 bridge sends children-changed only for ObjectDestroyed and ObjectCreated. An object that leaves needs its
+// event while it still has its old parent, so these go out before the delta is applied, and those for arrivals after.
+void WebContentView::announce_accessibility_objects_leaving(WebView::AccessibilityTreeDelta const& delta,
+    WebView::AccessibilityTreeManager::NodeAfterChange const& node_after, WebView::AccessibilityTreeManager::ParentAfterChange const& parent_after)
+{
+    m_accessibility_objects_arriving.clear();
+    if (!QAccessible::isActive() || !isVisible())
+        return;
+
+    auto const& manager = *m_accessibility_manager;
+    auto node_before = [&](i64 id) { return manager.node(id); };
+    auto parent_before = [&](i64 id) {
+        auto const* data = manager.node(id);
+        return data ? data->parent_id : -1;
+    };
+
+    struct Placement {
+        bool exposed { false };
+        i64 parent { -1 };
+    };
+    auto placement = [](i64 id, auto const& node_of, auto const& parent_of) {
+        Placement result;
+        result.exposed = AccessibilityInterface::is_exposed(node_of(id));
+        if (!result.exposed)
+            return result;
+        for (auto parent = parent_of(id); parent != -1; parent = parent_of(parent)) {
+            auto const* data = node_of(parent);
+            if (!data)
+                break;
+            if (!AccessibilityInterface::is_unnamed_container(*data)) {
+                result.parent = parent;
+                break;
+            }
+        }
+        return result;
+    };
+
+    Vector<i64> candidates;
+    HashTable<i64> seen;
+    auto add_candidate = [&](i64 id) {
+        if (seen.set(id) == HashSetResult::InsertedNewEntry)
+            candidates.append(id);
+    };
+    // A walk that's given the nodes it already expanded skips them, as everything under them has been added.
+    auto add_exposed_descendants = [&](i64 id, auto const& node_of, auto const& add, HashTable<i64>* expanded = nullptr) {
+        Vector<i64> stack;
+        auto push_children = [&](i64 parent_id, WebView::AccessibilityNodeData const& data) {
+            if (expanded && expanded->set(parent_id) != HashSetResult::InsertedNewEntry)
+                return;
+            for (size_t i = data.child_ids.size(); i > 0; --i)
+                stack.append(data.child_ids[i - 1]);
+        };
+        if (auto const* data = node_of(id))
+            push_children(id, *data);
+        while (!stack.is_empty()) {
+            auto child_id = stack.take_last();
+            auto const* child = node_of(child_id);
+            if (AccessibilityInterface::is_exposed(child))
+                add(child_id);
+            else if (child && AccessibilityInterface::is_unnamed_container(*child))
+                push_children(child_id, *child);
+        }
+    };
+
+    // An object's place changes only with the children of a node around it, or with whether a node is exposed or an
+    // unnamed container. A change to anything else (bounds, names, states) can't move one.
+    auto can_move_objects = [&](WebView::AccessibilityNodeData const& node) {
+        auto const* before = node_before(node.id);
+        return !before
+            || before->parent_id != node.parent_id
+            || before->child_ids != node.child_ids
+            || AccessibilityInterface::is_exposed(before) != AccessibilityInterface::is_exposed(&node)
+            || AccessibilityInterface::is_unnamed_container(*before) != AccessibilityInterface::is_unnamed_container(node);
+    };
+    HashTable<i64> expanded_before;
+    HashTable<i64> expanded_after;
+    for (auto const& node : delta.changed_nodes) {
+        if (!can_move_objects(node))
+            continue;
+        add_candidate(node.id);
+        add_exposed_descendants(node.id, node_before, add_candidate, &expanded_before);
+        add_exposed_descendants(node.id, node_after, add_candidate, &expanded_after);
+    }
+    for (auto id : delta.removed_ids)
+        add_candidate(id);
+    if (candidates.is_empty())
+        return;
+
+    HashMap<i64, Placement> leaving;
+    HashTable<i64> arriving;
+    Vector<i64> arriving_in_order;
+    auto mark_moved = [&](i64 id, Placement before) {
+        add_candidate(id);
+        leaving.set(id, before);
+        arriving.set(id);
+        arriving_in_order.append(id);
+    };
+    HashTable<i64> parents_keeping_children;
+    HashMap<i64, Placement> placement_before;
+    HashMap<i64, Placement> placement_after;
+    auto placement_before_of = [&](i64 id) {
+        return placement_before.ensure(id, [&] { return placement(id, node_before, parent_before); });
+    };
+    auto placement_after_of = [&](i64 id) {
+        return placement_after.ensure(id, [&] { return node_after(id) ? placement(id, node_after, parent_after) : Placement {}; });
+    };
+    for (auto id : candidates) {
+        auto before = placement_before_of(id);
+        auto after = placement_after_of(id);
+        if (before.exposed && after.exposed && before.parent == after.parent) {
+            parents_keeping_children.set(before.parent);
+            continue;
+        }
+        if (before.exposed)
+            leaving.set(id, before);
+        if (after.exposed) {
+            arriving.set(id);
+            arriving_in_order.append(id);
+        }
+    }
+
+    // libatspi keeps a parent's children in the order it was told, so objects that stay with their parent but change
+    // places among themselves have to be moved too. The ones that keep their order are the longest run of them that's
+    // in order both before and after; every other one moves. That takes all the children that stay, as one that the
+    // delta didn't touch can still trade places with one that it did.
+    auto exposed_children = [&](i64 parent_id, auto const& node_of) {
+        Vector<i64> children;
+        add_exposed_descendants(parent_id, node_of, [&](i64 id) { children.append(id); });
+        return children;
+    };
+    for (auto parent_id : parents_keeping_children) {
+        if (parent_id == -1)
+            continue;
+        HashTable<i64> children_before;
+        for (auto id : exposed_children(parent_id, node_before))
+            children_before.set(id);
+        HashMap<i64, size_t> position_after;
+        for (auto id : exposed_children(parent_id, node_after)) {
+            if (children_before.contains(id) && !leaving.contains(id))
+                position_after.set(id, position_after.size());
+        }
+        Vector<i64> in_old_order;
+        bool kept_their_order = true;
+        for (auto id : exposed_children(parent_id, node_before)) {
+            if (auto position = position_after.get(id); position.has_value()) {
+                kept_their_order &= *position == in_old_order.size();
+                in_old_order.append(id);
+            }
+        }
+        if (kept_their_order)
+            continue;
+
+        // The longest increasing run of new positions, in old order (patience sorting).
+        Vector<size_t> tails;
+        Vector<size_t> tail_index;
+        Vector<Optional<size_t>> previous;
+        for (size_t i = 0; i < in_old_order.size(); ++i) {
+            auto position = position_after.get(in_old_order[i]).value();
+            size_t low = 0;
+            size_t high = tails.size();
+            while (low < high) {
+                auto middle = (low + high) / 2;
+                if (tails[middle] < position)
+                    low = middle + 1;
+                else
+                    high = middle;
+            }
+            previous.append(low > 0 ? Optional<size_t> { tail_index[low - 1] } : Optional<size_t> {});
+            if (low == tails.size()) {
+                tails.append(position);
+                tail_index.append(i);
+            } else {
+                tails[low] = position;
+                tail_index[low] = i;
+            }
+        }
+        HashTable<i64> keeps_order;
+        for (auto i = tail_index.is_empty() ? Optional<size_t> {} : Optional<size_t> { tail_index.last() }; i.has_value(); i = previous[*i])
+            keeps_order.set(in_old_order[*i]);
+        for (auto id : in_old_order) {
+            if (!keeps_order.contains(id))
+                mark_moved(id, placement_before_of(id));
+        }
+    }
+
+    // An object inside another whose own event went out goes with it. But one the client was given directly, through a
+    // focus event, can leave inside an ancestor it never saw, and that still needs its own.
+    HashMap<i64, bool> reported;
+    auto is_reported = [&](i64 id) {
+        Vector<i64> chain;
+        for (auto current = id; leaving.contains(current) && !reported.contains(current); current = leaving.get(current)->parent)
+            chain.append(current);
+        for (size_t i = chain.size(); i > 0; --i) {
+            auto current = chain[i - 1];
+            auto parent = leaving.get(current)->parent;
+            bool covered = leaving.contains(parent) && reported.get(parent).value();
+            bool sends = !covered && m_accessibility_elements.contains(current);
+            if (sends) {
+                QAccessibleEvent event(m_accessibility_elements.value(current), QAccessible::ObjectDestroyed);
+                QAccessible::updateAccessibility(&event);
+            }
+            reported.set(current, covered || sends);
+        }
+        return reported.get(id).value_or(false);
+    };
+    for (auto id : candidates) {
+        if (leaving.contains(id))
+            (void)is_reported(id);
+    }
+
+    // libatspi caches an object's parent, and Qt's bridge never reports a new one. So an object that stays but leaves its
+    // place gets a new identity, as does everything inside it, and the client asks the new objects for their parents.
+    auto focused_id = manager.focused_node_id();
+    HashTable<i64> retired;
+    for (auto const& entry : leaving) {
+        if (!node_after(entry.key))
+            continue;
+        Vector<i64> stack { entry.key };
+        while (!stack.is_empty()) {
+            auto current = stack.take_last();
+            if (retired.set(current) != HashSetResult::InsertedNewEntry)
+                continue;
+            if (auto* iface = take_accessibility_interface(current)) {
+                QAccessible::deleteAccessibleInterface(QAccessible::uniqueId(iface));
+                if (focused_id.has_value() && *focused_id == current)
+                    m_accessibility_focus_needs_new_identity = true;
+            }
+            if (auto const* data = node_before(current))
+                stack.extend(data->child_ids);
+        }
+    }
+
+    // Whether an object arrives or sits inside one that does: Everything inside an arrival reaches the client with it.
+    HashMap<i64, bool> arrives_with_ancestor;
+    auto arrives_inside_arrival = [&](i64 id) {
+        Vector<i64> chain;
+        bool result = false;
+        for (auto parent = placement_after_of(id).parent; parent != -1; parent = placement_after_of(parent).parent) {
+            if (arriving.contains(parent)) {
+                result = true;
+                break;
+            }
+            if (auto known = arrives_with_ancestor.get(parent); known.has_value()) {
+                result = *known;
+                break;
+            }
+            chain.append(parent);
+        }
+        for (auto parent : chain)
+            arrives_with_ancestor.set(parent, result);
+        return result;
+    };
+    for (auto id : arriving_in_order) {
+        if (!arrives_inside_arrival(id))
+            m_accessibility_objects_arriving.append(id);
+    }
+}
+
+void WebContentView::announce_accessibility_objects_arriving()
+{
+    // Qt's bridge sends each one with its index in its parent, and libatspi inserts it there, so a parent's arrivals
+    // have to go in the order of their indexes to land in the right places.
+    struct Arrival {
+        QAccessibleInterface* iface { nullptr };
+        QAccessibleInterface* parent { nullptr };
+        int index { -1 };
+    };
+    Vector<Arrival> arrivals;
+    for (auto id : m_accessibility_objects_arriving) {
+        auto* iface = accessibility_interface_for_node(id);
+        if (!iface)
+            continue;
+        auto* parent = iface->parent();
+        arrivals.append({ iface, parent, parent ? parent->indexOfChild(iface) : -1 });
+    }
+    m_accessibility_objects_arriving.clear();
+    quick_sort(arrivals, [](auto const& a, auto const& b) {
+        return a.parent != b.parent ? a.parent < b.parent : a.index < b.index;
+    });
+    for (auto const& arrival : arrivals) {
+        QAccessibleEvent event(arrival.iface, QAccessible::ObjectCreated);
+        QAccessible::updateAccessibility(&event);
+    }
+
+    // A screen reader keeps following the identity it was last given the focus on, so a focused object that got a new
+    // one has to be given the focus again.
+    if (m_accessibility_focus_needs_new_identity) {
+        m_accessibility_focus_needs_new_identity = false;
+        // A view without the focus leaves this to focusInEvent(), since the screen reader is following something else.
+        if (auto focused_id = m_accessibility_manager->focused_node_id(); focused_id.has_value() && isVisible() && hasFocus()) {
+            if (auto* iface = accessibility_interface_for_node(*focused_id)) {
+                QAccessibleEvent event(iface, QAccessible::Focus);
+                QAccessible::updateAccessibility(&event);
+            }
+        }
+    }
+}
+#endif
+
+#if !defined(Q_OS_MACOS)
 // Tell Orca where the focus is: on the DOM element that holds it, or else on the document root.
 void WebContentView::announce_accessibility_focus()
 {
@@ -2295,7 +2915,7 @@ void WebContentView::did_update_accessibility_tree([[maybe_unused]] Optional<Vec
     QTimer::singleShot(100, this, [this, announce_load, report_focus, removed_ids = AK::move(removed_ids)] {
         update_accessibility_tree(this, announce_load, report_focus, removed_ids);
     });
-#elif !defined(Q_OS_WIN)
+#else
     // Prune interfaces for nodes no longer in the tree: after a change, the ones it removed; after a whole new tree,
     // every one whose node is gone.
     QList<i64> stale_ids;
@@ -2311,7 +2931,7 @@ void WebContentView::did_update_accessibility_tree([[maybe_unused]] Optional<Vec
         }
     }
     for (auto id : stale_ids) {
-        auto* iface = m_accessibility_elements.take(id);
+        auto* iface = take_accessibility_interface(id);
         QAccessible::deleteAccessibleInterface(QAccessible::uniqueId(iface));
     }
 
@@ -2346,13 +2966,17 @@ void WebContentView::did_update_accessibility_tree([[maybe_unused]] Optional<Vec
     if (!m_posted_initial_accessibility_focus && m_accessibility_manager && !m_accessibility_manager->is_empty()) {
         m_posted_initial_accessibility_focus = true;
         QTimer::singleShot(1000, this, [this] {
+#    if defined(Q_OS_WIN)
+            if (hasFocus())
+                announce_accessibility_focus();
+#    else
             notify_accessibility_focus_on_document_root();
+#    endif
         });
     }
 #endif
 }
 
-#if !defined(Q_OS_WIN)
 void WebContentView::fetch_accessibility_tree()
 {
     m_requested_accessibility_tree = true;
@@ -2371,7 +2995,6 @@ void WebContentView::accessibilityActiveChanged(bool active)
     m_report_accessibility_focus_with_next_tree = !is_loading();
     fetch_accessibility_tree();
 }
-#endif
 
 // A screen's geometry changes when its resolution or scale does, and its available geometry when the dock or a
 // taskbar changes size, so each is reported as it happens.
@@ -2537,13 +3160,14 @@ void WebContentView::update_cursor(Gfx::Cursor cursor)
                 return;
             }
             auto const& bitmap = *image_cursor.bitmap.bitmap();
-            auto qimage = QImage { bitmap.scanline_u8(0), bitmap.width(), bitmap.height(), QImage::Format_ARGB32 };
+            auto qimage = image_borrowing_bitmap(bitmap);
             if (qimage.isNull()) {
                 dbgln("Failed to set cursor: Null QImage.");
                 return;
             }
-            auto qpixmap = QPixmap::fromImage(qimage);
-            if (qimage.isNull()) {
+            // NB: QPixmap can share the image's pixels, and the system may draw the cursor after we unmap the bitmap.
+            auto qpixmap = QPixmap::fromImage(qimage.copy());
+            if (qpixmap.isNull()) {
                 dbgln("Failed to set cursor: Couldn't create QPixmap from QImage.");
                 return;
             }
@@ -2590,11 +3214,10 @@ void WebContentView::did_request_context_menu(WebView::ContextMenuRequest const&
     execute_context_menu_later(m_context_menu, menu, map_point_to_global_position(request.widget_position));
 }
 
-#if defined(LADYBIRD_QT_USE_IOSURFACE_LAYER) || defined(LADYBIRD_HAS_WAYLAND_GPU_QUERY)
+#ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER
 // NB: Qt places this native view when the view moves within its parent, but not when a widget it is in moves or resizes,
 //     such as while the page slides along with the sidebar. The view watches the widgets it is in, and is placed again
 //     when they do.
-//     Qt knows nothing of the Wayland page surface at all, so that also has to follow the view itself.
 void WebContentView::watch_ancestors_for_moves()
 {
     for (auto& ancestor : m_watched_ancestors) {
@@ -2615,18 +3238,7 @@ bool WebContentView::eventFilter(QObject* watched, QEvent* event)
         place_native_view_again();
     return WebContentViewBase::eventFilter(watched, event);
 }
-#endif
 
-#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
-void WebContentView::place_native_view_again()
-{
-    // NB: Presenting the frame again places it, and crops it to what the widgets the view is in still show of it.
-    if (m_page_surface && m_page_surface->is_showing())
-        update_page_surface(PageSurfaceContent::Unchanged);
-}
-#endif
-
-#ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER
 void WebContentView::place_native_view_again()
 {
     auto* native_view = windowHandle();
@@ -2658,13 +3270,9 @@ bool WebContentView::event(QEvent* event)
     if (event->type() == QEvent::NativeGesture && handle_native_gesture_event(*static_cast<QNativeGestureEvent const*>(event)))
         return true;
 
-#if defined(LADYBIRD_QT_USE_IOSURFACE_LAYER) || defined(LADYBIRD_HAS_WAYLAND_GPU_QUERY)
+#ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER
     if (event->type() == QEvent::ParentChange || event->type() == QEvent::Show)
         watch_ancestors_for_moves();
-#endif
-#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
-    if (event->type() == QEvent::Move)
-        place_native_view_again();
 #endif
 
     if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange || event->type() == QEvent::ThemeChange) {
@@ -2677,7 +3285,7 @@ bool WebContentView::event(QEvent* event)
 
     if (event->type() == QEvent::ShortcutOverride) {
         auto* key_event = static_cast<QKeyEvent*>(event);
-        if (is_browser_reserved_shortcut(*key_event, *window())) {
+        if (!hasFocus() || is_browser_reserved_shortcut(*key_event, *window())) {
             event->ignore();
             return false;
         }
@@ -2696,15 +3304,10 @@ bool WebContentView::event(QEvent* event)
     if (event->type() == QEvent::ActivationChange)
         update_page_focus();
 
-#ifdef LADYBIRD_QT_USE_WIN32_PAGE_WINDOW
-    if (event->type() == QEvent::Move || event->type() == QEvent::Resize)
-        update_remote_layer_window_position();
-#endif
 #ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER
+    // The view has another native view, in which nothing of its own is to show over the page.
     if (event->type() == QEvent::WinIdChange)
-        present_current_paintable_as_layer_contents();
-    if (event->type() == QEvent::PlatformSurface && static_cast<QPlatformSurfaceEvent*>(event)->surfaceEventType() == QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed)
-        detach_iosurface_layer_from_native_view();
+        update_whether_qt_paints_view();
 #endif
 
     return WebContentViewBase::event(event);
@@ -2779,7 +3382,11 @@ void WebContentView::enqueue_native_event(Web::MouseEvent::Type type, QSinglePoi
 #endif
     }
 
-    enqueue_input_event(Web::MouseEvent { type, position, screen_position.to_type<Web::DevicePixels>(), button, buttons, modifiers, wheel_delta_x, wheel_delta_y, wheel_tick_120ths_x, wheel_tick_120ths_y, wheel_delta_precision, scroll_gesture_phase, m_click_count, AK::move(browser_data) });
+    Web::MouseEvent mouse_event { type, position, screen_position.to_type<Web::DevicePixels>(), button, buttons, modifiers, wheel_delta_x, wheel_delta_y, wheel_tick_120ths_x, wheel_tick_120ths_y, wheel_delta_precision, scroll_gesture_phase, m_click_count, AK::move(browser_data) };
+    if (pointer_is_locked())
+        enqueue_locked_pointer_event(AK::move(mouse_event), {});
+    else
+        enqueue_input_event(AK::move(mouse_event));
 }
 
 struct DragData : Web::BrowserInputData {
@@ -2856,13 +3463,32 @@ static Web::UIEvents::KeyCode get_physical_key_from_qt_key_event(QKeyEvent const
 #endif
 }
 
+static Web::UIEvents::KeyCode get_unmodified_key_from_qt_key_event(QKeyEvent const& event)
+{
+#ifdef LADYBIRD_QT_HAS_KEY_MAPPER
+    // The first combination the key mapper lists is the key's character without modifiers, with the event's modifiers.
+    auto combinations = QKeyMapper::possibleKeys(&event);
+    auto modifiers = event.modifiers() & ~(Qt::KeypadModifier | Qt::GroupSwitchModifier);
+    if (!combinations.isEmpty() && combinations.first().keyboardModifiers() == modifiers)
+        return get_keycode_from_qt_key(combinations.first().key());
+#elif defined(AK_OS_WINDOWS)
+    // MapVirtualKeyExW sets the high bit for dead keys.
+    auto character = MapVirtualKeyExW(event.nativeVirtualKey(), MAPVK_VK_TO_CHAR, GetKeyboardLayout(0));
+    if (character && !(character & 0x80000000u))
+        return Web::UIEvents::code_point_to_key_code(character);
+#else
+    (void)event;
+#endif
+    return Web::UIEvents::Key_Invalid;
+}
+
 void WebContentView::enqueue_native_event(Web::KeyEvent::Type type, QKeyEvent const& event)
 {
     auto keycode = get_keycode_from_qt_key_event(event);
     auto modifiers = get_modifiers_from_qt_key_event(event);
 
     auto text = event.text();
-    auto code_point = text.isEmpty() ? 0u : event.text()[0].unicode();
+    auto code_point = first_code_point_of_qstring(text);
     auto should_insert_text = type == Web::KeyEvent::Type::KeyDown && !text.isEmpty();
 
     auto to_web_event = [&]() -> Web::KeyEvent {
@@ -2881,6 +3507,7 @@ void WebContentView::enqueue_native_event(Web::KeyEvent::Type type, QKeyEvent co
 
     auto web_event = to_web_event();
     web_event.physical_key = get_physical_key_from_qt_key_event(event);
+    web_event.unmodified_key = get_unmodified_key_from_qt_key_event(event);
 #ifdef AK_OS_MACOS
     if (type == Web::KeyEvent::Type::KeyDown) {
         auto binding = m_native_text_editing_bindings.commands_for_key_event(event);
@@ -2909,7 +3536,7 @@ void WebContentView::finish_handling_key_event(Web::KeyEvent const& key_event)
         QApplication::sendEvent(parent(), &event);
 }
 
-#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
+#if !defined(Q_OS_MACOS)
 QAccessibleInterface* WebContentView::accessibility_interface_for_node(i64 node_id)
 {
     if (auto* existing = m_accessibility_elements.value(node_id, nullptr))
@@ -2920,7 +3547,16 @@ QAccessibleInterface* WebContentView::accessibility_interface_for_node(i64 node_
 
     auto* iface = new AccessibilityInterface(node_id, m_accessibility_manager.ptr(), this);
     m_accessibility_elements.insert(node_id, iface);
+    m_accessibility_node_ids.insert(iface, node_id);
     return iface;
+}
+
+Optional<i64> WebContentView::accessibility_node_id_of(QAccessibleInterface const* iface) const
+{
+    auto it = m_accessibility_node_ids.constFind(iface);
+    if (it == m_accessibility_node_ids.constEnd())
+        return {};
+    return it.value();
 }
 #endif
 

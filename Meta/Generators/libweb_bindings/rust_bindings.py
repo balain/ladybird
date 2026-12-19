@@ -22,6 +22,7 @@
 import textwrap
 
 from contextlib import ExitStack
+from contextlib import nullcontext
 from io import StringIO
 from typing import Callable
 from typing import Dict
@@ -29,18 +30,20 @@ from typing import List
 from typing import Optional
 from typing import TextIO
 from typing import Tuple
+from typing import Union
 
 from Generators.libweb_bindings.context import GenerationContext
 from Generators.libweb_bindings.cpp_types import is_string_type
-from Generators.libweb_bindings.includes import GeneratedIncludes
 from Generators.libweb_bindings.json_conversions import write_rust_dictionary_json_conversions
 from Generators.libweb_bindings.operations import idl_type_is_json_type
 from Generators.libweb_bindings.operations import operation_is_default_to_json
 from Generators.libweb_bindings.overload_resolution import parameter_list_length
+from Generators.libweb_bindings.property_keys import rust_property_key
 from Generators.libweb_bindings.rust_cpp_steps import SlotValue
 from Generators.libweb_bindings.rust_cpp_steps import cpp_steps_members
 from Generators.libweb_bindings.rust_cpp_steps import key_of_member
 from Generators.libweb_bindings.rust_cpp_steps import rust_cpp_steps_call
+from Generators.libweb_bindings.rust_cpp_steps import rust_cpp_steps_result
 from Generators.libweb_bindings.rust_cpp_steps import rust_parameter_values
 from Generators.libweb_bindings.rust_cpp_steps import write_rust_cpp_steps_export_declaration
 from Generators.libweb_bindings.rust_event_handlers import write_rust_event_handler_attributes
@@ -53,6 +56,7 @@ from Generators.libweb_bindings.rust_members import RustNamedProperties
 from Generators.libweb_bindings.rust_members import RustOperation
 from Generators.libweb_bindings.rust_members import RustOperationSet
 from Generators.libweb_bindings.rust_members import RustPairIterator
+from Generators.libweb_bindings.rust_members import RustReflectedAttribute
 from Generators.libweb_bindings.rust_members import experimental_member_name
 from Generators.libweb_bindings.rust_members import rust_members
 from Generators.libweb_bindings.rust_names import rust_identifier
@@ -60,6 +64,8 @@ from Generators.libweb_bindings.rust_names import rust_local_name
 from Generators.libweb_bindings.rust_overloads import write_constructor_overload_resolution
 from Generators.libweb_bindings.rust_overloads import write_operation_overload_resolution
 from Generators.libweb_bindings.rust_reflection import check_implemented_in_cpp
+from Generators.libweb_bindings.rust_reflection import is_reflected_in_rust
+from Generators.libweb_bindings.rust_reflection import reflected_attribute_number
 from Generators.libweb_bindings.rust_reflection import write_rust_reflected_attributes
 from Generators.libweb_bindings.rust_structured_serialize import write_rust_serializable_dispatch
 from Generators.libweb_bindings.rust_to_idl_value import rust_default_value
@@ -75,6 +81,8 @@ from Generators.libweb_bindings.rust_to_js_value import write_union_to_js
 from Generators.libweb_bindings.rust_types import CPP_PARENT_INTERFACES
 from Generators.libweb_bindings.rust_types import GENERATED_DEFINITIONS_MODULE
 from Generators.libweb_bindings.rust_types import UnsupportedByRustBindings
+from Generators.libweb_bindings.rust_types import brands_script_values
+from Generators.libweb_bindings.rust_types import check_branded_types_are_supported
 from Generators.libweb_bindings.rust_types import cpp_ancestor
 from Generators.libweb_bindings.rust_types import cpp_constructors
 from Generators.libweb_bindings.rust_types import cpp_defines_rust_attribute
@@ -83,30 +91,34 @@ from Generators.libweb_bindings.rust_types import cpp_getter_export
 from Generators.libweb_bindings.rust_types import cpp_interface_name_constant
 from Generators.libweb_bindings.rust_types import cpp_steps_types
 from Generators.libweb_bindings.rust_types import dictionary_holds_sequence_of_cells
+from Generators.libweb_bindings.rust_types import dictionary_stores_script_values
 from Generators.libweb_bindings.rust_types import dom_node_handles
 from Generators.libweb_bindings.rust_types import dom_node_interface
-from Generators.libweb_bindings.rust_types import dom_range_interface
 from Generators.libweb_bindings.rust_types import global_scope_event_target_flag
 from Generators.libweb_bindings.rust_types import has_cpp_steps
 from Generators.libweb_bindings.rust_types import has_rust_bindings_module
 from Generators.libweb_bindings.rust_types import holds_cells
 from Generators.libweb_bindings.rust_types import holds_dom_node_handles
 from Generators.libweb_bindings.rust_types import inheriting_interfaces
+from Generators.libweb_bindings.rust_types import is_branded_type
 from Generators.libweb_bindings.rust_types import is_constructor_implemented_in_rust
 from Generators.libweb_bindings.rust_types import is_cpp_getter
 from Generators.libweb_bindings.rust_types import is_dom_node_handle_union
+from Generators.libweb_bindings.rust_types import is_event_interface
 from Generators.libweb_bindings.rust_types import is_implemented_in_rust
 from Generators.libweb_bindings.rust_types import is_member_implemented_in_rust
 from Generators.libweb_bindings.rust_types import is_promise_type
 from Generators.libweb_bindings.rust_types import is_sequence_of_cells
+from Generators.libweb_bindings.rust_types import is_stored_collection_type
+from Generators.libweb_bindings.rust_types import legacy_factory_function
 from Generators.libweb_bindings.rust_types import node_class_name
-from Generators.libweb_bindings.rust_types import range_interface_name
 from Generators.libweb_bindings.rust_types import rust_attribute_function
 from Generators.libweb_bindings.rust_types import rust_cpp_constructor_entry_point
 from Generators.libweb_bindings.rust_types import rust_dictionary_type
 from Generators.libweb_bindings.rust_types import rust_enumeration_variant
 from Generators.libweb_bindings.rust_types import rust_implemented_members
 from Generators.libweb_bindings.rust_types import rust_interface_path
+from Generators.libweb_bindings.rust_types import rust_legacy_factory_function_entry_point
 from Generators.libweb_bindings.rust_types import rust_member_definition_entry_point
 from Generators.libweb_bindings.rust_types import rust_module_path
 from Generators.libweb_bindings.rust_types import rust_parameter_type
@@ -114,17 +126,17 @@ from Generators.libweb_bindings.rust_types import rust_static_operation_definiti
 from Generators.libweb_bindings.rust_types import rust_type
 from Generators.libweb_bindings.rust_types import rust_union_path
 from Generators.libweb_bindings.rust_types import rust_union_variant
+from Generators.libweb_bindings.rust_types import stored_script_values
 from Generators.libweb_bindings.rust_types import union_holds_sequence_of_cells
 from Generators.libweb_bindings.rust_types import union_member_types
 from Generators.libweb_bindings.rust_types import without_rust_bindings
 from Generators.libweb_bindings.rust_types import wrapper_host_class_checks_this
-from Generators.libweb_bindings.rust_types import wrapper_host_class_pointer_symbol
 from Generators.libweb_bindings.rust_usage import ConversionDirections
 from Generators.libweb_bindings.rust_usage import DefinitionUsage
 from Generators.libweb_bindings.security_checks import SecurityCheckType
 from Generators.libweb_bindings.security_checks import cross_origin_functions
 from Generators.libweb_bindings.security_checks import window_member_is_cross_origin_accessible
-from Generators.libweb_bindings.wrappers import wrapper_host_class_name
+from Generators.libweb_bindings.wrappers import interface_and_inherited_interfaces
 from Generators.libweb_bindings.wrappers import wrapper_name
 from Utils.utils import title_case_to_snake_case
 from Utils.webidl_parser import Attribute
@@ -135,6 +147,7 @@ from Utils.webidl_parser import IDLType
 from Utils.webidl_parser import IDLUnionType
 from Utils.webidl_parser import Interface
 from Utils.webidl_parser import Module
+from Utils.webidl_parser import Operation
 from Utils.webidl_parser import OperationParameter
 
 # The extended attributes of an interface that the Rust bindings handle.
@@ -155,6 +168,9 @@ SUPPORTED_INTERFACE_EXTENDED_ATTRIBUTES = {
     "LegacyOverrideBuiltIns",
     "LegacyUnenumerableNamedProperties",
     "NavigatorCompatibilityMode",
+    # NB: Script of another wrapper world gets a structured clone of an object of such an interface, or null if it
+    #     cannot be cloned, never a wrapper of it, see write_rust_wrapper_in_realm().
+    "NotSharedAcrossWorlds",
     "SecureContext",
     # NB: The implementation implements structured_data::Serializable or structured_data::Transferable, whose steps
     #     crate::html::structured_serialize runs.
@@ -177,18 +193,6 @@ def rust_module_name(interface: Interface) -> str:
 
 def rust_entry_point_name(interface: Interface, entry_point: str) -> str:
     return f"web_rust_{rust_module_name(interface)}_{entry_point}"
-
-
-def wrapper_host_class_symbol(interface: Interface) -> str:
-    return f"web_bindings_{wrapper_name(interface)}_host_class"
-
-
-def iterator_host_class_symbol(interface: Interface) -> str:
-    return f"web_bindings_{rust_module_name(interface)}_iterator_host_class"
-
-
-def async_iterator_host_class_symbol(interface: Interface) -> str:
-    return f"web_bindings_{rust_module_name(interface)}_async_iterator_host_class"
 
 
 def interface_name_values(intrinsics: List[Interface]) -> Dict[str, int]:
@@ -226,289 +230,189 @@ def check_interface_is_supported(interface: Interface, module: Module, context: 
         if not is_implemented_in_rust(other):
             fail(f"{other.name}, which is not implemented in Rust, inherits from it")
 
-    for attribute in interface.regular_attributes:
-        if "DirectGetter" in attribute.extended_attributes:
-            fail(f"its attribute {attribute.name} is [DirectGetter], which only a node interface's attribute can be")
-
     rust_members(interface)
 
 
 # C++ side
 
 
-def write_cpp_declaration(out: TextIO, includes: GeneratedIncludes, interface: Interface) -> None:
-    if interface.is_namespace:
-        includes.add("LibJS/Runtime/Object.h")
-        out.write(
-            f"""struct {interface.namespace_class} {{
-    static void initialize(JS::Realm&, JS::Object&);
-}};
-
-"""
-        )
-        return
-    includes.add("LibJS/HostObjectABI.h")
-    includes.add("LibJS/Runtime/NativeFunction.h")
-    includes.add("LibJS/Runtime/Object.h")
-    includes.add("LibWeb/Bindings/InterfaceObject.h")
-    includes.add("LibWeb/Export.h")
-    out.write(
-        f"""// The class of the wrappers of {interface.name}, whose implementation is in Rust, which code outside LibWeb names
-// as well when it asks whether an object is a wrapper of the interface.
-extern "C" WEB_API JSHostClass const {wrapper_host_class_symbol(interface)};
-
-struct {interface.constructor_class} {{
-public:
-    static void initialize(JS::Realm&, JS::NativeFunction&);
-    static JS::ThrowCompletionOr<GC::Ref<JS::Object>> construct(JS::HostFunction&, JS::FunctionObject&);
-}};
-
-struct {interface.prototype_class} {{
-public:
-    static void initialize(JS::Realm&, JS::Object&);
-}};
-
-"""
-    )
-    if rust_members(interface).pair_iterator is not None:
-        out.write(
-            f"""// The class of the default iterator objects of {interface.name}, whose cells the Rust bindings create.
-extern "C" JSHostClass const {iterator_host_class_symbol(interface)};
-
-struct {interface.name}IteratorPrototype {{
-public:
-    static void initialize(JS::Realm&, JS::Object&);
-}};
-
-"""
-        )
-    if rust_members(interface).async_iterator is not None:
-        out.write(
-            f"""// The class of the default asynchronous iterator objects of {interface.name}, whose cells the Rust bindings create.
-extern "C" JSHostClass const {async_iterator_host_class_symbol(interface)};
-
-struct {interface.name}AsyncIteratorPrototype {{
-public:
-    static void initialize(JS::Realm&, JS::Object&);
-}};
-
-"""
-        )
-
-
-def write_cpp_item_value(out: TextIO, interface: Interface, indexed_interface: Interface) -> None:
-    """The legacy platform object function of a wrapper that reads its indexed properties through the entry point of
-    the Rust bindings of the interface that defines them."""
-    out.write(
-        f"""
-static Optional<JS::Value> {wrapper_name(interface)}_item_value(JS::HostObject const& wrapper, WrapperWorld&, JS::Realm& realm, size_t index)
-{{
-    JSValue value {{}};
-    if (!{item_value_entry_point(indexed_interface)}(JS::HostABI::vm_to_abi(realm.vm()), &realm, JS::HostABI::object_to_abi(const_cast<JS::HostObject*>(&wrapper)), index, &value))
-        return {{}};
-    return JS::HostABI::value_from_abi(value);
-}}
-"""
+def rust_wrapper_class_names(interface: Interface) -> tuple[str, str, str]:
+    """The names of the statics of the classes of the wrappers, the default iterator objects and the default
+    asynchronous iterator objects of an interface implemented in Rust, in the module `wrapper_classes` of
+    Bindings/RustBindings.rs."""
+    stem = rust_module_name(interface).upper()
+    return (
+        f"{wrapper_name(interface).upper()}_HOST_CLASS",
+        f"{stem}_ITERATOR_HOST_CLASS",
+        f"{stem}_ASYNC_ITERATOR_HOST_CLASS",
     )
 
 
-def write_cpp_named_properties(
-    out: TextIO,
-    includes: GeneratedIncludes,
-    interface: Interface,
-    parent_host_class: str,
-    named_properties: RustNamedProperties,
-    indexed_interface: Optional[Interface],
-) -> None:
-    """The legacy platform object functions of a wrapper of an interface that supports named properties, and indexed
-    properties if indexed_interface defines them, which call the entry points of the Rust bindings, and the host class
-    of the wrappers."""
-    includes.add("AK/Utf16FlyString.h")
-    includes.add("LibWeb/Bindings/PlatformObject.h")
-    includes.add("LibWeb/WebIDL/ExceptionOr.h")
-    name = wrapper_name(interface)
-    legacy_info = f"{name}_legacy_platform_object_info"
-    setter = named_properties.setter
-    deleter = named_properties.deleter
-    info_fields = []
-    if indexed_interface is not None:
-        info_fields.append("    .supports_indexed_properties = true,\n")
-    info_fields.append("    .supports_named_properties = true,\n")
-    if setter is not None:
-        info_fields.append("    .has_named_property_setter = true,\n")
-    if deleter is not None:
-        info_fields.append("    .has_named_property_deleter = true,\n")
-    if "LegacyUnenumerableNamedProperties" in interface.extended_attributes:
-        info_fields.append("    .has_legacy_unenumerable_named_properties_interface_extended_attribute = true,\n")
-    if "LegacyOverrideBuiltIns" in interface.extended_attributes:
-        info_fields.append("    .has_legacy_override_built_ins_interface_extended_attribute = true,\n")
-    if setter is not None and setter.operation.name:
-        info_fields.append("    .named_property_setter_has_identifier = true,\n")
-    if deleter is not None and deleter.operation.name:
-        info_fields.append("    .named_property_deleter_has_identifier = true,\n")
-    if indexed_interface is not None:
-        info_fields.append(f"    .item_value = {name}_item_value,\n")
-    info_fields.append(f"    .named_item_value = {name}_named_item_value,\n")
-    setter_hooks_and_entry_points = named_property_setter_hooks_and_entry_points(interface, setter)
-    info_fields.extend(f"    .{hook} = {name}_{hook},\n" for hook, _ in setter_hooks_and_entry_points)
-    if deleter is not None:
-        info_fields.append(f"    .delete_value = {name}_delete_value,\n")
-    info_fields.append(f"    .supported_property_names = {name}_supported_property_names,\n")
-
-    out.write("\n}\n")
-    if indexed_interface is not None:
-        write_cpp_item_value(out, interface, indexed_interface)
-    out.write(
-        f"""
-static JS::Value {name}_named_item_value(JS::HostObject const& wrapper, WrapperWorld&, JS::Realm& realm, Utf16FlyString const& name)
-{{
-    JSValue value {{}};
-    if (!{named_item_value_entry_point(interface)}(JS::HostABI::vm_to_abi(realm.vm()), &realm, JS::HostABI::object_to_abi(const_cast<JS::HostObject*>(&wrapper)), name.raw_identity(), &value))
-        return JS::js_undefined();
-    return JS::HostABI::value_from_abi(value);
-}}
-
-static Vector<Utf16FlyString> {name}_supported_property_names(JS::HostObject const& wrapper)
-{{
-    auto& realm = wrapper.shape().realm();
-    Vector<Utf16FlyString> names;
-    {supported_property_names_entry_point(interface)}(JS::HostABI::vm_to_abi(realm.vm()), &realm, JS::HostABI::object_to_abi(const_cast<JS::HostObject*>(&wrapper)), &names, [](void* names, FlatPtr name) {{
-        static_cast<Vector<Utf16FlyString>*>(names)->append(Utf16FlyString::adopt_raw(name));
-    }});
-    return names;
-}}
-"""
-    )
-    out.writelines(
-        f"""
-static WebIDL::ExceptionOr<void> {name}_{hook}(JS::HostObject& wrapper, JS::Realm& realm, Utf16FlyString const& name, JS::Value value)
-{{
-    TRY(JS::HostABI::completion_from_abi<JS::Value>({entry_point}(JS::HostABI::vm_to_abi(realm.vm()), &realm, JS::HostABI::object_to_abi(&wrapper), name.raw_identity(), JS::HostABI::value_to_abi(value))));
-    return {{}};
-}}
-"""
-        for hook, entry_point in setter_hooks_and_entry_points
-    )
-    if deleter is not None:
-        # NB: An anonymous deleter's Rust method reports no failed deletion.
-        deletion_result = "NotRelevant" if deleter.operation.name else "DidNotFail"
-        out.write(
-            f"""
-static WebIDL::ExceptionOr<NamedPropertyDeletionResult> {name}_delete_value(JS::HostObject& wrapper, Utf16FlyString const& name)
-{{
-    auto& realm = wrapper.shape().realm();
-    TRY(JS::HostABI::completion_from_abi<JS::Value>({delete_value_entry_point(interface)}(JS::HostABI::vm_to_abi(realm.vm()), &realm, JS::HostABI::object_to_abi(&wrapper), name.raw_identity())));
-    return NamedPropertyDeletionResult::{deletion_result};
-}}
-"""
-        )
-    hooks = "legacy_platform_object_hooks" if indexed_interface is None else "indexed_legacy_platform_object_hooks"
-    out.write(
-        f"""
-static constexpr LegacyPlatformObjectInfo {legacy_info} {{
-{"".join(info_fields)}}};
-
-// The wrappers are legacy platform objects, whose indexed properties, if any, the Rust bindings read, and whose named
-// properties they read, set and delete: their implementation is a cell in their host data, not an implementation
-// object in their wrappable slot, so their LegacyPlatformObjectInfo gives their supported property names as well.
-constexpr JSHostClass {wrapper_host_class_symbol(interface)} = JS::make_host_class(JS_HOST_CLASS_OBJECT, "{interface.name}"sv,
-    &{parent_host_class}, &{hooks}, &{legacy_info},
-    platform_object_host_class_flags | JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE);
-"""
-    )
-
-
-def write_cpp_implementation(
-    out: TextIO, includes: GeneratedIncludes, context: GenerationContext, interface: Interface
-) -> None:
-    if interface.is_namespace:
-        includes.add("LibJS/HostClassBuilder.h")
-        includes.add("LibJS/Runtime/Realm.h")
-        includes.add_binding(interface.implemented_name)
-        initialize_namespace = rust_entry_point_name(interface, "initialize_namespace")
-        out.write(
-            f"""extern "C" void {initialize_namespace}(JSVM*, void* realm, JSObject* object);
-
-void {interface.namespace_class}::initialize(JS::Realm& realm, JS::Object& object)
-{{
-    {initialize_namespace}(JS::HostABI::vm_to_abi(realm.vm()), &realm, JS::HostABI::object_to_abi(&object));
-}}
-
-"""
-        )
-        return
-    includes.add("LibJS/HostClassBuilder.h")
-    includes.add("LibJS/Runtime/Error.h")
-    includes.add("LibJS/Runtime/HostFunction.h")
-    includes.add("LibJS/Runtime/Realm.h")
-    includes.add("LibWeb/Bindings/RustInterface.h")
-    includes.add_binding(interface.implemented_name)
-    parent = context.interfaces.get(interface.parent_name)
-    if parent is not None:
-        includes.add_binding(parent.implemented_name)
-        parent_host_class = (
-            wrapper_host_class_symbol(parent) if is_implemented_in_rust(parent) else wrapper_host_class_name(parent)
-        )
+def checked_direct_getter_field(
+    interface: Interface, member: Union[Attribute, Operation], context: GenerationContext, cpp_offset: Optional[str]
+) -> str:
+    """Check that the fast path returns the same kind of value as the ordinary binding."""
+    module = "libweb_rust::dom::direct_getters"
+    result = member.type if isinstance(member, Attribute) else member.return_type
+    if all(member_type.name in context.interfaces for member_type in result.flattened_member_types()):
+        if cpp_offset is not None:
+            return f"{module}::Field::new(unsafe {{ {cpp_offset} }}, {module}::FieldKind::Pointer)"
+        pattern = "Pointer | CompressedPointer"
     else:
-        parent_host_class = "web_bindings_rust_interface_wrapper_host_class"
-    has_cpp_ancestor = cpp_ancestor(interface, context) is not None
-    if has_cpp_ancestor:
-        includes.add("LibWeb/Bindings/PlatformObject.h")
+        pattern = {
+            "boolean": "Flag | HasCompressedPointer",
+            "octet": "Uint8",
+            "unsigned short": "Uint8 | Uint16",
+            "unsigned long": "Uint32 | IndexedLength",
+            "short": "Int16",
+            "long": "Int32",
+            "float": "Float32",
+            "double": "Float64",
+        }.get(str(result))
+        if pattern is None or cpp_offset is not None:
+            raise RuntimeError(f"Unsupported [DirectGetter] result {result} on {interface.name}.{member.name}")
 
-    initialize_prototype = rust_entry_point_name(interface, "initialize_prototype")
-    initialize_constructor = rust_entry_point_name(interface, "initialize_constructor")
-    construct = rust_entry_point_name(interface, "construct")
-    # NB: An interface that inherits indexed properties reads them through the entry point of the interface defining them.
+    field = member.extended_attributes.get("DirectGetter")
+    name = title_case_to_snake_case(member.name)
+    if is_implemented_in_rust(interface):
+        value = f"Implementation::{(field or name).upper()}_GETTER"
+    else:
+        # Mixins and aliases can name a single field shared by several interfaces or attributes.
+        field = field or f"{title_case_to_snake_case(interface.name)}_{name}"
+        value = f"{module}::Fields::{field.upper()}"
+    return (
+        f"const {{ use {module}::FieldKind::*; let field = {value}; "
+        f'assert!(matches!(field.kind, {pattern}), "Invalid [DirectGetter] field for {interface.name}.{member.name}"); field }}'
+    )
+
+
+def direct_getter_fields(
+    interface: Interface,
+    member: Union[Attribute, Operation],
+    context: GenerationContext,
+    *,
+    cpp_offset: Optional[str] = None,
+) -> str:
+    """The implementation describes the field. The interface determines how to check and unwrap the receiver."""
+    value = checked_direct_getter_field(interface, member, context, cpp_offset)
+    if is_implemented_in_rust(interface):
+        inheriting = inheriting_interfaces(interface, context)
+        subclasses = " && ".join(
+            f"<{rust_interface_path(other)} as "
+            f"Inherits<{rust_interface_path(context.interfaces[other.parent_name])}>>::PARENT_IS_AT_START"
+            for other in inheriting
+        )
+        descriptor = f"rust_direct_getter::<Implementation>({value}, {subclasses or 'false'})"
+    else:
+        node_class = node_class_name(interface, context)
+        if node_class is not None:
+            descriptor = f"crate::bindings::interface::node_direct_getter(libweb_rust::dom::node_class::NodeClassId::{node_class}, {value})"
+        else:
+            descriptor = (
+                f"crate::bindings::interface::wrappable_direct_getter(&{wrapper_class_path(interface)}, {value})"
+            )
+
+    # Offsets and host classes are the same in every realm. Some come from C++ statics.
+    return (
+        "{ static GETTER: std::sync::LazyLock<libjs_rust::api::DirectGetter> = "
+        f"std::sync::LazyLock::new(|| {descriptor}); &*GETTER }}"
+    )
+
+
+def rust_attribute_definition(interface: Interface, attribute: RustAttribute, context: GenerationContext) -> str:
+    """Define an attribute with Rust bindings, whether the interface is implemented in C++ or Rust."""
+    name = attribute.attribute.name
+    extended_attributes = attribute.attribute.extended_attributes
+    getter = f"web_native!({attribute.getter_function})"
+    setter = f"web_native!({attribute.setter_function})" if attribute.has_setter else "None"
+    if "DirectGetter" in extended_attributes:
+        fields = direct_getter_fields(interface, attribute.attribute, context)
+        if "LegacyUnforgeable" in extended_attributes:
+            cached = "true" if "CachedAttribute" in extended_attributes else "false"
+            interface_name = (
+                "INTERFACE_NAME" if is_implemented_in_rust(interface) else cpp_interface_name_constant(interface)
+            )
+            return (
+                f"crate::bindings::intrinsics::define_unforgeable_attribute(vm, realm, prototype, "
+                f'{interface_name}, "{name}", {getter}, {setter}, {cached}, Some({fields}));'
+            )
+        return f'define_direct_getter_attribute(vm, realm, prototype, "{name}", || ({getter}, {fields}), {setter});'
+    if attribute.is_cached:
+        return f'define_cached_attribute(vm, realm, prototype, "{name}", {getter});'
+    return f'define_attribute(vm, realm, prototype, "{name}", {getter}, {setter});'
+
+
+def rust_operation_definition(interface: Interface, operation_set: RustOperationSet, context: GenerationContext) -> str:
+    """Define an operation on the interface prototype or an unforgeable operation on a wrapper."""
+    name = operation_set.name
+    function = native_function_of_operation_set(operation_set)
+    if any("DirectGetter" in overload.operation.extended_attributes for overload in operation_set.overloads):
+        operation = operation_set.overloads[0].operation
+        if len(operation_set.overloads) != 1 or operation.parameters or operation_is_unforgeable(operation_set):
+            raise RuntimeError(
+                f"Expected a single regular operation without parameters for [DirectGetter] on {interface.name}.{name}"
+            )
+        fields = direct_getter_fields(interface, operation, context)
+        return f'crate::bindings::interface::define_direct_getter_operation(vm, realm, prototype, "{name}", {function}, {fields});'
+    define = "define_unforgeable_operation" if operation_is_unforgeable(operation_set) else "define_operation"
+    return f'{define}(vm, realm, prototype, "{name}", {function}, {operation_set.length});'
+
+
+def wrapper_class_path(interface: Interface) -> str:
+    """The path of the static of the class of the wrappers of an interface, from a module of Bindings/RustBindings.rs."""
+    return f"super::wrapper_classes::{wrapper_name(interface).upper()}_HOST_CLASS"
+
+
+def write_rust_wrapper_host_class(out: TextIO, context: GenerationContext, interface: Interface) -> None:
+    """The class of the wrappers of an interface implemented in Rust, with the LegacyPlatformObjectInfo through which the
+    internal methods of a legacy platform object call the entry points of its special operations, and the classes of
+    its default iterator objects. Its wrappers hold the cell of their object as host data."""
+    if interface.is_namespace:
+        return
+    wrapper_class, iterator_class, async_iterator_class = rust_wrapper_class_names(interface)
+    parent = context.interfaces.get(interface.parent_name)
+    parent_host_class = (
+        f"&{wrapper_class_path(parent)}"
+        if parent is not None
+        else "&crate::bindings::wrapper::web_bindings_rust_interface_wrapper_host_class"
+    )
+    module = f"super::{rust_module_name(interface)}"
+    has_cpp_ancestor = cpp_ancestor(interface, context) is not None
+
+    # NB: An interface that inherits indexed or named properties reads them through the entry points of the interface
+    #     defining them.
     indexed_interface = rust_interface_with_indexed_properties(interface, context)
     supports_indexed_properties = indexed_interface is not None
     has_indexed_property_setter = rust_members(interface).indexed_property_setter is not None
-    named_properties = rust_members(interface).named_properties
+    named_interface = rust_interface_with_named_properties(interface, context)
+    named_properties = rust_members(named_interface).named_properties if named_interface is not None else None
     if has_indexed_property_setter and inheriting_interfaces(interface, context):
         raise UnsupportedByRustBindings(
             f"{interface.path}: {interface.name} has an indexed property setter and others inherit from it, which the "
             "Rust bindings do not handle yet"
         )
-    if named_properties is not None and inheriting_interfaces(interface, context):
+    if (
+        named_properties is not None
+        and (named_properties.setter is not None or named_properties.deleter is not None)
+        and inheriting_interfaces(interface, context)
+    ):
         raise UnsupportedByRustBindings(
-            f"{interface.path}: {interface.name} supports named properties and others inherit from it, which the "
-            "Rust bindings do not handle yet"
+            f"{interface.path}: {interface.name} has a named property setter or deleter and others inherit from it, "
+            "which the Rust bindings do not handle yet"
         )
-    out.write(
-        f"""extern "C" {{
 
-// The entry points of the Rust bindings of {interface.name}.
-void {initialize_prototype}(JSVM*, void* realm, JSObject* prototype);
-void {initialize_constructor}(JSVM*, void* realm, JSObject* constructor);
-"""
-    )
-    if supports_indexed_properties:
-        out.write(
-            f"bool {item_value_entry_point(indexed_interface)}(JSVM*, void* realm, JSObject* wrapper, size_t index, "
-            "JSValue* out_value);\n"
-        )
+    indexed_property_setter_fields: List[Tuple[str, str]] = []
     if has_indexed_property_setter:
-        out.writelines(
-            f"JSCompletion {entry_point}(JSVM*, void* realm, JSObject* wrapper, u32 index, JSValue value);\n"
-            for entry_point in indexed_property_setter_entry_points(interface)
-        )
-    if named_properties is not None:
-        out.write(
-            f"bool {named_item_value_entry_point(interface)}(JSVM*, void* realm, JSObject* wrapper, FlatPtr name, "
-            "JSValue* out_value);\n"
-            f"void {supported_property_names_entry_point(interface)}(JSVM*, void* realm, JSObject* wrapper, "
-            "void* names, void (*append)(void* names, FlatPtr name));\n"
-        )
-        out.writelines(
-            f"JSCompletion {entry_point}(JSVM*, void* realm, JSObject* wrapper, FlatPtr name, JSValue value);\n"
-            for _, entry_point in named_property_setter_hooks_and_entry_points(interface, named_properties.setter)
-        )
-        if named_properties.deleter is not None:
-            out.write(
-                f"JSCompletion {delete_value_entry_point(interface)}(JSVM*, void* realm, JSObject* wrapper, "
-                "FlatPtr name);\n"
+        indexed_property_setter_fields = [
+            (hook, f"Some({module}::{entry_point})")
+            for hook, entry_point in zip(
+                ("set_value_of_new_indexed_property", "set_value_of_existing_indexed_property"),
+                indexed_property_setter_entry_points(interface),
             )
-    if interface.constructors:
-        out.write(f"JSCompletion {construct}(JSVM*, JSObject* constructor, JSObject* new_target);\n")
+        ]
+
+    info_fields: Optional[List[Tuple[str, str]]] = None
+    documentation = ""
     # NB: The hooks of a legacy platform object with indexed properties keep the C++ object that a wrapper owns as its
     #     wrappable alive, so an interface that inherits from one implemented in C++ can have its own indexed
     #     properties, which the wrappers of the branch below read.
@@ -518,169 +422,174 @@ void {initialize_constructor}(JSVM*, void* realm, JSObject* constructor);
                 f"{interface.path}: {interface.name} supports indexed or named properties and inherits from an "
                 "interface implemented in C++, which the Rust bindings do not handle yet"
             )
-        indexed_ancestor = cpp_ancestor_with_indexed_properties(interface, context)
-        if indexed_ancestor is None:
-            out.write(
-                f"""
-}}
-
-// The wrappers hold the cell of their object as host data and, for an interface that inherits from one implemented in
-// C++, the C++ object it owns as their wrappable, which the hooks keep alive.
-constexpr JSHostClass {wrapper_host_class_symbol(interface)} = JS::make_host_class(JS_HOST_CLASS_OBJECT, "{interface.name}"sv,
-    &{parent_host_class}, &platform_object_hooks, nullptr, platform_object_host_class_flags);
-"""
+        if cpp_ancestor_with_indexed_properties(interface, context) is not None:
+            raise UnsupportedByRustBindings(
+                f"{interface.path}: {interface.name} inherits indexed properties from an interface implemented in C++, "
+                "which the Rust bindings do not handle yet"
             )
-        else:
-            legacy_info = f"{wrapper_name(interface)}_legacy_platform_object_info"
-            out.write(
-                f"""
-}}
-
-static constexpr LegacyPlatformObjectInfo {legacy_info} {{
-    .supports_indexed_properties = true,
-    .item_value = {wrapper_name(indexed_ancestor)}_item_value,
-}};
-
-// The wrappers hold the cell of their object as host data and the C++ object it owns as their wrappable, whose indexed
-// properties the C++ bindings of the ancestor read.
-constexpr JSHostClass {wrapper_host_class_symbol(interface)} = JS::make_host_class(JS_HOST_CLASS_OBJECT, "{interface.name}"sv,
-    &{parent_host_class}, &indexed_legacy_platform_object_hooks, &{legacy_info},
-    platform_object_host_class_flags | JS_HOST_CLASS_NOT_CACHEABLE_FOR_INDEXED_PROPERTY_ABSENCE);
+        documentation = """/// The wrappers hold the cell of their object as host data and, for an interface that inherits from one implemented
+/// in C++, the C++ object it owns as their wrappable, which the hooks keep alive.
 """
-            )
+        hooks = "(&raw const web_bindings_platform_object_hooks).cast()"
+        flags = "PLATFORM_OBJECT_HOST_CLASS_FLAGS"
     elif named_properties is not None:
         if has_cpp_ancestor:
             raise UnsupportedByRustBindings(
                 f"{interface.path}: {interface.name} supports named properties and inherits from an interface "
                 "implemented in C++, which the Rust bindings do not handle yet"
             )
-        write_cpp_named_properties(out, includes, interface, parent_host_class, named_properties, indexed_interface)
-    elif not supports_indexed_properties:
-        out.write(
-            f"""
-}}
-
-// The wrappers are platform objects with ordinary internal methods: their implementation is a cell in their host data,
-// not an implementation object in their wrappable slot, so they need none of the hooks and flags through which a
-// wrapper keeps its implementation object alive, and the engine's own property caches apply to them.
-constexpr JSHostClass {wrapper_host_class_symbol(interface)} = JS::make_host_class(JS_HOST_CLASS_OBJECT, "{interface.name}"sv,
-    &{parent_host_class}, nullptr, nullptr, JS_HOST_CLASS_IS_PLATFORM_OBJECT);
-"""
+        assert named_interface is not None
+        named_module = f"super::{rust_module_name(named_interface)}"
+        interfaces_in_chain = interface_and_inherited_interfaces(context, interface)
+        setter = named_properties.setter
+        deleter = named_properties.deleter
+        info_fields = []
+        if indexed_interface is not None:
+            info_fields.append(("supports_indexed_properties", "true"))
+        info_fields.append(("supports_named_properties", "true"))
+        if has_indexed_property_setter:
+            info_fields.append(("has_indexed_property_setter", "true"))
+        if setter is not None:
+            info_fields.append(("has_named_property_setter", "true"))
+        if deleter is not None:
+            info_fields.append(("has_named_property_deleter", "true"))
+        # NB: The extended attribute applies to the interfaces that inherit from an interface with it as well.
+        if any("LegacyUnenumerableNamedProperties" in other.extended_attributes for other in interfaces_in_chain):
+            info_fields.append(("has_legacy_unenumerable_named_properties_interface_extended_attribute", "true"))
+        if "LegacyOverrideBuiltIns" in interface.extended_attributes:
+            info_fields.append(("has_legacy_override_built_ins_interface_extended_attribute", "true"))
+        if setter is not None and setter.operation.name:
+            info_fields.append(("named_property_setter_has_identifier", "true"))
+        if deleter is not None and deleter.operation.name:
+            info_fields.append(("named_property_deleter_has_identifier", "true"))
+        if indexed_interface is not None:
+            info_fields.append(
+                (
+                    "item_value",
+                    f"Some(super::{rust_module_name(indexed_interface)}::{item_value_entry_point(indexed_interface)})",
+                )
+            )
+        info_fields.extend(indexed_property_setter_fields)
+        info_fields.append(
+            ("named_item_value", f"Some({named_module}::{named_item_value_entry_point(named_interface)})")
         )
+        info_fields.extend(
+            (hook, f"Some({named_module}::{entry_point})")
+            for hook, entry_point in named_property_setter_hooks_and_entry_points(named_interface, setter)
+        )
+        if deleter is not None:
+            info_fields.append(("delete_value", f"Some({named_module}::{delete_value_entry_point(named_interface)})"))
+        info_fields.append(
+            (
+                "supported_property_names",
+                f"Some({named_module}::{supported_property_names_entry_point(named_interface)})",
+            )
+        )
+        info_fields.append(
+            (
+                "is_supported_property_name",
+                f"Some({named_module}::{is_supported_property_name_entry_point(named_interface)})",
+            )
+        )
+        documentation = """/// The wrappers are legacy platform objects, whose indexed properties, if any, the Rust bindings read, and whose named
+/// properties they read, set and delete: their implementation is a cell in their host data, not an implementation
+/// object in their wrappable slot, so their LegacyPlatformObjectInfo gives their supported property names as well.
+"""
+        hooks_name = (
+            "web_bindings_legacy_platform_object_hooks"
+            if indexed_interface is None
+            else "web_bindings_indexed_legacy_platform_object_hooks"
+        )
+        hooks = f"(&raw const {hooks_name}).cast()"
+        flags = "PLATFORM_OBJECT_HOST_CLASS_FLAGS | JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE"
+        if interface.name == "HTMLAllCollection":
+            flags += " | JS_HOST_CLASS_IS_HTMLDDA"
+    elif not supports_indexed_properties:
+        documentation = """/// The wrappers are platform objects with ordinary internal methods, whose implementation is a cell in their host data.
+/// The hooks preserve the wrappers outside the main world, which their implementation does not keep alive.
+"""
+        # https://webidl.spec.whatwg.org/#js-DOMException-specialness
+        if any(ancestor.name == "DOMException" for ancestor in context.inheritance_stack(interface)):
+            hooks = "(&raw const web_bindings_dom_exception_wrapper_hooks).cast()"
+        else:
+            hooks = "(&raw const web_bindings_platform_object_hooks).cast()"
+        flags = "JS_HOST_CLASS_IS_PLATFORM_OBJECT | JS_HOST_CLASS_REQUIRES_SLOW_ADD_OWN_PROPERTY"
     else:
         if has_cpp_ancestor and has_indexed_property_setter:
             raise UnsupportedByRustBindings(
                 f"{interface.path}: {interface.name} has an indexed property setter and inherits from an interface "
                 "implemented in C++, which the Rust bindings do not handle yet"
             )
-        includes.add("LibWeb/Bindings/PlatformObject.h")
-        legacy_info = f"{wrapper_name(interface)}_legacy_platform_object_info"
-        setter_functions = ""
-        has_setter_info = ""
-        setter_info = ""
+        assert indexed_interface is not None
+        info_fields = [("supports_indexed_properties", "true")]
         if has_indexed_property_setter:
-            includes.add("LibWeb/WebIDL/ExceptionOr.h")
-            has_setter_info = "    .has_indexed_property_setter = true,\n"
-            for hook, entry_point in zip(
-                ("set_value_of_new_indexed_property", "set_value_of_existing_indexed_property"),
-                indexed_property_setter_entry_points(interface),
-            ):
-                function = f"{wrapper_name(interface)}_{hook}"
-                setter_functions += f"""static WebIDL::ExceptionOr<void> {function}(JS::HostObject& wrapper, JS::Realm& realm, u32 index, JS::Value value)
-{{
-    TRY(JS::HostABI::completion_from_abi<JS::Value>({entry_point}(JS::HostABI::vm_to_abi(realm.vm()), &realm, JS::HostABI::object_to_abi(&wrapper), index, JS::HostABI::value_to_abi(value))));
-    return {{}};
-}}
-
-"""
-                setter_info += f"    .{hook} = {function},\n"
-        out.write("\n}\n")
-        write_cpp_item_value(out, interface, indexed_interface)
-        out.write(
-            f"""
-{setter_functions}static constexpr LegacyPlatformObjectInfo {legacy_info} {{
-    .supports_indexed_properties = true,
-{has_setter_info}    .item_value = {wrapper_name(interface)}_item_value,
-{setter_info}}};
-
-// The wrappers are legacy platform objects, whose indexed properties the Rust bindings read: their implementation is a
-// cell in their host data, not an implementation object in their wrappable slot.
-constexpr JSHostClass {wrapper_host_class_symbol(interface)} = JS::make_host_class(JS_HOST_CLASS_OBJECT, "{interface.name}"sv,
-    &{parent_host_class}, &indexed_legacy_platform_object_hooks, &{legacy_info},
-    platform_object_host_class_flags | JS_HOST_CLASS_NOT_CACHEABLE_FOR_INDEXED_PROPERTY_ABSENCE);
-"""
+            info_fields.append(("has_indexed_property_setter", "true"))
+        info_fields.append(
+            (
+                "item_value",
+                f"Some(super::{rust_module_name(indexed_interface)}::{item_value_entry_point(indexed_interface)})",
+            )
         )
-    out.write(
-        f"""
-void {interface.prototype_class}::initialize(JS::Realm& realm, JS::Object& object)
-{{
-    {initialize_prototype}(JS::HostABI::vm_to_abi(realm.vm()), &realm, JS::HostABI::object_to_abi(&object));
-}}
-
-void {interface.constructor_class}::initialize(JS::Realm& realm, JS::NativeFunction& object)
-{{
-    {initialize_constructor}(JS::HostABI::vm_to_abi(realm.vm()), &realm, JS::HostABI::object_to_abi(&object));
-}}
-
-JS::ThrowCompletionOr<GC::Ref<JS::Object>> {interface.constructor_class}::construct([[maybe_unused]] JS::HostFunction& constructor, [[maybe_unused]] JS::FunctionObject& new_target)
-{{
+        info_fields.extend(indexed_property_setter_fields)
+        documentation = """/// The wrappers are legacy platform objects, whose indexed properties the Rust bindings read: their implementation is a
+/// cell in their host data, not an implementation object in their wrappable slot.
 """
+        hooks = "(&raw const web_bindings_indexed_legacy_platform_object_hooks).cast()"
+        flags = "PLATFORM_OBJECT_HOST_CLASS_FLAGS | JS_HOST_CLASS_NOT_CACHEABLE_FOR_INDEXED_PROPERTY_ABSENCE"
+
+    write_rust_host_class(
+        out, wrapper_class, interface.name, parent_host_class, hooks, info_fields, flags, documentation
     )
-    if interface.constructors:
-        out.write(
-            f"""    auto object = TRY(JS::HostABI::completion_from_abi<JS::Value>({construct}(JS::HostABI::vm_to_abi(constructor.vm()), JS::HostABI::object_to_abi(&constructor), JS::HostABI::object_to_abi(&new_target))));
-    return GC::Ref {{ object.as_object() }};
-"""
-        )
-    else:
-        out.write(
-            f'    return constructor.vm().throw_completion<JS::TypeError>(JS::ErrorType::NotAConstructor, "{interface.name}");\n'
-        )
-    out.write("}\n\n")
     if rust_members(interface).pair_iterator is not None:
-        initialize_iterator_prototype = rust_entry_point_name(interface, "initialize_iterator_prototype")
         out.write(
-            f"""extern "C" void {initialize_iterator_prototype}(JSVM*, void* realm, JSObject* prototype);
-
-constexpr JSHostClass {iterator_host_class_symbol(interface)} = JS::make_host_class(JS_HOST_CLASS_OBJECT, "{interface.name}Iterator"sv,
-    nullptr, nullptr, nullptr, 0);
-
-void {interface.name}IteratorPrototype::initialize(JS::Realm& realm, JS::Object& object)
-{{
-    {initialize_iterator_prototype}(JS::HostABI::vm_to_abi(realm.vm()), &realm, JS::HostABI::object_to_abi(&object));
-}}
+            f"""/// The class of the default iterator objects of {interface.name}, whose cells the Rust bindings create.
+pub(crate) static {iterator_class}: JSHostClass =
+    JSHostClass::new(JS_HOST_CLASS_OBJECT, "{interface.name}Iterator", None, core::ptr::null(), 0);
 
 """
         )
     if rust_members(interface).async_iterator is not None:
-        initialize_async_iterator_prototype = rust_entry_point_name(interface, "initialize_async_iterator_prototype")
         out.write(
-            f"""extern "C" void {initialize_async_iterator_prototype}(JSVM*, void* realm, JSObject* prototype);
-
-constexpr JSHostClass {async_iterator_host_class_symbol(interface)} = JS::make_host_class(JS_HOST_CLASS_OBJECT, "{interface.name}AsyncIterator"sv,
-    nullptr, nullptr, nullptr, 0);
-
-void {interface.name}AsyncIteratorPrototype::initialize(JS::Realm& realm, JS::Object& object)
-{{
-    {initialize_async_iterator_prototype}(JS::HostABI::vm_to_abi(realm.vm()), &realm, JS::HostABI::object_to_abi(&object));
-}}
+            f"""/// The class of the default asynchronous iterator objects of {interface.name}, whose cells the Rust bindings create.
+pub(crate) static {async_iterator_class}: JSHostClass =
+    JSHostClass::new(JS_HOST_CLASS_OBJECT, "{interface.name}AsyncIterator", None, core::ptr::null(), 0);
 
 """
         )
 
 
-def write_ensure_web_prototype_declaration(out: TextIO) -> None:
-    out.write(
-        """
-// The interface prototype object and the interface object of an interface implemented in Rust in the realm, for the
-// Rust bindings.
-extern "C" JSObject* web_bindings_ensure_web_prototype(void* realm, u16 interface_name);
-extern "C" JSObject* web_bindings_ensure_web_constructor(void* realm, u16 interface_name);
-extern "C" JSObject* web_bindings_ensure_web_iterator_prototype(void* realm, u16 interface_name);
+def write_rust_host_class(
+    out: TextIO,
+    name: str,
+    class_name: str,
+    parent: Optional[str],
+    hooks: str,
+    info_fields: Optional[List[Tuple[str, str]]],
+    flags: str,
+    documentation: str,
+) -> None:
+    """A static host class of kind JS_HOST_CLASS_OBJECT, whose user data is its LegacyPlatformObjectInfo if it has one."""
+    parent = f"Some({parent})" if parent is not None else "None"
+    if info_fields is None:
+        out.write(
+            f"""{documentation}pub(crate) static {name}: JSHostClass =
+    JSHostClass::new(JS_HOST_CLASS_OBJECT, "{class_name}", {parent}, {hooks}, {flags});
 
-// Defines the unforgeable attributes of an interface implemented in C++ on the wrapper of an object of an interface
-// implemented in Rust that inherits from it.
-extern "C" void web_bindings_define_unforgeable_attributes(void* realm, JSObject* wrapper, u16 interface_name);
+"""
+        )
+        return
+    info = f"{name.removesuffix('_HOST_CLASS')}_LEGACY_PLATFORM_OBJECT_INFO"
+    fields = "".join(f"    {field}: {value},\n" for field, value in info_fields)
+    out.write(
+        f"""static {info}: LegacyPlatformObjectInfo = LegacyPlatformObjectInfo {{
+{fields}    ..LegacyPlatformObjectInfo::NONE
+}};
+
+{documentation}pub(crate) static {name}: JSHostClass = JSHostClass {{
+    user_data: (&raw const {info}).cast(),
+    ..JSHostClass::new(JS_HOST_CLASS_OBJECT, "{class_name}", {parent}, {hooks}, {flags})
+}};
+
 """
     )
 
@@ -689,108 +598,22 @@ def has_unforgeable_attributes(interface: Interface) -> bool:
     return any("LegacyUnforgeable" in attribute.extended_attributes for attribute in interface.regular_attributes)
 
 
-def cpp_unforgeable_attribute_interfaces(interface: Interface, context: GenerationContext) -> list[Interface]:
-    return [
-        ancestor for ancestor in reversed(context.inheritance_stack(interface)) if has_unforgeable_attributes(ancestor)
-    ]
-
-
-def write_ensure_web_prototype_implementation(
-    out: TextIO, intrinsics: List[Interface], context: GenerationContext
-) -> None:
-    rust_interfaces = [
-        interface for interface in intrinsics if is_implemented_in_rust(interface) and not interface.is_namespace
-    ]
-    # NB: The interface prototype object and the interface object of an interface implemented in Rust have those of the
-    #     interface it inherits from as their prototype, which can be an interface implemented in C++.
-    cpp_parent_names = {
-        interface.parent_name for interface in rust_interfaces if interface.parent_name in CPP_PARENT_INTERFACES
-    }
-    # NB: The Rust bindings of the constructor of an interface implemented in C++ find the prototype of the new object
-    #     that the new target does not give.
-    prototype_interfaces = rust_interfaces + [
-        interface for interface in intrinsics if interface.name in cpp_parent_names or cpp_constructors(interface)
-    ]
-
-    def write_switch(function: str, interfaces: List[Interface], object_of: Callable[[Interface], str]) -> None:
-        out.write(
-            f"""
-JSObject* {function}(void* realm, u16 interface_name)
-{{
-    [[maybe_unused]] auto& js_realm = *static_cast<JS::Realm*>(realm);
-    switch (static_cast<InterfaceName>(interface_name)) {{
-"""
+def unforgeable_attributes_interface_name(interface: Interface, context: GenerationContext) -> Optional[str]:
+    """The Rust constant of the name of the interface whose unforgeable attributes the bindings define on each new
+    wrapper of an interface implemented in Rust, if any."""
+    interfaces = [ancestor for ancestor in context.inheritance_stack(interface) if has_unforgeable_attributes(ancestor)]
+    if not interfaces:
+        return None
+    if len(interfaces) > 1:
+        raise UnsupportedByRustBindings(
+            f"{interface.path}: {interface.name} has the unforgeable attributes of several interfaces, which the Rust "
+            "bindings do not handle yet"
         )
-        out.writelines(
-            f"""    case InterfaceName::{interface.name}:
-        return JS::HostABI::object_to_abi(&{object_of(interface)});
-"""
-            for interface in interfaces
-        )
-        out.write(
-            """    default:
-        VERIFY_NOT_REACHED();
-    }
-}
-"""
-        )
-
-    write_switch(
-        "web_bindings_ensure_web_prototype",
-        prototype_interfaces,
-        lambda interface: (
-            f'ensure_web_prototype<{interface.prototype_class}>(js_realm, "{interface.namespaced_name}"_utf16_fly_string)'
-        ),
-    )
-    write_switch(
-        "web_bindings_ensure_web_constructor",
-        prototype_interfaces,
-        lambda interface: (
-            f'ensure_web_constructor<{interface.prototype_class}>(js_realm, "{interface.namespaced_name}"_utf16_fly_string)'
-        ),
-    )
-    # NB: An interface has a pair iterator or an asynchronously iterable declaration, not both.
-    write_switch(
-        "web_bindings_ensure_web_iterator_prototype",
-        [
-            interface
-            for interface in rust_interfaces
-            if rust_members(interface).pair_iterator is not None or rust_members(interface).async_iterator is not None
-        ],
-        lambda interface: (
-            f'ensure_web_prototype<{interface.name}AsyncIteratorPrototype>(js_realm, "{interface.name}AsyncIterator"_utf16_fly_string)'
-            if rust_members(interface).async_iterator is not None
-            else f'ensure_web_prototype<{interface.name}IteratorPrototype>(js_realm, "{interface.name}Iterator"_utf16_fly_string)'
-        ),
-    )
-
-    out.write(
-        """
-void web_bindings_define_unforgeable_attributes(void* realm, JSObject* wrapper, u16 interface_name)
-{
-    [[maybe_unused]] auto& js_realm = *static_cast<JS::Realm*>(realm);
-    [[maybe_unused]] auto& object = *JS::HostABI::object_from_abi(wrapper);
-    switch (static_cast<InterfaceName>(interface_name)) {
-"""
-    )
-    for interface in intrinsics:
-        if interface.name not in cpp_parent_names:
-            continue
-        ancestors = cpp_unforgeable_attribute_interfaces(interface, context)
-        if ancestors:
-            out.write(f"    case InterfaceName::{interface.name}:\n")
-            out.writelines(
-                f"        {ancestor.prototype_class}::define_unforgeable_attributes(js_realm, object);\n"
-                for ancestor in ancestors
-            )
-            out.write("        return;\n")
-    out.write(
-        """    default:
-        VERIFY_NOT_REACHED();
-    }
-}
-"""
-    )
+    if interfaces[0] is interface:
+        return "INTERFACE_NAME"
+    if is_implemented_in_rust(interfaces[0]):
+        return f"super::{rust_module_name(interfaces[0])}::INTERFACE_NAME"
+    return cpp_interface_name_constant(interfaces[0])
 
 
 # Rust side
@@ -824,9 +647,12 @@ def write_argument_count_check(out: TextIO, function_name: str, required_argumen
 
 
 def write_parameter_conversions(
-    out: TextIO, what: str, parameters: List[OperationParameter], context: GenerationContext
+    out: TextIO, what: str, parameters: List[OperationParameter], context: GenerationContext, branded: bool = False
 ) -> None:
+    """The conversions of the arguments to the IDL values of the parameters. Those of a member whose bindings brand its
+    script values convert a sequence or a variadic list of script values to StoredValues, see passes_stored_values()."""
     for index, parameter in enumerate(parameters):
+        stores_values = branded and passes_stored_values(parameter)
         parameter_what = f"the parameter {parameter.name} of {what}"
         # NB: A [FlyString] string that the implementation receives is a string like any other, see rust_type().
         unsupported = set(parameter.extended_attributes) - {
@@ -842,9 +668,10 @@ def write_parameter_conversions(
         name = rust_local_name(parameter.name)
         if parameter.variadic:
             # NB: A variadic parameter takes every remaining argument, so it is always the last parameter.
-            conversion = rust_to_idl_value(
-                parameter.type, parameter.extended_attributes, "argument", parameter.name, context, parameter_what
-            )
+            with stored_script_values(stores_values):
+                conversion = rust_to_idl_value(
+                    parameter.type, parameter.extended_attributes, "argument", parameter.name, context, parameter_what
+                )
             keeps_cells_alive = holds_cells(parameter.type, context)
             storage = (
                 "MarkedVec::new(vm)"
@@ -861,15 +688,16 @@ def write_parameter_conversions(
 """
             )
             continue
-        conversion = rust_to_idl_value(
-            parameter.type,
-            parameter.extended_attributes,
-            f"argument{index}",
-            parameter.name,
-            context,
-            parameter_what,
-            keeps_cells_alive=True,
-        )
+        with stored_script_values(stores_values):
+            conversion = rust_to_idl_value(
+                parameter.type,
+                parameter.extended_attributes,
+                f"argument{index}",
+                parameter.name,
+                context,
+                parameter_what,
+                keeps_cells_alive=True,
+            )
         out.write(f"        let argument{index} = vm.argument({index});\n")
         if parameter.optional and parameter.default_value is not None:
             out.write(
@@ -893,22 +721,115 @@ def write_parameter_conversions(
             out.write(f"        let {name} = {conversion}?;\n")
 
 
-def implementation_method_signatures(
-    context: GenerationContext, interface: Interface, members: RustMembers
-) -> List[str]:
-    """The methods the implementation of the interface defines, which the bindings call."""
+def branded_rust_type(idl_type: IDLType, context: GenerationContext, what: str, is_result: bool = False) -> str:
+    """The Rust type of the IDL values of the type in a member whose bindings brand its script values, see
+    brands_member()."""
+    if idl_type.nullable:
+        return f"Option<{branded_rust_type(idl_type.without_nullable(), context, what, is_result)}>"
+    # NB: An object that a member stores reaches script of another world as a clone, or as null if it cannot be
+    #     cloned, so its type is that of any value.
+    if idl_type.name == "any" or (idl_type.name == "object" and is_result):
+        return "Value<'w>"
+    # NB: An object that script passes is one of the world of the call, which the conversion checked is an object.
+    if idl_type.name == "object":
+        return "Object<'w>"
+    if is_promise_type(idl_type):
+        return "Promise<'w>"
+    if is_stored_collection_type(idl_type):
+        with stored_script_values():
+            return rust_type(idl_type, context, what, is_result)
+    return rust_type(idl_type, context, what, is_result)
 
-    def parameter_list(what: str, parameters: List[OperationParameter]) -> str:
+
+def implementation_parameter_list(
+    context: GenerationContext, what: str, parameters: List[OperationParameter], branded: bool
+) -> str:
+    """The parameters of the method of the implementation that the bindings call for an operation, after the call
+    context. Those of a member whose bindings brand its script values take branded types, see brands_member()."""
+    if not branded:
         return "".join(
             f", {rust_identifier(parameter.name)}: {rust_parameter_type(parameter, context, what)}"
             for parameter in parameters
         )
 
+    def parameter_type(parameter: OperationParameter) -> str:
+        if passes_stored_values(parameter):
+            with stored_script_values():
+                return rust_parameter_type(parameter, context, what)
+        if not is_branded_type(parameter.type):
+            return rust_parameter_type(parameter, context, what)
+        if parameter.optional and parameter.default_value is None:
+            return f"Option<{branded_rust_type(parameter.type, context, what)}>"
+        return branded_rust_type(parameter.type, context, what)
+
+    return "".join(f", {rust_identifier(parameter.name)}: {parameter_type(parameter)}" for parameter in parameters)
+
+
+def implementation_method_signatures(
+    context: GenerationContext, interface: Interface, members: RustMembers
+) -> List[str]:
+    """The methods the implementation of the interface defines, which the bindings call. A member whose bindings brand
+    its script values takes a BrandedCallContext, see brands_member()."""
+
+    def parameter_list(what: str, parameters: List[OperationParameter], branded: bool = False) -> str:
+        return implementation_parameter_list(context, what, parameters, branded)
+
+    def receiver(branded: bool) -> str:
+        return "<'w>(&self, cx: &mut BrandedCallContext<'w>" if branded else "(&self, cx: &BrandedCallContext<'_>"
+
+    def check_not_branded(idl_types: List[IDLType], what: str) -> None:
+        if not brands_script_values(interface.name, idl_types):
+            return
+        if any(is_branded_type(idl_type) for idl_type in idl_types):
+            raise UnsupportedByRustBindings(
+                f"{what} takes or returns script values, which the Rust bindings do not brand for such a member yet"
+            )
+        check_branded_types_are_supported(idl_types, what, context)
+
+    if members.indexed_property_getter is not None:
+        indexed_getter = members.indexed_property_getter.operation.operation
+        check_not_branded([indexed_getter.return_type], f"the indexed property getter of {interface.name}")
+    if members.indexed_property_setter is not None:
+        check_not_branded(
+            [members.indexed_property_setter.value_parameter.type], f"the indexed property setter of {interface.name}"
+        )
+    if members.named_properties is not None:
+        named_properties = members.named_properties
+        check_not_branded(
+            [named_properties.getter.operation.return_type], f"the named property getter of {interface.name}"
+        )
+        if named_properties.setter is not None:
+            check_not_branded(
+                [named_properties.setter.operation.parameters[1].type],
+                f"the named property setter of {interface.name}",
+            )
+    if members.async_iterator is not None:
+        # NB: The values that the iteration gives settle promises, which convert them for the world of each.
+        check_not_branded(
+            [parameter.type for parameter in members.async_iterator.parameters],
+            f"the asynchronously iterable declaration of {interface.name}",
+        )
+    if members.pair_iterator is not None:
+        check_not_branded(
+            [members.pair_iterator.key_type, members.pair_iterator.value_type],
+            f"the pair iterator of {interface.name}",
+        )
+    if members.setlike is not None:
+        # NB: The values of a maplike declaration are converted for the world of the call, see bindings/maplike.rs.
+        check_not_branded([members.setlike.value_type], f"the setlike declaration of {interface.name}")
+
+    def static_receiver(branded: bool) -> str:
+        return "<'w>(cx: &mut BrandedCallContext<'w>" if branded else "(cx: &BrandedCallContext<'_>"
+
     signatures = []
     for constructor in members.constructors:
-        parameters = parameter_list(constructor_description(interface), constructor.constructor.parameters)
+        what = constructor_description(interface)
+        parameter_types = [parameter.type for parameter in constructor.constructor.parameters]
+        branded = brands_member(interface, parameter_types, what, context)
+        parameters = parameter_list(what, constructor.constructor.parameters, branded)
         signatures.append(
-            f"fn {constructor.method}(cx: &mut CallContext{parameters}) -> WebIdlResult<impl ConstructedObject<Self>>"
+            f"fn {constructor.method}{static_receiver(branded)}{parameters}) -> "
+            "WebIdlResult<impl ConstructedObject<Self>>"
         )
     for attribute in members.attributes:
         what = f"{interface.name}.{attribute.attribute.name}"
@@ -916,27 +837,35 @@ def implementation_method_signatures(
             continue
         if attribute.event_type is not None:
             # NB: The bindings get and set an event handler on the EventTarget that the object owns, unless the IDL
-            #     names the method of the setter.
+            #     names the method of the setter, which takes the value as a Value of the world of the call.
             if attribute.setter_method is not None:
-                signatures.append(f"fn {attribute.setter_method}(&self, cx: &mut CallContext, value: Value)")
+                signatures.append(f"fn {attribute.setter_method}{receiver(True)}, value: Value<'w>)")
             continue
+        branded = brands_member(interface, [attribute.attribute.type], what, context)
         if not attribute.attribute.inherit:
             result_type = (
                 "Value"
                 if attribute.returns_js_value
                 else rust_type(attribute.attribute.type, context, what, is_result=True)
             )
-            signatures.append(
-                f"fn {attribute.getter_method}(&self, cx: &mut CallContext) -> WebIdlResult<{result_type}>"
-            )
+            if branded:
+                result_type = (
+                    "Value<'w>"
+                    if attribute.returns_js_value
+                    else branded_rust_type(attribute.attribute.type, context, what, is_result=True)
+                )
+            signatures.append(f"fn {attribute.getter_method}{receiver(branded)}) -> WebIdlResult<{result_type}>")
         if attribute.setter_method is not None:
-            attribute_type = rust_type(attribute.attribute.type, context, what)
-            if is_sequence_of_cells(attribute.attribute.type, context):
-                assert isinstance(attribute.attribute.type, IDLParameterizedType)
-                attribute_type = f"MarkedVec<'_, {rust_type(attribute.attribute.type.parameters[0], context, what)}>"
+            with stored_script_values(branded and is_stored_collection_type(attribute.attribute.type)):
+                attribute_type = rust_type(attribute.attribute.type, context, what)
+                if is_sequence_of_cells(attribute.attribute.type, context):
+                    assert isinstance(attribute.attribute.type, IDLParameterizedType)
+                    element_type = rust_type(attribute.attribute.type.parameters[0], context, what)
+                    attribute_type = f"MarkedVec<'_, {element_type}>"
+            if branded and not is_stored_collection_type(attribute.attribute.type):
+                attribute_type = branded_rust_type(attribute.attribute.type, context, what)
             signatures.append(
-                f"fn {attribute.setter_method}(&self, cx: &mut CallContext, value: {attribute_type}) -> "
-                "WebIdlResult<()>"
+                f"fn {attribute.setter_method}{receiver(branded)}, value: {attribute_type}) -> WebIdlResult<()>"
             )
     written_methods = set()
     for operation_set in members.operation_sets:
@@ -945,7 +874,10 @@ def implementation_method_signatures(
                 continue
             written_methods.add(overload.method)
             what = f"{interface.name}.{operation_set.name}()"
+            branded = brands_member(interface, operation_value_types(overload.operation), what, context)
             if overload.implementation_parameters is not None:
+                # NB: The parameters are those of the longest overload, which need not be this one.
+                check_not_branded([parameter.type for parameter in overload.implementation_parameters], what)
                 parameters = "".join(
                     f", {rust_identifier(parameter.name)}: "
                     + (
@@ -956,10 +888,10 @@ def implementation_method_signatures(
                     for index, parameter in enumerate(overload.implementation_parameters)
                 )
             else:
-                parameters = parameter_list(what, overload.operation.parameters)
+                parameters = parameter_list(what, overload.operation.parameters, branded)
             if "CreatesPromise" in overload.operation.extended_attributes:
                 signatures.append(
-                    f"fn {overload.method}(&self, cx: &mut CallContext, promise: WebIdlPromise{parameters}) -> WebIdlResult<()>"
+                    f"fn {overload.method}{receiver(branded)}, promise: StoredPromise{parameters}) -> WebIdlResult<()>"
                 )
             else:
                 result_type = (
@@ -967,11 +899,17 @@ def implementation_method_signatures(
                     if "ReturnsJSValue" in overload.operation.extended_attributes
                     else rust_type(overload.operation.return_type, context, what, is_result=True)
                 )
+                if branded:
+                    result_type = branded_rust_type(overload.operation.return_type, context, what, is_result=True)
+                if returns_values_of_other_worlds(overload.operation, what):
+                    result_type = "ValueOfOtherWorlds"
                 signatures.append(
-                    f"fn {overload.method}(&self, cx: &mut CallContext{parameters}) -> WebIdlResult<{result_type}>"
+                    f"fn {overload.method}{receiver(branded)}{parameters}) -> WebIdlResult<{result_type}>"
                 )
     if members.stringifier is not None and members.stringifier.defines_method:
-        signatures.append(f"fn {members.stringifier.method}(&self, cx: &mut CallContext) -> WebIdlResult<Utf16String>")
+        signatures.append(
+            f"fn {members.stringifier.method}(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String>"
+        )
     if members.pair_iterator is not None:
         key_type, value_type = pair_iterator_types(context, interface, members.pair_iterator)
         signatures.append(
@@ -979,23 +917,23 @@ def implementation_method_signatures(
             "fn value_pairs_to_iterate_over(target: &Self::Target) -> impl Deref<Target = [(Self::Key, Self::Value)]> + '_"
         )
     if members.setlike is not None:
-        signatures.append("impl Setlike: fn set_entries(&self, cx: &CallContext) -> Gc<Set>")
+        signatures.append("impl Setlike: fn set_entries(&self, cx: &BrandedCallContext<'_>) -> Gc<Set>")
         if members.setlike.writable_operations:
             signatures.append("impl WritableSetlike: fn set_add, fn set_remove, fn set_clear")
     if members.maplike is not None:
-        signatures.append("impl Maplike: fn map_entries(&self, cx: &CallContext) -> Gc<Map>")
+        signatures.append("impl Maplike: fn map_entries(&self, cx: &BrandedCallContext<'_>) -> Gc<Map>")
         if members.maplike.writable_operations:
             signatures.append("impl WritableMaplike: fn map_set, fn map_remove, fn map_clear")
     if members.async_iterator is not None:
         what = f"the asynchronously iterable declaration of {interface.name}"
         parameters = parameter_list(what, members.async_iterator.parameters)
         signatures.append(
-            f"fn {members.async_iterator.method}(&self, cx: &mut CallContext{parameters}) -> "
+            f"fn {members.async_iterator.method}(&self, cx: &BrandedCallContext<'_>{parameters}) -> "
             "WebIdlResult<<Self as AsyncIterable>::IteratorState>"
         )
         signatures.append(
-            "impl AsyncIterable: fn get_the_next_iteration_result(cx: &CallContext, state: &Self::IteratorState) -> "
-            "WebIdlPromise, fn asynchronous_iterator_return(cx: &CallContext, state: &Self::IteratorState, value: "
+            "impl AsyncIterable: fn get_the_next_iteration_result(cx: &BrandedCallContext<'_>, state: &Self::IteratorState) -> "
+            "WebIdlPromise, fn asynchronous_iterator_return(cx: &BrandedCallContext<'_>, state: &Self::IteratorState, value: "
             "Value) -> WebIdlPromise"
         )
     if members.indexed_property_getter is not None:
@@ -1003,7 +941,7 @@ def implementation_method_signatures(
         what = f"{interface.name}.{getter.operation.name}()"
         parameters = parameter_list(what, getter.operation.parameters)
         signatures.append(
-            f"fn {getter.method}(&self, cx: &mut CallContext{parameters}) -> "
+            f"fn {getter.method}(&self, cx: &BrandedCallContext<'_>{parameters}) -> "
             f"WebIdlResult<{rust_type(getter.operation.return_type, context, what, is_result=True)}>"
         )
     if members.indexed_property_setter is not None:
@@ -1011,7 +949,7 @@ def implementation_method_signatures(
         value_type = rust_parameter_type(members.indexed_property_setter.value_parameter, context, what)
         for method in ("set_value_of_new_indexed_property", "set_value_of_existing_indexed_property"):
             signatures.append(
-                f"fn {method}(&self, cx: &mut CallContext, index: u32, value: {value_type}) -> WebIdlResult<()>"
+                f"fn {method}(&self, cx: &BrandedCallContext<'_>, index: u32, value: {value_type}) -> WebIdlResult<()>"
             )
     if members.named_properties is not None:
         named_properties = members.named_properties
@@ -1019,7 +957,7 @@ def implementation_method_signatures(
         if not getter.operation.name:
             what = f"the named property getter of {interface.name}"
             signatures.append(
-                f"fn {getter.method}(&self, cx: &mut CallContext, name: Utf16String) -> "
+                f"fn {getter.method}(&self, cx: &BrandedCallContext<'_>, name: Utf16String) -> "
                 f"WebIdlResult<{rust_type(getter.operation.return_type, context, what, is_result=True)}>"
             )
         setter = named_properties.setter
@@ -1027,35 +965,44 @@ def implementation_method_signatures(
             what = f"the named property setter of {interface.name}"
             value_type = rust_parameter_type(setter.operation.parameters[1], context, what)
             signatures.extend(
-                f"fn {hook}(&self, cx: &mut CallContext, name: Utf16String, value: {value_type}) -> WebIdlResult<()>"
+                f"fn {hook}(&self, cx: &BrandedCallContext<'_>, name: Utf16String, value: {value_type}) -> WebIdlResult<()>"
                 for hook, _ in named_property_setter_hooks_and_entry_points(interface, setter)
             )
         deleter = named_properties.deleter
         if deleter is not None and not deleter.operation.name:
             signatures.append(
-                f"fn {deleter.method}(&self, cx: &mut CallContext, name: Utf16String) -> WebIdlResult<()>"
+                f"fn {deleter.method}(&self, cx: &BrandedCallContext<'_>, name: Utf16String) -> WebIdlResult<()>"
             )
-        signatures.append("fn supported_property_names(&self, cx: &mut CallContext) -> Vec<Utf16String>")
+        signatures.append("fn supported_property_names(&self, cx: &BrandedCallContext<'_>) -> Vec<Utf16String>")
     for attribute in members.static_attributes:
         what = f"{interface.name}.{attribute.attribute.name}"
+        branded = brands_member(interface, [attribute.attribute.type], what, context)
         result_type = (
-            "Value"
+            branded_rust_type(attribute.attribute.type, context, what, is_result=True)
+            if branded
+            else "Value"
             if attribute.returns_js_value
             else rust_type(attribute.attribute.type, context, what, is_result=True)
         )
-        signatures.append(f"fn {attribute.getter_method}(cx: &mut CallContext) -> WebIdlResult<{result_type}>")
+        signatures.append(f"fn {attribute.getter_method}{static_receiver(branded)}) -> WebIdlResult<{result_type}>")
     for operation_set in members.static_operation_sets:
         for overload in operation_set.overloads:
             what = f"{interface.name}.{operation_set.name}()"
-            parameters = parameter_list(what, overload.operation.parameters)
+            branded = brands_member(interface, operation_value_types(overload.operation), what, context)
+            parameters = parameter_list(what, overload.operation.parameters, branded)
             if "CreatesPromise" in overload.operation.extended_attributes:
                 signatures.append(
-                    f"fn {overload.method}(cx: &mut CallContext, promise: WebIdlPromise{parameters}) -> WebIdlResult<()>"
+                    f"fn {overload.method}{static_receiver(branded)}, promise: StoredPromise{parameters}) -> "
+                    "WebIdlResult<()>"
                 )
             else:
+                result_type = (
+                    branded_rust_type(overload.operation.return_type, context, what, is_result=True)
+                    if branded
+                    else rust_type(overload.operation.return_type, context, what, is_result=True)
+                )
                 signatures.append(
-                    f"fn {overload.method}(cx: &mut CallContext{parameters}) -> "
-                    f"WebIdlResult<{rust_type(overload.operation.return_type, context, what, is_result=True)}>"
+                    f"fn {overload.method}{static_receiver(branded)}{parameters}) -> WebIdlResult<{result_type}>"
                 )
     return signatures
 
@@ -1113,7 +1060,7 @@ def write_rust_collection_properties(out: TextIO, members: RustMembers, defined_
     def define_writable_operations(module: str, prefix: str, operations: list[str], lengths: dict[str, int]) -> None:
         out.writelines(
             f'        define_operation(vm, realm, prototype, "{name}", '
-            f"raw_native!(crate::bindings::{module}::{prefix}_{name}::<Implementation>), {lengths[name]});\n"
+            f"web_native!(crate::bindings::{module}::{prefix}_{name}::<Implementation>), {lengths[name]});\n"
             for name in operations
         )
         defined_property_names.extend(operations)
@@ -1124,11 +1071,11 @@ def write_rust_collection_properties(out: TextIO, members: RustMembers, defined_
             vm,
             realm,
             prototype,
-            raw_native!(crate::bindings::setlike::set_size::<Implementation>),
-            raw_native!(crate::bindings::setlike::set_iterator_entries::<Implementation>),
-            raw_native!(crate::bindings::setlike::set_for_each::<Implementation>),
-            raw_native!(crate::bindings::setlike::set_has::<Implementation>),
-            raw_native!(crate::bindings::setlike::set_iterator_values::<Implementation>),
+            web_native!(crate::bindings::setlike::set_size::<Implementation>),
+            web_native!(crate::bindings::setlike::set_iterator_entries::<Implementation>),
+            web_native!(crate::bindings::setlike::set_for_each::<Implementation>),
+            web_native!(crate::bindings::setlike::set_has::<Implementation>),
+            web_native!(crate::bindings::setlike::set_iterator_values::<Implementation>),
         );
 """
         )
@@ -1142,13 +1089,13 @@ def write_rust_collection_properties(out: TextIO, members: RustMembers, defined_
             vm,
             realm,
             prototype,
-            raw_native!(crate::bindings::maplike::map_size::<Implementation>),
-            raw_native!(crate::bindings::maplike::map_iterator_entries::<Implementation>),
-            raw_native!(crate::bindings::maplike::map_iterator_keys::<Implementation>),
-            raw_native!(crate::bindings::maplike::map_iterator_values::<Implementation>),
-            raw_native!(crate::bindings::maplike::map_for_each::<Implementation>),
-            raw_native!(crate::bindings::maplike::map_get::<Implementation>),
-            raw_native!(<Implementation as crate::bindings::maplike::Maplike>::has),
+            web_native!(crate::bindings::maplike::map_size::<Implementation>),
+            web_native!(crate::bindings::maplike::map_iterator_entries::<Implementation>),
+            web_native!(crate::bindings::maplike::map_iterator_keys::<Implementation>),
+            web_native!(crate::bindings::maplike::map_iterator_values::<Implementation>),
+            web_native!(crate::bindings::maplike::map_for_each::<Implementation>),
+            web_native!(crate::bindings::maplike::map_get::<Implementation>),
+            web_native!(<Implementation as crate::bindings::maplike::Maplike>::has),
         );
 """
         )
@@ -1167,33 +1114,17 @@ def write_rust_pair_iterator(out: TextIO, interface: Interface) -> None:
     /// The class of the cells of the default iterator objects of the interface.
     static ITERATOR_CELL_CLASS: EmbedderClass<DefaultIterator<Implementation>> = EmbedderClass::new("{interface.name} Iterator");
 
-    unsafe extern "C" {{
-        static {iterator_host_class_symbol(interface)}: JSHostClass;
-    }}
-
     impl DefaultIteratorClasses for Implementation {{
         const ITERATOR_CELL_CLASS: &'static EmbedderClass<DefaultIterator<Self>> = &ITERATOR_CELL_CLASS;
 
         fn iterator_class() -> &'static JSHostClass {{
-            // SAFETY: LibWeb defines the class of the default iterator objects as constant data.
-            unsafe {{ &{iterator_host_class_symbol(interface)} }}
+            &super::wrapper_classes::{rust_wrapper_class_names(interface)[1]}
         }}
     }}
 
-    /// The steps of {interface.name}IteratorPrototype::initialize() of LibWeb's C++ bindings.
-    ///
-    /// # Safety
-    ///
-    /// The pointers must be the VM, a realm and the iterator prototype object of the realm.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn {rust_entry_point_name(interface, "initialize_iterator_prototype")}(
-        vm: *mut c_void,
-        realm: *mut c_void,
-        prototype: *mut c_void,
-    ) {{
-        // SAFETY: The caller passes live pointers.
-        let (vm, realm, prototype) = unsafe {{ entry_point_arguments(vm, realm, prototype) }};
-        define_operation(vm, realm, prototype, "next", raw_native!(iterator_next::<Implementation>), 0);
+    /// Defines the properties of the iterator prototype object.
+    pub(crate) fn initialize_iterator_prototype(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) {{
+        define_operation(vm, realm, prototype, "next", web_native!(iterator_next::<Implementation>), 0);
         define_to_string_tag(vm, prototype, "{interface.name} Iterator");
     }}
 """
@@ -1211,42 +1142,26 @@ def write_rust_async_iterator(out: TextIO, context: GenerationContext, interface
     if async_iterator.defines_return:
         define_return = (
             '        define_operation(vm, realm, prototype, "return", '
-            "raw_native!(async_iterator_return::<Implementation>), 1);\n"
+            "web_native!(async_iterator_return::<Implementation>), 1);\n"
         )
     out.write(
         f"""
     /// The class of the cells of the default asynchronous iterator objects of the interface.
     static ASYNC_ITERATOR_CELL_CLASS: EmbedderClass<DefaultAsyncIterator<Implementation>> = EmbedderClass::new("{interface.name} AsyncIterator");
 
-    unsafe extern "C" {{
-        static {async_iterator_host_class_symbol(interface)}: JSHostClass;
-    }}
-
     impl DefaultAsyncIteratorClasses for Implementation {{
         const HAS_PAIR_DECLARATION: bool = {"true" if async_iterator.is_pair else "false"};
         const ASYNC_ITERATOR_CELL_CLASS: &'static EmbedderClass<DefaultAsyncIterator<Self>> = &ASYNC_ITERATOR_CELL_CLASS;
 
         fn async_iterator_class() -> &'static JSHostClass {{
-            // SAFETY: LibWeb defines the class of the default asynchronous iterator objects as constant data.
-            unsafe {{ &{async_iterator_host_class_symbol(interface)} }}
+            &super::wrapper_classes::{rust_wrapper_class_names(interface)[2]}
         }}
     }}
 
-    /// The steps of {interface.name}AsyncIteratorPrototype::initialize() of LibWeb's C++ bindings.
-    ///
-    /// # Safety
-    ///
-    /// The pointers must be the VM, a realm and the asynchronous iterator prototype object of the realm.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn {rust_entry_point_name(interface, "initialize_async_iterator_prototype")}(
-        vm: *mut c_void,
-        realm: *mut c_void,
-        prototype: *mut c_void,
-    ) {{
-        // SAFETY: The caller passes live pointers.
-        let (vm, realm, prototype) = unsafe {{ entry_point_arguments(vm, realm, prototype) }};
+    /// Defines the properties of the asynchronous iterator prototype object.
+    pub(crate) fn initialize_async_iterator_prototype(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) {{
         define_to_string_tag(vm, prototype, "{interface.name} AsyncIterator");
-        define_operation(vm, realm, prototype, "next", raw_native!(async_iterator_next::<Implementation>), 0);
+        define_operation(vm, realm, prototype, "next", web_native!(async_iterator_next::<Implementation>), 0);
 {define_return}    }}
 """
     )
@@ -1260,7 +1175,7 @@ def write_rust_async_iterator(out: TextIO, context: GenerationContext, interface
         // 1. Let jsValue be ? ToObject(this value).
         // 2. If jsValue is a platform object, then perform a security check, passing jsValue, "{name}", and "method".
         // 3. If jsValue does not implement definition, then throw a TypeError.
-        let (implementation, mut cx) = this_implementation(vm, "{name}", SecurityCheckType::Method)?;
+        let (implementation, cx) = this_implementation(vm, "{name}", SecurityCheckType::Method)?;
 
         // 4. Let idlArgs be the result of converting arguments for an asynchronous iterator method given arguments.
 """
@@ -1275,11 +1190,11 @@ def write_rust_async_iterator(out: TextIO, context: GenerationContext, interface
         //    target, "{kind}" as its kind, and is finished set to false.
         // 6. Run the asynchronous iterator initialization steps for definition with jsValue, iterator, and idlArgs, if
         //    any such steps exist.
-        let state = Implementation::{async_iterator.method}(&implementation, &mut cx{arguments})
+        let state = cx.with_brand(|cx| Implementation::{async_iterator.method}(&implementation, cx{arguments}))
             .map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
 
         // 7. Return iterator.
-        Ok(create_default_async_iterator::<Implementation>(&cx, state, AsyncIterationKind::{rust_kind}))
+        Ok(cx.with_brand(|cx| create_default_async_iterator::<Implementation>(cx, state, AsyncIterationKind::{rust_kind})))
     }}
 """
         )
@@ -1287,8 +1202,88 @@ def write_rust_async_iterator(out: TextIO, context: GenerationContext, interface
 
 # The context of an attribute or an operation that is [NeedsCallerRealm], whose results are created in the current realm.
 CALLER_REALM_CONTEXT = (
-    '        let mut cx = CallContext::new(vm, vm.current_realm().expect("a native function runs in a realm"));\n'
+    '        let cx = CallContext::new(vm, vm.current_realm().expect("a native function runs in a realm"));\n'
 )
+
+
+def brands_member(interface: Interface, idl_types: List[IDLType], what: str, context: GenerationContext) -> bool:
+    """Whether the bindings of a member whose implementation takes and returns values of the types brand those script
+    values with the wrapper world of the call, see Libraries/LibWeb/Bindings/Rust/src/bindings/world.rs: a type is any,
+    object or a promise type, and the interface brands_script_values()."""
+    if not brands_script_values(interface.name, idl_types):
+        return False
+    check_branded_types_are_supported(idl_types, what, context)
+    return any(is_branded_type(idl_type) or is_stored_collection_type(idl_type) for idl_type in idl_types)
+
+
+def passes_stored_values(parameter: OperationParameter) -> bool:
+    """Whether the bindings of a member that brands its script values pass the argument of the parameter as stored
+    values, see stored_script_values(): a promise as a StoredPromise, as the implementation keeps it beyond the call,
+    and a sequence of script values, see is_stored_collection_type(), or the script values of a variadic parameter as a
+    list of StoredValue."""
+    return (
+        is_promise_type(parameter.type)
+        or is_stored_collection_type(parameter.type)
+        or (parameter.variadic and is_branded_type(parameter.type))
+    )
+
+
+# The promise that the bindings create for a [CreatesPromise] operation, as the implementation gets it: a stored promise,
+# which converts the values that settle it for the world of the call.
+STORED_PROMISE_ARGUMENT = "crate::bindings::world::StoredPromise::from(promise)"
+
+
+def operation_value_types(operation: Operation) -> List[IDLType]:
+    """The types of the values that the implementation of the operation takes and returns. The promise of a
+    [CreatesPromise] operation is not among them: the bindings create it in the realm of the call."""
+    types = [parameter.type for parameter in operation.parameters]
+    if "CreatesPromise" not in operation.extended_attributes:
+        types.append(operation.return_type)
+    return types
+
+
+def branded_arguments(parameters: List[Tuple[IDLType, str, bool]], what: str) -> List[Tuple[str, str]]:
+    """The locals of the arguments of the types any and object, with the expression that brands each, of the parameters
+    given as their types, their locals, and whether they are optional without a default value."""
+    arguments = []
+    for idl_type, local, optional in parameters:
+        if not is_branded_type(idl_type) or is_promise_type(idl_type):
+            continue
+        if idl_type.name == "any":
+            function = "argument_unchecked"
+        elif idl_type.name == "object":
+            function = "object_argument_unchecked"
+        else:
+            raise UnsupportedByRustBindings(
+                f"{what} takes a value of the type {idl_type}, which the Rust bindings do not brand yet"
+            )
+        # NB: The value of an optional or a nullable parameter is an Option of the value, and that of an optional
+        #     nullable parameter an Option of an Option.
+        layers = int(optional) + int(idl_type.nullable)
+        branding = f"unsafe {{ cx.{function}({'value' if layers else local}) }}"
+        for layer in range(layers):
+            branding = f"{'value' if layer < layers - 1 else local}.map(|value| {branding})"
+        arguments.append((local, branding))
+    return arguments
+
+
+def call_with_branded_context(call: str) -> str:
+    """The call of an implementation that takes no script values, which passes the context as `&cx`, made with a
+    context whose values are branded with the wrapper world of the call, as every implementation takes one."""
+    return f"cx.with_brand(|cx| {call.replace('&cx', 'cx', 1)})"
+
+
+def with_branded_call_context(steps: str, branded_arguments: List[Tuple[str, str]]) -> str:
+    """The steps, which end in the result of the native function, run with a context whose values are branded with the
+    wrapper world of the call, which they name `cx`. The arguments are the locals of the script values that script
+    passed to the call, with the expressions that brand them."""
+    brandings = "".join(f"            let {local} = {branding};\n" for local, branding in branded_arguments)
+    if brandings:
+        brandings = "            // SAFETY: Script passes values of the world of the realm of the call.\n" + brandings
+    return f"""        cx.with_brand(|cx| {{
+{brandings}{textwrap.indent(steps, "    ")}        }})
+"""
+
 
 RUST_BINDINGS_IMPORTS = """    #![allow(unused_imports)]
 
@@ -1297,9 +1292,10 @@ RUST_BINDINGS_IMPORTS = """    #![allow(unused_imports)]
     use ak::{Utf16FlyString, Utf16String};
     use libjs_rust::api::{
         ArrayBuffer, DataView, EmbedderClass, ErrorKind, ErrorType, FunctionObject, Gc, JSHostClass, MarkedVec,
-        Object, PropertyKey, RawNativeFunctionPointer, RawNativeFunctionResult, ShouldThrowExceptions, ThrowCompletionOr, TypedArrayBase, TypedArrayKind, Value, Vm,
+        Object, PropertyKey, RawNativeFunctionPointer, RawNativeFunctionResult, Realm, ShouldThrowExceptions, ThrowCompletionOr, TypedArrayBase, TypedArrayKind, Value, Vm,
         is_host_instance_of, raw_native,
     };
+    use crate::bindings::world_boundary::web_native;
 
     use crate::bindings::conversions::{
         ArrayBufferView, BufferSource, BufferSourceRules, ByteString, CppInterface, EmptyDictionary, FromJs, ToJs, UsvString,
@@ -1312,18 +1308,19 @@ RUST_BINDINGS_IMPORTS = """    #![allow(unused_imports)]
         to_unsigned_short_clamping,
         to_unsigned_long_enforcing_range,
         to_unsigned_long_long, to_unsigned_long_long_enforcing_range, to_usv_string, to_window_proxy,
-        window_proxy_from_object, window_proxy_to_js,
+        window_proxy_cell, window_proxy_from_object, window_proxy_to_js,
     };
     use crate::bindings::interface::{
         Inherits, Interface, Ref, Wrapped, cell_class, construct_arguments, construct_cpp_wrapper, construct_wrapper, create_dictionary_object,
         define_attribute, define_cached_attribute, define_constants, define_direct_getter_attribute,
+        rust_direct_getter,
         define_indexed_properties_iterator, define_unforgeable_operation,
         define_interface_object_properties, define_operation, define_to_string_tag, define_unimplemented_property,
         define_value_iterator_properties, entry_point_arguments, implementation_if, implementation_of,
         navigator_compatibility_mode_is, NavigatorCompatibilityMode, SecurityCheckType, prototype_from_new_target, realm_exposes_experimental_member, realm_is_secure_context,
         realm_is_window, set_dictionary_member, set_interface_prototype_object_prototype, this_cpp_object, this_object,
         this_object_of_host_class,
-        to_interface,
+        to_interface, wrapper_entry_point_arguments,
     };
     use crate::bindings::async_iterable::{
         AsyncIterable, AsyncIterationKind, DefaultAsyncIterator, DefaultAsyncIteratorClasses, async_iterator_next,
@@ -1343,18 +1340,16 @@ RUST_BINDINGS_IMPORTS = """    #![allow(unused_imports)]
         EVENT_TARGET_IS_DEDICATED_WORKER_GLOBAL_SCOPE, EVENT_TARGET_IS_SERVICE_WORKER_GLOBAL_SCOPE,
         EVENT_TARGET_IS_SHARED_WORKER_GLOBAL_SCOPE, EVENT_TARGET_IS_WORKER_GLOBAL_SCOPE,
     };
-    use crate::bindings::dom_node::{DomNode, this_node, to_dom_node};
-    use crate::bindings::dom_event::{DomEvent, this_event};
+    use crate::bindings::dom_node::{DomNode, this_node_of_class, to_dom_node};
     use crate::bindings::location::{LocationReceiver, SecurityCheck, this_location};
-    use crate::bindings::dom_range::{DomRange, this_range, to_dom_range};
     use crate::bindings::event_target::{event_handler_attribute, set_event_handler_attribute};
     use crate::bindings::global_object::{
         is_dedicated_worker_global_scope, window_or_worker_global_scope_from_global_object,
     };
     use crate::bindings::promise::{WebIdlPromise, create_rejected_promise};
+    use crate::bindings::reflection::define_reflected_attribute;
     use crate::bindings::{CallContext, WebIdlResult, with_custom_element_reactions};
-    use libweb_rust::dom::node_class::NodeClassId;
-    use libweb_rust::dom::bindings::RangeInterface;
+    use libweb_rust::dom::node_class::{NodeClassId, node_classes};
 """
 
 
@@ -1433,10 +1428,19 @@ def write_rust_attributes(
             continue
         conversion = (
             "Ok(result)"
-            if attribute.returns_js_value or has_cpp_steps(attribute.attribute)
+            if attribute.returns_js_value
             else rust_to_js_value(attribute.attribute.type, "result", "&cx", context, f"{interface.name}.{name}")
         )
-        call = f"Implementation::{attribute.getter_method}(&implementation, &mut cx)"
+        if has_cpp_steps(attribute.attribute):
+            conversion = rust_cpp_steps_result(
+                attribute.attribute.type,
+                attribute.attribute.extended_attributes,
+                "result",
+                context,
+                caller_realm="NeedsCallerRealm" in attribute.attribute.extended_attributes,
+                is_attribute=True,
+            )
+        call = f"Implementation::{attribute.getter_method}(&implementation, &cx)"
         if has_cpp_steps(attribute.attribute):
             call = rust_cpp_steps_call(
                 context.interfaces[interface.name],
@@ -1461,24 +1465,55 @@ def write_rust_attributes(
                 return Ok(Value::from_object(create_rejected_promise(vm, realm, throw.value()).promise()));
             }}
         }}"""
-        receiver = (
-            "(implementation, cx)"
-            if is_cpp_getter(attribute.attribute) or has_cpp_steps(attribute.attribute)
-            else "(implementation, mut cx)"
-        )
+        receiver = "(implementation, cx)"
         caller_realm_context = ""
         # NB: The C++ steps of a [RustBindings] member find the current realm themselves.
         if "NeedsCallerRealm" in attribute.attribute.extended_attributes and not has_cpp_steps(attribute.attribute):
             receiver = "(implementation, _)"
             caller_realm_context = CALLER_REALM_CONTEXT
+        steps = f"""        let result = {call}
+            .map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
+        {conversion}
+"""
+        if not has_cpp_steps(attribute.attribute) and not is_cpp_getter(attribute.attribute):
+            # NB: The implementation takes a branded context, which its result may need until it is converted.
+            unbranded_conversion = (
+                "Ok(result)"
+                if attribute.returns_js_value
+                else rust_to_js_value(attribute.attribute.type, "result", "cx", context, f"{interface.name}.{name}")
+            )
+            steps = with_branded_call_context(
+                f"""        let result = {call.replace("&cx", "cx", 1)}
+            .map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
+        {unbranded_conversion}
+""",
+                [],
+            )
+        if (
+            not has_cpp_steps(attribute.attribute)
+            and not is_cpp_getter(attribute.attribute)
+            and not attribute.attribute.inherit
+            and brands_member(interface, [attribute.attribute.type], f"{interface.name}.{name}", context)
+        ):
+            if not attribute.returns_js_value and is_stored_collection_type(attribute.attribute.type):
+                # NB: The stored values convert for the world of the call.
+                conversion = rust_to_js_value(
+                    attribute.attribute.type, "result", "cx", context, f"{interface.name}.{name}"
+                )
+            else:
+                conversion = "Ok(cx.return_value(result))"
+            steps = with_branded_call_context(
+                f"""        let result = {call.replace("&cx", "cx")}
+            .map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
+        {conversion}
+""",
+                [],
+            )
         out.write(
             f"""
     pub(super) fn {attribute.getter_function}(vm: &Vm) -> ThrowCompletionOr<Value> {{
         let {receiver} = {this_check};
-{caller_realm_context}        let result = {call}
-            .map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
-        {conversion}
-    }}
+{caller_realm_context}{steps}    }}
 """
         )
         if attribute.setter_method is not None:
@@ -1514,7 +1549,7 @@ def cpp_getter_call(context: GenerationContext, interface: Interface, attribute:
             "crate::bindings::dom_node::DomNode::from_cell(cell.cast().as_ref()) })"
         )
     else:
-        object = "unsafe { crate::bindings::dom_node::wrapped_cpp_object(&cx, cell) }"
+        object = "cx.with_brand(|cx| unsafe { crate::bindings::dom_node::wrapped_cpp_object(cx, cell) })"
     if not attribute_type.nullable:
         object = f'{object}.expect("the C++ getter returns an object")'
     # NB: The number of the attribute among the [CppGetter] attributes of the interface, which the export switches on.
@@ -1544,13 +1579,9 @@ def write_rust_interface(
         inherited_interface_name = f"Some(super::{rust_module_name(parent)}::INTERFACE_NAME)"
     else:
         inherited_interface_name = f"Some({cpp_interface_name_constant(parent)})"
-    cpp_ancestor = parent
-    while cpp_ancestor is not None and is_implemented_in_rust(cpp_ancestor):
-        cpp_ancestor = context.interfaces.get(cpp_ancestor.parent_name)
+    unforgeable_attributes_interface = unforgeable_attributes_interface_name(interface, context)
     unforgeable_attributes_interface = (
-        f"Some({cpp_interface_name_constant(cpp_ancestor)})"
-        if cpp_ancestor is not None and cpp_unforgeable_attribute_interfaces(cpp_ancestor, context)
-        else "None"
+        f"Some({unforgeable_attributes_interface})" if unforgeable_attributes_interface is not None else "None"
     )
     method_documentation = "".join(
         f"/// - `{signature}`\n" for signature in implementation_method_signatures(context, interface, members)
@@ -1568,10 +1599,6 @@ def write_rust_interface(
     /// The class of the cells of the objects of the interface.
     static CELL_CLASS: EmbedderClass<Wrapped<Implementation>> = cell_class("{interface.name}");
 
-    unsafe extern "C" {{
-        static {wrapper_host_class_symbol(interface)}: JSHostClass;
-    }}
-
     impl Interface for Implementation {{
         const CELL_CLASS: &'static EmbedderClass<Wrapped<Self>> = &CELL_CLASS;
         const INTERFACE_NAME: u16 = INTERFACE_NAME;
@@ -1579,13 +1606,14 @@ def write_rust_interface(
         const UNFORGEABLE_ATTRIBUTES_INTERFACE: Option<u16> = {unforgeable_attributes_interface};
 
         fn wrapper_class() -> &'static JSHostClass {{
-            // SAFETY: LibWeb defines the class of the wrappers as constant data.
-            unsafe {{ &{wrapper_host_class_symbol(interface)} }}
+            &{wrapper_class_path(interface)}
         }}
     }}
 
 """
     )
+    if is_event_interface(interface, context):
+        write_event_interface(out, context, interface)
     write_this_implementation(out, context, interface)
 
     defined_property_names: List[str] = []
@@ -1642,22 +1670,32 @@ def write_rust_interface(
     for operation_set in members.static_operation_sets:
         write_rust_operation_set(out, context, interface, operation_set, write_rust_static_operation)
 
+    if has_unforgeable_attributes(interface):
+        definitions = "".join(
+            f"        {rust_attribute_definition(interface, attribute, context)}\n"
+            for attribute in members.attributes
+            if "LegacyUnforgeable" in attribute.attribute.extended_attributes
+        )
+        out.write(
+            f"""
+    pub(crate) fn define_unforgeable_attributes(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) {{
+{definitions}    }}
+"""
+        )
+
+    if interface.name == "DOMException":
+        # https://webidl.spec.whatwg.org/#js-DOMException-specialness
+        # Object.getPrototypeOf(DOMException.prototype) === Error.prototype
+        prototype_definition = "prototype.set_prototype(vm, Some(realm.intrinsics().error_prototype(vm)));"
+    else:
+        prototype_definition = (
+            f"set_interface_prototype_object_prototype(vm, realm, prototype, {inherited_interface_name});"
+        )
     out.write(
         f"""
-    /// The steps of {interface.prototype_class}::initialize() of LibWeb's C++ bindings.
-    ///
-    /// # Safety
-    ///
-    /// The pointers must be the VM, a realm and the interface prototype object of the realm.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn {rust_entry_point_name(interface, "initialize_prototype")}(
-        vm: *mut c_void,
-        realm: *mut c_void,
-        prototype: *mut c_void,
-    ) {{
-        // SAFETY: The caller passes live pointers.
-        let (vm, realm, prototype) = unsafe {{ entry_point_arguments(vm, realm, prototype) }};
-        set_interface_prototype_object_prototype(vm, realm, prototype, {inherited_interface_name});
+    /// Defines the properties of the interface prototype object.
+    pub(crate) fn initialize_prototype(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) {{
+        {prototype_definition}
 """
     )
     # NB: The properties are defined in the order of the C++ bindings: the attributes, the operations, the operations
@@ -1667,27 +1705,24 @@ def write_rust_interface(
             out.write(f'        define_unimplemented_property(vm, prototype, "{attribute}");\n')
             recorded_unimplemented_names.append(attribute)
             continue
+        if "LegacyUnforgeable" in attribute.attribute.extended_attributes:
+            continue
         name = attribute.attribute.name
-        getter = f"raw_native!({attribute.getter_function})"
-        is_secure_context_only = "SecureContext" in attribute.attribute.extended_attributes
-        experimental_name = experimental_member_name(interface, name, attribute.attribute.extended_attributes)
-        if attribute.is_cached:
-            definition = f'define_cached_attribute(vm, realm, prototype, "{name}", {getter});'
-            out.write(
-                member_exposure_definition(
-                    definition,
-                    secure_context_only=is_secure_context_only,
-                    exposure_condition=attribute.exposure_condition,
-                    experimental_name=experimental_name,
+        if isinstance(attribute, RustReflectedAttribute):
+            if not is_reflected_in_rust(interface, attribute.attribute, context):
+                raise UnsupportedByRustBindings(
+                    f"{interface.path}: {interface.name}.{name} reflects a content attribute, which the Rust bindings "
+                    "do not handle for it"
                 )
-            )
+            number = reflected_attribute_number(interface, attribute.attribute, context)
+            out.write(f"        define_reflected_attribute(vm, realm, prototype, {number});\n")
             defined_property_names.append(name)
             continue
-        setter = f"raw_native!({attribute.setter_function})" if attribute.has_setter else "None"
-        definition = f'define_attribute(vm, realm, prototype, "{name}", {getter}, {setter});'
+        is_secure_context_only = "SecureContext" in attribute.attribute.extended_attributes
+        experimental_name = experimental_member_name(interface, name, attribute.attribute.extended_attributes)
         out.write(
             member_exposure_definition(
-                definition,
+                rust_attribute_definition(interface, attribute, context),
                 secure_context_only=is_secure_context_only,
                 exposure_condition=attribute.exposure_condition,
                 experimental_name=experimental_name,
@@ -1700,12 +1735,9 @@ def write_rust_interface(
         )
     for operation_set in members.operation_sets:
         name = operation_set.name
-        function = operation_set.function
-        length = operation_set.length
-        definition = f'define_operation(vm, realm, prototype, "{name}", raw_native!({function}), {length});'
         out.write(
             member_exposure_definition(
-                definition,
+                rust_operation_definition(interface, operation_set, context),
                 secure_context_only=operation_set.is_secure_context_only,
                 exposure_condition=operation_set.exposure_condition,
                 experimental_name=experimental_member_name(
@@ -1719,7 +1751,7 @@ def write_rust_interface(
         recorded_unimplemented_names.append(name)
     if members.stringifier is not None:
         function = members.stringifier.function
-        definition = f'define_operation(vm, realm, prototype, "toString", raw_native!({function}), 0);'
+        definition = f'define_operation(vm, realm, prototype, "toString", web_native!({function}), 0);'
         out.write(member_exposure_definition(definition, exposure_condition=members.stringifier.exposure_condition))
         defined_property_names.append("toString")
     if members.indexed_property_getter is not None:
@@ -1727,7 +1759,7 @@ def write_rust_interface(
         if getter.operation.name:
             getter_set = RustOperationSet(getter.operation.name, [getter])
             out.write(
-                f'        define_operation(vm, realm, prototype, "{getter_set.name}", raw_native!({getter_set.function}), '
+                f'        define_operation(vm, realm, prototype, "{getter_set.name}", web_native!({getter_set.function}), '
                 f"{getter_set.length});\n"
             )
             defined_property_names.append(getter_set.name)
@@ -1740,10 +1772,10 @@ def write_rust_interface(
             vm,
             realm,
             prototype,
-            raw_native!(entries::<Implementation>),
-            raw_native!(for_each::<Implementation>),
-            raw_native!(keys::<Implementation>),
-            raw_native!(values::<Implementation>),
+            web_native!(entries::<Implementation>),
+            web_native!(for_each::<Implementation>),
+            web_native!(keys::<Implementation>),
+            web_native!(values::<Implementation>),
         );
 """
         )
@@ -1756,7 +1788,7 @@ def write_rust_interface(
             else "define_async_iterator_properties"
         )
         functions = "".join(
-            f"            raw_native!(async_{name}_function),\n" for name in members.async_iterator.function_names
+            f"            web_native!(async_{name}_function),\n" for name in members.async_iterator.function_names
         )
         out.write(
             f"""        {define}(
@@ -1781,19 +1813,8 @@ def write_rust_interface(
         f"""        define_to_string_tag(vm, prototype, "{interface.namespaced_name}");
     }}
 
-    /// The steps of {interface.constructor_class}::initialize() of LibWeb's C++ bindings.
-    ///
-    /// # Safety
-    ///
-    /// The pointers must be the VM, a realm and the interface object of the realm.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn {rust_entry_point_name(interface, "initialize_constructor")}(
-        vm: *mut c_void,
-        realm: *mut c_void,
-        constructor: *mut c_void,
-    ) {{
-        // SAFETY: The caller passes live pointers.
-        let (vm, realm, constructor) = unsafe {{ entry_point_arguments(vm, realm, constructor) }};
+    /// Defines the properties of the interface object.
+    pub(crate) fn initialize_constructor(vm: &Vm, realm: Gc<Realm>, constructor: Gc<Object>) {{
         define_interface_object_properties(vm, realm, constructor, "{interface.name}", {members.constructor_length}, INTERFACE_NAME, {inherited_interface_name});
 """
     )
@@ -1802,7 +1823,7 @@ def write_rust_interface(
     for attribute in members.static_attributes:
         definition = (
             f'define_attribute(vm, realm, constructor, "{attribute.attribute.name}", '
-            f"raw_native!({attribute.getter_function}), None);"
+            f"web_native!({attribute.getter_function}), None);"
         )
         out.write(
             member_exposure_definition(
@@ -1817,7 +1838,7 @@ def write_rust_interface(
     for operation_set in members.static_operation_sets:
         name = operation_set.name
         definition = (
-            f'define_operation(vm, realm, constructor, "{name}", raw_native!({operation_set.function}), '
+            f'define_operation(vm, realm, constructor, "{name}", web_native!({operation_set.function}), '
             f"{operation_set.length});"
         )
         out.write(
@@ -1839,22 +1860,20 @@ def write_rust_interface(
         write_constructor_overload_resolution(out, context, interface, steps_functions)
     if members.constructors:
         out.write(
-            f"""
-    /// {interface.constructor_class}::construct() of LibWeb's C++ bindings.
+            """
+    /// The [[Construct]] steps of the interface object.
     ///
     /// # Safety
     ///
-    /// The pointers must be the VM, the interface object and the new target of a construction.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn {rust_entry_point_name(interface, "construct")}(
-        vm: *mut c_void,
+    /// The pointers must be the interface object and the new target of a construction.
+    pub(crate) unsafe extern "C" fn interface_object_construct_steps(
         _constructor: *mut c_void,
         new_target: *mut c_void,
-    ) -> RawNativeFunctionResult {{
-        // SAFETY: The caller passes the VM and the new target.
-        let (vm, new_target) = unsafe {{ construct_arguments(vm, new_target) }};
+    ) -> RawNativeFunctionResult {
+        // SAFETY: The caller passes the new target.
+        let (vm, new_target) = unsafe { construct_arguments(new_target) };
         RawNativeFunctionResult::from_completion(construct(vm, new_target))
-    }}
+    }
 """
         )
     out.write("}\n")
@@ -1865,25 +1884,34 @@ def namespace_function_signatures(context: GenerationContext, interface: Interfa
     signatures = []
     for attribute in members.attributes:
         what = f"{interface.name}.{attribute.attribute.name}"
+        if brands_member(interface, [attribute.attribute.type], what, context):
+            raise UnsupportedByRustBindings(
+                f"{what} returns script values, which the Rust bindings do not brand for an attribute of a namespace "
+                "yet"
+            )
         result_type = (
             "Value"
             if attribute.returns_js_value
             else rust_type(attribute.attribute.type, context, what, is_result=True)
         )
-        signatures.append(f"fn {attribute.getter_method}(cx: &mut CallContext) -> WebIdlResult<{result_type}>")
+        signatures.append(f"fn {attribute.getter_method}(cx: &BrandedCallContext<'_>) -> WebIdlResult<{result_type}>")
     for operation_set in members.operation_sets:
         for overload in operation_set.overloads:
+            operation = overload.operation
             what = f"{interface.name}.{operation_set.name}()"
-            parameters = "".join(
-                f", {rust_identifier(parameter.name)}: {rust_parameter_type(parameter, context, what)}"
-                for parameter in overload.operation.parameters
+            branded = not has_cpp_steps(operation) and brands_member(
+                interface, operation_value_types(operation), what, context
             )
-            signatures.append(
-                f"fn {overload.method}(cx: &mut CallContext{parameters}) -> "
-                f"WebIdlResult<{rust_type(overload.operation.return_type, context, what, is_result=True)}>"
+            parameters = implementation_parameter_list(context, what, operation.parameters, branded)
+            receiver = "<'w>(cx: &mut BrandedCallContext<'w>" if branded else "(cx: &BrandedCallContext<'_>"
+            result_type = (
+                branded_rust_type(operation.return_type, context, what, is_result=True)
+                if branded
+                else rust_type(operation.return_type, context, what, is_result=True)
             )
+            signatures.append(f"fn {overload.method}{receiver}{parameters}) -> WebIdlResult<{result_type}>")
     if "WithInitializer" in interface.extended_attributes:
-        signatures.append("fn initialize(cx: &mut CallContext, namespace_object: Gc<Object>)")
+        signatures.append("fn initialize(cx: &BrandedCallContext<'_>, namespace_object: Gc<Object>)")
     return signatures
 
 
@@ -1929,8 +1957,8 @@ def write_rust_namespace(out: TextIO, context: GenerationContext, interface: Int
         out.write(
             f"""
     fn {attribute.getter_function}(vm: &Vm) -> ThrowCompletionOr<Value> {{
-        let mut cx = CallContext::new(vm, vm.current_realm().expect("a native function runs in a realm"));
-        let result = Implementation::{attribute.getter_method}(&mut cx)
+        let cx = CallContext::new(vm, vm.current_realm().expect("a native function runs in a realm"));
+        let result = cx.with_brand(|cx| Implementation::{attribute.getter_method}(cx))
             .map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
         {conversion}
     }}
@@ -1941,19 +1969,8 @@ def write_rust_namespace(out: TextIO, context: GenerationContext, interface: Int
 
     out.write(
         f"""
-    /// The steps of {interface.namespace_class}::initialize() of LibWeb's C++ bindings.
-    ///
-    /// # Safety
-    ///
-    /// The pointers must be the VM, a realm and the namespace object of the realm.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn {rust_entry_point_name(interface, "initialize_namespace")}(
-        vm: *mut c_void,
-        realm: *mut c_void,
-        object: *mut c_void,
-    ) {{
-        // SAFETY: The caller passes live pointers.
-        let (vm, realm, object) = unsafe {{ entry_point_arguments(vm, realm, object) }};
+    /// Defines the properties of the namespace object.
+    pub(crate) fn initialize_namespace(vm: &Vm, realm: Gc<Realm>, object: Gc<Object>) {{
         // The class string of a namespace object is the namespace's identifier.
         define_to_string_tag(vm, object, "{interface.name}");
 """
@@ -1961,7 +1978,7 @@ def write_rust_namespace(out: TextIO, context: GenerationContext, interface: Int
     for attribute in members.attributes:
         definition = (
             f'define_attribute(vm, realm, object, "{attribute.attribute.name}", '
-            f"raw_native!({attribute.getter_function}), None);"
+            f"web_native!({attribute.getter_function}), None);"
         )
         out.write(
             member_exposure_definition(
@@ -1975,7 +1992,7 @@ def write_rust_namespace(out: TextIO, context: GenerationContext, interface: Int
         )
     for operation_set in members.operation_sets:
         definition = (
-            f'define_operation(vm, realm, object, "{operation_set.name}", raw_native!({operation_set.function}), '
+            f'define_operation(vm, realm, object, "{operation_set.name}", web_native!({operation_set.function}), '
             f"{operation_set.length});"
         )
         out.write(
@@ -1989,7 +2006,7 @@ def write_rust_namespace(out: TextIO, context: GenerationContext, interface: Int
             )
         )
     if "WithInitializer" in interface.extended_attributes:
-        out.write("        Implementation::initialize(&mut CallContext::new(vm, realm), object);\n")
+        out.write("        CallContext::new(vm, realm).with_brand(|cx| Implementation::initialize(cx, object));\n")
     out.write("    }\n}\n")
 
 
@@ -2038,7 +2055,7 @@ def write_default_to_json(out: TextIO, context: GenerationContext, interface: In
             # NB: Only the attributes that are exposed in the realm are collected.
             definition = (
                 f"let value = {module}{attribute.getter_function}(vm)?; "
-                f'set_dictionary_member(&cx, result, &PropertyKey::from_utf8("{attribute.attribute.name}"), value)?;'
+                f"set_dictionary_member(cx, result, {rust_property_key(attribute.attribute.name)}, value)?;"
             )
             values.write(
                 member_exposure_definition(
@@ -2055,12 +2072,13 @@ def write_default_to_json(out: TextIO, context: GenerationContext, interface: In
     fn {function}(vm: &Vm) -> ThrowCompletionOr<Value> {{
         this_implementation(vm, "toJSON", SecurityCheckType::Method)?;
         let realm = vm.current_realm().expect("a native function runs in a realm");
-        let cx = CallContext::new(vm, realm);
-        // 4. Let result be OrdinaryObjectCreate(%Object.prototype%).
-        let result = create_dictionary_object(&cx);
-        // 5. For each key → value of map:
-{values.getvalue()}        // 6. Return result.
-        Ok(Value::from_object(result))
+        CallContext::new(vm, realm).with_brand(|cx| {{
+            // 4. Let result be OrdinaryObjectCreate(%Object.prototype%).
+            let result = create_dictionary_object(cx);
+            // 5. For each key → value of map:
+{values.getvalue()}            // 6. Return result.
+            Ok(Value::from_object(result))
+        }})
     }}
 """
     )
@@ -2087,6 +2105,17 @@ def rust_interface_with_indexed_properties(interface: Interface, context: Genera
     return None
 
 
+def rust_interface_with_named_properties(interface: Interface, context: GenerationContext) -> Optional[Interface]:
+    """The interface implemented in Rust that defines the named properties of the interface: itself or the closest
+    ancestor implemented in Rust that has them, if any."""
+    candidate: Optional[Interface] = interface
+    while candidate is not None and is_implemented_in_rust(candidate):
+        if rust_members(candidate).named_properties is not None:
+            return candidate
+        candidate = context.interfaces.get(candidate.parent_name)
+    return None
+
+
 def item_value_entry_point(interface: Interface) -> str:
     return rust_entry_point_name(interface, "item_value")
 
@@ -2097,6 +2126,10 @@ def named_item_value_entry_point(interface: Interface) -> str:
 
 def supported_property_names_entry_point(interface: Interface) -> str:
     return rust_entry_point_name(interface, "supported_property_names")
+
+
+def is_supported_property_name_entry_point(interface: Interface) -> str:
+    return rust_entry_point_name(interface, "is_supported_property_name")
 
 
 def named_property_setter_hooks_and_entry_points(
@@ -2119,8 +2152,8 @@ def delete_value_entry_point(interface: Interface) -> str:
 def write_rust_item_value(
     out: TextIO, context: GenerationContext, interface: Interface, indexed_property_getter: RustIndexedPropertyGetter
 ) -> None:
-    """The entry point through which the internal methods of a legacy platform object that LibWeb's C++ defines read
-    an indexed property of a wrapper of the interface, which has a value if the index is a supported property index,
+    """The entry point through which the internal methods of a legacy platform object read an indexed property of a
+    wrapper of the interface, which has a value if the index is a supported property index,
     https://webidl.spec.whatwg.org/#legacy-platform-object-getownproperty"""
     getter = indexed_property_getter.operation
     return_type = getter.operation.return_type
@@ -2130,43 +2163,36 @@ def write_rust_item_value(
     what = f"the indexed property getter of {interface.name}"
     conversion = rust_to_js_value(return_type.without_nullable(), "value", "&cx", context, what)
     if return_type.nullable:
-        value_steps = f"""let Ok(Some(value)) = Implementation::{getter.method}(&implementation, &mut cx, index) else {{
+        value_steps = f"""let Ok(Some(value)) = cx.with_brand(|cx| Implementation::{getter.method}(&implementation, cx, index)) else {{
             return false;
         }};"""
     else:
         # NB: A getter that does not return a nullable type has no value for an index that is not a supported one.
-        value_steps = f"""let Ok(length) = Implementation::{indexed_property_getter.length_method}(&implementation, &mut cx) else {{
+        value_steps = f"""let Ok(length) = cx.with_brand(|cx| Implementation::{indexed_property_getter.length_method}(&implementation, cx)) else {{
             return false;
         }};
         if index >= length {{
             return false;
         }}
-        let Ok(value) = Implementation::{getter.method}(&implementation, &mut cx, index) else {{
+        let Ok(value) = cx.with_brand(|cx| Implementation::{getter.method}(&implementation, cx, index)) else {{
             return false;
         }};"""
     out.write(
         f"""
-    /// The value of the indexed property of the wrapper, which LibWeb's C++ asks for, if the index is a supported
-    /// property index.
+    /// The value of the indexed property of the wrapper, if the index is a supported property index.
     ///
     /// # Safety
     ///
-    /// The pointers must be the VM, a live realm and a live wrapper of the interface.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn {item_value_entry_point(interface)}(
-        vm: *mut c_void,
-        realm: *mut c_void,
+    /// The wrapper must be a live wrapper of the interface.
+    pub(crate) unsafe extern "C" fn {item_value_entry_point(interface)}(
         wrapper: *mut c_void,
-        index: usize,
+        index: u32,
         out_value: &mut u64,
     ) -> bool {{
-        // SAFETY: The caller passes live pointers.
-        let (vm, realm, wrapper) = unsafe {{ entry_point_arguments(vm, realm, wrapper) }};
-        let Ok(index) = u32::try_from(index) else {{
-            return false;
-        }};
+        // SAFETY: The caller passes a live wrapper.
+        let (vm, realm, wrapper) = unsafe {{ wrapper_entry_point_arguments(wrapper) }};
         let implementation = {implementation};
-        let mut cx = CallContext::new(vm, realm);
+        let cx = CallContext::new(vm, realm);
         {value_steps}
         let value = {conversion}.expect("converting an object to a JS value does not throw");
         *out_value = value.to_raw();
@@ -2186,8 +2212,8 @@ def indexed_property_setter_entry_points(interface: Interface) -> List[str]:
 def write_rust_indexed_property_setter(
     out: TextIO, context: GenerationContext, interface: Interface, setter: RustIndexedPropertySetter
 ) -> None:
-    """The entry points through which the internal methods of a legacy platform object that LibWeb's C++ defines run the
-    steps of the indexed property setter, https://webidl.spec.whatwg.org/#invoke-indexed-setter"""
+    """The entry points through which the internal methods of a legacy platform object run the steps of the indexed
+    property setter, https://webidl.spec.whatwg.org/#invoke-indexed-setter"""
     parameter = setter.value_parameter
     what = f"the indexed property setter of {interface.name}"
     conversion = rust_to_idl_value(
@@ -2199,48 +2225,48 @@ def write_rust_indexed_property_setter(
         what,
         keeps_cells_alive=True,
     )
+    calls = [
+        f"cx.with_brand(|cx| Implementation::{method}(&implementation, cx, index, value))"
+        for method in ("set_value_of_new_indexed_property", "set_value_of_existing_indexed_property")
+    ]
+    if setter.has_ce_reactions:
+        calls = [with_ce_reactions(call) for call in calls]
     out.writelines(
         f"""
-    /// The steps of the indexed property setter, which LibWeb's C++ runs on the wrapper.
+    /// The steps of the indexed property setter, which the internal methods of the wrapper run.
     ///
     /// # Safety
     ///
-    /// The pointers must be the VM, a live realm and a live wrapper of the interface.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn {entry_point}(
-        vm: *mut c_void,
-        realm: *mut c_void,
+    /// The wrapper must be a live wrapper of the interface.
+    pub(crate) unsafe extern "C" fn {entry_point}(
         wrapper: *mut c_void,
         index: u32,
         value: u64,
     ) -> RawNativeFunctionResult {{
-        // SAFETY: The caller passes live pointers.
-        let (vm, realm, wrapper) = unsafe {{ entry_point_arguments(vm, realm, wrapper) }};
+        // SAFETY: The caller passes a live wrapper.
+        let (vm, realm, wrapper) = unsafe {{ wrapper_entry_point_arguments(wrapper) }};
         // SAFETY: The caller passes the raw bits of a value.
         let value = unsafe {{ Value::from_raw(value) }};
         let steps = || -> ThrowCompletionOr<Value> {{
             let implementation = implementation_of::<Implementation>(wrapper);
-            let mut cx = CallContext::new(vm, realm);
+            let cx = CallContext::new(vm, realm);
             let value = {conversion}?;
-            Implementation::{method}(&implementation, &mut cx, index, value)
+            {call}
                 .map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
             Ok(Value::UNDEFINED)
         }};
         RawNativeFunctionResult::from_completion(steps())
     }}
 """
-        for method, entry_point in zip(
-            ("set_value_of_new_indexed_property", "set_value_of_existing_indexed_property"),
-            indexed_property_setter_entry_points(interface),
-        )
+        for call, entry_point in zip(calls, indexed_property_setter_entry_points(interface))
     )
 
 
 def write_rust_named_properties(
     out: TextIO, context: GenerationContext, interface: Interface, named_properties: RustNamedProperties
 ) -> None:
-    """The entry points through which the internal methods of a legacy platform object that LibWeb's C++ defines read,
-    set and delete the named properties of a wrapper of the interface, and list its supported property names,
+    """The entry points through which the internal methods of a legacy platform object read, set and delete the named
+    properties of a wrapper of the interface, and list its supported property names,
     https://webidl.spec.whatwg.org/#dfn-legacy-platform-object"""
     getter = named_properties.getter
     what = f"the named property getter of {interface.name}"
@@ -2251,30 +2277,28 @@ def write_rust_named_properties(
         return_type = return_type.without_nullable()
         getter_result = "Ok(Some(value))"
     conversion = rust_to_js_value(return_type, "value", "&cx", context, what)
+    implementation = "implementation_of::<Implementation>(wrapper)"
+    if inheriting_interfaces(interface, context):
+        implementation = "receiver_of(wrapper)"
     out.write(
         f"""
-    /// The value of the named property of the wrapper, which LibWeb's C++ asks for, if the name is a supported
-    /// property name.
+    /// The value of the named property of the wrapper, if the name is a supported property name.
     ///
     /// # Safety
     ///
-    /// The pointers must be the VM, a live realm and a live wrapper of the interface, and the name a live
-    /// AK::Utf16FlyString.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn {named_item_value_entry_point(interface)}(
-        vm: *mut c_void,
-        realm: *mut c_void,
+    /// The wrapper must be a live wrapper of the interface, and the name a live AK::Utf16FlyString.
+    pub(crate) unsafe extern "C" fn {named_item_value_entry_point(interface)}(
         wrapper: *mut c_void,
         name: usize,
         out_value: &mut u64,
     ) -> bool {{
-        // SAFETY: The caller passes live pointers.
-        let (vm, realm, wrapper) = unsafe {{ entry_point_arguments(vm, realm, wrapper) }};
+        // SAFETY: The caller passes a live wrapper.
+        let (vm, realm, wrapper) = unsafe {{ wrapper_entry_point_arguments(wrapper) }};
         // SAFETY: The caller passes a live fly string.
         let name = Utf16String::from(unsafe {{ Utf16FlyString::from_raw_borrowed(name) }});
-        let implementation = implementation_of::<Implementation>(wrapper);
-        let mut cx = CallContext::new(vm, realm);
-        let {getter_result} = Implementation::{getter.method}(&implementation, &mut cx, name) else {{
+        let implementation = {implementation};
+        let cx = CallContext::new(vm, realm);
+        let {getter_result} = cx.with_brand(|cx| Implementation::{getter.method}(&implementation, cx, name)) else {{
             return false;
         }};
         let value = {conversion}.expect("converting a named property value to a JS value does not throw");
@@ -2287,23 +2311,41 @@ def write_rust_named_properties(
     ///
     /// # Safety
     ///
-    /// The pointers must be the VM, a live realm and a live wrapper of the interface, and `append` must accept `names`.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn {supported_property_names_entry_point(interface)}(
-        vm: *mut c_void,
-        realm: *mut c_void,
+    /// The wrapper must be a live wrapper of the interface, and `append` must accept `names`.
+    pub(crate) unsafe extern "C" fn {supported_property_names_entry_point(interface)}(
         wrapper: *mut c_void,
         names: *mut c_void,
         append: unsafe extern "C" fn(*mut c_void, usize),
     ) {{
-        // SAFETY: The caller passes live pointers.
-        let (vm, realm, wrapper) = unsafe {{ entry_point_arguments(vm, realm, wrapper) }};
-        let implementation = implementation_of::<Implementation>(wrapper);
-        let mut cx = CallContext::new(vm, realm);
-        for name in Implementation::supported_property_names(&implementation, &mut cx) {{
+        // SAFETY: The caller passes a live wrapper.
+        let (vm, realm, wrapper) = unsafe {{ wrapper_entry_point_arguments(wrapper) }};
+        let implementation = {implementation};
+        let cx = CallContext::new(vm, realm);
+        for name in cx.with_brand(|cx| Implementation::supported_property_names(&implementation, cx)) {{
             // SAFETY: The caller's append takes the reference that into_raw() gives up.
             unsafe {{ append(names, Utf16FlyString::from_utf16_string(&name).into_raw()) }};
         }}
+    }}
+
+    /// Whether the name is a supported property name of the wrapper.
+    ///
+    /// # Safety
+    ///
+    /// The wrapper must be a live wrapper of the interface, and the name a live AK::Utf16FlyString.
+    pub(crate) unsafe extern "C" fn {is_supported_property_name_entry_point(interface)}(
+        wrapper: *mut c_void,
+        name: usize,
+    ) -> bool {{
+        // SAFETY: The caller passes a live wrapper.
+        let (vm, realm, wrapper) = unsafe {{ wrapper_entry_point_arguments(wrapper) }};
+        // SAFETY: The caller passes a live fly string.
+        let name = Utf16String::from(unsafe {{ Utf16FlyString::from_raw_borrowed(name) }});
+        let implementation = {implementation};
+        let cx = CallContext::new(vm, realm);
+        cx.with_brand(|cx| {{
+            <Implementation as crate::bindings::interface::Wrappable>::is_supported_property_name(&implementation, cx, &name)
+                .unwrap_or_else(|| Implementation::supported_property_names(&implementation, cx).contains(&name))
+        }})
     }}
 """
     )
@@ -2322,7 +2364,7 @@ def write_rust_named_properties(
         )
         for hook, entry_point in named_property_setter_hooks_and_entry_points(interface, setter):
             method = setter.method if setter.operation.name else hook
-            call = f"Implementation::{method}(&implementation, &mut cx, name, idl_value)"
+            call = f"cx.with_brand(|cx| Implementation::{method}(&implementation, cx, name, idl_value))"
             if "CEReactions" in setter.operation.extended_attributes:
                 call = with_ce_reactions(call)
             out.write(
@@ -2331,24 +2373,20 @@ def write_rust_named_properties(
     ///
     /// # Safety
     ///
-    /// The pointers must be the VM, a live realm and a live wrapper of the interface, and the name a live
-    /// AK::Utf16FlyString.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn {entry_point}(
-        vm: *mut c_void,
-        realm: *mut c_void,
+    /// The wrapper must be a live wrapper of the interface, and the name a live AK::Utf16FlyString.
+    pub(crate) unsafe extern "C" fn {entry_point}(
         wrapper: *mut c_void,
         name: usize,
         value: u64,
     ) -> RawNativeFunctionResult {{
-        // SAFETY: The caller passes live pointers.
-        let (vm, realm, wrapper) = unsafe {{ entry_point_arguments(vm, realm, wrapper) }};
+        // SAFETY: The caller passes a live wrapper.
+        let (vm, realm, wrapper) = unsafe {{ wrapper_entry_point_arguments(wrapper) }};
         // SAFETY: The caller passes a live fly string.
         let name = Utf16String::from(unsafe {{ Utf16FlyString::from_raw_borrowed(name) }});
         // SAFETY: The caller passes a live value.
         let value = unsafe {{ Value::from_raw(value) }};
         let implementation = implementation_of::<Implementation>(wrapper);
-        let mut cx = CallContext::new(vm, realm);
+        let cx = CallContext::new(vm, realm);
         let steps = || -> ThrowCompletionOr<Value> {{
             let idl_value = {value_conversion}?;
             {call}
@@ -2361,30 +2399,27 @@ def write_rust_named_properties(
             )
     if named_properties.deleter is not None:
         deleter = named_properties.deleter
-        call = f"Implementation::{deleter.method}(&implementation, &mut cx, name)"
+        call = f"cx.with_brand(|cx| Implementation::{deleter.method}(&implementation, cx, name))"
         if "CEReactions" in deleter.operation.extended_attributes:
             call = with_ce_reactions(call)
         out.write(
             f"""
-    /// Deletes the named property of the wrapper, https://webidl.spec.whatwg.org/#legacy-platform-object-delete
+    /// Deletes the named property of the wrapper, https://webidl.spec.whatwg.org/#legacy-platform-object-delete, whose
+    /// steps never indicate that the deletion failed.
     ///
     /// # Safety
     ///
-    /// The pointers must be the VM, a live realm and a live wrapper of the interface, and the name a live
-    /// AK::Utf16FlyString.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn {delete_value_entry_point(interface)}(
-        vm: *mut c_void,
-        realm: *mut c_void,
+    /// The wrapper must be a live wrapper of the interface, and the name a live AK::Utf16FlyString.
+    pub(crate) unsafe extern "C" fn {delete_value_entry_point(interface)}(
         wrapper: *mut c_void,
         name: usize,
     ) -> RawNativeFunctionResult {{
-        // SAFETY: The caller passes live pointers.
-        let (vm, realm, wrapper) = unsafe {{ entry_point_arguments(vm, realm, wrapper) }};
+        // SAFETY: The caller passes a live wrapper.
+        let (vm, realm, wrapper) = unsafe {{ wrapper_entry_point_arguments(wrapper) }};
         // SAFETY: The caller passes a live fly string.
         let name = Utf16String::from(unsafe {{ Utf16FlyString::from_raw_borrowed(name) }});
         let implementation = implementation_of::<Implementation>(wrapper);
-        let mut cx = CallContext::new(vm, realm);
+        let cx = CallContext::new(vm, realm);
         let result = {call}
             .map(|()| Value::UNDEFINED)
             .map_err(|exception| exception.throw_in_current_realm(cx.vm()));
@@ -2400,10 +2435,10 @@ def write_rust_stringifier(out: TextIO, function: str, method: str, this: str = 
     out.write(
         f"""
     fn {function}(vm: &Vm) -> ThrowCompletionOr<Value> {{
-        let (implementation, mut cx) = {this}(vm, "toString", SecurityCheckType::Method)?;
-        let result = Implementation::{method}(&implementation, &mut cx)
+        let (implementation, cx) = {this}(vm, "toString", SecurityCheckType::Method)?;
+        let result = cx.with_brand(|cx| Implementation::{method}(&implementation, cx))
             .map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
-        result.to_js(&cx)
+        cx.with_brand(|cx| result.to_js(cx))
     }}
 """
     )
@@ -2420,14 +2455,23 @@ def write_rust_static_attribute_getter(
         if attribute.returns_js_value
         else rust_to_js_value(attribute.attribute.type, "result", "&cx", context, what)
     )
+    steps = f"""        let result = cx.with_brand(|cx| Implementation::{attribute.getter_method}(cx))
+            .map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
+        {conversion}
+"""
+    if brands_member(interface, [attribute.attribute.type], what, context):
+        steps = with_branded_call_context(
+            f"""        let result = Implementation::{attribute.getter_method}(cx)
+            .map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
+        Ok(cx.return_value(result))
+""",
+            [],
+        )
     out.write(
         f"""
     fn {attribute.getter_function}(vm: &Vm) -> ThrowCompletionOr<Value> {{
-        let mut cx = CallContext::new(vm, vm.current_realm().expect("a native function runs in a realm"));
-        let result = Implementation::{attribute.getter_method}(&mut cx)
-            .map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
-        {conversion}
-    }}
+        let cx = CallContext::new(vm, vm.current_realm().expect("a native function runs in a realm"));
+{steps}    }}
 """
     )
 
@@ -2449,17 +2493,23 @@ def write_rust_static_operation_function(
     the arguments are counted, then converted, https://webidl.spec.whatwg.org/#es-operations"""
     operation = overload.operation
     what = f"{interface.name}.{name}()"
+    cpp_steps = has_cpp_steps(operation)
+    branded = not cpp_steps and brands_member(interface, operation_value_types(operation), what, context)
     steps = StringIO()
     steps.write('        let realm = vm.current_realm().expect("a native function runs in a realm");\n')
+    # NB: Every implementation takes a branded context, see with_branded_call_context().
+    brands_context = not has_cpp_steps(operation)
     write_argument_count_check(steps, name, overload.length)
-    write_parameter_conversions(steps, what, operation.parameters, context)
+    write_parameter_conversions(steps, what, operation.parameters, context, branded)
     arguments = "".join(f", {rust_local_name(parameter.name)}" for parameter in operation.parameters)
-    cpp_steps = has_cpp_steps(operation)
-    steps.write(f"        let {'' if cpp_steps else 'mut '}cx = CallContext::new(vm, realm);\n")
-    # NB: The C++ steps of an operation create its promise themselves.
+    steps.write("        let cx = CallContext::new(vm, realm);\n")
+    call_steps = steps
+    if brands_context:
+        steps = StringIO()
+    # NB: The C++ steps of a static operation do not create a promise, see cpp_steps_members().
     creates_promise = "CreatesPromise" in operation.extended_attributes and not cpp_steps
-    promise_argument = ", promise" if creates_promise else ""
-    call = f"Implementation::{overload.method}(&mut cx{promise_argument}{arguments})"
+    promise_argument = f", {STORED_PROMISE_ARGUMENT}" if creates_promise else ""
+    call = f"Implementation::{overload.method}(cx{promise_argument}{arguments})"
     if cpp_steps:
         call = rust_cpp_steps_call(
             context.interfaces[interface.name],
@@ -2469,7 +2519,9 @@ def write_rust_static_operation_function(
             what,
         )
     if creates_promise:
-        conversion = rust_to_js_value(operation.return_type, "promise", "&cx", context, what)
+        conversion = rust_to_js_value(
+            operation.return_type, "promise", "cx" if brands_context else "&cx", context, what
+        )
         steps.write(
             f"""        let promise = crate::bindings::promise::create_promise(cx.vm(), cx.realm());
         {call}
@@ -2487,15 +2539,28 @@ def write_rust_static_operation_function(
     else:
         conversion = (
             "Ok(result)"
-            if "ReturnsJSValue" in operation.extended_attributes or cpp_steps
-            else rust_to_js_value(operation.return_type, "result", "&cx", context, what)
+            if "ReturnsJSValue" in operation.extended_attributes
+            else rust_to_js_value(operation.return_type, "result", "cx" if brands_context else "&cx", context, what)
         )
+        if branded and ("ReturnsJSValue" in operation.extended_attributes or is_branded_type(operation.return_type)):
+            conversion = "Ok(cx.return_value(result))"
+        if cpp_steps:
+            conversion = rust_cpp_steps_result(operation.return_type, operation.extended_attributes, "result", context)
         steps.write(
             f"""        let result = {call}
             .map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
         {conversion}
 """
         )
+    if brands_context:
+        parameters = [
+            (parameter.type, rust_local_name(parameter.name), parameter.optional and parameter.default_value is None)
+            for parameter in operation.parameters
+            if not parameter.variadic
+        ]
+        arguments_to_brand = branded_arguments(parameters, what) if branded else []
+        call_steps.write(with_branded_call_context(steps.getvalue(), arguments_to_brand))
+        steps = call_steps
     out.write(f"\n    fn {function}(vm: &Vm) -> ThrowCompletionOr<Value> {{\n")
     if is_promise_type(operation.return_type) and not operation.return_type.nullable:
         out.write(
@@ -2514,6 +2579,28 @@ def write_rust_static_operation_function(
     out.write("    }\n")
 
 
+def write_event_interface(out: TextIO, context: GenerationContext, interface: Interface) -> None:
+    """The implementation of EventInterface for Event or an interface that inherits from it."""
+    parent = context.interfaces.get(interface.parent_name)
+    if parent is not None:
+        parent_path = rust_interface_path(parent)
+        out.write(
+            f"""    const _: () = assert!(
+        <Implementation as Inherits<{parent_path}>>::PARENT_IS_AT_START
+            && Wrapped::<Implementation>::IMPLEMENTATION_OFFSET_IN_CELL
+                == Wrapped::<{parent_path}>::IMPLEMENTATION_OFFSET_IN_CELL
+    );
+
+"""
+        )
+    out.write(
+        """    // SAFETY: The implementation is an Event, or starts with one, as the assertions of the interfaces it inherits from
+    //         check.
+    unsafe impl crate::dom::event::EventInterface for Implementation {}
+"""
+    )
+
+
 def write_this_implementation(out: TextIO, context: GenerationContext, interface: Interface) -> None:
     """The function that finds what an attribute or an operation of the interface runs on. For an interface that
     others inherit from, that is an object of any of them, which the implementation of each reaches the inherited
@@ -2530,6 +2617,24 @@ def write_this_implementation(out: TextIO, context: GenerationContext, interface
     ) -> ThrowCompletionOr<(Ref<Implementation>, CallContext<'vm>)> {
         let (object, realm) = this_object(vm, Implementation::wrapper_class(), Implementation::NAME, identifier, check_type)?;
         Ok((implementation_of(object), CallContext::new(vm, realm)))
+    }
+"""
+        )
+        return
+
+    if is_event_interface(interface, context):
+        out.write(
+            """
+    /// The object that an attribute or an operation runs on, and the context it runs in.
+    fn this_implementation<'vm>(
+        vm: &'vm Vm,
+        identifier: &str,
+        check_type: SecurityCheckType,
+    ) -> ThrowCompletionOr<(Ref<Implementation>, CallContext<'vm>)> {
+        let (object, realm) = this_object(vm, Implementation::wrapper_class(), Implementation::NAME, identifier, check_type)?;
+        // SAFETY: The object is a wrapper of an object of the interface or of one that inherits from it.
+        let event = unsafe { crate::dom::event::event_of_wrapper(object) };
+        Ok((event, CallContext::new(vm, realm)))
     }
 """
         )
@@ -2605,7 +2710,8 @@ def write_this_implementation(out: TextIO, context: GenerationContext, interface
 def write_rust_event_handler_attribute(out: TextIO, attribute: RustAttribute) -> None:
     """The getter and the setter of an event handler IDL attribute, which get and set the event handler of the C++
     EventTarget that the object owns, https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-idl-attributes
-    The setter calls the method of the implementation that the IDL names instead, which sets the event handler itself."""
+    The setter calls the method of the implementation that the IDL names instead, which sets the event handler itself
+    and takes the value as a Value of the world of the call."""
     out.write(
         f"""
     pub(super) fn {attribute.getter_function}(vm: &Vm) -> ThrowCompletionOr<Value> {{
@@ -2616,12 +2722,17 @@ def write_rust_event_handler_attribute(out: TextIO, attribute: RustAttribute) ->
 """
     )
     if attribute.setter_method is not None:
+        steps = with_branded_call_context(
+            f"""        Implementation::{attribute.setter_method}(&implementation, cx, value);
+""",
+            [("value", "unsafe { cx.argument_unchecked(value) }")],
+        )
         out.write(
             f"""
     fn {attribute.setter_function}(vm: &Vm) -> ThrowCompletionOr<Value> {{
         let value = vm.argument(0);
-        let (implementation, mut cx) = this_implementation(vm, "{attribute.attribute.name}", SecurityCheckType::Setter)?;
-        Implementation::{attribute.setter_method}(&implementation, &mut cx, value);
+        let (implementation, cx) = this_implementation(vm, "{attribute.attribute.name}", SecurityCheckType::Setter)?;
+{steps.rstrip()};
         Ok(Value::UNDEFINED)
     }}
 """
@@ -2633,7 +2744,7 @@ def write_rust_event_handler_attribute(out: TextIO, attribute: RustAttribute) ->
         let value = vm.argument(0);
         let (implementation, _) = this_implementation(vm, "{attribute.attribute.name}", SecurityCheckType::Setter)?;
         let object: &Implementation = &implementation;
-        set_event_handler_attribute(object, "{attribute.event_type}", value);
+        set_event_handler_attribute(vm, object, "{attribute.event_type}", value);
         Ok(Value::UNDEFINED)
     }}
 """
@@ -2653,7 +2764,7 @@ def inherited_attribute_getter_call(context: GenerationContext, interface: Inter
         receiver = f"<{path} as Inherits<{ancestor_path}>>::parent({receiver})"
         for ancestor_attribute in rust_members(ancestor).attributes:
             if ancestor_attribute.attribute.name == name and not ancestor_attribute.attribute.inherit:
-                return f"{ancestor_path}::{ancestor_attribute.getter_method}({receiver}, &mut cx)"
+                return f"{ancestor_path}::{ancestor_attribute.getter_method}({receiver}, &cx)"
         path = ancestor_path
         ancestor = context.interfaces.get(ancestor.parent_name)
     raise UnsupportedByRustBindings(
@@ -2668,17 +2779,17 @@ def write_css_property_accessors(out: TextIO) -> None:
     out.write(
         """
     fn property_getter(vm: &Vm, property: &crate::css::css_style_properties::CSSPropertyAccessor) -> ThrowCompletionOr<Value> {
-        let (implementation, mut cx) = this_implementation(vm, property.property_name(), SecurityCheckType::Getter)?;
-        let result = Implementation::property_value(&implementation, &mut cx, property)
+        let (implementation, cx) = this_implementation(vm, property.property_name(), SecurityCheckType::Getter)?;
+        let result = cx.with_brand(|cx| Implementation::property_value(&implementation, cx, property))
             .map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
-        result.to_js(&cx)
+        cx.with_brand(|cx| result.to_js(cx))
     }
 
     fn property_setter(vm: &Vm, property: &crate::css::css_style_properties::CSSPropertyAccessor) -> ThrowCompletionOr<Value> {
         let value = vm.argument(0);
-        let (implementation, mut cx) = this_implementation(vm, property.property_name(), SecurityCheckType::Setter)?;
+        let (implementation, cx) = this_implementation(vm, property.property_name(), SecurityCheckType::Setter)?;
         let idl_value = to_dom_string_treating_null_as_empty(vm, value)?;
-        with_custom_element_reactions(|| Implementation::set_property_value(&implementation, &mut cx, property, idl_value))
+        with_custom_element_reactions(|| cx.with_brand(|cx| Implementation::set_property_value(&implementation, cx, property, idl_value)))
             .map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
         Ok(Value::UNDEFINED)
     }
@@ -2709,15 +2820,19 @@ def write_rust_attribute_setter_function(
     the this value is checked, and a missing value is undefined instead of an error."""
     name = attribute.attribute.name
     what = f"{interface.name}.{name}"
-    conversion = rust_to_idl_value(
-        attribute.attribute.type,
-        attribute.attribute.extended_attributes,
-        "value",
-        name,
-        context,
-        what,
-        keeps_cells_alive=is_sequence_of_cells(attribute.attribute.type, context),
+    branded = not has_cpp_steps(attribute.attribute) and brands_member(
+        interface, [attribute.attribute.type], what, context
     )
+    with stored_script_values(branded and is_stored_collection_type(attribute.attribute.type)):
+        conversion = rust_to_idl_value(
+            attribute.attribute.type,
+            attribute.attribute.extended_attributes,
+            "value",
+            name,
+            context,
+            what,
+            keeps_cells_alive=is_sequence_of_cells(attribute.attribute.type, context),
+        )
     if context.enumeration(attribute.attribute.type) is not None:
         # NB: The setter of an attribute of an enumeration type ignores a value that is not one of the enumeration's,
         #     https://webidl.spec.whatwg.org/#dfn-attribute-setter, and, as the C++ bindings do, a value whose
@@ -2727,12 +2842,12 @@ def write_rust_attribute_setter_function(
         }};"""
     else:
         conversion = f"let idl_value = {conversion}?;"
-    receiver = "(implementation, cx)" if has_cpp_steps(attribute.attribute) else "(implementation, mut cx)"
+    receiver = "(implementation, cx)"
     caller_realm_context = ""
     if "NeedsCallerRealm" in attribute.attribute.extended_attributes and not has_cpp_steps(attribute.attribute):
         receiver = "(implementation, _)"
         caller_realm_context = CALLER_REALM_CONTEXT
-    call = f"Implementation::{attribute.setter_method}(&implementation, &mut cx, idl_value)"
+    call = f"Implementation::{attribute.setter_method}(&implementation, &cx, idl_value)"
     if has_cpp_steps(attribute.attribute):
         attribute_type = attribute.attribute.type
         call = rust_cpp_steps_call(
@@ -2742,18 +2857,31 @@ def write_rust_attribute_setter_function(
             [(SlotValue(attribute_type, 1 if attribute_type.nullable else 0), "&idl_value", True)],
             what,
         )
+    unbranded_call = call if has_cpp_steps(attribute.attribute) else call_with_branded_context(call)
     if "CEReactions" in attribute.attribute.extended_attributes:
-        call = with_ce_reactions(call)
+        unbranded_call = with_ce_reactions(unbranded_call)
+    steps = f"""        {unbranded_call}
+            .map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
+        Ok(Value::UNDEFINED)
+"""
+    if branded:
+        call = call.replace("&cx", "cx")
+        if "CEReactions" in attribute.attribute.extended_attributes:
+            call = with_ce_reactions(call)
+        steps = with_branded_call_context(
+            f"""        {call}
+            .map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
+        Ok(Value::UNDEFINED)
+""",
+            branded_arguments([(attribute.attribute.type, "idl_value", False)], what),
+        )
     out.write(
         f"""
     fn {attribute.setter_function}(vm: &Vm) -> ThrowCompletionOr<Value> {{
         let value = vm.argument(0);
         let {receiver} = {this_function(interface, attribute.attribute.name, "setter")}(vm, "{attribute.attribute.name}", SecurityCheckType::Setter)?;
 {caller_realm_context}        {conversion}
-        {call}
-            .map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
-        Ok(Value::UNDEFINED)
-    }}
+{steps}    }}
 """
     )
 
@@ -2763,6 +2891,7 @@ def write_rust_put_forwards_setter(
 ) -> None:
     """The native function of the setter of a [PutForwards] attribute, which sets the attribute that it names on the
     value of the attribute: https://webidl.spec.whatwg.org/#dfn-attribute-setter"""
+    assert attribute.put_forwards is not None
     this_check = f'let (object, _) = this_object(vm, Implementation::wrapper_class(), Implementation::NAME, "{attribute.attribute.name}", SecurityCheckType::Setter)?;'
     if not implementation_is_rust_interface:
         # NB: The this value of a member of an interface implemented in C++, or of a node, is a wrapper that passed the
@@ -2778,13 +2907,13 @@ def write_rust_put_forwards_setter(
     fn {attribute.setter_function}(vm: &Vm) -> ThrowCompletionOr<Value> {{
         let value = vm.argument(0);
         {this_check}
-        let receiver = object.get(vm, &PropertyKey::from_utf8("{attribute.attribute.name}"))?;
+        let receiver = object.get(vm, {rust_property_key(attribute.attribute.name)})?;
         if !receiver.is_object() {{
             return vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAnObject, &[&"{attribute.attribute.name}"]);
         }}
         receiver.as_object().set(
             vm,
-            &PropertyKey::from_utf8("{attribute.put_forwards}"),
+            {rust_property_key(attribute.put_forwards)},
             value,
             ShouldThrowExceptions::No,
         )?;
@@ -2815,7 +2944,7 @@ def write_rust_replaceable_setter(
             true => vm.current_realm().expect("a native function runs in a realm").global_object(),
             false => this_value.as_object(),
         }};
-        object.create_data_property_or_throw(vm, &PropertyKey::from_utf8("{name}"), value)?;
+        object.create_data_property_or_throw(vm, {rust_property_key(name)}, value)?;
         Ok(Value::UNDEFINED)
     }}
 """
@@ -2860,19 +2989,25 @@ def write_rust_operation_function(
     then the arguments are counted and converted, with the type errors of the conversions in the realm of the object."""
     operation = overload.operation
     what = f"{interface.name}.{name}()"
+    branded = not has_cpp_steps(operation) and brands_member(interface, operation_value_types(operation), what, context)
     steps = StringIO()
+    # NB: Every implementation takes a branded context, see with_branded_call_context().
+    brands_context = not has_cpp_steps(operation)
     if "NeedsCallerRealm" in operation.extended_attributes and not has_cpp_steps(operation):
         steps.write(
             f'        let (implementation, _) = {this_function(interface, operation.name, "method", bool(operation.parameters))}(vm, "{operation.name}", SecurityCheckType::Method)?;\n'
             f"{CALLER_REALM_CONTEXT}"
         )
     else:
-        receiver = "(implementation, cx)" if has_cpp_steps(operation) else "(implementation, mut cx)"
+        receiver = "(implementation, cx)"
         steps.write(
             f'        let {receiver} = {this_function(interface, operation.name, "method", bool(operation.parameters))}(vm, "{operation.name}", SecurityCheckType::Method)?;\n'
         )
     write_argument_count_check(steps, name, overload.length)
-    write_parameter_conversions(steps, what, operation.parameters, context)
+    write_parameter_conversions(steps, what, operation.parameters, context, branded)
+    call_steps = steps
+    if brands_context:
+        steps = StringIO()
     arguments = "".join(f", {rust_local_name(parameter.name)}" for parameter in operation.parameters)
     returns_promise = is_promise_type(operation.return_type) and not operation.return_type.nullable
     if overload.implementation_parameters is not None:
@@ -2883,16 +3018,23 @@ def write_rust_operation_function(
                 argument = f"Some({argument})" if parameter in operation.parameters else "None"
             arguments += f", {argument}"
     cpp_steps = has_cpp_steps(operation)
-    # NB: The C++ steps of an operation create its promise themselves.
-    creates_promise = "CreatesPromise" in operation.extended_attributes and not cpp_steps
-    promise_argument = ", promise" if creates_promise else ""
-    call = f"Implementation::{overload.method}(&implementation, &mut cx{promise_argument}{arguments})"
+    creates_promise = "CreatesPromise" in operation.extended_attributes
+    promise_argument = f", {STORED_PROMISE_ARGUMENT}" if creates_promise and not cpp_steps else ""
+    call = f"Implementation::{overload.method}(&implementation, cx{promise_argument}{arguments})"
+    promise_realm = "cx.realm()"
     if cpp_steps:
+        values = rust_parameter_values(operation)
+        if creates_promise:
+            # NB: The C++ steps receive the promise in the slot after those of the arguments, in the realm that they
+            #     run in.
+            values.append((SlotValue(operation.return_type, 0), "&promise", True))
+            if "NeedsCallerRealm" in operation.extended_attributes:
+                promise_realm = 'vm.current_realm().expect("a native function runs in a realm")'
         call = rust_cpp_steps_call(
             context.interfaces[interface.name],
             context,
             key_of_member("operation", operation),
-            rust_parameter_values(operation),
+            values,
             what,
         )
     if "CEReactions" in operation.extended_attributes:
@@ -2900,9 +3042,11 @@ def write_rust_operation_function(
             raise UnsupportedByRustBindings(f"{what} returns a promise and is [CEReactions]")
         call = with_ce_reactions(call)
     if creates_promise:
-        conversion = rust_to_js_value(operation.return_type, "promise", "&cx", context, what)
+        conversion = rust_to_js_value(
+            operation.return_type, "promise", "cx" if brands_context else "&cx", context, what
+        )
         steps.write(
-            f"""        let promise = crate::bindings::promise::create_promise(cx.vm(), cx.realm());
+            f"""        let promise = crate::bindings::promise::create_promise(cx.vm(), {promise_realm});
         {call}
             .map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
         {conversion}
@@ -2919,15 +3063,36 @@ def write_rust_operation_function(
     else:
         conversion = (
             "Ok(result)"
-            if "ReturnsJSValue" in operation.extended_attributes or cpp_steps
-            else rust_to_js_value(operation.return_type, "result", "&cx", context, what)
+            if "ReturnsJSValue" in operation.extended_attributes
+            else rust_to_js_value(operation.return_type, "result", "cx" if brands_context else "&cx", context, what)
         )
+        if branded and ("ReturnsJSValue" in operation.extended_attributes or is_branded_type(operation.return_type)):
+            conversion = "Ok(cx.return_value(result))"
+        if returns_values_of_other_worlds(operation, what):
+            conversion = "Ok(result.into_value_for_script())"
+        if cpp_steps:
+            conversion = rust_cpp_steps_result(
+                operation.return_type,
+                operation.extended_attributes,
+                "result",
+                context,
+                caller_realm="NeedsCallerRealm" in operation.extended_attributes,
+            )
         steps.write(
             f"""        let result = {call}
             .map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
         {conversion}
 """
         )
+    if brands_context:
+        parameters = [
+            (parameter.type, rust_local_name(parameter.name), parameter.optional and parameter.default_value is None)
+            for parameter in operation.parameters
+            if not parameter.variadic
+        ]
+        arguments_to_brand = branded_arguments(parameters, what) if branded else []
+        call_steps.write(with_branded_call_context(steps.getvalue(), arguments_to_brand))
+        steps = call_steps
 
     out.write(f"\n    fn {function}(vm: &Vm) -> ThrowCompletionOr<Value> {{\n")
     if returns_promise:
@@ -2963,29 +3128,44 @@ def write_rust_constructor(
         let prototype = prototype_from_new_target(vm, new_target, INTERFACE_NAME)?;
 """
     )
+    what = constructor_description(interface)
     write_argument_count_check(out, interface.name, constructor.length)
-    write_parameter_conversions(out, constructor_description(interface), parameters, context)
+    branded = brands_member(interface, [parameter.type for parameter in parameters], what, context)
+    write_parameter_conversions(out, what, parameters, context, branded)
     arguments = "".join(f", {rust_local_name(parameter.name)}" for parameter in parameters)
-    out.write(
-        f"""        let mut cx = CallContext::new(vm, realm);
-        let implementation =
-            Implementation::{constructor.method}(&mut cx{arguments}).map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
+    call = f"Implementation::{constructor.method}(cx{arguments})"
+    if not branded:
+        call = f"cx.with_brand(|cx| {call})"
+    steps = StringIO()
+    steps.write(
+        f"""        let implementation =
+            {call}.map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
 """
     )
-    if any(parent.name == "Event" for parent in context.inheritance_stack(interface)):
-        out.write(
+    if is_event_interface(interface, context):
+        steps.write(
             """        let implementation: crate::bindings::interface::Ref<Implementation> =
             crate::bindings::interface::ConstructedObject::into_object(implementation, vm);
         // https://dom.spec.whatwg.org/#dom-event-istrusted
         // When an event is created the attribute must be initialized to false.
-        implementation.event().set_is_trusted(false);
+        <Implementation as crate::dom::event::EventInterface>::event(&implementation).core().set_is_trusted(false);
 """
         )
-    out.write(
+    steps.write(
         """        Ok(Value::from_object(construct_wrapper::<Implementation>(vm, realm, prototype, implementation)))
-    }
 """
     )
+    if branded:
+        branded_parameters = [
+            (parameter.type, rust_local_name(parameter.name), parameter.optional and parameter.default_value is None)
+            for parameter in parameters
+        ]
+        out.write("        let cx = CallContext::new(vm, realm);\n")
+        out.write(with_branded_call_context(steps.getvalue(), branded_arguments(branded_parameters, what)))
+    else:
+        out.write("        let cx = CallContext::new(vm, realm);\n")
+        out.write(steps.getvalue())
+    out.write("    }\n")
 
 
 def write_rust_cpp_constructors(out: TextIO, context: GenerationContext, interface: Interface) -> None:
@@ -3013,16 +3193,31 @@ def write_rust_cpp_constructors(out: TextIO, context: GenerationContext, interfa
         # NB: The Rust steps create the C++ object, and the bindings create its wrapper with the prototype, as the C++
         #     bindings of a constructor do.
         write_argument_count_check(out, interface.name, parameter_list_length(constructor.parameters))
-        write_parameter_conversions(out, what, constructor.parameters, context)
+        branded = brands_member(interface, [parameter.type for parameter in constructor.parameters], what, context)
+        write_parameter_conversions(out, what, constructor.parameters, context, branded)
         arguments = "".join(f", {rust_local_name(parameter.name)}" for parameter in constructor.parameters)
-        out.write(
-            f"""        let mut cx = CallContext::new(vm, realm);
-        let object = {rust_module_path(interface.path)}::construct(&mut cx{arguments})
+        call = f"{rust_module_path(interface.path)}::construct(cx{arguments})"
+        if not branded:
+            call = f"cx.with_brand(|cx| {call})"
+        steps = f"""        let object = {call}
             .map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
         Ok(Value::from_object(construct_cpp_wrapper(realm, prototype, object, {interface_name})))
-    }}
 """
-        )
+        if branded:
+            branded_parameters = [
+                (
+                    parameter.type,
+                    rust_local_name(parameter.name),
+                    parameter.optional and parameter.default_value is None,
+                )
+                for parameter in constructor.parameters
+            ]
+            out.write("        let cx = CallContext::new(vm, realm);\n")
+            out.write(with_branded_call_context(steps, branded_arguments(branded_parameters, what)))
+        else:
+            out.write("        let cx = CallContext::new(vm, realm);\n")
+            out.write(steps)
+        out.write("    }\n")
     else:
         with cpp_steps_types():
             write_argument_count_check(out, interface.name, parameter_list_length(constructor.parameters))
@@ -3036,8 +3231,8 @@ def write_rust_cpp_constructors(out: TextIO, context: GenerationContext, interfa
             )
         out.write(
             f"""        let cx = CallContext::new(vm, realm);
-        let result = {call};
-        result.map_err(|exception| exception.throw_in_current_realm(cx.vm()))
+        let object = {call}.map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
+        Ok(Value::from_object(construct_cpp_wrapper(realm, prototype, object, {interface_name})))
     }}
 """
         )
@@ -3047,16 +3242,65 @@ def write_rust_cpp_constructors(out: TextIO, context: GenerationContext, interfa
     ///
     /// # Safety
     ///
-    /// The pointers must be the VM, the interface object and the new target of a construction.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn {rust_cpp_constructor_entry_point(interface)}(
-        vm: *mut c_void,
+    /// The pointers must be the interface object and the new target of a construction.
+    pub(crate) unsafe extern "C" fn {rust_cpp_constructor_entry_point(interface)}(
         _constructor: *mut c_void,
         new_target: *mut c_void,
     ) -> RawNativeFunctionResult {{
-        // SAFETY: The caller passes the VM and the new target.
-        let (vm, new_target) = unsafe {{ construct_arguments(vm, new_target) }};
+        // SAFETY: The caller passes the new target.
+        let (vm, new_target) = unsafe {{ construct_arguments(new_target) }};
         RawNativeFunctionResult::from_completion(construct(vm, new_target))
+    }}
+"""
+    )
+
+
+def write_rust_legacy_factory_function(out: TextIO, context: GenerationContext, interface: Interface) -> None:
+    """The bindings of the legacy factory function of an interface implemented in C++, see legacy_factory_function(),
+    in the order of the constructors' bindings: the prototype of the new object is read from the new target before the
+    arguments are counted and converted, the conversions throw in the current realm, the Rust steps create the object,
+    and the bindings create its wrapper with the prototype. https://webidl.spec.whatwg.org/#legacy-factory-functions"""
+    legacy_factory = legacy_factory_function(interface)
+    if legacy_factory is None:
+        return
+    name, parameters = legacy_factory
+    interface_name = cpp_interface_name_constant(interface)
+    steps = title_case_to_snake_case(name)
+    out.write(
+        f"""
+    /// The steps of the legacy factory function {name}, which internally create a new object implementing the
+    /// interface, https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface
+    fn legacy_factory_function(vm: &Vm, new_target: Gc<Object>) -> ThrowCompletionOr<Value> {{
+        let realm = vm.current_realm().expect("a construction runs in a realm");
+        let prototype = prototype_from_new_target(vm, new_target, {interface_name})?;
+"""
+    )
+    what = f"the legacy factory function {name}"
+    # NB: No legacy factory function takes script values, so the bindings brand none for its steps.
+    if brands_member(interface, [parameter.type for parameter in parameters], what, context):
+        raise UnsupportedByRustBindings(f"{what} takes script values, which the Rust bindings do not brand yet")
+    write_argument_count_check(out, name, parameter_list_length(parameters))
+    write_parameter_conversions(out, what, parameters, context)
+    arguments = "".join(f", {rust_local_name(parameter.name)}" for parameter in parameters)
+    out.write(
+        f"""        let cx = CallContext::new(vm, realm);
+        let object = cx.with_brand(|cx| {rust_module_path(interface.path)}::{steps}(cx{arguments}))
+            .map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
+        Ok(Value::from_object(construct_cpp_wrapper(realm, prototype, object, {interface_name})))
+    }}
+
+    /// The construct() of the legacy factory function {name}, which LibWeb's C++ bindings define.
+    ///
+    /// # Safety
+    ///
+    /// The pointers must be the legacy factory function and the new target of a construction.
+    pub(crate) unsafe extern "C" fn {rust_legacy_factory_function_entry_point(name)}(
+        _constructor: *mut c_void,
+        new_target: *mut c_void,
+    ) -> RawNativeFunctionResult {{
+        // SAFETY: The caller passes the new target.
+        let (vm, new_target) = unsafe {{ construct_arguments(new_target) }};
+        RawNativeFunctionResult::from_completion(legacy_factory_function(vm, new_target))
     }}
 """
     )
@@ -3101,8 +3345,6 @@ def write_rust_definitions(out: TextIO, context: GenerationContext, usage: Defin
 pub(crate) mod definitions {
     #![allow(unused_imports)]
 
-    use std::sync::LazyLock;
-
     use ak::Utf16String;
     use libjs_rust::api::{
         ErrorKind, ErrorType, Gc, JSONObject, MarkedVec, Object, PropertyKey, ThrowCompletionOr, TypedArrayBase, TypedArrayKind, Utf16View,
@@ -3111,6 +3353,7 @@ pub(crate) mod definitions {
 
     use crate::bindings::CallContext;
     use crate::bindings::callback::{CallbackFunction, CallbackInterface, PromiseCallbackFunction};
+    use crate::bindings::world::BrandedCallContext;
     use crate::bindings::dom_node::DomNode;
     use libweb_rust::dom::node_class::NodeClassId;
     use crate::bindings::conversions::{
@@ -3120,12 +3363,12 @@ pub(crate) mod definitions {
         sequence_to_js, throw_no_union_types_matched, to_array_buffer_view, to_boolean, to_buffer_source,
         to_byte_string, to_cpp_interface, to_cpp_interface_in_union,
         to_dom_string, to_dom_string_treating_null_as_empty, to_double, to_enumeration_value, to_float, to_long,
-        to_long_enforcing_range, to_long_long, to_long_long_enforcing_range, to_object, to_octet, to_octet_enforcing_range, to_shared_array_buffer, to_short, to_typed_array,
+        to_long_enforcing_range, to_long_long, to_long_long_enforcing_range, to_object, to_octet, to_octet_enforcing_range, to_promise, to_shared_array_buffer, to_short, to_typed_array,
         to_unrestricted_double, to_unrestricted_float, to_unsigned_long, to_unsigned_long_clamping, to_unsigned_short,
         to_unsigned_short_clamping, to_unsigned_short_enforcing_range,
         to_unsigned_long_enforcing_range,
         to_unsigned_long_long, to_unsigned_long_long_enforcing_range, to_usv_string, to_window_proxy,
-        window_proxy_from_object, window_proxy_to_js,
+        window_proxy_cell, window_proxy_from_object, window_proxy_to_js,
     };
     use crate::bindings::interface::{
         Interface, Ref, create_dictionary_object, implementation_if, implementation_of, set_dictionary_member,
@@ -3161,11 +3404,12 @@ def write_rust_definition_conversions(
     """The conversions of the dictionaries, enumerations and unions, in the directions that their uses need."""
     for name, directions in dictionaries.items():
         dictionary = context.dictionaries[name]
-        if directions.from_js:
-            write_dictionary_from_js(out, context, dictionary)
-        if directions.to_js:
-            write_dictionary_to_js(out, context, dictionary)
-        write_rust_dictionary_json_conversions(out, context, dictionary)
+        with stored_script_values(dictionary_stores_script_values(dictionary, context)):
+            if directions.from_js:
+                write_dictionary_from_js(out, context, dictionary)
+            if directions.to_js:
+                write_dictionary_to_js(out, context, dictionary)
+            write_rust_dictionary_json_conversions(out, context, dictionary)
     for name, directions in enumerations.items():
         enumeration = context.enumerations[name]
         if directions.from_js:
@@ -3202,11 +3446,8 @@ def write_generated_union(out: TextIO, context: GenerationContext, union_type: I
     what = f"the union {union_type}"
     variants = []
     for member_type in union_member_types(union_type, context):
-        if (
-            dom_node_interface(member_type, context) is not None
-            or dom_range_interface(member_type, context) is not None
-        ):
-            raise UnsupportedByRustBindings(f"{what} has a node or range member, which no generated enum holds yet")
+        if dom_node_interface(member_type, context) is not None:
+            raise UnsupportedByRustBindings(f"{what} has a node member, which no generated enum holds yet")
         variants.append(
             f"        {rust_union_variant(member_type, context)}({generated_rust_type(member_type, context, what)}),\n"
         )
@@ -3284,9 +3525,11 @@ def write_rust_bindings(
         if interface.is_namespace:
             write_rust_namespace(out, context, interface)
         else:
-            write_rust_interface(out, context, module, interface, values[interface.name])
+            with dom_node_handles() if holds_dom_node_handles(interface, context) else nullcontext():
+                write_rust_interface(out, context, module, interface, values[interface.name])
     write_rust_serializable_dispatch(out, intrinsics, values)
     write_rust_wrap_for_cpp(out, context, usage)
+    write_rust_wrapper_in_realm(out, context)
     write_rust_reflected_attributes(out, context)
     write_rust_event_handler_attributes(out, context)
 
@@ -3308,7 +3551,7 @@ def write_rust_members_of_cpp_interface_with_handles(
 ) -> None:
     rust_members_of_interface = rust_implemented_members(interface)
     if rust_members_of_interface is None:
-        # NB: Only the constructor of the interface has Rust bindings.
+        # NB: Only the constructor or the legacy factory function of the interface has Rust bindings.
         steps_are_rust = all(
             is_constructor_implemented_in_rust(constructor) for constructor in cpp_constructors(interface)
         )
@@ -3322,24 +3565,20 @@ pub(crate) mod {rust_module_name(interface)} {{
         if cpp_steps_members(interface):
             write_rust_cpp_steps_export_declaration(out, interface, None)
         write_rust_cpp_constructors(out, context, interface)
+        write_rust_legacy_factory_function(out, context, interface)
         out.write("}\n")
         return
     members = rust_members(rust_members_of_interface)
     implementation = rust_module_path(interface.path)
     node_class = node_class_name(interface, context)
-    range_interface = range_interface_name(interface, context)
     is_event_target = interface.name == "EventTarget"
     global_scope_flag = global_scope_event_target_flag(interface)
     if node_class is not None:
         this_type = "DomNode"
-    elif range_interface is not None:
-        this_type = "DomRange"
     elif is_event_target or global_scope_flag is not None:
         this_type = "DomEventTarget"
     elif interface.name == "Location":
         this_type = "LocationReceiver"
-    elif interface.name == "Event":
-        this_type = "DomEvent"
     else:
         this_type = "CppInterface"
     cross_origin_methods = set()
@@ -3354,7 +3593,12 @@ pub(crate) mod {rust_module_name(interface)} {{
 
     def documented_signature(signature: str) -> str:
         method = signature.removeprefix("fn ").split("(", 1)[0]
-        receiver_type = "WindowOrRemoteWindow" if method in cross_origin_methods else this_type
+        if method in cross_origin_methods:
+            receiver_type = "WindowOrRemoteWindow"
+        elif node_class is not None:
+            receiver_type = f"DomNode<node_classes::{node_class}>"
+        else:
+            receiver_type = this_type
         return signature.replace("&self", f"this: &{receiver_type}")
 
     method_documentation = "".join(
@@ -3409,18 +3653,6 @@ pub(crate) mod {rust_module_name(interface)} {{
         Ok((global_scope, CallContext::new(vm, realm)))
     }}
 """
-    elif range_interface is not None:
-        this_implementation = f"""    /// The range that an attribute or an operation runs on, and the context it runs in.
-    #[inline(always)]
-    fn this_implementation<'vm>(
-        vm: &'vm Vm,
-        identifier: &str,
-        check_type: SecurityCheckType,
-    ) -> ThrowCompletionOr<(DomRange, CallContext<'vm>)> {{
-        let (range, realm) = this_range(vm, RangeInterface::{range_interface}, "{interface.namespaced_name}", identifier, check_type)?;
-        Ok((range, CallContext::new(vm, realm)))
-    }}
-"""
     elif interface.name == "Location":
         this_implementation = """    /// The Location that an attribute or an operation runs on, which passed the security check, and the context it
     /// runs in.
@@ -3446,34 +3678,15 @@ pub(crate) mod {rust_module_name(interface)} {{
         Ok((location, CallContext::new(vm, realm)))
     }
 """
-    elif interface.name == "Event":
-        this_implementation = """    /// The event that an attribute or an operation runs on, and the context it runs in.
-    #[inline(always)]
-    fn this_implementation<'vm>(
-        vm: &'vm Vm,
-        identifier: &str,
-        check_type: SecurityCheckType,
-    ) -> ThrowCompletionOr<(DomEvent, CallContext<'vm>)> {
-        let (event, realm) = this_event(vm, identifier, check_type)?;
-        Ok((event, CallContext::new(vm, realm)))
-    }
-"""
     elif wrapper_host_class_checks_this(interface, context):
-        symbol = wrapper_host_class_pointer_symbol(interface)
-        this_implementation = f"""    unsafe extern "C" {{
-        /// The host class of the wrappers of the interface, which lives for as long as the program runs.
-        static {symbol}: *const JSHostClass;
-    }}
-
-    /// The wrapper of the object that an attribute or an operation runs on, and the context it runs in.
+        this_implementation = f"""    /// The wrapper of the object that an attribute or an operation runs on, and the context it runs in.
     #[inline(always)]
     fn this_implementation<'vm>(
         vm: &'vm Vm,
         identifier: &str,
         check_type: SecurityCheckType,
     ) -> ThrowCompletionOr<(CppInterface, CallContext<'vm>)> {{
-        // SAFETY: LibWeb defines the host class, which lives for as long as the program runs.
-        let host_class = unsafe {{ &*{symbol} }};
+        let host_class = &{wrapper_class_path(interface)};
         let (object, realm) = this_object_of_host_class(vm, host_class, "{interface.namespaced_name}", identifier, check_type)?;
         // SAFETY: Only a wrapper of an object of the interface has the host class.
         Ok((unsafe {{ CppInterface::from_wrapper(object) }}, CallContext::new(vm, realm)))
@@ -3498,8 +3711,8 @@ pub(crate) mod {rust_module_name(interface)} {{
         vm: &'vm Vm,
         identifier: &str,
         check_type: SecurityCheckType,
-    ) -> ThrowCompletionOr<(DomNode, CallContext<'vm>)> {{
-        let (node, realm) = this_node(vm, NodeClassId::{node_class}, "{interface.namespaced_name}", identifier, check_type)?;
+    ) -> ThrowCompletionOr<(DomNode<node_classes::{node_class}>, CallContext<'vm>)> {{
+        let (node, realm) = this_node_of_class(vm, "{interface.namespaced_name}", identifier, check_type)?;
         Ok((node, CallContext::new(vm, realm)))
     }}
 """
@@ -3542,47 +3755,14 @@ pub(crate) mod {rust_module_name(interface)} {{
     )
     for attribute in members.attributes:
         name = attribute.attribute.name
-        getter = f"raw_native!({attribute.getter_function})"
         if cpp_defines_rust_attribute(attribute.attribute):
             write_rust_attribute_functions(out, interface, attribute)
             continue
-        if "DirectGetter" in attribute.attribute.extended_attributes:
-            # NB: The engine follows the compressed pointer at the offset from the node or range itself, and returns the
-            #     main world wrapper of the node it names, without calling the getter. libweb_rust::dom::bindings has the
-            #     offset.
-            if (node_class is None and range_interface is None and interface.name != "Event") or (
-                not attribute.attribute.readonly
-            ):
-                raise UnsupportedByRustBindings(
-                    f"{interface.path}: {interface.name}.{name} is [DirectGetter], which the Rust bindings only "
-                    "handle on a read only attribute of a node or range interface or of Event"
-                )
-            field = attribute.attribute.extended_attributes.get("DirectGetter") or title_case_to_snake_case(name)
-            offset = (
-                f"libweb_rust::dom::bindings::{title_case_to_snake_case(interface.name).upper()}_{field.upper()}_OFFSET"
-            )
-            definition = f'define_direct_getter_attribute(vm, realm, prototype, "{name}", {getter}, {offset});'
-        elif attribute.is_cached:
-            definition = f'define_cached_attribute(vm, realm, prototype, "{name}", {getter});'
-        else:
-            setter = f"raw_native!({attribute.setter_function})" if attribute.has_setter else "None"
-            definition = f'define_attribute(vm, realm, prototype, "{name}", {getter}, {setter});'
         out.write(
             f"""
     /// Defines {interface.name}.{name} on the interface prototype object.
-    ///
-    /// # Safety
-    ///
-    /// The pointers must be the VM, a realm and the interface prototype object of the realm.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn {rust_member_definition_entry_point(interface, attribute.attribute)}(
-        vm: *mut c_void,
-        realm: *mut c_void,
-        prototype: *mut c_void,
-    ) {{
-        // SAFETY: The caller passes live pointers.
-        let (vm, realm, prototype) = unsafe {{ entry_point_arguments(vm, realm, prototype) }};
-        {definition}
+    pub(crate) fn {rust_member_definition_entry_point(interface, attribute.attribute)}(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) {{
+        {rust_attribute_definition(interface, attribute, context)}
     }}
 """
         )
@@ -3591,19 +3771,8 @@ pub(crate) mod {rust_module_name(interface)} {{
         out.write(
             f"""
     /// Defines {interface.name}.{operation_set.name}() on the interface prototype object.
-    ///
-    /// # Safety
-    ///
-    /// The pointers must be the VM, a realm and the interface prototype object of the realm.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn {rust_member_definition_entry_point(interface, operation_set.overloads[0].operation)}(
-        vm: *mut c_void,
-        realm: *mut c_void,
-        prototype: *mut c_void,
-    ) {{
-        // SAFETY: The caller passes live pointers.
-        let (vm, realm, prototype) = unsafe {{ entry_point_arguments(vm, realm, prototype) }};
-        {"define_unforgeable_operation" if operation_is_unforgeable(operation_set) else "define_operation"}(vm, realm, prototype, "{operation_set.name}", raw_native!({operation_set.function}), {operation_set.length});
+    pub(crate) fn {rust_member_definition_entry_point(interface, operation_set.overloads[0].operation)}(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) {{
+        {rust_operation_definition(interface, operation_set, context)}
     }}
 """
         )
@@ -3612,19 +3781,8 @@ pub(crate) mod {rust_module_name(interface)} {{
         out.write(
             f"""
     /// Defines {interface.name}.{operation_set.name}() on the interface object.
-    ///
-    /// # Safety
-    ///
-    /// The pointers must be the VM, a realm and the interface object of the realm.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn {rust_static_operation_definition_entry_point(interface, operation_set.overloads[0].operation)}(
-        vm: *mut c_void,
-        realm: *mut c_void,
-        constructor: *mut c_void,
-    ) {{
-        // SAFETY: The caller passes live pointers.
-        let (vm, realm, constructor) = unsafe {{ entry_point_arguments(vm, realm, constructor) }};
-        define_operation(vm, realm, constructor, "{operation_set.name}", raw_native!({operation_set.function}), {operation_set.length});
+    pub(crate) fn {rust_static_operation_definition_entry_point(interface, operation_set.overloads[0].operation)}(vm: &Vm, realm: Gc<Realm>, constructor: Gc<Object>) {{
+        define_operation(vm, realm, constructor, "{operation_set.name}", web_native!({operation_set.function}), {operation_set.length});
     }}
 """
         )
@@ -3640,23 +3798,13 @@ pub(crate) mod {rust_module_name(interface)} {{
         out.write(
             f"""
     /// Defines {interface.name}.toString(), the stringifier, on the interface prototype object.
-    ///
-    /// # Safety
-    ///
-    /// The pointers must be the VM, a realm and the interface prototype object of the realm.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn {rust_member_definition_entry_point(interface, rust_members_of_interface.stringifier)}(
-        vm: *mut c_void,
-        realm: *mut c_void,
-        prototype: *mut c_void,
-    ) {{
-        // SAFETY: The caller passes live pointers.
-        let (vm, realm, prototype) = unsafe {{ entry_point_arguments(vm, realm, prototype) }};
-        {"define_unforgeable_operation" if "LegacyUnforgeable" in stringifier_extended_attributes(rust_members_of_interface) else "define_operation"}(vm, realm, prototype, "toString", raw_native!({members.stringifier.function}), 0);
+    pub(crate) fn {rust_member_definition_entry_point(interface, rust_members_of_interface.stringifier)}(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) {{
+        {"define_unforgeable_operation" if "LegacyUnforgeable" in stringifier_extended_attributes(rust_members_of_interface) else "define_operation"}(vm, realm, prototype, "toString", web_native!({members.stringifier.function}), 0);
     }}
 """
         )
     write_rust_cpp_constructors(out, context, interface)
+    write_rust_legacy_factory_function(out, context, interface)
     out.write("}\n")
 
 
@@ -3668,12 +3816,34 @@ def write_rust_attribute_functions(out: TextIO, interface: Interface, attribute:
         functions.append(("setter", attribute.setter_function))
     out.writelines(
         f"""
-    /// The {kind} of {interface.name}.{attribute.attribute.name}, with which the C++ bindings define the attribute.
-    #[unsafe(no_mangle)]
-    pub static {rust_attribute_function(interface, attribute.attribute, kind)}: RawNativeFunctionPointer = raw_native!({function});
+    /// The {kind} of {interface.name}.{attribute.attribute.name}, with which the interface objects define the attribute.
+    pub(crate) static {rust_attribute_function(interface, attribute.attribute, kind)}: RawNativeFunctionPointer = web_native!({function});
 """
         for kind, function in functions
     )
+
+
+def returns_values_of_other_worlds(operation: Operation, what: str) -> bool:
+    """Whether the operation is [ReturnsValuesOfOtherWorlds], whose implementation returns a script value of any wrapper
+    world as a ValueOfOtherWorlds, which the bindings hand script as it is, see REALM_POLICY.md."""
+    if "ReturnsValuesOfOtherWorlds" not in operation.extended_attributes:
+        return False
+    if operation.return_type.name != "any" or "CreatesPromise" in operation.extended_attributes:
+        raise UnsupportedByRustBindings(
+            f"{what} is [ReturnsValuesOfOtherWorlds], which only an operation returning any is"
+        )
+    return True
+
+
+def native_function_of_operation_set(operation_set) -> str:
+    """The native function of the operations of an overload set on the interface prototype object: one of
+    web_native!(), which checks that what the operations return or throw is of the wrapper world of the realm of the
+    function, unless they are [ReturnsValuesOfOtherWorlds], see REALM_POLICY.md."""
+    if any(
+        "ReturnsValuesOfOtherWorlds" in overload.operation.extended_attributes for overload in operation_set.overloads
+    ):
+        return f"raw_native!({operation_set.function})"
+    return f"web_native!({operation_set.function})"
 
 
 def operation_is_unforgeable(operation_set) -> bool:
@@ -3703,7 +3873,7 @@ def write_rust_cross_origin_functions(out: TextIO, interface: Interface, members
             function = attributes[name].getter_function
         else:
             function = attributes[name].setter_function
-        arms.append(f'            ("{name}", SecurityCheckType::{kind.capitalize()}) => raw_native!({function}),\n')
+        arms.append(f'            ("{name}", SecurityCheckType::{kind.capitalize()}) => web_native!({function}),\n')
     out.write(
         f"""
     /// The native function of a cross-origin property of a {interface.name}, by its identifier and kind.
@@ -3717,16 +3887,15 @@ def write_rust_cross_origin_functions(out: TextIO, interface: Interface, members
 
 
 def write_rust_wrap_for_cpp(out: TextIO, context: GenerationContext, usage: DefinitionUsage) -> None:
-    """The entry point through which the C++ bindings of the interfaces that name an interface implemented in Rust
-    wrap an object of it, which C++ code holds as the cell of the object."""
+    """The function through which the Rust bindings wrap an object of an interface implemented in Rust that C++ code
+    names, and hands to them as the cell of the object."""
     documentation = """
-/// The wrapper of an object of an interface implemented in Rust in the wrapper world of the realm, for the C++
-/// bindings of the interfaces that name the interface.
+/// The wrapper of an object of an interface implemented in Rust that C++ code names in the wrapper world of the realm,
+/// for the Rust bindings that receive the object from C++ as its cell.
 ///
 /// # Safety
 ///
 /// The pointers must be a live realm and the live cell of an object of the interface.
-#[unsafe(no_mangle)]
 """
     # NB: The C++ object that such an object owns is wrapped by the object's interface too.
     wrapped_interfaces = dict(usage.rust_interfaces_named_by_cpp)
@@ -3736,12 +3905,12 @@ def write_rust_wrap_for_cpp(out: TextIO, context: GenerationContext, usage: Defi
 
     if not wrapped_interfaces:
         out.write(
-            f"""{documentation}pub unsafe extern "C" fn web_rust_bindings_wrap(
+            f"""{documentation}pub(crate) unsafe fn wrap_rust_interface_object(
     _realm: *mut core::ffi::c_void,
     _interface_name: u16,
     _cell: *mut core::ffi::c_void,
 ) -> *mut core::ffi::c_void {{
-    unreachable!("LibWeb's C++ bindings name no interface that is implemented in Rust")
+    unreachable!("LibWeb's C++ code names no interface that is implemented in Rust")
 }}
 """
         )
@@ -3752,7 +3921,13 @@ def write_rust_wrap_for_cpp(out: TextIO, context: GenerationContext, usage: Defi
         if not inheriting:
             return f"""        {rust_module_name(interface)}::INTERFACE_NAME => {{
             // SAFETY: The caller passes the cell of an object of the interface.
-            wrap(&cx, unsafe {{ cell_from_abi::<{rust_interface_path(interface)}>(cell) }})
+            wrap(cx, unsafe {{ cell_from_abi::<{rust_interface_path(interface)}>(cell) }})
+        }}
+"""
+        if is_event_interface(interface, context):
+            return f"""        {rust_module_name(interface)}::INTERFACE_NAME => {{
+            // SAFETY: The caller passes the live cell of an event.
+            crate::dom::event::AnyEvent::of_cell(unsafe {{ &*cell.cast() }}).wrap(cx)
         }}
 """
         # NB: C++ names an object of an interface that others inherit from by that interface, whichever of them the
@@ -3760,7 +3935,7 @@ def write_rust_wrap_for_cpp(out: TextIO, context: GenerationContext, usage: Defi
         choices = "".join(
             f"""            // SAFETY: The caller passes a live cell.
             if let Some(object) = unsafe {{ cell_if_abi::<{rust_interface_path(candidate)}>(cell) }} {{
-                break 'wrapper wrap(&cx, object);
+                break 'wrapper wrap(cx, object);
             }}
 """
             for candidate in [interface] + inheriting
@@ -3772,7 +3947,7 @@ def write_rust_wrap_for_cpp(out: TextIO, context: GenerationContext, usage: Defi
 
     arms = "".join(arm(interface) for _, interface in sorted(wrapped_interfaces.items()))
     out.write(
-        f"""{documentation}pub unsafe extern "C" fn web_rust_bindings_wrap(
+        f"""{documentation}pub(crate) unsafe fn wrap_rust_interface_object(
     realm: *mut core::ffi::c_void,
     interface_name: u16,
     cell: *mut core::ffi::c_void,
@@ -3783,12 +3958,78 @@ def write_rust_wrap_for_cpp(out: TextIO, context: GenerationContext, usage: Defi
 
     // SAFETY: The caller passes a live realm.
     let (vm, realm) = unsafe {{ realm_argument(realm) }};
-    let cx = CallContext::new(vm, realm);
-    let wrapper = match interface_name {{
-{arms}        _ => unreachable!("LibWeb's C++ bindings name no other interface that is implemented in Rust"),
-    }};
+    let wrapper = CallContext::new(vm, realm).with_brand(|cx| match interface_name {{
+{arms}        _ => unreachable!("LibWeb's C++ code names no other interface that is implemented in Rust"),
+    }});
     wrapper.as_ptr().cast()
 }}
+"""
+    )
+
+
+def write_rust_wrapper_in_realm(out: TextIO, context: GenerationContext) -> None:
+    """Writes the function that finds the wrapper in the wrapper world of a realm of the object that a wrapper of an
+    interface implemented in Rust wraps, for the values that an object keeps once for every world. An interface that
+    is [NotSharedAcrossWorlds] has none there, so script of another world gets a clone of its object, or null."""
+    interfaces = sorted(
+        (
+            interface
+            for interface in context.interfaces.values()
+            if is_implemented_in_rust(interface) and not interface.is_namespace and not interface.is_callback_interface
+        ),
+        key=lambda interface: interface.name,
+    )
+    not_shared = [interface for interface in interfaces if "NotSharedAcrossWorlds" in interface.extended_attributes]
+    for interface in interfaces:
+        if interface not in not_shared and any(
+            "NotSharedAcrossWorlds" in base.extended_attributes for base in context.inheritance_stack(interface)[1:]
+        ):
+            raise UnsupportedByRustBindings(
+                f"{interface.path}: {interface.name} inherits from a [NotSharedAcrossWorlds] interface, but is not"
+            )
+    interfaces = [interface for interface in interfaces if interface not in not_shared]
+    out.write(
+        """
+/// The wrapper in the wrapper world of the realm of the call of the object that the object wraps, if it is a wrapper of
+/// an interface implemented in Rust.
+pub(in crate::bindings) fn wrapper_of_rust_interface_object_in_realm(
+    cx: &crate::bindings::world::BrandedCallContext<'_>,
+    object: libjs_rust::api::Gc<libjs_rust::api::Object>,
+) -> Option<libjs_rust::api::Gc<libjs_rust::api::Object>> {
+    use crate::bindings::interface::{implementation_of, is_exact_wrapper, wrap};
+
+"""
+    )
+    for interface in interfaces:
+        path = rust_interface_path(interface)
+        out.write(
+            f"""    if is_exact_wrapper::<{path}>(object) {{
+        return Some(wrap(cx, implementation_of::<{path}>(object)));
+    }}
+"""
+        )
+    out.write(
+        """    None
+}
+
+/// Whether the object is a wrapper of an interface that is [NotSharedAcrossWorlds].
+pub(crate) fn is_wrapper_of_interface_not_shared_across_worlds(
+    object: libjs_rust::api::Gc<libjs_rust::api::Object>,
+) -> bool {
+    use crate::bindings::interface::is_exact_wrapper;
+
+"""
+    )
+    for interface in not_shared:
+        out.write(
+            f"""    if is_exact_wrapper::<{rust_interface_path(interface)}>(object) {{
+        return true;
+    }}
+"""
+        )
+    out.write(
+        """    false
+}
 """
     )
 
@@ -3852,12 +4093,6 @@ def check_rust_members_of_interface(interface: Interface, context: GenerationCon
             fail(member.name, "the interface is implemented in Rust as a whole")
         if interface.is_namespace:
             fail(member.name, "the interface is a namespace")
-        if (
-            "Global" in interface.extended_attributes
-            and global_scope_event_target_flag(interface) is None
-            and not has_cpp_steps(member)
-        ):
-            fail(member.name, "the Rust bindings implement no member of this global interface yet")
         if isinstance(member, Attribute) and has_default_to_json:
             fail(member.name, "the default toJSON() of the interface reads its attributes through the C++ bindings")
         if not isinstance(member, Attribute):

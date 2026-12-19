@@ -6,7 +6,7 @@
 
 #pragma once
 
-#include <AK/Utf16FlyString.h>
+#include <AK/Utf16StaticFlyString.h>
 #include <LibWeb/Export.h>
 
 namespace Web::HTML {
@@ -66,6 +66,7 @@ namespace AttributeNames {
     __ENUMERATE_HTML_ATTRIBUTE(controls, "controls")                                               \
     __ENUMERATE_HTML_ATTRIBUTE(coords, "coords")                                                   \
     __ENUMERATE_HTML_ATTRIBUTE(crossorigin, "crossorigin")                                         \
+    __ENUMERATE_HTML_ATTRIBUTE(customelementregistry, "customelementregistry")                     \
     __ENUMERATE_HTML_ATTRIBUTE(data, "data")                                                       \
     __ENUMERATE_HTML_ATTRIBUTE(datetime, "datetime")                                               \
     __ENUMERATE_HTML_ATTRIBUTE(declare, "declare")                                                 \
@@ -214,6 +215,7 @@ namespace AttributeNames {
     __ENUMERATE_HTML_ATTRIBUTE(onmouseout, "onmouseout")                                           \
     __ENUMERATE_HTML_ATTRIBUTE(onmouseover, "onmouseover")                                         \
     __ENUMERATE_HTML_ATTRIBUTE(onmouseup, "onmouseup")                                             \
+    __ENUMERATE_HTML_ATTRIBUTE(onmousewheel, "onmousewheel")                                       \
     __ENUMERATE_HTML_ATTRIBUTE(onoffline, "onoffline")                                             \
     __ENUMERATE_HTML_ATTRIBUTE(ononline, "ononline")                                               \
     __ENUMERATE_HTML_ATTRIBUTE(onpagehide, "onpagehide")                                           \
@@ -340,7 +342,7 @@ namespace AttributeNames {
     __ENUMERATE_HTML_ATTRIBUTE(wrap, "wrap")                                                       \
     __ENUMERATE_HTML_ATTRIBUTE(writingsuggestions, "writingsuggestions")
 
-#define __ENUMERATE_HTML_ATTRIBUTE(name, attribute) extern WEB_API Utf16FlyString const& name;
+#define __ENUMERATE_HTML_ATTRIBUTE(name, attribute) inline constexpr Utf16FlyString name = attribute##_static_utf16_fly_string;
 ENUMERATE_HTML_ATTRIBUTES
 #undef __ENUMERATE_HTML_ATTRIBUTE
 

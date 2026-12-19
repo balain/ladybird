@@ -4,33 +4,38 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::painting::display_list::recorder::ImageBlend;
 use crate::painting::paint_read::{GeometryRead, PaintRead};
 use crate::painting::record::trace::{Observer, Operation};
 
 use crate::css::css_enums;
-use crate::css::css_pixels::CssPixelRect;
-use crate::css::css_pixels::CssPixels;
+use crate::css::css_pixels::{CssPixelRect, CssPixelSize, CssPixels};
 use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::layout::node_facts;
 use crate::painting::border_radii::BorderRadii;
 use crate::painting::corner_shape::{CornerShapes, Insets, border_contour_path};
 use crate::painting::display_list::builder::PendingInlineClip;
 use crate::painting::display_list::commands::Repeat;
-use crate::painting::display_list::commands::{ContextRef, VISUAL_VIEWPORT_NODE_INDEX};
+use crate::painting::display_list::commands::VISUAL_VIEWPORT_NODE_INDEX;
+use crate::painting::display_list::device_pixels::DevicePixelConverter;
 use crate::painting::force_dark::ForceDarkRole;
 use crate::painting::node_painting;
 use crate::painting::paintable_data::FfiPixelBox;
 use crate::painting::record::PaintRecorder;
 use crate::painting::record::paint::background_resolution::{
-    BackgroundPaintInputs, ResolvedBackgroundLayer, background_has_fixed_attachment,
-    operator_erases_destination_outside_the_drawn_geometry, resolve_background_for_paint, resolve_background_layers,
+    BackgroundPaintInputs, ResolvedBackgroundLayer, operator_erases_destination_outside_the_drawn_geometry,
+    resolve_background_for_paint, resolve_background_layers,
 };
-use crate::painting::record::paint::gradient_resolution::{gradient_paint_value, record_gradient_fill};
+use crate::painting::record::paint::gradient_resolution::{
+    gradient_paint_value, record_gradient_fill, resolve_gradient_paint,
+};
 use crate::painting::record::paint::table_backgrounds;
 use crate::painting::record::paint::text_decoration;
 use crate::painting::visual_context::SpatialData;
+use crate::painting::visual_context::{BackgroundPart, ClipPathData};
 use libgfx_rust::{
-    CompositingAndBlendingOperator, FloatRect, FloatSize, IntRect, IntSize, MaskKind, ScalingMode, WindingRule,
+    AffineTransform, CompositingAndBlendingOperator, FloatRect, FloatSize, IntRect, IntSize, MaskKind, ScalingMode,
+    WindingRule,
 };
 
 const MAX_DIRECT_GRADIENT_TILES: f64 = 1000.0;
@@ -42,29 +47,95 @@ pub(crate) struct BackgroundBox {
 }
 
 impl BackgroundBox {
+    pub(crate) fn square(rect: CssPixelRect) -> Self {
+        Self {
+            rect,
+            radii: BorderRadii::default(),
+        }
+    }
+
     fn shrink(&mut self, top: CssPixels, right: CssPixels, bottom: CssPixels, left: CssPixels) {
         self.rect.shrink(top, right, bottom, left);
         self.radii.shrink(top, right, bottom, left);
     }
 }
 
-#[derive(Clone, Copy)]
-enum LayerBackdrop {
-    Canvas,
-    OpaqueColorUnderLoneLayer(libgfx_rust::Color),
-    IsolatedGroup,
+fn path_clip(path: libgfx_rust::path::Path, fill_rule: WindingRule) -> ClipPathData {
+    ClipPathData {
+        bounding_rect: libgfx_rust::enclosing_int_rect(FloatRect::from_array(path.bounding_box())),
+        path: std::sync::Arc::new(path),
+        fill_rule,
+    }
 }
 
-impl LayerBackdrop {
-    fn is_isolated_group(self) -> bool {
-        matches!(self, Self::IsolatedGroup)
-    }
-
-    fn opaque_color_under_lone_layer(self) -> Option<libgfx_rust::Color> {
-        match self {
-            Self::OpaqueColorUnderLoneLayer(color) => Some(color),
-            Self::Canvas | Self::IsolatedGroup => None,
+pub(super) fn background_contour<Arena: PaintRead>(
+    source: &Arena,
+    paintable: NodeSlotId,
+    converter: DevicePixelConverter,
+    border_box: BackgroundBox,
+    is_root_element: bool,
+) -> impl Fn(CssPixelRect) -> Option<ClipPathData> + use<Arena> {
+    // https://drafts.csswg.org/css-borders-4/#corner-shape-rendering
+    // Shaped corners clip each background box to the border contour path inset to that box.
+    let border_box_device_rect = converter.rounded_device_rect(border_box.rect).to_float();
+    let border_box_corner_radii = border_box.radii.as_corners(&converter);
+    let corner_shapes = source
+        .node_style_if_live(paintable)
+        .map(CornerShapes::of)
+        .filter(|shapes| !is_root_element && shapes.needs_contour(border_box_corner_radii));
+    // https://drafts.csswg.org/css-borders-4/#border-shape-radius-interaction
+    // The inner border shape clips the background, and the border radii are ignored.
+    let border_shape_clip = (!is_root_element)
+        .then(|| crate::painting::border_shape::BorderShape::for_paintable(source, paintable, &converter))
+        .flatten()
+        .map(|border_shape| {
+            let (path, fill_rule) = border_shape.into_background_clip_path();
+            path_clip(path, fill_rule)
+        });
+    move |css_rect: CssPixelRect| {
+        if let Some(clip) = &border_shape_clip {
+            return Some(clip.clone());
         }
+        corner_shapes.map(|shapes| {
+            let rect = converter.rounded_device_rect(css_rect).to_float();
+            let insets = Insets {
+                top: f64::from(rect.y - border_box_device_rect.y),
+                right: f64::from((border_box_device_rect.x + border_box_device_rect.width) - (rect.x + rect.width)),
+                bottom: f64::from((border_box_device_rect.y + border_box_device_rect.height) - (rect.y + rect.height)),
+                left: f64::from(rect.x - border_box_device_rect.x),
+            };
+            let contour = border_contour_path(border_box_device_rect, border_box_corner_radii, shapes, insets);
+            path_clip(contour, WindingRule::Nonzero)
+        })
+    }
+}
+
+/// The part of a border-box background covered by opaque borders, in device pixels.
+pub(super) fn opaque_border_insets(
+    source: &impl PaintRead,
+    paintable: NodeSlotId,
+    converter: DevicePixelConverter,
+) -> (i32, i32, i32, i32) {
+    let Some(style) = source.node_style_if_live(paintable) else {
+        return (0, 0, 0, 0);
+    };
+    if [
+        style.border_top_color(),
+        style.border_right_color(),
+        style.border_bottom_color(),
+        style.border_left_color(),
+    ]
+    .into_iter()
+    .all(|color| libgfx_rust::Color(color).alpha() == 255)
+    {
+        (
+            converter.rounded_device_pixels(style.border_top_width()),
+            converter.rounded_device_pixels(style.border_right_width()),
+            converter.rounded_device_pixels(style.border_bottom_width()),
+            converter.rounded_device_pixels(style.border_left_width()),
+        )
+    } else {
+        (0, 0, 0, 0)
     }
 }
 
@@ -79,13 +150,13 @@ pub(crate) fn paint_background<O: Observer>(recorder: &mut PaintRecorder<'_, O>,
     paint_resolved_background(recorder, paintable, &inputs);
 }
 
-pub(crate) fn paint_background_within<O: Observer>(
+pub(super) fn paint_background_within<O: Observer>(
     recorder: &mut PaintRecorder<'_, O>,
     paintable: NodeSlotId,
-    background_rect: CssPixelRect,
-    border_radii: BorderRadii,
+    part: BackgroundPart,
+    area: BackgroundBox,
     edges: Option<(FfiPixelBox, FfiPixelBox)>,
-    visible_rect: Option<CssPixelRect>,
+    slice: Option<BackgroundBox>,
 ) {
     let layout_arena = recorder.source;
     let Some(style) = layout_arena.node_style_if_live(paintable) else {
@@ -98,18 +169,38 @@ pub(crate) fn paint_background_within<O: Observer>(
         paintable,
         libgfx_rust::Color(style.background_color()),
         style.background().background_color_clip,
-        background_rect,
-        border_radii,
+        area.rect,
+        area.radii,
         edges,
     );
     let inputs = BackgroundPaintInputs {
         resolved,
-        border_radii,
+        part,
+        border_radii: area.radii,
         image_rendering: style.image_rendering(),
         is_root_element: false,
-        visible_device_rect: visible_rect.map(|rect| recorder.converter.rounded_device_rect(rect)),
+        visible_device_rect: None,
     };
-    paint_resolved_background(recorder, paintable, &inputs);
+    paint_background_slice(recorder, paintable, inputs, slice);
+}
+
+pub(crate) fn paint_background_slice<O: Observer>(
+    recorder: &mut PaintRecorder<'_, O>,
+    paintable: NodeSlotId,
+    mut inputs: BackgroundPaintInputs<'_>,
+    slice: Option<BackgroundBox>,
+) {
+    if let Some(slice) = slice {
+        let rect = recorder.converter.rounded_device_rect(slice.rect);
+        inputs.visible_device_rect = Some(rect);
+        let clip =
+            PendingInlineClip::intersecting_rounded_rect(rect.to_float(), slice.radii.as_corners(&recorder.converter));
+        recorder.record_with_inline_clips(&[clip], |recorder| {
+            paint_resolved_background(recorder, paintable, &inputs);
+        });
+    } else {
+        paint_resolved_background(recorder, paintable, &inputs);
+    }
 }
 
 pub(crate) fn paint_resolved_background<O: Observer>(
@@ -130,14 +221,6 @@ pub(crate) fn paint_resolved_background<O: Observer>(
     let some_layer_blends = layers
         .iter()
         .any(|layer| layer.compositing_and_blending_operator != CompositingAndBlendingOperator::Normal);
-    let backdrop = if !some_layer_blends {
-        LayerBackdrop::Canvas
-    } else if resolved.paintable_layer_count == 1 && color.alpha() == 255 && color_box.rect == background_rect {
-        LayerBackdrop::OpaqueColorUnderLoneLayer(color)
-    } else {
-        LayerBackdrop::IsolatedGroup
-    };
-
     // https://drafts.csswg.org/css-backgrounds-4/#valdef-background-clip-text
     let clips_to_text = resolved.clips_any_part_to_text() && !inputs.is_root_element;
     let text_clip_fragments = if clips_to_text {
@@ -152,23 +235,26 @@ pub(crate) fn paint_resolved_background<O: Observer>(
     // text is masked on its own, and the parts clipped to some other box paint unmasked between them.
     let masks_whole_stack = clips_to_text && resolved.clips_every_part_to_text();
     let text_mask_per_part = (clips_to_text && !masks_whole_stack).then_some(text_clip_fragments.as_slice());
-    // A blending layer can't blend with the color under it when the color is left out, or masked to the text.
-    let backdrop = match backdrop {
-        LayerBackdrop::OpaqueColorUnderLoneLayer(_) if omit_text_clipped || text_mask_per_part.is_some() => {
-            LayerBackdrop::IsolatedGroup
+    if !masks_whole_stack {
+        // A lone image can blend against the opaque background color in its own shader when the color covers it.
+        let backdrop = (some_layer_blends
+            && layers.len() == 1
+            && color.alpha() == 255
+            && color_box.rect == background_rect
+            && !omit_text_clipped
+            && text_mask_per_part.is_none())
+        .then_some(color);
+        if !some_layer_blends || backdrop.is_some() {
+            paint_background_layers(
+                recorder,
+                paintable,
+                inputs,
+                backdrop,
+                omit_text_clipped,
+                text_mask_per_part,
+            );
+            return;
         }
-        backdrop => backdrop,
-    };
-    if !backdrop.is_isolated_group() && !masks_whole_stack {
-        paint_background_layers(
-            recorder,
-            paintable,
-            inputs,
-            backdrop,
-            omit_text_clipped,
-            text_mask_per_part,
-        );
-        return;
     }
 
     // https://drafts.fxtf.org/compositing/#background-blend-mode
@@ -184,14 +270,7 @@ pub(crate) fn paint_resolved_background<O: Observer>(
     };
     let mut group = recorder.recorder.begin_isolated_group();
     recorder.trace_paint(Operation::Named(Some(paintable), "background-group"), |recorder| {
-        paint_background_layers(
-            recorder,
-            paintable,
-            inputs,
-            backdrop,
-            omit_text_clipped,
-            text_mask_per_part,
-        );
+        paint_background_layers(recorder, paintable, inputs, None, omit_text_clipped, text_mask_per_part);
     });
     if masks_whole_stack {
         recorder.recorder.begin_group_mask(&mut group);
@@ -211,7 +290,7 @@ fn paint_background_layers<O: Observer>(
     recorder: &mut PaintRecorder<'_, O>,
     paintable: NodeSlotId,
     inputs: &BackgroundPaintInputs<'_>,
-    backdrop: LayerBackdrop,
+    isolated_backdrop_color: Option<libgfx_rust::Color>,
     // Leaves out the color and the layers clipped to the text, which the caller found none of.
     omit_text_clipped: bool,
     // The text that masks each part clipped to it, when only some parts are.
@@ -240,41 +319,7 @@ fn paint_background_layers<O: Observer>(
     let padding = resolved.padding;
     let border = resolved.border;
 
-    // https://drafts.csswg.org/css-borders-4/#corner-shape-rendering
-    // Shaped corners clip each background box to the border contour path inset to that box.
-    let border_box_device_rect = converter.rounded_device_rect(border_box.rect).to_float();
-    let border_box_corner_radii = border_box.radii.as_corners(&converter);
-    let corner_shapes = recorder
-        .source
-        .node_style_if_live(paintable)
-        .map(CornerShapes::of)
-        .filter(|shapes| !is_root_element && shapes.needs_contour(border_box_corner_radii));
-    // https://drafts.csswg.org/css-borders-4/#border-shape-radius-interaction
-    // The inner border shape clips the background, and the border radii are ignored.
-    let border_shape_clip = (!is_root_element)
-        .then(|| crate::painting::border_shape::BorderShape::for_paintable(recorder.source, paintable, &converter))
-        .flatten()
-        .map(|border_shape| {
-            let (path, fill_rule) = border_shape.background_clip_path();
-            PendingInlineClip::intersecting_path(path, fill_rule)
-        });
-    let contour_clip = |css_rect: CssPixelRect| {
-        if let Some(clip) = &border_shape_clip {
-            return Some(clip.clone());
-        }
-        corner_shapes.map(|shapes| {
-            let rect = converter.rounded_device_rect(css_rect).to_float();
-            let insets = Insets {
-                top: f64::from(rect.y - border_box_device_rect.y),
-                right: f64::from((border_box_device_rect.x + border_box_device_rect.width) - (rect.x + rect.width)),
-                bottom: f64::from((border_box_device_rect.y + border_box_device_rect.height) - (rect.y + rect.height)),
-                left: f64::from(rect.x - border_box_device_rect.x),
-            };
-            let contour = border_contour_path(border_box_device_rect, border_box_corner_radii, shapes, insets);
-            PendingInlineClip::intersecting_path(&contour, WindingRule::Nonzero)
-        })
-    };
-
+    let contour_clip = background_contour(recorder.source, paintable, converter, border_box, is_root_element);
     let paint_color = |recorder: &mut PaintRecorder<'_, O>| {
         if is_root_element {
             recorder.recorder.fill_animated_background_color(
@@ -285,15 +330,18 @@ fn paint_background_layers<O: Observer>(
                 ForceDarkRole::Background,
             );
         } else if let Some(clip) = contour_clip(color_box.rect) {
-            recorder.recorder.record_with_inline_clips(&[clip], |painter| {
-                painter.fill_animated_background_color(
-                    converter.rounded_device_rect(color_box.rect),
-                    color,
-                    libgfx_rust::CornerRadii::default(),
-                    background_color_animation_effect,
-                    ForceDarkRole::Background,
-                );
-            });
+            recorder.recorder.record_with_inline_clips(
+                &[PendingInlineClip::intersecting_path(&clip.path, clip.fill_rule)],
+                |painter| {
+                    painter.fill_animated_background_color(
+                        converter.rounded_device_rect(color_box.rect),
+                        color,
+                        libgfx_rust::CornerRadii::default(),
+                        background_color_animation_effect,
+                        ForceDarkRole::Background,
+                    );
+                },
+            );
         } else {
             recorder.recorder.fill_animated_background_color(
                 converter.rounded_device_rect(color_box.rect),
@@ -319,49 +367,42 @@ fn paint_background_layers<O: Observer>(
         paint_color(recorder);
     }
 
-    // Shrink the effective clip rect to account for the bits the borders will definitely paint
-    // over (if they all have alpha == 255).
-    let (border_widths, borders_opaque) = {
-        let style = recorder.source.node_style_if_live(paintable);
-        match style {
-            Some(style) => {
-                let opaque = libgfx_rust::Color(style.border_top_color()).alpha() == 255
-                    && libgfx_rust::Color(style.border_bottom_color()).alpha() == 255
-                    && libgfx_rust::Color(style.border_left_color()).alpha() == 255
-                    && libgfx_rust::Color(style.border_right_color()).alpha() == 255;
-                (
-                    (
-                        style.border_top_width(),
-                        style.border_right_width(),
-                        style.border_bottom_width(),
-                        style.border_left_width(),
-                    ),
-                    opaque,
-                )
-            }
-            None => (
-                (
-                    CssPixels::from_raw(0),
-                    CssPixels::from_raw(0),
-                    CssPixels::from_raw(0),
-                    CssPixels::from_raw(0),
-                ),
-                false,
-            ),
-        }
-    };
-    let clip_shrink = if borders_opaque {
-        (
-            converter.rounded_device_pixels(border_widths.0),
-            converter.rounded_device_pixels(border_widths.1),
-            converter.rounded_device_pixels(border_widths.2),
-            converter.rounded_device_pixels(border_widths.3),
-        )
-    } else {
-        (0, 0, 0, 0)
-    };
+    let clip_shrink = opaque_border_insets(recorder.source, paintable, converter);
 
     let mut painted_mask_layer = false;
+
+    let source = recorder.source;
+    let layer_clip_rect = |layer: &ResolvedBackgroundLayer<'_>| {
+        // https://drafts.fxtf.org/css-masking-1/#the-mask-clip
+        // NB: mask-clip determines the mask painting area of mask layer images that do not reference a mask element.
+        //     A layer that names one paints as the mask element draws it, clipped to its masking area alone.
+        if let Some(mask_box) = layer.svg_mask {
+            let mut rect = border_box.rect;
+            if let Some(mask_area) = crate::painting::svg_masking::css_box_mask_area(source, paintable, mask_box) {
+                rect.unite(mask_area);
+            }
+            return rect;
+        }
+        let mut rect = background_box_for(layer.clip, border_box, padding, border).rect;
+        if !layer.clip_follows_corners {
+            crate::painting::visual_context::node_values::include_mask_overflow(source, paintable, &mut rect);
+        }
+        rect
+    };
+    // https://drafts.fxtf.org/css-masking-1/#the-mask-composite
+    // NB: The masking area of a mask element can reach past the painting area of the other layers, so a composite
+    //     that erases what a layer leaves uncovered erases over the area of all of them.
+    let all_layers_rect = layers
+        .iter()
+        .any(|layer| layer.svg_mask.is_some())
+        .then(|| {
+            layers.iter().map(layer_clip_rect).reduce(|mut all, rect| {
+                all.unite(rect);
+                all
+            })
+        })
+        .flatten()
+        .map(|rect| converter.rounded_device_rect(rect));
 
     // Background layers are ordered front-to-back, so we paint them in reverse.
     for layer in layers.iter().rev() {
@@ -369,10 +410,11 @@ fn paint_background_layers<O: Observer>(
             continue;
         }
         let clip_box = background_box_for(layer.clip, border_box, padding, border);
-        let css_clip_rect = clip_box.rect;
+        let css_clip_rect = layer_clip_rect(layer);
+        let clips_to_mask_clip = layer.svg_mask.is_none();
         let unshrunken_clip_rect = converter.rounded_device_rect(css_clip_rect);
         let mut clip_rect = unshrunken_clip_rect;
-        if !is_root_element && layer.clip == css_enums::background_box::BORDER_BOX {
+        if !is_root_element && layer.mask_composite.is_none() && layer.clip == css_enums::background_box::BORDER_BOX {
             clip_rect = clip_rect.shrunken(clip_shrink.0, clip_shrink.1, clip_shrink.2, clip_shrink.3);
         }
 
@@ -386,13 +428,47 @@ fn paint_background_layers<O: Observer>(
             painted_mask_layer = true;
         }
 
+        let text_mask = text_mask_per_part.filter(|_| layer.clip == css_enums::background_box::TEXT);
+        let blend = if text_mask.is_some() {
+            // The masked group applies the layer's operator.
+            ImageBlend::NORMAL
+        } else {
+            ImageBlend {
+                operator: compositing_and_blending_operator,
+                isolated_backdrop_color,
+            }
+        };
+        if (layer.attachment != css_enums::background_attachment::SCROLL || is_root_element)
+            && layer.image.is_some()
+            && text_mask.is_none()
+            && !recorder.recorder.is_recording_inside_group()
+            && !recorder.is_recording_svg_resource_content()
+            && let Some(context) = recorder
+                .source
+                .with_paintable_visual_context_node_handles(paintable, |handles| {
+                    handles.background_context(inputs.part, layer.attachment, layer.clip)
+                })
+        {
+            paint_attached_image_layer(
+                recorder,
+                paintable,
+                inputs,
+                layer,
+                context,
+                css_clip_rect,
+                clip_rect,
+                blend,
+            );
+            continue;
+        }
+
         let mut layer_inline_clips = Vec::new();
         if !is_root_element {
             let unshrunken_clip_float_rect = unshrunken_clip_rect.to_float();
-            if layer.clip_follows_corners {
+            if layer.clip_follows_corners && clips_to_mask_clip {
                 let corner_radii = clip_box.radii.corners_unconditionally(&converter);
                 if let Some(clip) = contour_clip(css_clip_rect) {
-                    layer_inline_clips.push(clip);
+                    layer_inline_clips.push(PendingInlineClip::intersecting_path(&clip.path, clip.fill_rule));
                 } else if corner_radii.has_any_radius() {
                     layer_inline_clips.push(PendingInlineClip::intersecting_rounded_rect(
                         unshrunken_clip_float_rect,
@@ -405,46 +481,73 @@ fn paint_background_layers<O: Observer>(
 
         let layer_erases_uncovered_destination =
             operator_erases_destination_outside_the_drawn_geometry(compositing_and_blending_operator);
-        if layer_erases_uncovered_destination {
+        if layer_erases_uncovered_destination || layer.mask_luminance || layer.svg_mask.is_some() {
             // https://drafts.fxtf.org/css-masking-1/#the-mask-composite
             // The composite must erase the accumulated mask outside the drawn geometry, but only
             // within the layer's clip: the layer plays as an isolated group composited with the
             // operator, and the command's own clip bounds the erase. The group takes the layer's
             // inline clips as its own, so a rounded clip bounds the erase to the box's curve.
-            recorder.record_with_inline_clips(&layer_inline_clips, |recorder| {
-                let group = recorder.recorder.begin_isolated_group();
-                recorder.trace_paint(Operation::Named(Some(paintable), "mask-layer"), |recorder| {
-                    if layer.image.is_some() {
-                        paint_image_layer(
-                            recorder,
-                            paintable,
-                            layer,
-                            inputs.image_rendering,
-                            css_clip_rect,
-                            clip_rect,
-                            CompositingAndBlendingOperator::Normal,
-                            backdrop,
-                            inputs.visible_device_rect,
-                        );
-                    }
+            // NB: Where the layers of a mask element reach past this layer's clip, the erase covers them all, and the
+            //     layer's inline clips bound its content alone.
+            let all_layers_clip = all_layers_rect
+                .filter(|_| layer_erases_uncovered_destination)
+                .map(|rect| [PendingInlineClip::intersecting_float_rect(rect.to_float())]);
+            let (group_clips, content_clips, group_rect) = match &all_layers_clip {
+                Some(clip) => (
+                    &clip[..],
+                    &layer_inline_clips[..],
+                    all_layers_rect.unwrap_or(unshrunken_clip_rect),
+                ),
+                None => (&layer_inline_clips[..], &[][..], unshrunken_clip_rect),
+            };
+            recorder.record_with_inline_clips(group_clips, |recorder| {
+                let mut group = recorder.recorder.begin_isolated_group();
+                // https://drafts.fxtf.org/css-masking-1/#the-mask-mode
+                // luminance: The luminance values of the mask layer image should be used as the mask values.
+                // NB: The layer then masks an opaque fill of its clip, which leaves the luminance of the layer as the
+                //     alpha of the group.
+                if layer.mask_luminance {
+                    recorder.recorder.fill_rect(
+                        unshrunken_clip_rect,
+                        libgfx_rust::Color::from_rgb(0, 0, 0),
+                        ForceDarkRole::Background,
+                    );
+                    recorder.recorder.begin_group_mask(&mut group);
+                    // NB: A layer image that draws nothing still masks the fill away.
+                    recorder.recorder.fill_rect_transparent(unshrunken_clip_rect);
+                }
+                recorder.record_with_inline_clips(content_clips, |recorder| {
+                    recorder.trace_paint(Operation::Named(Some(paintable), "mask-layer"), |recorder| {
+                        if layer.image.is_some() {
+                            paint_image_layer(
+                                recorder,
+                                paintable,
+                                layer,
+                                inputs.image_rendering,
+                                css_clip_rect,
+                                clip_rect,
+                                ImageBlend::NORMAL,
+                                inputs.visible_device_rect,
+                            );
+                        } else if let Some(mask_box) = layer.svg_mask {
+                            recorder.record_css_mask_layer_svg_mask(paintable, mask_box);
+                        }
+                    });
                 });
                 recorder.recorder.finish_isolated_group(
                     group,
-                    unshrunken_clip_rect.to_float(),
+                    group_rect.to_float(),
                     compositing_and_blending_operator,
-                    MaskKind::Alpha,
+                    if layer.mask_luminance {
+                        MaskKind::Luminance
+                    } else {
+                        MaskKind::Alpha
+                    },
                 );
             });
             continue;
         }
 
-        // A layer clipped to the text paints into a group masked by the text, which composites it with its operator.
-        let text_mask = text_mask_per_part.filter(|_| layer.clip == css_enums::background_box::TEXT);
-        let (layer_operator, layer_backdrop) = if text_mask.is_some() {
-            (CompositingAndBlendingOperator::Normal, LayerBackdrop::Canvas)
-        } else {
-            (compositing_and_blending_operator, backdrop)
-        };
         let paint_layer = |recorder: &mut PaintRecorder<'_, O>| {
             if layer.image.is_some() {
                 paint_image_layer(
@@ -454,8 +557,7 @@ fn paint_background_layers<O: Observer>(
                     inputs.image_rendering,
                     css_clip_rect,
                     clip_rect,
-                    layer_operator,
-                    layer_backdrop,
+                    blend,
                     inputs.visible_device_rect,
                 );
             }
@@ -517,19 +619,25 @@ pub(crate) fn background_box_for(
     background_box
 }
 
-pub(crate) fn to_gfx_scaling_mode(image_rendering: u8, source: (i32, i32), target: (i32, i32)) -> ScalingMode {
-    match image_rendering {
+/// Whether `image-rendering` lets an image be smoothed as it is scaled.
+pub(crate) fn image_rendering_smooths(image_rendering: u8) -> bool {
+    matches!(
+        image_rendering,
         css_enums::image_rendering::AUTO
-        | css_enums::image_rendering::HIGH_QUALITY
-        | css_enums::image_rendering::OPTIMIZEQUALITY
-        | css_enums::image_rendering::SMOOTH => {
-            if target.0 < source.0 && target.1 < source.1 {
-                ScalingMode::BilinearMipmap
-            } else {
-                ScalingMode::Bilinear
-            }
-        }
-        _ => ScalingMode::NearestNeighbor,
+            | css_enums::image_rendering::HIGH_QUALITY
+            | css_enums::image_rendering::OPTIMIZEQUALITY
+            | css_enums::image_rendering::SMOOTH
+    )
+}
+
+pub(crate) fn to_gfx_scaling_mode(image_rendering: u8, source: (i32, i32), target: (i32, i32)) -> ScalingMode {
+    if !image_rendering_smooths(image_rendering) {
+        return ScalingMode::NearestNeighbor;
+    }
+    if target.0 < source.0 && target.1 < source.1 {
+        ScalingMode::BilinearMipmap
+    } else {
+        ScalingMode::Bilinear
     }
 }
 
@@ -538,7 +646,7 @@ pub(crate) fn paint_decoded_image_frame<O: Observer>(
     frame: &libgfx_rust::image_frame::ImageFrameHandle,
     dest_rect: FloatRect,
     image_rendering: u8,
-    compositing_and_blending_operator: CompositingAndBlendingOperator,
+    blend: ImageBlend,
     force_dark_role: ForceDarkRole,
 ) {
     let frame_id = recorder.register_image_frame(frame);
@@ -553,38 +661,36 @@ pub(crate) fn paint_decoded_image_frame<O: Observer>(
         dest_rect.width,
         dest_rect.height,
         recorder.inputs.device_pixels_per_css_pixel,
-        frame_size,
+        frame.natural_size(),
     );
-    recorder.recorder.draw_scaled_decoded_image_frame(
-        dest_rect,
-        None,
-        frame_id,
-        scaling_mode,
-        compositing_and_blending_operator,
-        None,
-        force_dark_role,
-    );
+    recorder
+        .recorder
+        .draw_scaled_decoded_image_frame(dest_rect, None, frame_id, scaling_mode, blend, force_dark_role);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_image_content<O: Observer>(
     recorder: &mut PaintRecorder<'_, O>,
     source: crate::painting::record::vector_images::VectorImageSource,
     content: &crate::painting::image_content::ImageContent,
     dest_rect: FloatRect,
+    object_size: Option<crate::css::css_pixels::CssPixelSize>,
     image_rendering: u8,
-    accumulated_scale: libgfx_rust::FloatSize,
-    compositing_and_blending_operator: CompositingAndBlendingOperator,
+    blend: ImageBlend,
+    force_dark_role: ForceDarkRole,
 ) {
     use crate::painting::image_content::ImageContent;
     match content {
-        ImageContent::Raster(Some(frame)) => paint_decoded_image_frame(
-            recorder,
-            frame,
-            dest_rect,
-            image_rendering,
-            compositing_and_blending_operator,
-            ForceDarkRole::Background,
-        ),
+        ImageContent::Raster(Some(frame)) => {
+            let natural_size = frame.natural_size();
+            recorder.note_image_draw(
+                frame,
+                (natural_size.0 as f32, natural_size.1 as f32),
+                (dest_rect.width, dest_rect.height),
+                image_rendering,
+            );
+            paint_decoded_image_frame(recorder, frame, dest_rect, image_rendering, blend, force_dark_role);
+        }
         ImageContent::Vector {
             content_identity,
             has_active_view_box,
@@ -593,11 +699,75 @@ pub(crate) fn paint_image_content<O: Observer>(
             *content_identity,
             *has_active_view_box,
             dest_rect,
-            accumulated_scale,
-            compositing_and_blending_operator,
+            object_size,
+            blend,
         ),
         ImageContent::None | ImageContent::Raster(None) => {}
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_attached_image_layer<O: Observer>(
+    recorder: &mut PaintRecorder<'_, O>,
+    paintable: NodeSlotId,
+    inputs: &BackgroundPaintInputs<'_>,
+    layer: &ResolvedBackgroundLayer<'_>,
+    context: crate::painting::visual_context::ContextRef,
+    css_clip_rect: CssPixelRect,
+    clip_rect: IntRect,
+    blend: ImageBlend,
+) {
+    if layer.attachment == css_enums::background_attachment::SCROLL {
+        // NB: A root background that scrolls with the canvas covers the whole canvas, as it does when painted in the
+        //     root's own space.
+        let box_clips = recorder.recorder.replace_ambient_inline_clips(Vec::new());
+        recorder.with_context(context, |recorder| {
+            paint_image_layer(
+                recorder,
+                paintable,
+                layer,
+                inputs.image_rendering,
+                css_clip_rect,
+                clip_rect,
+                blend,
+                None,
+            );
+        });
+        recorder.recorder.replace_ambient_inline_clips(box_clips);
+        return;
+    }
+    let area = if layer.attachment == css_enums::background_attachment::LOCAL {
+        // https://drafts.csswg.org/css-backgrounds-3/#valdef-background-attachment-local
+        // Record everything scrolling the box can reveal.
+        crate::painting::paintable_geometry::scrollable_overflow_rect(recorder.source, paintable)
+            .expect("a local background context has a scrollable area")
+    } else {
+        if clip_rect.is_empty() || inputs.visible_device_rect.is_some_and(|rect| rect.is_empty()) {
+            return;
+        }
+        // The clipped box can scroll anywhere in the viewport without another recording.
+        CssPixelRect::from_location_and_size(Default::default(), recorder.inputs.css_viewport_rect.size())
+    };
+    let device_area = if layer.attachment == css_enums::background_attachment::LOCAL {
+        recorder.converter.enclosing_device_rect(area)
+    } else {
+        recorder.converter.rounded_device_rect(area)
+    };
+    // The background context includes the layer and fragment clips in the space of the box.
+    let box_clips = recorder.recorder.replace_ambient_inline_clips(Vec::new());
+    recorder.with_context(context, |recorder| {
+        paint_image_layer(
+            recorder,
+            paintable,
+            layer,
+            inputs.image_rendering,
+            area,
+            device_area,
+            blend,
+            None,
+        );
+    });
+    recorder.recorder.replace_ambient_inline_clips(box_clips);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -608,131 +778,7 @@ fn paint_image_layer<O: Observer>(
     image_rendering: u8,
     css_clip_rect: CssPixelRect,
     clip_rect: IntRect,
-    compositing_and_blending_operator: CompositingAndBlendingOperator,
-    backdrop: LayerBackdrop,
-    visible_device_rect: Option<IntRect>,
-) {
-    let paint_in_current_space = |recorder: &mut PaintRecorder<'_, O>,
-                                  css_clip_rect: CssPixelRect,
-                                  clip_rect: IntRect,
-                                  visible_device_rect: Option<IntRect>| {
-        paint_image_layer_in_current_space(
-            recorder,
-            paintable,
-            layer,
-            image_rendering,
-            css_clip_rect,
-            clip_rect,
-            compositing_and_blending_operator,
-            backdrop,
-            visible_device_rect,
-        );
-    };
-
-    let scroll_node = recorder.data(paintable).own_scroll_node_index;
-    if layer.attachment == css_enums::background_attachment::LOCAL
-        && recorder.source.node_kind_if_live(paintable) != Some(NodeKind::Viewport)
-        && scroll_node != VISUAL_VIEWPORT_NODE_INDEX
-        && !recorder.recorder.is_recording_inside_group()
-        && let Some(scrollable_area) =
-            crate::painting::paintable_geometry::scrollable_overflow_rect(recorder.source, paintable)
-    {
-        // https://drafts.csswg.org/css-backgrounds-3/#valdef-background-attachment-local
-        // "the background scrolls with the box's contents"
-        // NB: Keep the box's clips outside its scrolling space, and record every part scrolling can reveal.
-        let previous_context = recorder.recorder.accumulated_visual_context();
-        let previous_inline_clips = recorder
-            .recorder
-            .move_ambient_inline_clips_to_space(previous_context.spatial);
-        recorder.recorder.set_accumulated_visual_context(ContextRef {
-            spatial: scroll_node,
-            clip: recorder.data(paintable).accumulated_visual_context_for_descendants.clip,
-            ..previous_context
-        });
-        paint_in_current_space(
-            recorder,
-            scrollable_area,
-            recorder.converter.enclosing_device_rect(scrollable_area),
-            None,
-        );
-        recorder.recorder.set_accumulated_visual_context(previous_context);
-        recorder.recorder.replace_ambient_inline_clips(previous_inline_clips);
-        return;
-    }
-
-    if layer.attachment != css_enums::background_attachment::FIXED
-        || recorder.recorder.is_recording_inside_group()
-        || !background_has_fixed_attachment(
-            recorder.source,
-            recorder.inputs.uncaptured.root_background_source,
-            paintable,
-        )
-    {
-        paint_in_current_space(recorder, css_clip_rect, clip_rect, visible_device_rect);
-        return;
-    }
-
-    // Select an existing space above scrolling, retaining the clips and effects of the background paint.
-    // Background attachment doesn't add AVC nodes.
-    let tree = recorder.paint_state.visual_context_tree.as_ref().unwrap();
-    let mut spatial = recorder.data(paintable).accumulated_visual_context.spatial;
-    let mut index = spatial;
-    while index != VISUAL_VIEWPORT_NODE_INDEX {
-        let node = &tree.spatial_nodes[index.0 as usize];
-        if node.data.is_scroll_like() {
-            spatial = node.parent;
-        }
-        index = node.parent;
-    }
-    let previous_context = recorder.recorder.accumulated_visual_context();
-    if spatial == previous_context.spatial {
-        paint_in_current_space(recorder, css_clip_rect, clip_rect, visible_device_rect);
-        return;
-    }
-    // NB: Tiling over the viewport would record draws that the empty clip of the layer then hides.
-    if clip_rect.is_empty() || visible_device_rect.is_some_and(|rect| rect.is_empty()) {
-        return;
-    }
-
-    // NB: The layer's clips stay in the space of the box, so the compositor keeps clipping the background to the box
-    //     as it scrolls the box without a new recording. As the box can then be anywhere in the viewport, the tiles
-    //     cover all of it, and the clip and visible rects of the layer, which are in the space of the box, become clips
-    //     in that space too.
-    let viewport_rect = CssPixelRect {
-        x: CssPixels::from_raw(0),
-        y: CssPixels::from_raw(0),
-        ..recorder.inputs.css_viewport_rect
-    };
-    let viewport_device_rect = recorder.converter.rounded_device_rect(viewport_rect);
-
-    let box_space_clips: Vec<PendingInlineClip> = std::iter::once(clip_rect)
-        .chain(visible_device_rect)
-        .filter(|rect| !recorder.recorder.has_ambient_inline_clip_within(rect.to_float()))
-        .map(|rect| PendingInlineClip::intersecting_device_rect(rect).in_space(previous_context.spatial))
-        .collect();
-    let previous_inline_clips = recorder
-        .recorder
-        .move_ambient_inline_clips_to_space(previous_context.spatial);
-    recorder.recorder.push_ambient_inline_clips(&box_space_clips);
-    recorder.recorder.set_accumulated_visual_context(ContextRef {
-        spatial,
-        ..previous_context
-    });
-    paint_in_current_space(recorder, viewport_rect, viewport_device_rect, None);
-    recorder.recorder.set_accumulated_visual_context(previous_context);
-    recorder.recorder.replace_ambient_inline_clips(previous_inline_clips);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_image_layer_in_current_space<O: Observer>(
-    recorder: &mut PaintRecorder<'_, O>,
-    paintable: NodeSlotId,
-    layer: &ResolvedBackgroundLayer<'_>,
-    image_rendering: u8,
-    css_clip_rect: CssPixelRect,
-    clip_rect: IntRect,
-    compositing_and_blending_operator: CompositingAndBlendingOperator,
-    backdrop: LayerBackdrop,
+    blend: ImageBlend,
     visible_device_rect: Option<IntRect>,
 ) {
     let converter = recorder.converter;
@@ -831,17 +877,20 @@ fn paint_image_layer_in_current_space<O: Observer>(
     let initial_image_x = image_rect.x;
     let image_y = image_rect.y;
 
-    let resolved_gradient = gradient_paint_value(&image).map(|gradient_value| {
+    let gradient = gradient_paint_value(&image).map(|gradient_value| {
         let style = recorder
             .source
             .node_style_if_live(paintable)
             .expect("a painted layer's layout node is live");
-        crate::painting::record::paint::gradient_resolution::resolve_gradient_paint(
-            style,
-            gradient_value,
-            crate::css::css_pixels::CssPixelSize::new(image_rect.width, image_rect.height),
-        )
+        (style, gradient_value)
     });
+    let snapped_size = |width: i32, height: i32| {
+        let scale = converter.device_pixels_per_css_pixel();
+        CssPixelSize::new(
+            CssPixels::nearest_value_for(f64::from(width) / scale),
+            CssPixels::nearest_value_for(f64::from(height) / scale),
+        )
+    };
 
     let tile_device_rect = |rect: CssPixelRect| -> IntRect {
         let mut rect = converter.rounded_device_rect(rect);
@@ -893,9 +942,7 @@ fn paint_image_layer_in_current_space<O: Observer>(
     };
     let tile_count = tile_columns * tile_rows;
 
-    let inline_operator = compositing_and_blending_operator;
-
-    if let (None, Some(single_pixel_color)) = (&resolved_gradient, facts.single_pixel_color)
+    if let (None, Some(single_pixel_color)) = (&gradient, facts.single_pixel_color)
         && !repeat_x_has_gap
         && !repeat_y_has_gap
     {
@@ -917,20 +964,36 @@ fn paint_image_layer_in_current_space<O: Observer>(
                 fill_rect = fill_rect.intersected(visible);
             }
         }
-        if inline_operator == CompositingAndBlendingOperator::Normal {
+        if fill_rect.is_empty() {
+            return;
+        }
+        if blend.operator == CompositingAndBlendingOperator::Normal {
             recorder
                 .recorder
                 .fill_rect(fill_rect, single_pixel_color, ForceDarkRole::Background);
         } else {
+            let group = blend.isolated_backdrop_color.map(|color| {
+                let group = recorder.recorder.begin_isolated_group();
+                recorder.recorder.fill_rect(fill_rect, color, ForceDarkRole::Background);
+                group
+            });
             recorder.recorder.fill_rect_with_compositing_and_blending_operator(
                 fill_rect,
                 single_pixel_color,
-                inline_operator,
+                blend.operator,
                 ForceDarkRole::Background,
             );
+            if let Some(group) = group {
+                recorder.recorder.finish_isolated_group(
+                    group,
+                    fill_rect.to_float(),
+                    CompositingAndBlendingOperator::Normal,
+                    MaskKind::Alpha,
+                );
+            }
         }
     } else if facts.content != crate::painting::image_content::ImageContent::None
-        && ((repeat_x || repeat_y) || compositing_and_blending_operator != CompositingAndBlendingOperator::Normal)
+        && ((repeat_x || repeat_y) || blend.operator != CompositingAndBlendingOperator::Normal)
         && !repeat_x_has_gap
         && !repeat_y_has_gap
     {
@@ -1040,7 +1103,7 @@ fn paint_image_layer_in_current_space<O: Observer>(
             ));
             // OPTIMIZATION: Paint a single untransformed SVG tile directly to keep filters clipped to the background.
             //               Rasterize other tiles to preserve placement, subpixel opacity and seamless boundaries.
-            if inline_operator == CompositingAndBlendingOperator::Normal && tile_count == 1.0 && is_untransformed {
+            if blend.operator == CompositingAndBlendingOperator::Normal && tile_count == 1.0 && is_untransformed {
                 recorder
                     .recorder
                     .paint_vector_image_records(display_list_id, dest_rect.to_float(), tile_size);
@@ -1067,7 +1130,7 @@ fn paint_image_layer_in_current_space<O: Observer>(
                     height: dest_rect.height as f32,
                 },
                 scaling_mode,
-                inline_operator,
+                blend,
                 Repeat {
                     x: repeat_x,
                     y: repeat_y,
@@ -1079,9 +1142,18 @@ fn paint_image_layer_in_current_space<O: Observer>(
             };
             let frame_id = recorder.register_image_frame(frame);
             let frame_size = (frame.width(), frame.height());
+            let natural_size = frame.natural_size();
             let tile_device_rect = dest_rect;
             let clip_device_rect = clip_rect;
             let visible_rect = tile_device_rect.intersected(clip_device_rect);
+            if tile_count >= 1.0 {
+                recorder.note_image_draw(
+                    frame,
+                    (natural_size.0 as f32, natural_size.1 as f32),
+                    (tile_device_rect.width as f32, tile_device_rect.height as f32),
+                    image_rendering,
+                );
+            }
             if tile_count == 1.0 {
                 let source_rect = source_rect_for_visible_image_part(visible_rect, tile_device_rect, frame_size);
                 let scaling_mode = to_gfx_scaling_mode(
@@ -1099,15 +1171,14 @@ fn paint_image_layer_in_current_space<O: Observer>(
                     tile_device_rect.width as f32,
                     tile_device_rect.height as f32,
                     recorder.inputs.device_pixels_per_css_pixel,
-                    frame_size,
+                    natural_size,
                 );
                 recorder.recorder.draw_scaled_decoded_image_frame(
                     visible_rect.to_float(),
                     Some(source_rect),
                     frame_id,
                     scaling_mode,
-                    compositing_and_blending_operator,
-                    backdrop.opaque_color_under_lone_layer(),
+                    blend,
                     force_dark_role,
                 );
             } else if tile_count > 1.0 {
@@ -1121,7 +1192,25 @@ fn paint_image_layer_in_current_space<O: Observer>(
                     tile_device_rect.width as f32,
                     tile_device_rect.height as f32,
                     recorder.inputs.device_pixels_per_css_pixel,
-                    frame_size,
+                    natural_size,
+                );
+                // Along an axis that doesn't repeat, the one tile bounds the painted extent.
+                let painted_width = if repeat_x {
+                    clip_device_rect.width
+                } else {
+                    visible_rect.width
+                };
+                let painted_height = if repeat_y {
+                    clip_device_rect.height
+                } else {
+                    visible_rect.height
+                };
+                let force_dark_role = crate::painting::force_dark::role_for_repeated_background(
+                    force_dark_role,
+                    painted_width as f32,
+                    painted_height as f32,
+                    recorder.inputs.device_pixels_per_css_pixel,
+                    natural_size,
                 );
                 recorder.recorder.draw_repeated_decoded_image_frame(
                     tile_device_rect,
@@ -1130,23 +1219,16 @@ fn paint_image_layer_in_current_space<O: Observer>(
                     scaling_mode,
                     repeat_x,
                     repeat_y,
-                    compositing_and_blending_operator,
-                    backdrop.opaque_color_under_lone_layer(),
+                    blend,
                     force_dark_role,
                 );
             }
         }
-    } else if let Some(gradient) = &resolved_gradient
+    } else if let Some((style, value)) = gradient
         && (tile_count > MAX_DIRECT_GRADIENT_TILES
             || (repeat_x && css_clip_rect.width.to_double() >= 2.0 * image_rect.width.to_double())
             || (repeat_y && css_clip_rect.height.to_double() >= 2.0 * image_rect.height.to_double()))
-        && let Some(tile_size) = cached_gradient_tile_size(
-            converter.rounded_device_size(crate::css::css_pixels::CssPixelSize::new(
-                image_rect.width,
-                image_rect.height,
-            )),
-            tile_count,
-        )
+        && let Some(tile_size) = cached_gradient_tile_size(converter.rounded_device_size(image_rect.size()), tile_count)
     {
         if clip_rect.is_empty() {
             return;
@@ -1175,15 +1257,24 @@ fn paint_image_layer_in_current_space<O: Observer>(
                 dest_rect.height
             },
         };
+        let gradient = resolve_gradient_paint(style, value, image_rect.size());
+        // The image pattern scales the raster back to the destination tile. Apply the inverse scale here so absolute
+        // lengths in the gradient stay in place.
+        let transform = AffineTransform::identity().scaled(
+            tile_size.width as f32 / dest_rect.width,
+            tile_size.height as f32 / dest_rect.height,
+        );
         let group = recorder.recorder.begin_repeated_tile();
+        let previous_transform = recorder.recorder.set_ambient_inline_transform(Some(transform));
         recorder.trace_paint(Operation::Named(Some(paintable), "background-tile"), |recorder| {
             record_gradient_fill(
                 recorder,
-                gradient,
-                FloatRect::new(0.0, 0.0, tile_size.width as f32, tile_size.height as f32),
-                CompositingAndBlendingOperator::Normal,
+                &gradient,
+                FloatRect::new(0.0, 0.0, dest_rect.width, dest_rect.height),
+                ImageBlend::NORMAL,
             );
         });
+        recorder.recorder.set_ambient_inline_transform(previous_transform);
         recorder.recorder.finish_repeated_tile(
             group,
             dest_rect,
@@ -1195,29 +1286,44 @@ fn paint_image_layer_in_current_space<O: Observer>(
                 (tile_size.width, tile_size.height),
                 (tile_size.width, tile_size.height),
             ),
-            inline_operator,
+            blend,
             Repeat {
                 x: repeat_x,
                 y: repeat_y,
             },
         );
     } else {
+        // Tiles spaced apart are judged like the gapless repetition of the same image.
+        let tile_role = match &facts.content {
+            crate::painting::image_content::ImageContent::Raster(Some(frame)) if repeat_x || repeat_y => {
+                let tile = converter.rounded_device_rect(image_rect);
+                crate::painting::force_dark::role_for_repeated_background(
+                    ForceDarkRole::Background,
+                    if repeat_x { clip_rect.width } else { tile.width } as f32,
+                    if repeat_y { clip_rect.height } else { tile.height } as f32,
+                    recorder.inputs.device_pixels_per_css_pixel,
+                    frame.natural_size(),
+                )
+            }
+            _ => ForceDarkRole::Background,
+        };
         for image_device_rect in device_rects(image_rect) {
             let dest_rect = image_device_rect.to_float();
-            if let Some(gradient) = &resolved_gradient {
-                record_gradient_fill(recorder, gradient, dest_rect, inline_operator);
+            if let Some((style, value)) = gradient {
+                let size = snapped_size(image_device_rect.width, image_device_rect.height);
+                let gradient = resolve_gradient_paint(style, value, size);
+                record_gradient_fill(recorder, &gradient, dest_rect, blend);
                 continue;
             }
-            let accumulated_scale =
-                recorder.accumulated_2d_scale_at(recorder.recorder.accumulated_visual_context().spatial);
             paint_image_content(
                 recorder,
                 vector_image_source,
                 &facts.content,
                 dest_rect,
+                None,
                 image_rendering,
-                accumulated_scale,
-                inline_operator,
+                blend,
+                tile_role,
             );
         }
     }
@@ -1381,7 +1487,7 @@ fn append_text_clip_paths<O: Observer>(recorder: &mut PaintRecorder<'_, O>, frag
         let span = crate::painting::record::paint::text::RenderSpan {
             fragment_index: fragment_index as u32,
             start_code_unit: 0,
-            end_code_unit: fragment.length_in_code_units,
+            end_code_unit: fragment.length_in_code_units(),
             text_color: 0,
             shadow_layers: Vec::new(),
             highlights: Vec::new(),

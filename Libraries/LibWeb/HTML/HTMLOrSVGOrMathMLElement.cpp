@@ -7,7 +7,6 @@
 #include <AK/NeverDestroyed.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/ElementRareData.h>
-#include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/HTMLOrSVGOrMathMLElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
@@ -24,27 +23,27 @@ namespace Web::HTML {
 template<typename ElementBase>
 GC::Ptr<DOMStringMap>& HTMLOrSVGOrMathMLElement<ElementBase>::dataset_storage()
 {
-    return static_cast<ElementBase*>(this)->ensure_element_rare_data().dataset;
+    return static_cast<ElementBase*>(this)->ensure_element_rare_data().ensure_additional_data().dataset;
 }
 
 template<typename ElementBase>
 Utf16String* HTMLOrSVGOrMathMLElement<ElementBase>::cryptographic_nonce_storage()
 {
     auto* rare_data = static_cast<ElementBase*>(this)->element_rare_data();
-    return rare_data ? &rare_data->cryptographic_nonce : nullptr;
+    return rare_data && rare_data->additional_data ? &rare_data->additional_data->cryptographic_nonce : nullptr;
 }
 
 template<typename ElementBase>
 Utf16String const* HTMLOrSVGOrMathMLElement<ElementBase>::cryptographic_nonce_storage() const
 {
     auto const* rare_data = static_cast<ElementBase const*>(this)->element_rare_data();
-    return rare_data ? &rare_data->cryptographic_nonce : nullptr;
+    return rare_data && rare_data->additional_data ? &rare_data->additional_data->cryptographic_nonce : nullptr;
 }
 
 template<typename ElementBase>
 Utf16String& HTMLOrSVGOrMathMLElement<ElementBase>::ensure_cryptographic_nonce_storage()
 {
-    return static_cast<ElementBase*>(this)->ensure_element_rare_data().cryptographic_nonce;
+    return static_cast<ElementBase*>(this)->ensure_element_rare_data().ensure_additional_data().cryptographic_nonce;
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#dom-dataset-dev
@@ -74,49 +73,6 @@ void HTMLOrSVGOrMathMLElement<ElementBase>::set_nonce(Utf16View nonce)
         return;
     }
     ensure_cryptographic_nonce_storage() = Utf16String::from_utf16(nonce);
-}
-
-// https://html.spec.whatwg.org/multipage/interaction.html#dom-focus
-template<typename ElementBase>
-void HTMLOrSVGOrMathMLElement<ElementBase>::focus(FocusOptions const& options)
-{
-    auto& element = *static_cast<ElementBase*>(this);
-
-    // 1. If the allow focus steps given this's node document return false, then return.
-    if (!element.document().allow_focus())
-        return;
-
-    // OPTIMIZATION: Checking whether an element is focusable may update its style. WebKit and Blink
-    // also return before that check when focus() is called on the already-focused element.
-    if (auto navigable = element.document().navigable()) {
-        if (navigable->top_level_traversable()->currently_focused_area() == GC::Ptr<DOM::Node> { element }) {
-            // NB: Step 3 still applies to an element that already has focus, since it doesn't depend on the focusing
-            //     steps having moved focus.
-            if (options.focus_visible.has_value())
-                element.document().request_focus_visibility_for_focused_element(*options.focus_visible);
-            return;
-        }
-    }
-
-    // 2. Run the focusing steps for this.
-    // 4. If options["preventScroll"] is false, then scroll a target into view given this, "auto", "center", and
-    //    "center".
-    // NB: The scroll into view of step 4 is performed by the focus update steps, which scroll the newly focused
-    //     element into  view for every way of focusing it.
-    // 3. If options["focusVisible"] is true, or does not exist but in an implementation-defined way the user agent
-    //    determines it would be best to do so, then indicate focus.
-    // NB: The focusing steps record the option, and Element::should_indicate_focus() answers with it while the element
-    //     stays focused.
-    run_focusing_steps(&element, nullptr, FocusTrigger::Script, options.prevent_scroll ? ScrollIntoView::No : ScrollIntoView::Yes, options.focus_visible);
-}
-
-// https://html.spec.whatwg.org/multipage/interaction.html#dom-blur
-template<typename ElementBase>
-void HTMLOrSVGOrMathMLElement<ElementBase>::blur()
-{
-    // 1. The user agent should run the unfocusing steps given this.
-    //    User agents may instead selectively or uniformly do nothing, for usability reasons.
-    run_unfocusing_steps(static_cast<ElementBase*>(this));
 }
 
 // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#dom-noncedelement-nonce
@@ -153,6 +109,9 @@ WebIDL::ExceptionOr<void> HTMLOrSVGOrMathMLElement<ElementBase>::cloned(DOM::Nod
 template<typename ElementBase>
 void HTMLOrSVGOrMathMLElement<ElementBase>::inserted()
 {
+    // NB: libweb_rust leaves out the call for an HTML element with neither a nonce nor an autofocus attribute, among
+    //     others, see connecting_element_insertion_steps_do_nothing() in Rust/src/dom/steps.rs.
+
     // Whenever an element including HTMLOrSVGOrMathMLElement becomes browsing-context connected, the user
     // agent must execute the following steps on the element:
     DOM::Element& element = *static_cast<ElementBase*>(this);
@@ -169,8 +128,12 @@ void HTMLOrSVGOrMathMLElement<ElementBase>::inserted()
 
     // 2. If CSP list contains a header-delivered Content Security Policy, and element has a
     //    nonce content attribute whose value is not the empty string, then:
-    // OPTIMIZATION: Most elements have no nonce attribute, which is cheaper to rule out than to find the CSP list.
-    if (element.has_attribute(HTML::AttributeNames::nonce) && element.document().policy_container()->csp_list.contains_header_delivered_policy()) {
+    // OPTIMIZATION: Most elements have no nonce attribute, which is cheaper to rule out than to find the CSP list. The
+    //               subtree attribute name filter rules it out for most elements without a lookup.
+    // NB: The bit of a name comes from the hash of its code units, so it is worked out once.
+    static u64 const s_nonce_name_filter_bit = DOM::Element::name_filter_bit(HTML::AttributeNames::nonce);
+    auto might_have_nonce = (element.subtree_name_filter() & s_nonce_name_filter_bit) != 0;
+    if (might_have_nonce && element.has_attribute(HTML::AttributeNames::nonce) && element.document().policy_container()->csp_list.contains_header_delivered_policy()) {
         // 2.1. Let nonce be element's [[CryptographicNonce]].
         auto nonce = this->nonce();
 
@@ -183,7 +146,8 @@ void HTMLOrSVGOrMathMLElement<ElementBase>::inserted()
 
     // https://html.spec.whatwg.org/multipage/interaction.html#the-autofocus-attribute
     // OPTIMIZATION: The subtree attribute name filter rules out the attribute for most elements without a lookup.
-    auto might_have_autofocus = (element.subtree_name_filter() & DOM::Element::name_filter_bit(HTML::AttributeNames::autofocus)) != 0;
+    static u64 const s_autofocus_name_filter_bit = DOM::Element::name_filter_bit(HTML::AttributeNames::autofocus);
+    auto might_have_autofocus = (element.subtree_name_filter() & s_autofocus_name_filter_bit) != 0;
     if (might_have_autofocus && element.has_attribute(HTML::AttributeNames::autofocus)) {
         // When an element with the autofocus attribute specified is inserted into a document, run the following steps:
 
@@ -224,11 +188,7 @@ void HTMLOrSVGOrMathMLElement<ElementBase>::inserted()
 
         // 7. If topDocument's autofocus processed flag is false, then remove the element from topDocument's autofocus
         //    candidates, and append the element to topDocument's autofocus candidates.
-        if (!top_document->autofocus_processed_flag()) {
-            auto& candidates = top_document->autofocus_candidates();
-            candidates.remove_first_matching([&element](auto const& other) { return other.ptr() == &element; });
-            candidates.append(GC::Ref { element });
-        }
+        DOM::RustFFI::rust_html_add_autofocus_candidate(top_document.ptr(), &element);
     }
 }
 

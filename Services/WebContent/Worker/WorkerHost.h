@@ -32,7 +32,7 @@ public:
     explicit WorkerHost(URL::URL url, Web::HTML::WorkerType type, String name);
     ~WorkerHost();
 
-    void run(GC::Ref<Web::Page>, Web::HTML::TransferDataEncoder message_port_data, Web::HTML::SerializedEnvironmentSettingsObject const&, Web::HTML::RequestCredentials, bool is_shared, URL::Origin origin, Web::HTML::EnvironmentId environment_id, bool has_process_to_itself);
+    void run(GC::Ref<Web::Page>, Web::HTML::TransferDataEncoder message_port_data, Web::HTML::SerializedEnvironmentSettingsObject const&, Web::HTML::RequestCredentials, bool is_shared, URL::Origin origin, Web::HTML::EnvironmentId environment_id, bool has_process_to_itself, Optional<Web::ServiceWorker::ServiceWorkerDescriptor> active_service_worker);
     void connect_shared_worker(Web::HTML::TransferDataEncoder message_port_data, Web::HTML::SerializedEnvironmentSettingsObject);
 
     void terminate();
@@ -60,7 +60,6 @@ private:
     void connect_shared_worker_impl(Web::HTML::TransferDataEncoder message_port_data, Web::HTML::SerializedEnvironmentSettingsObject const&, ShouldAppendOwner);
     void flush_pending_shared_worker_connections();
 
-    GC::Root<Web::HTML::WorkerDebugConsoleClient> m_console;
     GC::Root<Web::HTML::WorkerGlobalScope> m_worker_global_scope;
     GC::Root<Web::HTML::WorkerEnvironmentSettingsObject> m_inside_settings;
 

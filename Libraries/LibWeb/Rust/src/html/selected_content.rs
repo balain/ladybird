@@ -11,6 +11,7 @@
 
 use crate::dom::clone::Cloning;
 use crate::dom::clone::clone_a_node;
+use crate::dom::element::as_element;
 use crate::dom::element_core::SELECTEDCONTENT_DISABLED;
 use crate::dom::hooks::HookException;
 use crate::dom::hooks::IsSubtreeRoot;
@@ -49,11 +50,8 @@ fn set_disabled(selectedcontent: NodeRef, disabled: bool) {
 }
 
 fn has_multiple(main_thread: &MainThread<'_>, select: NodeRef) -> bool {
-    let element = select
-        .read(main_thread)
-        .as_element()
-        .expect("a select element is an element");
-    has_attribute(element, "multiple")
+    let element = as_element(main_thread, select);
+    has_attribute(element, ak::fly_string_raw!("multiple"))
 }
 
 /// The post-connection steps of selectedcontent elements.
@@ -319,24 +317,6 @@ pub(crate) fn maybe_clone_an_option_into_selectedcontent(main_thread: &mut MainT
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_option_maybe_clone_into_selectedcontent(option: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let option = unsafe { NodeRef::from_cell(option, &main_thread) };
+    let (mut main_thread, option) = unsafe { main_thread_and_node(option) };
     maybe_clone_an_option_into_selectedcontent(&mut main_thread, option);
-}
-
-/// Runs update a select's selectedcontent given `select`, for C++, which runs it as it sends select update
-/// notifications.
-/// https://html.spec.whatwg.org/multipage/form-elements.html#update-a-select%27s-selectedcontent
-///
-/// # Safety
-///
-/// The element must be a live select element, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_select_update_selectedcontent(select: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let select = unsafe { NodeRef::from_cell(select, &main_thread) };
-    update_a_selects_selectedcontent(&mut main_thread, select);
 }

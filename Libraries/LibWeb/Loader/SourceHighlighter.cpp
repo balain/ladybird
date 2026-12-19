@@ -7,8 +7,6 @@
 
 #include <AK/StringBuilder.h>
 #include <AK/Utf16String.h>
-#include <LibJS/SyntaxHighlighter.h>
-#include <LibJS/Token.h>
 #include <LibURL/URL.h>
 #include <LibWeb/CSS/SyntaxHighlighter/SyntaxHighlighter.h>
 #include <LibWeb/DOMURL/DOMURL.h>
@@ -40,8 +38,8 @@ SourceDocument::SourceDocument(String const& source)
             case '\r':
                 previous_was_cr = true;
                 break;
-            case JS::LINE_SEPARATOR:
-            case JS::PARAGRAPH_SEPARATOR:
+            case 0x2028:
+            case 0x2029:
                 builder.append('\n');
                 break;
             default:
@@ -51,12 +49,11 @@ SourceDocument::SourceDocument(String const& source)
         m_source = builder.to_string_without_validation();
     }
 
-    m_source.code_points().for_each_split_view(
-        [](u32 it) { return it == '\n'; },
-        SplitBehavior::KeepEmpty,
-        [&](auto line) {
-            m_lines.append(Syntax::TextDocumentLine { *this, line.as_string() });
-        });
+    if (m_source.is_empty())
+        m_lines.empend(*this);
+    m_source.bytes_as_string_view().for_each_split_view('\n', SplitBehavior::KeepEmpty, [&](StringView line) {
+        m_lines.empend(*this, line);
+    });
 }
 
 Syntax::TextDocumentLine& SourceDocument::line(size_t line_index)
@@ -86,7 +83,7 @@ SourceHighlighterClient::SourceHighlighterClient(String const& source, Syntax::L
         m_highlighter = make<Web::HTML::SyntaxHighlighter>();
         break;
     case Syntax::Language::JavaScript:
-        m_highlighter = make<JS::SyntaxHighlighter>();
+        m_highlighter = make<Web::HTML::JavaScriptSyntaxHighlighter>();
         break;
     default:
         break;
@@ -161,25 +158,24 @@ StringView SourceHighlighterClient::class_for_token(u64 token_type) const
     };
 
     auto class_for_js_token = [](u64 token_type) {
-        auto category = JS::token_category_from_packed(token_type);
-        switch (category) {
-        case JS::TokenCategory::Invalid:
+        switch (static_cast<Web::HTML::JavaScriptTokenCategory>(token_type)) {
+        case Web::HTML::JavaScriptTokenCategory::Invalid:
             return "invalid"sv;
-        case JS::TokenCategory::Trivia:
+        case Web::HTML::JavaScriptTokenCategory::Trivia:
             return "comment"sv;
-        case JS::TokenCategory::Number:
+        case Web::HTML::JavaScriptTokenCategory::Number:
             return "number"sv;
-        case JS::TokenCategory::String:
+        case Web::HTML::JavaScriptTokenCategory::String:
             return "string"sv;
-        case JS::TokenCategory::Punctuation:
+        case Web::HTML::JavaScriptTokenCategory::Punctuation:
             return "punctuation"sv;
-        case JS::TokenCategory::Operator:
+        case Web::HTML::JavaScriptTokenCategory::Operator:
             return "operator"sv;
-        case JS::TokenCategory::Keyword:
+        case Web::HTML::JavaScriptTokenCategory::Keyword:
             return "keyword"sv;
-        case JS::TokenCategory::ControlKeyword:
+        case Web::HTML::JavaScriptTokenCategory::ControlKeyword:
             return "control-keyword"sv;
-        case JS::TokenCategory::Identifier:
+        case Web::HTML::JavaScriptTokenCategory::Identifier:
             return "identifier"sv;
         default:
             break;
@@ -329,17 +325,18 @@ String SourceHighlighterClient::to_html_string(Optional<URL::URL> const& url, UR
     size_t span_index = 0;
     for (size_t line_index = 0; line_index < document().line_count(); ++line_index) {
         auto& line = document().line(line_index);
-        auto line_view = line.view();
+        auto remaining = line.view();
         builder.append("<div class=\"line\">"sv);
 
         size_t next_column = 0;
 
-        auto draw_text_helper = [&](size_t start, size_t end, Optional<Syntax::TextDocumentSpan const&> span) {
-            size_t length = end - start;
-            if (length == 0)
+        auto draw_until = [&](size_t end, Optional<Syntax::TextDocumentSpan const&> span) {
+            if (end == next_column)
                 return;
 
-            auto text = line_view.unicode_substring_view(start, length);
+            auto text = remaining.unicode_substring_view(0, end - next_column);
+            remaining = remaining.substring_view(text.byte_length());
+            next_column = end;
 
             if (span.has_value()) {
                 bool append_anchor_close = false;
@@ -392,12 +389,8 @@ String SourceHighlighterClient::to_html_string(Optional<URL::URL> const& url, UR
                 span_consumed = true;
             }
 
-            if (span_start != next_column) {
-                // Draw unspanned text between spans
-                draw_text_helper(next_column, span_start, {});
-            }
-            draw_text_helper(span_start, span_end, span);
-            next_column = span_end;
+            draw_until(span_start, {});
+            draw_until(span_end, span);
             if (!span_consumed) {
                 // Continue with same span on next line
                 break;
@@ -405,10 +398,7 @@ String SourceHighlighterClient::to_html_string(Optional<URL::URL> const& url, UR
                 ++span_index;
             }
         }
-        // Draw unspanned text after last span
-        if (next_column < line.length()) {
-            draw_text_helper(next_column, line.length(), {});
-        }
+        append_escaped(remaining);
 
         builder.append("</div>"sv);
     }

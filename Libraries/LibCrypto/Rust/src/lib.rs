@@ -18,6 +18,7 @@ use openssl::{Cipher, CipherContext, Pkey, end_parameter, octet_string_parameter
 
 mod der;
 mod ec;
+mod hybrid;
 mod key;
 mod key_info;
 mod ml;
@@ -30,6 +31,10 @@ pub use ec::{
     ec_export_uncompressed, ec_generate_key_pair, ec_key_from_coordinates, ec_key_is_valid, ec_parse_raw_public_key,
     ec_public_key_scalar_size, ec_sign, ec_verify,
 };
+pub use hybrid::{
+    HYBRID_KEM_SEED_SIZE, hybrid_kem_decapsulate, hybrid_kem_encapsulate, hybrid_kem_generate_key_pair,
+    hybrid_kem_private_key_from_seed, hybrid_kem_public_bytes, hybrid_kem_read_public_key, hybrid_kem_seed_bytes,
+};
 pub use key::{HandleTag, KeyDecodeError, KeyHandle, KeyPair, SecretBytes, StoredKey};
 pub use key_info::{
     KeyAlgorithm, KeyInfo, KeyMaterial, parse_octet_string, parse_private_key_info, parse_subject_public_key_info,
@@ -39,6 +44,7 @@ pub use ml::{
     mldsa_read_public_key, mldsa_sign, mldsa_verify, mlkem_decapsulate, mlkem_encapsulate, mlkem_generate_key_pair,
     mlkem_private_key_from_seed, mlkem_public_bytes, mlkem_read_public_key,
 };
+pub use openssl::verify_detached_xpi_signature;
 pub use rsa::{
     RsaSignaturePadding, rsa_export_der, rsa_export_jwk_integer, rsa_export_public_exponent, rsa_generate_key_pair,
     rsa_key_from_components, rsa_key_is_valid, rsa_oaep_cipher, rsa_read_key_metadata, rsa_sign,
@@ -127,6 +133,13 @@ pub enum MlKemSize {
     MlKem512,
     MlKem768,
     MlKem1024,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HybridKemKind {
+    MlKem768P256,
+    MlKem768X25519,
+    MlKem1024P384,
 }
 
 pub struct Argon2Inputs<'a> {
@@ -821,6 +834,7 @@ pub fn public_key_for_private_key(key: &KeyHandle) -> Option<KeyHandle> {
         return Some(KeyHandle(Key::OkpPublic(private_key.public_key().ok()?)));
     }
     ml::public_key_for_private_key(key)
+        .or_else(|| hybrid::public_key_for_private_key(key))
         .or_else(|| ec::public_key_for_private_key(key))
         .or_else(|| rsa::public_key_for_private_key(key))
 }

@@ -21,16 +21,15 @@ test(() => {
             addShadowTree();
     });
     println(`passes for 20 more shadow trees: ${work.passes().join(", ")}`);
-    // FIXME: The paragraphs and spans of the 20 trees added after the first should take their records
-    //     from the first tree's, but the style engine shares records only within a shadow tree, whose rules come
-    //     from a sheet of its own.
+    // The trees have the same sheets. The hosts can share after revalidating their
+    // :host rules, and the elements inside can share as well.
     for (const outcome of ["computed", "shared", "reused"]) {
         const counts = new Map();
         for (const event of work.events.filter(event => event.event === "restyle" && event.outcome === outcome)) {
             const name = event.element.replace(/@\d+$/, "");
             counts.set(name, (counts.get(name) ?? 0) + 1);
         }
-        println(`${outcome}: ${[...counts].map(([name, count]) => `${name} x${count}`).join(", ")}`);
+        println(`${outcome}: ${[...counts].map(([name, count]) => `${name} x${count}`).join(", ") || "none"}`);
     }
 
     const spans = [...container.children].map(host => host.shadowRoot.querySelector("span"));

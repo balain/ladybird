@@ -11,11 +11,9 @@
 #include <LibGC/Heap.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
-#include <LibJS/Runtime/Object.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
-#include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
@@ -32,22 +30,51 @@
 #include <LibWeb/HTML/VideoTrackList.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
-#include <LibWeb/Layout/Box.h>
+#include <LibWeb/Layout/Node.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/PaintTiming/PaintTiming.h>
 #include <LibWeb/Painting/PaintFacts.h>
 #include <LibWeb/PictureInPicture/PictureInPictureController.h>
 #include <LibWeb/PictureInPicture/PictureInPictureWindow.h>
 #include <LibWeb/Platform/ImageCodecPlugin.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
+#include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/WebIDL/DOMException.h>
 #include <LibWeb/WebIDL/Promise.h>
 
 namespace Web::HTML {
 
+// NB: The VideoFrameCallbackMetadata dictionary of the latest presented frame of a video, which
+//     web_html_run_video_frame_request_callbacks() in Bindings/Rust/src/html/html_video_element.rs converts.
+struct VideoFrameCallbackMetadata {
+    double presentation_time;
+    double expected_display_time;
+    u32 width;
+    u32 height;
+    double media_time;
+    double presented_frames;
+};
+static_assert(offsetof(VideoFrameCallbackMetadata, media_time) == 24 && sizeof(VideoFrameCallbackMetadata) == 40);
+
+extern "C" {
+// Defined by Bindings/Rust/src/html/html_video_element.rs. Invokes each callback being run, in order, unless it is
+// canceled, with the timestamp and the metadata.
+void web_html_run_video_frame_request_callbacks(HTMLVideoElement&, EnvironmentSettingsObject&, double now, VideoFrameCallbackMetadata const&);
+// Called by Bindings/Rust/src/html/html_video_element.rs.
+bool web_html_video_element_running_video_frame_request_callback(HTMLVideoElement&, size_t index, WebIDL::CallbackType** callback);
+}
+
+bool web_html_video_element_running_video_frame_request_callback(HTMLVideoElement& video, size_t index, WebIDL::CallbackType** callback)
+{
+    GC::Ptr<WebIDL::CallbackType> running_callback;
+    if (!video.running_video_frame_request_callback(index, running_callback))
+        return false;
+    *callback = running_callback.ptr();
+    return true;
+}
+
 // NB: The video element is not to grow.
 #if defined(AK_OS_LINUX)
-static_assert(sizeof(HTMLVideoElement) == 1080);
+static_assert(sizeof(HTMLVideoElement) == 936);
 #endif
 
 HTMLVideoElement::HTMLVideoElement(DOM::RustMadePrefix prefix)
@@ -165,7 +192,7 @@ void HTMLVideoElement::set_intrinsic_video_dimensions(Optional<Gfx::Size<u32>> d
     if (dimensions.has_value()) {
         // the user agent must queue a media element task given the media element to fire an event named resize at the media element.
         queue_a_media_element_task(GC::create_function(GC::Heap::the(), [](HTMLMediaElement& self) {
-            self.dispatch_event(DOM::Event::create(HTML::relevant_global_object(self), HTML::EventNames::resize));
+            self.dispatch_event(DOM::Event::create(HTML::relevant_settings_object(self), HTML::EventNames::resize));
         }));
 
         document().page().picture_in_picture_controller().video_size_did_change(*this, dimensions->to_type<int>());
@@ -259,7 +286,6 @@ WebIDL::ExceptionOr<void> HTMLVideoElement::determine_element_poster_frame(Optio
     if (document().is_temporary_document_for_fragment_parsing())
         return {};
 
-    auto& realm = HTML::relevant_realm(*this);
     // 1. If there is an existing instance of this algorithm running for this video element, abort that instance of
     //    this algorithm without changing the poster frame.
     if (m_fetch_controller)
@@ -312,8 +338,6 @@ WebIDL::ExceptionOr<void> HTMLVideoElement::determine_element_poster_frame(Optio
         if (!weak_self)
             return;
         auto& self = *weak_self;
-        auto& realm = HTML::relevant_realm(self);
-        auto& global = self.document().relevant_settings_object().realm().global_object();
 
         if (response->is_network_error()) {
             finalize(self, nullptr);
@@ -334,6 +358,7 @@ WebIDL::ExceptionOr<void> HTMLVideoElement::determine_element_poster_frame(Optio
             // 6. If an image is thus obtained, the poster frame is that image. Otherwise, there is no poster frame.
             (void)Platform::ImageCodecPlugin::the().decode_image(
                 image_data,
+                {},
                 [weak_self, poster_url](Web::Platform::DecodedImage& image) -> ErrorOr<void> {
                     // NB: Only the first frame is used, so an animation the decoder opened is stopped right away.
                     if (image.session_id != 0)
@@ -353,7 +378,7 @@ WebIDL::ExceptionOr<void> HTMLVideoElement::determine_element_poster_frame(Optio
                     // algorithm to process an image that finished loading passing in element and its associated image
                     // request as inputs.
                     if (natural_size.has_value())
-                        PaintTiming::process_an_image_that_finished_loading(*weak_self, { .url = Utf16String::from_utf8(poster_url.serialize()), .natural_size = natural_size });
+                        web_rust_paint_timing_process_an_image_that_finished_loading(*weak_self, Utf16String::from_utf8(poster_url.serialize()).into_raw(), nullptr, true, natural_size->width().to_double(), natural_size->height().to_double());
                     return {};
                 },
                 [weak_self](auto&) {
@@ -363,16 +388,16 @@ WebIDL::ExceptionOr<void> HTMLVideoElement::determine_element_poster_frame(Optio
                 });
         });
 
-        auto on_body_read_error = GC::create_function(GC::Heap::the(), GC::captures(weak_self), [](auto& weak_self, JS::Value) {
+        auto on_body_read_error = GC::create_function(GC::Heap::the(), GC::captures(weak_self), [](auto& weak_self, Streams::StreamError) {
             if (!weak_self)
                 return;
             finalize(*weak_self, nullptr);
         });
 
-        response->body()->fully_read(realm, on_image_data_read, on_body_read_error, GC::Ref { global });
+        response->body()->fully_read(HTML::relevant_settings_object(self), on_image_data_read, on_body_read_error, GC::Ref { self.document().relevant_settings_object() });
     });
 
-    m_fetch_controller = Fetch::Fetching::fetch(realm, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
+    m_fetch_controller = Fetch::Fetching::fetch(HTML::relevant_settings_object(*this), request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
 
     return {};
 }
@@ -426,35 +451,45 @@ HTMLVideoElement::Representation HTMLVideoElement::current_representation() cons
 }
 
 // https://w3c.github.io/picture-in-picture/#request-picture-in-picture
-GC::Ref<WebIDL::Promise> HTMLVideoElement::request_picture_in_picture()
+// NB: The bindings create the promise in the realm of the call, which is that of the world of the caller.
+void HTMLVideoElement::request_picture_in_picture(GC::Ref<WebIDL::Promise> promise)
 {
-    auto& realm = HTML::relevant_realm(*this);
     auto& controller = document().page().picture_in_picture_controller();
 
     // 1. If Picture-in-Picture support is false, return a promise rejected with NotSupportedError DOMException.
-    if (!controller.has_picture_in_picture_support())
-        return WebIDL::create_rejected_promise(realm, WebIDL::NotSupportedError::create("Picture-in-Picture is not supported"_utf16));
+    if (!controller.has_picture_in_picture_support()) {
+        WebIDL::reject_promise(promise, WebIDL::NotSupportedError::create("Picture-in-Picture is not supported"_utf16));
+        return;
+    }
 
     // 2. Let doc be this's node document.
     auto& document = this->document();
 
     // 3. If doc is not allowed to use the policy-controlled feature named "picture-in-picture", return a promise
     //    rejected with NotAllowedError DOMException.
-    if (!document.is_allowed_to_use_feature(DOM::PolicyControlledFeature::PictureInPicture))
-        return WebIDL::create_rejected_promise(realm, WebIDL::NotAllowedError::create("Picture-in-Picture is not allowed in this document"_utf16));
+    if (!document.is_allowed_to_use_feature(DOM::PolicyControlledFeature::PictureInPicture)) {
+        WebIDL::reject_promise(promise, WebIDL::NotAllowedError::create("Picture-in-Picture is not allowed in this document"_utf16));
+        return;
+    }
 
     // 4. If this's readyState attribute is HAVE_NOTHING, return a promise rejected with InvalidStateError DOMException.
-    if (ready_state() == ReadyState::HaveNothing)
-        return WebIDL::create_rejected_promise(realm, WebIDL::InvalidStateError::create("The video has no data"_utf16));
+    if (ready_state() == ReadyState::HaveNothing) {
+        WebIDL::reject_promise(promise, WebIDL::InvalidStateError::create("The video has no data"_utf16));
+        return;
+    }
 
     // 5. If this has no video track, return a promise rejected with InvalidStateError DOMException.
-    if (video_tracks()->length() == 0)
-        return WebIDL::create_rejected_promise(realm, WebIDL::InvalidStateError::create("The video has no video track"_utf16));
+    if (video_tracks()->length() == 0) {
+        WebIDL::reject_promise(promise, WebIDL::InvalidStateError::create("The video has no video track"_utf16));
+        return;
+    }
 
     // 6. If this's disablePictureInPicture is true, user agent may return a promise rejected with InvalidStateError
     //    DOMException.
-    if (has_attribute(AttributeNames::disablepictureinpicture))
-        return WebIDL::create_rejected_promise(realm, WebIDL::InvalidStateError::create("Picture-in-Picture is disabled for the video"_utf16));
+    if (has_attribute(AttributeNames::disablepictureinpicture)) {
+        WebIDL::reject_promise(promise, WebIDL::InvalidStateError::create("Picture-in-Picture is disabled for the video"_utf16));
+        return;
+    }
 
     // 7. If doc's Picture-in-Picture element is null:
     if (!document.picture_in_picture_element()) {
@@ -462,8 +497,10 @@ GC::Ref<WebIDL::Promise> HTMLVideoElement::request_picture_in_picture()
 
         // 1. If this's relevant global object does not have a transient activation, then return a promise rejected
         //    with NotAllowedError DOMException.
-        if (!window.has_transient_activation())
-            return WebIDL::create_rejected_promise(realm, WebIDL::NotAllowedError::create("Picture-in-Picture requires a user gesture"_utf16));
+        if (!window.has_transient_activation()) {
+            WebIDL::reject_promise(promise, WebIDL::NotAllowedError::create("Picture-in-Picture requires a user gesture"_utf16));
+            return;
+        }
 
         // 2. Consume user activation given this's relevant global object.
         window.consume_user_activation();
@@ -473,19 +510,18 @@ GC::Ref<WebIDL::Promise> HTMLVideoElement::request_picture_in_picture()
     if (is_picture_in_picture_element()) {
         // 1. Return a promise resolved with the Picture-in-Picture window associated with doc's Picture-in-Picture
         //    element.
-        return WebIDL::create_resolved_promise(realm, Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, GC::Ref { *m_picture_in_picture_window }));
+        WebIDL::resolve_promise(promise, GC::Ref { *m_picture_in_picture_window });
+        return;
     }
 
     // 9. Let global be this's relevant global object.
     // NB: The controller takes the global from this when it queues its tasks.
 
     // 10. Let p be a new promise created in this's relevant realm.
-    auto promise = WebIDL::create_promise(realm);
     m_pending_picture_in_picture_promises.append(promise);
 
     // 11. Return p, and enqueue the following steps to doc's picture-in-picture parallel queue:
     controller.enqueue_request(*this, promise);
-    return promise;
 }
 
 // NB: These are the checks of requestPictureInPicture() that come before the one for user activation.
@@ -517,8 +553,8 @@ void HTMLVideoElement::run_disable_picture_in_picture_steps()
     // 1. Reject any pending promises returned by the requestPictureInPicture() method with InvalidStateError.
     GC::RootVector pending_promises { move(m_pending_picture_in_picture_promises) };
     for (auto const& promise : pending_promises) {
-        auto& realm = WebIDL::promise_realm(promise);
-        TemporaryExecutionContext execution_context { realm, TemporaryExecutionContext::CallbacksEnabled::Yes };
+        auto& settings_object = WebIDL::promise_relevant_settings_object(promise);
+        TemporaryExecutionContext execution_context { settings_object, TemporaryExecutionContext::CallbacksEnabled::Yes };
         WebIDL::reject_promise(promise, WebIDL::InvalidStateError::create("Picture-in-Picture was disabled for the video"_utf16));
     }
 
@@ -609,16 +645,15 @@ void HTMLVideoElement::run_the_video_frame_request_callbacks(HighResolutionTime:
     // 5. Set the last presented frame identifier to presentedFrames.
     m_last_presented_frame_identifier = presented_frames;
 
-    auto& realm = relevant_realm(*this);
-    auto& global = relevant_global_object(*this);
-    auto metadata = JS::Object::create(realm, realm.intrinsics().object_prototype());
-    auto presentation_time = HighResolutionTime::relative_high_resolution_time(presented_frame->presentation_time.to_seconds_f64() * 1000.0, global);
-    MUST(metadata->create_data_property_or_throw("presentationTime"_utf16_fly_string, JS::Value(max(0.0, presentation_time))));
-    MUST(metadata->create_data_property_or_throw("expectedDisplayTime"_utf16_fly_string, JS::Value(now + document().page().client().rendering_frame_interval_in_milliseconds())));
-    MUST(metadata->create_data_property_or_throw("width"_utf16_fly_string, JS::Value(presented_frame->width)));
-    MUST(metadata->create_data_property_or_throw("height"_utf16_fly_string, JS::Value(presented_frame->height)));
-    MUST(metadata->create_data_property_or_throw("mediaTime"_utf16_fly_string, JS::Value(presented_frame->media_time.to_seconds_f64())));
-    MUST(metadata->create_data_property_or_throw("presentedFrames"_utf16_fly_string, JS::Value(static_cast<double>(presented_frames))));
+    auto presentation_time = HighResolutionTime::relative_high_resolution_time(presented_frame->presentation_time.to_seconds_f64() * 1000.0, relevant_settings_object(*this));
+    VideoFrameCallbackMetadata metadata {
+        .presentation_time = max(0.0, presentation_time),
+        .expected_display_time = now + document().page().client().rendering_frame_interval_in_milliseconds(),
+        .width = presented_frame->width,
+        .height = presented_frame->height,
+        .media_time = presented_frame->media_time.to_seconds_f64(),
+        .presented_frames = static_cast<double>(presented_frames),
+    };
 
     // 6. Let callbacks be the list of video frame request callbacks.
     // 7. Set video's list of video frame request callbacks to be empty.
@@ -630,16 +665,19 @@ void HTMLVideoElement::run_the_video_frame_request_callbacks(HighResolutionTime:
     };
 
     // 8. For each entry of callbacks:
-    for (size_t index = 0; index < m_running_video_frame_request_callbacks.size(); index++) {
-        // 1. If entry's canceled boolean is true, continue.
-        auto callback = m_running_video_frame_request_callbacks[index].callback;
-        if (!callback)
-            continue;
+    //    1. If entry's canceled boolean is true, continue.
+    //    2. Invoke entry with « now, metadata » and "report".
+    // NB: The Rust bindings convert the metadata to a dictionary object of the relevant realm of the video, and
+    //     report what a callback throws to its console.
+    web_html_run_video_frame_request_callbacks(*this, relevant_settings_object(*this), now, metadata);
+}
 
-        // 2. Invoke entry with « now, metadata » and "report".
-        JS::Value arguments[] { JS::Value(now), metadata };
-        WebIDL::web_webidl_invoke_callback_and_report_exception_in_realm(*callback, arguments, 2, realm);
-    }
+bool HTMLVideoElement::running_video_frame_request_callback(size_t index, GC::Ptr<WebIDL::CallbackType>& callback) const
+{
+    if (index >= m_running_video_frame_request_callbacks.size())
+        return false;
+    callback = m_running_video_frame_request_callbacks[index].callback;
+    return true;
 }
 
 void HTMLVideoElement::request_rendering_update_for_video_frame_callbacks()
@@ -669,7 +707,7 @@ VideoPlaybackQualityValues web_html_video_element_playback_quality_values(HTMLVi
 {
     auto frame_counts = video->video_frame_counts_since_last_load();
     return {
-        .current_time = HighResolutionTime::current_high_resolution_time(relevant_global_object(*video)),
+        .current_time = HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*video)),
         .presented_frames = frame_counts.presented,
         .dropped_frames = frame_counts.dropped,
     };

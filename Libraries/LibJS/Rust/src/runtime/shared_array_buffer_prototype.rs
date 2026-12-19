@@ -13,6 +13,7 @@ use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{construct, species_constructor};
 use crate::runtime::array_buffer::{ArrayBuffer, ZeroFillNewBytes};
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -41,7 +42,7 @@ fn this_array_buffer(vm: &Vm) -> ThrowCompletionOr<Gc<ArrayBuffer>> {
 
 impl SharedArrayBufferPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<SharedArrayBufferPrototype> {
-        realm.create_object(vm, |_| SharedArrayBufferPrototype {
+        realm.create_prototype_object(vm, |_| SharedArrayBufferPrototype {
             base: Object::new_with_prototype(
                 vm,
                 Self::CLASS,
@@ -53,7 +54,7 @@ impl SharedArrayBufferPrototype {
     }
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
         let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
         let configurable = PropertyAttributes::new(Attribute::CONFIGURABLE);
         object.define_native_accessor(

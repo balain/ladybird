@@ -1,0 +1,54 @@
+<!doctype html>
+<style>
+    input:placeholder-shown { margin-left: 12px; }
+    fieldset:invalid, form:invalid { margin-right: 34px; }
+    fieldset:valid { margin-right: 0; }
+</style>
+<div id="container"></div>
+<script src="../include.js"></script>
+<script>
+    test(() => {
+        container.innerHTML = '<div><input required placeholder="Name"><button>Submit</button></div>';
+        const row = container.firstChild;
+        const input = row.firstChild;
+        const button = row.lastChild;
+        println(`No form: ${input.form === null}, ${button.form === null}`);
+        println(`Placeholder: ${getComputedStyle(input).marginLeft}`);
+
+        const external = document.createElement("input");
+        external.setAttribute("form", "later");
+        container.append(external);
+
+        const form = document.createElement("form");
+        form.id = "later";
+        const fieldset = document.createElement("fieldset");
+        form.append(fieldset);
+        container.append(form);
+        fieldset.append(row);
+        println(`Form owners: ${input.form === form}, ${button.form === form}, ${external.form === form}`);
+        println(`Invalid: ${getComputedStyle(fieldset).marginRight}, ${getComputedStyle(form).marginRight}`);
+        row.remove();
+        println(`Removed: ${input.form === null}, ${button.form === null}, ${form.matches(":valid")}`);
+
+        const standalone = document.createElement("fieldset");
+        standalone.innerHTML = '<div hidden><div><input required></div></div>';
+        container.append(standalone);
+        println(`Hidden control: ${getComputedStyle(standalone).marginRight}`);
+        standalone.firstChild.firstChild.remove();
+        println(`After removal: ${getComputedStyle(standalone).marginRight}`);
+
+        const list = document.createElement("section");
+        container.append(list);
+        const item = '<div><input type="checkbox" required><button></button></div>';
+        list.innerHTML = item + item + '<div><input form="later"></div>';
+        const controls = Array.from(list.children).slice(0, 2).flatMap(item => Array.from(item.children));
+        println(`Outside forms: ${controls.every(control => control.form === null)}`);
+        println(`Explicit owner: ${list.lastChild.firstChild.form === form}`);
+
+        fieldset.append(list);
+        println(`Inside form: ${controls.every(control => control.form === form)}`);
+        println(`Inside fieldset: ${getComputedStyle(fieldset).marginRight}`);
+        list.innerHTML = item + item;
+        println(`Replacement: ${Array.from(list.querySelectorAll("input")).every(control => control.form === form)}`);
+    });
+</script>

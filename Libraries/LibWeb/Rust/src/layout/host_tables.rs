@@ -11,13 +11,14 @@
 
 use super::LayoutNodeArena;
 use super::formatting_context::FfiLayoutHostCallbacks;
+use super::generated_image::GeneratedImage;
 use super::layout_node_arena::{FfiStyleRecordHostCallbacks, ShellFactory};
 use super::node_data::{NodeKind, NodeSlotId};
+use super::style_images::StyleImages;
 use super::trace::DescribeNode;
 use super::update_layout::FfiLayoutUpdateHostCallbacks;
 use crate::css::style::fast_hash::{FastMap as HashMap, FastSet as HashSet};
 use crate::painting::host::{FfiGeometryHostCallbacks, FfiPaintPreparationHostCallbacks};
-use crate::painting::paintable_rows::ChromeStateCallback;
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -37,19 +38,18 @@ pub(crate) struct HostTables {
     /// Makes the shell of an anonymous row the first time something asks for it.
     pub(super) shell_factory: Cell<Option<ShellFactory>>,
     pub(super) style_record_host: Cell<Option<FfiStyleRecordHostCallbacks>>,
-    pub(crate) chrome_state_callback: Cell<Option<ChromeStateCallback>>,
     /// What the overflow pass tells the document once it has settled a box's scroll offset.
     pub(crate) geometry_host: Cell<Option<FfiGeometryHostCallbacks>>,
     /// What preparing the paint and hit testing properties asks of the document, and tells it.
     pub(crate) paint_preparation_host: Cell<Option<FfiPaintPreparationHostCallbacks>>,
     /// How the host names a node a layout trace mentions, set when tracing begins.
     pub(super) layout_trace_describe_node: Cell<Option<DescribeNode>>,
-    /// The image provider each row whose image comes from its style owns, made for the row and
-    /// destroyed when the row is freed.
-    pub(super) owned_image_providers: RefCell<HashMap<NodeSlotId, *mut c_void>>,
-    /// The image observers and cursor values each row's style asks for, for a style that holds an
-    /// image, destroyed when the row is freed if the row did not drop them before.
-    pub(super) image_observer_sets: RefCell<HashMap<NodeSlotId, *mut c_void>>,
+    /// The image of generated content each row whose image comes from its style owns, made for the
+    /// row and destroyed when the row is freed.
+    pub(super) owned_image_providers: RefCell<HashMap<NodeSlotId, Box<GeneratedImage>>>,
+    /// The images each row's style asks for, for a style that holds an image, dropped when the row
+    /// is freed if the row did not drop them before.
+    pub(crate) style_images: RefCell<HashMap<NodeSlotId, Box<StyleImages>>>,
     /// The layout node C++ made for each row something asked for one, which rows themselves do
     /// not name. A row is keyed with its generation, so a slot restamped before the layout node of
     /// the row it replaced is destroyed holds both apart.
@@ -67,15 +67,42 @@ pub(crate) struct HostTables {
     /// The image resources the tree builds of the rounds the host was paid for owe the rows they stamped, which the
     /// host attaches once its layout update is over.
     pub(super) owed_images: RefCell<Vec<super::update_layout::OwedImage>>,
+    /// The boxes that were scroll snap containers when they were built or their style changed, in the order they first
+    /// were, which a re-snap snaps where they still are.
+    pub(crate) scroll_snap_containers: RefCell<Vec<NodeSlotId>>,
+    /// The boxes with an 'auto' used value of 'content-visibility', as the last layout tree change collected them.
+    pub(crate) boxes_with_auto_content_visibility: RefCell<Vec<NodeSlotId>>,
+    /// The traces of the recordings that landed since tracing began.
+    pub(crate) recording_traces: RefCell<String>,
+    /// The text rows that paint timing took that were not paintable yet but may be once their style or layout changes.
+    /// A row that is gone is dropped the next time paint timing looks at the list.
+    pub(crate) text_rows_pending_first_paint: RefCell<Vec<NodeSlotId>>,
+    /// Whether paint timing had the layout stop noting the text rows that get new rendered text, once nothing reports
+    /// them.
+    pub(crate) stopped_noting_text_rows_for_first_paint: Cell<bool>,
+    /// The resize the resizer of a box captured the pointer for.
+    pub(crate) resize_action: RefCell<Option<crate::dom::cssom_view::ResizeAction>>,
 }
 
 impl HostTables {
+    /// Notes that the box in `slot` is a scroll snap container, for the next re-snap to snap.
+    pub(crate) fn register_scroll_snap_container(&self, slot: NodeSlotId) {
+        let mut scroll_snap_containers = self.scroll_snap_containers.borrow_mut();
+        if !scroll_snap_containers.contains(&slot) {
+            scroll_snap_containers.push(slot);
+        }
+    }
+
+    /// Whether the document made its layout arena, which registers the layout update host.
+    pub(crate) fn has_layout_arena(&self) -> bool {
+        self.layout_update_host.get().is_some()
+    }
+
     pub(super) fn clear_callbacks(&self) {
         self.layout_host.set(None);
         self.layout_update_host.set(None);
         self.shell_factory.set(None);
         self.style_record_host.set(None);
-        self.chrome_state_callback.set(None);
         self.geometry_host.set(None);
         self.paint_preparation_host.set(None);
     }
@@ -109,42 +136,40 @@ impl HostTables {
         assert!(previous.is_none(), "a row was given a second layout node");
     }
 
-    /// Gives `slot` the image provider it owns. A row is given one once, while it is built.
-    pub(crate) fn set_owned_image_provider(&self, slot: NodeSlotId, provider: *mut c_void) {
-        assert!(!provider.is_null(), "a row was given a null owned image provider");
-        let previous = self.owned_image_providers.borrow_mut().insert(slot, provider);
+    /// Gives `slot` the image of generated content it owns. A row is given one once, while it is
+    /// built.
+    pub(crate) fn set_owned_image_provider(&self, slot: NodeSlotId, image: Box<GeneratedImage>) {
+        let previous = self.owned_image_providers.borrow_mut().insert(slot, image);
         assert!(previous.is_none(), "a row was given a second owned image provider");
     }
 
-    /// The image provider `slot` owns, or null for a row whose image comes from its DOM element.
-    pub(crate) fn owned_image_provider(&self, slot: NodeSlotId) -> *mut c_void {
-        self.owned_image_providers
+    /// Calls `callback` with the image of generated content `slot` owns, if any, and answers what it answers. The
+    /// callback may read the image data, which can update the style of the document of an SVG image, but it frees no
+    /// row of this document.
+    pub(crate) fn with_owned_image<R>(
+        &self,
+        slot: NodeSlotId,
+        callback: impl FnOnce(&GeneratedImage) -> R,
+    ) -> Option<R> {
+        let image = self
+            .owned_image_providers
             .borrow()
             .get(&slot)
-            .copied()
-            .unwrap_or(std::ptr::null_mut())
+            .map(|image| core::ptr::from_ref::<GeneratedImage>(image));
+        // SAFETY: The row keeps its image until it is freed, which the callback does not do.
+        image.map(|image| callback(unsafe { &*image }))
     }
 
-    /// Gives `slot` the image observer set `observers`, or none, and answers the set it held, or
-    /// null. The caller registers the new set before it drops the old one, so a resource both
-    /// observe is never dropped and fetched again in between.
-    pub(crate) fn replace_image_observers(&self, slot: NodeSlotId, observers: *mut c_void) -> *mut c_void {
-        let mut sets = self.image_observer_sets.borrow_mut();
-        let previous = if observers.is_null() {
-            sets.remove(&slot)
-        } else {
-            sets.insert(slot, observers)
-        };
-        previous.unwrap_or(std::ptr::null_mut())
+    /// Tells the image of generated content `slot` owns, if any, that the row left the layout tree.
+    pub(crate) fn tell_owned_image_provider_of_detach(&self, slot: NodeSlotId) {
+        self.with_owned_image(slot, GeneratedImage::box_was_detached);
     }
 
-    /// The image observer set `slot` holds, or null.
-    pub(crate) fn image_observers(&self, slot: NodeSlotId) -> *mut c_void {
-        self.image_observer_sets
-            .borrow()
-            .get(&slot)
-            .copied()
-            .unwrap_or(std::ptr::null_mut())
+    /// Drops the images the style of `slot` asks for, if any.
+    pub(crate) fn drop_style_images(&self, slot: NodeSlotId) {
+        // NB: The images drop their client set as they go, which never re-enters the arena.
+        let images = self.style_images.borrow_mut().remove(&slot);
+        drop(images);
     }
 }
 
@@ -204,52 +229,6 @@ mod tests {
 
     fn object(address: usize) -> *mut c_void {
         std::ptr::without_provenance_mut(address)
-    }
-
-    #[test]
-    fn replacing_image_observers_hands_back_the_set_a_row_held() {
-        let host = crate::render_state::DocumentHost::for_test();
-        let host_tables = host.host_tables();
-        let mut arena = LayoutNodeArena::new();
-        let row = arena.allocate_for_test().slot;
-        assert!(host_tables.replace_image_observers(row, object(8)).is_null());
-        assert_eq!(host_tables.replace_image_observers(row, object(16)), object(8));
-        assert_eq!(host_tables.image_observers(row), object(16));
-        assert_eq!(
-            host_tables.replace_image_observers(row, std::ptr::null_mut()),
-            object(16)
-        );
-        assert!(host_tables.image_observers(row).is_null());
-        arena
-            .free_subtree(row)
-            .destroy_shells_and_invoke_callbacks(&MainThread::for_test_with_host(&host));
-    }
-
-    #[test]
-    fn freeing_a_subtree_takes_its_rows_image_objects_from_the_host_tables() {
-        let host = crate::render_state::DocumentHost::for_test();
-        let host_tables = host.host_tables();
-        let main_thread = MainThread::for_test_with_host(&host);
-        let mut arena = LayoutNodeArena::new();
-        let root = arena.allocate_for_test().slot;
-        let child = arena.allocate_for_test().slot;
-        let kept = arena.allocate_for_test().slot;
-        arena.attach_child(root, UnplacedLayoutNode::new(child), NodeSlotId::INVALID);
-        host_tables.set_owned_image_provider(child, object(8));
-        host_tables.replace_image_observers(root, object(16));
-        host_tables.replace_image_observers(kept, object(24));
-
-        arena
-            .free_subtree(root)
-            .destroy_shells_and_invoke_callbacks(&main_thread);
-
-        assert!(host_tables.owned_image_provider(child).is_null());
-        assert!(host_tables.image_observers(root).is_null());
-        assert_eq!(host_tables.image_observers(kept), object(24));
-        arena
-            .free_subtree(kept)
-            .destroy_shells_and_invoke_callbacks(&main_thread);
-        assert!(host_tables.image_observer_sets.borrow().is_empty());
     }
 
     #[test]
@@ -313,76 +292,5 @@ mod tests {
             .free_subtree(kept)
             .destroy_shells_and_invoke_callbacks(&main_thread);
         assert_eq!(host_tables.shells.borrow().len(), 0);
-    }
-
-    #[test]
-    fn a_tree_build_lets_go_of_a_freed_rows_image_objects_once_the_walk_is_over() {
-        use crate::layout::tree_mutation::{HostCalls, OwedHostWork};
-
-        let host = crate::render_state::DocumentHost::for_test();
-        let host_tables = host.host_tables();
-        let main_thread = MainThread::for_test_with_host(&host);
-        let mut arena = LayoutNodeArena::new();
-        arena.queue_box_presence();
-        let work = OwedHostWork::default();
-        let freed = arena.allocate_for_test().slot;
-        arena
-            .write_shape(freed)
-            .set_kind(super::super::node_data::NodeKind::BlockContainer);
-        host_tables.replace_image_observers(freed, object(8));
-
-        let host_calls = HostCalls(&work);
-        super::super::layout_node_arena::prepare_subtree_for_detach(host_calls, &mut arena, freed);
-        host_calls.free_subtree(&mut arena, freed);
-        // The walk owes the host the observers it let go of, so they stay until the walk is over.
-        assert_eq!(host_tables.image_observers(freed), object(8));
-
-        // A row the walk builds in the freed row's slot is another row, whose objects stay.
-        let reused = arena.allocate_for_test().slot;
-        assert_eq!(reused.slot_index(), freed.slot_index());
-        host_tables.replace_image_observers(reused, object(16));
-
-        work.resolve(&mut arena).pay(&main_thread);
-        assert!(host_tables.image_observers(freed).is_null());
-        assert_eq!(host_tables.image_observers(reused), object(16));
-        host_tables.replace_image_observers(reused, std::ptr::null_mut());
-        arena
-            .free_subtree(reused)
-            .destroy_shells_and_invoke_callbacks(&main_thread);
-    }
-
-    #[test]
-    fn preparing_a_subtree_for_detach_drops_the_image_observers_of_its_styled_rows() {
-        let host = crate::render_state::DocumentHost::for_test();
-        let host_tables = host.host_tables();
-        let main_thread = MainThread::for_test_with_host(&host);
-        let mut arena = LayoutNodeArena::new();
-        let root = arena.allocate_for_test().slot;
-        let text = arena.allocate_for_test().slot;
-        arena
-            .write_shape(root)
-            .set_kind(super::super::node_data::NodeKind::BlockContainer);
-        arena
-            .write_shape(text)
-            .set_kind(super::super::node_data::NodeKind::TextNode);
-        arena.attach_child(root, UnplacedLayoutNode::new(text), NodeSlotId::INVALID);
-        host_tables.replace_image_observers(root, object(8));
-        host_tables.replace_image_observers(text, object(16));
-
-        let work = crate::layout::tree_mutation::OwedHostWork::default();
-        arena.queue_box_presence();
-        super::super::layout_node_arena::prepare_subtree_for_detach(
-            crate::layout::tree_mutation::HostCalls(&work),
-            &mut arena,
-            root,
-        );
-        work.resolve(&mut arena).pay(&main_thread);
-
-        assert!(host_tables.image_observers(root).is_null());
-        assert_eq!(host_tables.image_observers(text), object(16));
-        host_tables.replace_image_observers(text, std::ptr::null_mut());
-        arena
-            .free_subtree(root)
-            .destroy_shells_and_invoke_callbacks(&main_thread);
     }
 }

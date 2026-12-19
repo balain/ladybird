@@ -6,12 +6,10 @@
 
 //! Pretty printing of values for js.
 
-use std::collections::HashSet;
 use std::io::{self, Write};
 
 use ak::Utf16String;
 
-use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
@@ -20,6 +18,7 @@ use crate::runtime::array::Array;
 use crate::runtime::array_buffer::{ArrayBuffer, Order};
 use crate::runtime::async_generator::AsyncGenerator;
 use crate::runtime::boolean_object::BooleanObject;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::Must;
 use crate::runtime::data_view::{
     DataView, get_view_byte_length, is_view_out_of_bounds, make_data_view_with_buffer_witness_record,
@@ -41,6 +40,7 @@ use crate::runtime::intl::segments::Segments;
 use crate::runtime::map::Map;
 use crate::runtime::native_function::NativeFunction;
 use crate::runtime::number_object::NumberObject;
+use crate::runtime::object::SeenObjects;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::promise::{Promise, PromiseState};
 use crate::runtime::property_key::PropertyKey;
@@ -98,36 +98,6 @@ fn escape_for_string_literal(string: Utf16View<'_>) -> Vec<u16> {
         builder.push(u16::from(escape));
     }
     builder
-}
-
-/// The GC::RootHashTable<GC::Ref<JS::Object>> of the objects printed so far. The objects stay rooted while printing
-/// runs getters, so that no object allocated meanwhile can take the address of one that was printed.
-struct SeenObjects<'vm> {
-    objects: MarkedVec<'vm, Gc<Object>>,
-    addresses: HashSet<usize>,
-}
-
-impl<'vm> SeenObjects<'vm> {
-    fn new(vm: &'vm Vm) -> Self {
-        Self {
-            objects: MarkedVec::new(vm),
-            addresses: HashSet::new(),
-        }
-    }
-
-    fn contains(&self, object: Gc<Object>) -> bool {
-        self.addresses.contains(&object.as_ptr().addr())
-    }
-
-    fn set(&mut self, object: Gc<Object>) {
-        if self.addresses.insert(object.as_ptr().addr()) {
-            self.objects.push(object);
-        }
-    }
-
-    fn size(&self) -> usize {
-        self.addresses.len()
-    }
 }
 
 fn strip_ansi(format_string: &str) -> Vec<u8> {
@@ -234,7 +204,7 @@ fn print_object(
     js_out(print_context, "{")?;
     let mut first = true;
     const MAX_NUMBER_OF_NEW_OBJECTS: usize = 20; // Arbitrary limit
-    let original_num_seen_objects = seen_objects.size();
+    let original_num_seen_objects = seen_objects.len();
 
     let vm = print_context.vm;
     let maybe_completion = object.enumerate_object_properties(vm, |property_key| -> Option<()> {
@@ -260,7 +230,7 @@ fn print_object(
         };
         let error = print_value(print_context, value, seen_objects);
         // FIXME: Come up with a better way to structure the data so that we don't care about this limit
-        if seen_objects.size() > original_num_seen_objects + MAX_NUMBER_OF_NEW_OBJECTS {
+        if seen_objects.len() > original_num_seen_objects + MAX_NUMBER_OF_NEW_OBJECTS {
             return Some(()); // Stop once we've seen a ton of objects, to prevent spamming the console.
         }
         if error.is_err() {
@@ -310,8 +280,8 @@ fn print_error(
     seen_objects: &mut SeenObjects<'_>,
 ) -> io::Result<()> {
     let vm = print_context.vm;
-    let name = object.get_without_side_effects(vm, &vm.names.name);
-    let message = object.get_without_side_effects(vm, &vm.names.message);
+    let name = object.get_without_side_effects(vm, &NAMES.name);
+    let message = object.get_without_side_effects(vm, &NAMES.message);
     if name.is_accessor() || message.is_accessor() {
         // NB: The object is among the seen objects already, so this prints it as an already printed object.
         print_value(print_context, Value::from_object(object), seen_objects)?;
@@ -750,7 +720,7 @@ fn print_intl_date_time_format(
     }
 
     let mut fields: Vec<(Utf16String, CalendarPatternFieldValue)> = Vec::new();
-    for_each_calendar_field(print_context.vm, |row| {
+    for_each_calendar_field(|row| {
         if let Some(value) = format.field(row.field) {
             fields.push((row.property.to_utf16_string(), value));
         }
@@ -1058,19 +1028,15 @@ fn print_value(
     }
 
     if value.is_object() {
-        if seen_objects.contains(value.as_object()) {
+        let object = value.as_object();
+        if !seen_objects.insert(object) {
             // FIXME: Maybe we should only do this for circular references,
             //        not for all reoccurring objects.
             js_out(print_context, "<already printed Object ")?;
-            js_out_argument(print_context, &format!("{:#018x}", value.as_object().as_ptr().addr()))?;
+            js_out_argument(print_context, &format!("{:#018x}", object.as_ptr().addr()))?;
             js_out(print_context, ">")?;
             return Ok(());
         }
-        seen_objects.set(value.as_object());
-    }
-
-    if value.is_object() {
-        let object = value.as_object();
         if object.is::<Array>() {
             return print_array(print_context, object, seen_objects);
         }

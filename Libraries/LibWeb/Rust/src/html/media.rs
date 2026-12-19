@@ -12,15 +12,24 @@
 //!
 //! A media element keeps a MediaCore, which C++ embeds in HTMLMediaElement right after its HTMLElement base. C++ keeps
 //! the media resource itself: the fetch, the playback manager that decodes and plays the media data, the tracks, the
-//! controls and the tasks that are queued for the element, which the steps here reach through hooks::media_step(),
-//! hooks::media_position() and hooks::queue_media_element_task().
+//! controls and the tasks that are queued for the element, which the steps here reach through hooks::media_step() and
+//! hooks::queue_media_element_task(). The playback manager is the element's MediaCore's.
 
 use core::cell::Cell;
+use core::ffi::c_void;
 use core::ptr::NonNull;
+use std::rc::Rc;
+
+use ak::time::Duration;
+use libgc_api::WeakImpl;
+use libmedia_rust::playback_states::playback_state::PlaybackState;
+use libmedia_rust::seek_mode::SeekDecision;
+use libmediaclient_rust::ffi::playback_manager_from_facade;
+use libmediaclient_rust::ffi::release_playback_manager_of_facade;
+use libmediaclient_rust::remote_playback_manager::RemotePlaybackManager;
 
 use crate::dom::element_objects::HTML_ELEMENT_PAYLOAD_OFFSET;
 use crate::dom::hooks;
-use crate::dom::hooks::MediaPosition;
 use crate::dom::hooks::MediaStep;
 use crate::dom::hooks::MediaTask;
 use crate::dom::node::NodeCell;
@@ -29,6 +38,7 @@ use crate::dom::node_core::NodeMember;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::strings::StringField;
 use crate::html::presentational_hints::attribute;
+use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::html::presentational_hints::has_attribute;
 use crate::stage::MainThread;
 
@@ -53,6 +63,10 @@ pub struct MediaCore {
     pub playback_rate: Cell<f64>,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-volume
     pub volume: Cell<f64>,
+    // https://html.spec.whatwg.org/multipage/media.html#timeline-offset, in milliseconds since the epoch, or NaN.
+    pub timeline_offset: Cell<f64>,
+    // The playback manager that decodes and plays the media data of the element.
+    pub playback_manager: PlaybackManagerField,
     /// The MEDIA_* flags of the element.
     pub flags: Cell<u32>,
     /// How many times the resource selection algorithm of the element reached its waiting step, or started over, which
@@ -128,6 +142,9 @@ pub const MEDIA_HAS_SOURCE_SELECTION: u32 = 1 << 21;
 /// Whether the resource selection algorithm of the element in its children mode waits until the node after its pointer
 /// is a node other than the end of the list.
 pub const MEDIA_SOURCE_SELECTION_IS_WAITING: u32 = 1 << 22;
+/// Whether the muted state of the element is true or false, which MEDIA_MUTED then holds, rather than "default".
+/// https://html.spec.whatwg.org/multipage/media.html#concept-media-muted-state
+pub const MEDIA_MUTED_STATE_IS_SET: u32 = 1 << 23;
 
 /// The flags of a media element as it is created.
 pub const MEDIA_INITIAL_FLAGS: u32 = MEDIA_SHOW_POSTER | MEDIA_PAUSED | MEDIA_CAN_AUTOPLAY;
@@ -157,6 +174,7 @@ const _: () = {
         MEDIA_PLAYS_MEDIA_STREAM,
         MEDIA_HAS_SOURCE_SELECTION,
         MEDIA_SOURCE_SELECTION_IS_WAITING,
+        MEDIA_MUTED_STATE_IS_SET,
     ];
     let mut seen = 0;
     let mut index = 0;
@@ -211,6 +229,42 @@ enum SeekMode {
 enum IgnoreLoopAttribute {
     No,
     Yes,
+}
+
+// A reference to a playback manager, laid out as C++'s MediaClient::PlaybackManagerField, which lets go of it as the
+// element is destroyed. The generation tells each playback manager the element had from the ones before it.
+#[repr(C)]
+pub struct PlaybackManagerField {
+    playback_manager: Cell<*const RemotePlaybackManager>,
+    generation: Cell<u64>,
+}
+
+impl PlaybackManagerField {
+    fn get(&self) -> Option<Rc<RemotePlaybackManager>> {
+        let playback_manager = self.playback_manager.get();
+        if playback_manager.is_null() {
+            return None;
+        }
+        // SAFETY: The field holds a reference to the playback manager, of which this makes one more.
+        Some(unsafe { playback_manager_from_facade(playback_manager) })
+    }
+
+    fn is_set(&self) -> bool {
+        !self.playback_manager.get().is_null()
+    }
+
+    fn generation_of_current(&self) -> Option<u64> {
+        self.is_set().then(|| self.generation.get())
+    }
+
+    fn adopt(&self, playback_manager: *const RemotePlaybackManager) {
+        let old_playback_manager = self.playback_manager.replace(playback_manager);
+        self.generation.set(self.generation.get().wrapping_add(1));
+        if !old_playback_manager.is_null() {
+            // SAFETY: The field held this reference, which it gives up.
+            release_playback_manager_of_facade(unsafe { Rc::from_raw(old_playback_manager) });
+        }
+    }
 }
 
 /// The core of `element`, a media element.
@@ -295,7 +349,7 @@ impl MediaCore {
     }
 }
 
-fn has_content_attribute(main_thread: &mut MainThread<'_>, element: NodeRef, name: &str) -> bool {
+fn has_content_attribute(main_thread: &mut MainThread<'_>, element: NodeRef, name: usize) -> bool {
     let element = element
         .read(main_thread)
         .as_element()
@@ -336,8 +390,82 @@ pub(crate) fn set_official_playback_position(main_thread: &mut MainThread<'_>, e
     hooks::media_step(main_thread, element, MediaStep::SetOfficialPlaybackPosition, position);
 }
 
-fn current_playback_position(main_thread: &mut MainThread<'_>, element: NodeRef) -> f64 {
-    hooks::media_position(main_thread, element, MediaPosition::CurrentPlaybackPosition)
+// The playback manager of `element`, which may be gone once anything else is done for the element.
+pub(crate) fn playback_manager(
+    _main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+) -> Option<Rc<RemotePlaybackManager>> {
+    media_core(&element).playback_manager.get()
+}
+
+/// The playback manager of `element`, a media element, which has one while a media source is attached to it.
+///
+/// # Safety
+///
+/// The node must be a live media element, and the call must be made on the main thread.
+pub unsafe fn media_element_playback_manager(element: &NodeCell) -> Option<Rc<RemotePlaybackManager>> {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, element) = unsafe { media_element(element) };
+    playback_manager(&mut main_thread, element)
+}
+
+pub(crate) fn has_playback_manager(_main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+    media_core(&element).playback_manager.is_set()
+}
+
+pub(crate) fn playback_manager_state(main_thread: &mut MainThread<'_>, element: NodeRef) -> PlaybackState {
+    playback_manager(main_thread, element)
+        .expect("the element has a playback manager")
+        .state()
+}
+
+pub(crate) fn media_duration_in_seconds(duration: Duration) -> f64 {
+    if duration == Duration::max() {
+        return f64::INFINITY;
+    }
+    duration.to_seconds_f64()
+}
+
+// https://html.spec.whatwg.org/multipage/media.html#current-playback-position
+pub(crate) fn current_playback_position(main_thread: &mut MainThread<'_>, element: NodeRef) -> f64 {
+    let Some(playback_manager) = playback_manager(main_thread, element) else {
+        return 0.0;
+    };
+    playback_manager.current_time().to_seconds_f64()
+}
+
+// https://html.spec.whatwg.org/multipage/media.html#dom-media-seekable
+fn seekable_range(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<(f64, f64)> {
+    // The seekable attribute must return a new static normalized TimeRanges object that represents the ranges of the
+    // media resource, if any, that the user agent is able to seek to, at the time the attribute is evaluated.
+    // NB: A MediaStream only has the present to play.
+    if media_core(&element).has(MEDIA_PLAYS_MEDIA_STREAM) {
+        return None;
+    }
+
+    // https://w3c.github.io/media-source/#htmlmediaelement-extensions-seekable
+    // If recent duration equals NaN:
+    //     Return an empty TimeRanges object.
+    let duration = media_core(&element).duration.get();
+    if duration.is_nan() {
+        return None;
+    }
+
+    let Some(playback_manager) = playback_manager(main_thread, element) else {
+        return Some((0.0, duration));
+    };
+    let range = playback_manager.seekable_time_ranges()?;
+    Some((range.start.to_seconds_f64(), range.end.to_seconds_f64()))
+}
+
+// https://html.spec.whatwg.org/multipage/media.html#earliest-possible-position
+fn earliest_possible_position(main_thread: &mut MainThread<'_>, element: NodeRef) -> f64 {
+    // The earliest possible position is not explicitly exposed in the API; it corresponds to the start time of the
+    // first range in the seekable attribute's TimeRanges object, if any, or the current playback position otherwise.
+    if let Some((start, _)) = seekable_range(main_thread, element) {
+        return start;
+    }
+    current_playback_position(main_thread, element)
 }
 
 fn invalidate_style(main_thread: &mut MainThread<'_>, element: NodeRef, step: MediaStep, flag: bool) {
@@ -372,7 +500,9 @@ fn set_paused(main_thread: &mut MainThread<'_>, element: NodeRef, paused: bool) 
     if paused {
         media_core(&element).set(MEDIA_HAS_STARTED_PLAYBACK, false);
 
-        step(main_thread, element, MediaStep::PausePlaybackManager);
+        if let Some(playback_manager) = playback_manager(main_thread, element) {
+            playback_manager.pause();
+        }
 
         step(main_thread, element, MediaStep::UpdateAudioPlayState);
     }
@@ -427,7 +557,7 @@ pub(crate) fn is_eligible_for_autoplay(main_thread: &mut MainThread<'_>, element
         // Its paused attribute is true.
         && core.paused()
         // It has an autoplay attribute specified.
-        && has_content_attribute(main_thread, element, "autoplay")
+        && has_content_attribute(main_thread, element, ak::fly_string_raw!("autoplay"))
         // Its node document's active sandboxing flag set does not have the sandboxed automatic features browsing
         // context flag set.
         // Its node document is allowed to use the "autoplay" feature.
@@ -457,7 +587,7 @@ fn has_ended_playback(
         // NB: The playback's tracks all end when the stream stops being active, so the playback manager has ended once
         //     their media has played out. It stays ended until play() resumes it, or autoplay does once the stream is
         //     active again.
-        return step(main_thread, element, MediaStep::PlaybackManagerHasEnded);
+        return playback_manager_state(main_thread, element) == PlaybackState::Ended;
     }
 
     // Either:
@@ -465,11 +595,11 @@ fn has_ended_playback(
     // The current playback position is the end of the media resource, and
     // NB: This is represented by the playback manager's Ended state, which is only entered once the pipeline has
     //     consumed all real media data.
-    step(main_thread, element, MediaStep::PlaybackManagerHasEnded)
+    playback_manager_state(main_thread, element) == PlaybackState::Ended
         // The direction of playback is forwards, and
         && media_core(&element).direction_of_playback_is_forwards()
         // The media element does not have a loop attribute specified.
-        && (ignore_loop_attribute == IgnoreLoopAttribute::Yes || !has_content_attribute(main_thread, element, "loop"))
+        && (ignore_loop_attribute == IgnoreLoopAttribute::Yes || !has_content_attribute(main_thread, element, ak::fly_string_raw!("loop")))
     {
         return true;
     }
@@ -478,8 +608,7 @@ fn has_ended_playback(
     // The current playback position is the earliest possible position, and
     // The direction of playback is backwards.
     let current_position = current_playback_position(main_thread, element);
-    let earliest_possible_position =
-        hooks::media_position(main_thread, element, MediaPosition::EarliestPossiblePosition);
+    let earliest_possible_position = earliest_possible_position(main_thread, element);
     current_position == earliest_possible_position && !media_core(&element).direction_of_playback_is_forwards()
 }
 
@@ -487,7 +616,7 @@ fn has_ended_playback(
 /// https://html.spec.whatwg.org/multipage/media.html#dom-media-ended
 fn update_ended_attribute(main_thread: &mut MainThread<'_>, element: NodeRef) {
     // NB: Forgetting the media resource releases the playback manager before the readyState returns to HAVE_NOTHING.
-    if !step(main_thread, element, MediaStep::HasPlaybackManager) {
+    if !has_playback_manager(main_thread, element) {
         set_ended(main_thread, element, false);
         return;
     }
@@ -507,7 +636,9 @@ fn notify_about_playing(main_thread: &mut MainThread<'_>, element: NodeRef) {
     //         playback begins from instead.
     queue_task(main_thread, element, MediaTask::NotifyAboutPlaying);
 
-    step(main_thread, element, MediaStep::PlayPlaybackManager);
+    if let Some(playback_manager) = playback_manager(main_thread, element) {
+        playback_manager.play();
+    }
 
     media_core(&element).set(MEDIA_HAS_STARTED_PLAYBACK, true);
     step(main_thread, element, MediaStep::UpdateAudioPlayState);
@@ -859,11 +990,18 @@ fn seek_element(main_thread: &mut MainThread<'_>, element: NodeRef, playback_pos
     // NB: This happens once the playback manager has decided whether the seek goes ahead, in seek_decided().
 
     // 11. Set the current playback position to the new playback position.
-    let seek = match seek_mode {
-        SeekMode::Accurate => MediaStep::SeekPlaybackManager,
-        SeekMode::ApproximateForSpeed => MediaStep::SeekPlaybackManagerApproximatelyForSpeed,
+    let has_playback_manager = match playback_manager(main_thread, element) {
+        Some(playback_manager) => {
+            let timestamp = Duration::from_seconds_f64(playback_position);
+            let manager_seek_mode = match seek_mode {
+                SeekMode::Accurate => libmedia_rust::seek_mode::SeekMode::Accurate,
+                SeekMode::ApproximateForSpeed => libmedia_rust::seek_mode::SeekMode::ApproximateForSpeed,
+            };
+            playback_manager.seek(timestamp, manager_seek_mode);
+            true
+        }
+        None => false,
     };
-    let has_playback_manager = hooks::media_step(main_thread, element, seek, playback_position);
 
     // AD-HOC: Set the official playback position to the requested position, as the currentTime setter would. Doing it
     //         here also covers fastSeek(), which other browsers reflect in currentTime immediately, and ensures the
@@ -963,7 +1101,9 @@ fn volume_or_muted_attribute_changed(main_thread: &mut MainThread<'_>, element: 
         pause_element(main_thread, element);
     }
 
-    step(main_thread, element, MediaStep::UpdateVolume);
+    if let Some(playback_manager) = playback_manager(main_thread, element) {
+        playback_manager.set_volume(media_core(&element).effective_media_volume());
+    }
     step(main_thread, element, MediaStep::UpdateAudioPlayState);
 }
 
@@ -989,16 +1129,69 @@ fn set_volume(main_thread: &mut MainThread<'_>, element: NodeRef, volume: f64) -
     MediaException::None
 }
 
-/// https://html.spec.whatwg.org/multipage/media.html#dom-media-muted
-fn set_muted(main_thread: &mut MainThread<'_>, element: NodeRef, muted: bool) {
+/// https://html.spec.whatwg.org/multipage/media.html#set-the-muted-state
+/// NB: MEDIA_MUTED says whether the element is muted, by its muted state or, while that is "default", by its muted
+///     content attribute.
+pub(crate) fn set_muted(main_thread: &mut MainThread<'_>, element: NodeRef, muted: bool) {
+    // 1. If element's muted state equals value, then return.
     let core = media_core(&element);
-    if core.has(MEDIA_MUTED) == muted {
+    if core.has(MEDIA_MUTED_STATE_IS_SET) && core.has(MEDIA_MUTED) == muted {
         return;
     }
 
+    // 2. Set element's muted state to value.
+    let was_muted = core.has(MEDIA_MUTED);
+    core.set(MEDIA_MUTED_STATE_IS_SET, true);
     core.set(MEDIA_MUTED, muted);
     step(main_thread, element, MediaStep::MarkMediaSessionDirty);
+
+    // 3. If element is not allowed to play, then run the internal pause steps for element.
+    // 4. Queue a media element task given element to fire an event named volumechange at element.
     volume_or_muted_attribute_changed(main_thread, element);
+    if was_muted != muted {
+        invalidate_style(main_thread, element, MediaStep::InvalidateStyleAfterMutedChange, muted);
+    }
+}
+
+/// Follows a change to the muted content attribute of `element`.
+///
+/// # Safety
+///
+/// As for [`media_element`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_media_muted_attribute_changed(element: &NodeCell) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, element) = unsafe { media_element(element) };
+    let main_thread = &mut main_thread;
+
+    // https://html.spec.whatwg.org/multipage/media.html#concept-media-muted
+    // NB: While the muted state of the element is "default", its muted content attribute says whether it is muted.
+    //     Only the muted and volume IDL setters fire volumechange.
+    let core = media_core(&element);
+    if core.has(MEDIA_MUTED_STATE_IS_SET) {
+        return;
+    }
+    let muted = attribute_in_no_namespace(
+        element
+            .read(main_thread)
+            .as_element()
+            .expect("a media element is an element"),
+        ak::fly_string_raw!("muted"),
+    )
+    .is_some();
+    if core.has(MEDIA_MUTED) == muted {
+        return;
+    }
+    core.set(MEDIA_MUTED, muted);
+    step(main_thread, element, MediaStep::MarkMediaSessionDirty);
+    // NB: As with the muted IDL attribute, an element that becomes audible while it is not allowed to play pauses.
+    if !step(main_thread, element, MediaStep::IsAllowedToPlay) {
+        pause_element(main_thread, element);
+    }
+    if let Some(playback_manager) = playback_manager(main_thread, element) {
+        playback_manager.set_volume(media_core(&element).effective_media_volume());
+    }
+    step(main_thread, element, MediaStep::UpdateAudioPlayState);
     invalidate_style(main_thread, element, MediaStep::InvalidateStyleAfterMutedChange, muted);
 }
 
@@ -1052,8 +1245,11 @@ pub(crate) fn set_playback_rate(main_thread: &mut MainThread<'_>, element: NodeR
     //         by playbackRate units of media time per unit time on the clock. There's no reason this shouldn't be set
     //         always.
     // NB: A MediaStream plays at the rate it is produced at.
-    if !media_core(&element).has(MEDIA_PLAYS_MEDIA_STREAM) {
-        hooks::media_step(main_thread, element, MediaStep::SetPlaybackManagerRate, new_value);
+    if !media_core(&element).has(MEDIA_PLAYS_MEDIA_STREAM)
+        && let Some(playback_manager) = playback_manager(main_thread, element)
+    {
+        #[allow(clippy::cast_possible_truncation)]
+        playback_manager.set_playback_rate(new_value as f32);
     }
 
     MediaException::None
@@ -1098,7 +1294,9 @@ fn reached_end_of_media_playback(main_thread: &mut MainThread<'_>, element: Node
     // 1. If the media element has a loop attribute specified,
     // NB: Setting the loop attribute has no effect since a MediaStream has no defined end and therefore cannot be
     //     looped. https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
-    if has_content_attribute(main_thread, element, "loop") && !media_core(&element).has(MEDIA_PLAYS_MEDIA_STREAM) {
+    if has_content_attribute(main_thread, element, ak::fly_string_raw!("loop"))
+        && !media_core(&element).has(MEDIA_PLAYS_MEDIA_STREAM)
+    {
         // then seek to the earliest possible position of the media resource and return.
 
         // AD-HOC: Don't seek back to the start while scrubbing from the media controls. Playing will restart it.
@@ -1245,7 +1443,7 @@ fn load_element(main_thread: &mut MainThread<'_>, element: NodeRef) -> MediaExce
         }
 
         // 9. Set the timeline offset to Not-a-Number (NaN).
-        step(main_thread, element, MediaStep::ResetTimelineOffset);
+        media_core(&element).timeline_offset.set(f64::NAN);
 
         // 10. Update the duration attribute to Not-a-Number (NaN).
         set_duration(main_thread, element, f64::NAN, None);
@@ -1339,7 +1537,7 @@ fn select_resource_in_stable_state(main_thread: &mut MainThread<'_>, element: No
     }
     // ⌛ Otherwise, if the media element has no assigned media provider object but has a src attribute, then let mode
     // be attribute.
-    else if has_content_attribute(main_thread, element, "src") {
+    else if has_content_attribute(main_thread, element, ak::fly_string_raw!("src")) {
         Mode::Attribute
     }
     // ⌛ Otherwise, if the media element does not have an assigned media provider object and does not have a src
@@ -1464,7 +1662,7 @@ fn process_candidate(main_thread: &mut MainThread<'_>, element: NodeRef) {
             .read(main_thread)
             .as_element()
             .expect("a source element is an element");
-        attribute(candidate, "src").is_some_and(|src| !src.is_empty())
+        attribute(candidate, ak::fly_string_raw!("src")).is_some_and(|src| !src.is_empty())
     };
     if !has_src {
         failed_with_elements(main_thread, element);
@@ -1759,6 +1957,209 @@ pub(crate) unsafe fn media_element(element: &NodeCell) -> (MainThread<'static>, 
     (main_thread, element)
 }
 
+// Where the media data that a playback manager plays comes from.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(dead_code, reason = "C++ constructs the variants")]
+pub enum PlaybackManagerSource {
+    // The resource fetch algorithm in its remote mode.
+    Remote,
+    // An attached MediaSource.
+    MediaSource,
+    // A MediaStream.
+    MediaStream,
+}
+
+fn weak_element(element: NodeRef) -> WeakImpl {
+    // SAFETY: The element is a live cell, and this runs on the main thread, which owns its heap.
+    unsafe { WeakImpl::for_cell(NonNull::from(element.cell()).cast()) }
+}
+
+// Runs `steps` for the element that `weak_element` refers to, unless it was collected.
+pub(crate) fn with_live_element(weak_element: &WeakImpl, steps: impl FnOnce(&mut MainThread<'_>, NodeRef)) {
+    let Some(cell) = weak_element.cell() else {
+        return;
+    };
+    // SAFETY: A live weak reference's cell is a live media element, and the manager calls back on the main thread.
+    let (mut main_thread, element) = unsafe { media_element(cell.cast::<NodeCell>().as_ref()) };
+    steps(&mut main_thread, element);
+}
+
+fn listen_to_playback_manager(main_thread: &mut MainThread<'_>, element: NodeRef, source: PlaybackManagerSource) {
+    let playback_manager = playback_manager(main_thread, element).expect("the element has a playback manager");
+
+    let weak = weak_element(element);
+    playback_manager.set_on_playback_state_change(Some(Rc::new(move || {
+        with_live_element(&weak, playback_manager_state_changed);
+    })));
+    let weak = weak_element(element);
+    playback_manager.set_on_seek_decided(Some(Rc::new(move |decision| {
+        with_live_element(&weak, |main_thread, element| {
+            seek_decided(main_thread, element, decision == SeekDecision::Seek);
+        });
+    })));
+    let weak = weak_element(element);
+    playback_manager.set_on_playback_state_settled_change(Some(Rc::new(move || {
+        with_live_element(&weak, |main_thread, element| {
+            step(main_thread, element, MediaStep::UpdatePendingActivity);
+        });
+    })));
+
+    let buffered_ranges_changed = match source {
+        PlaybackManagerSource::Remote => MediaTask::RemoteBufferedRangesChanged,
+        PlaybackManagerSource::MediaSource => MediaTask::MediaSourceBufferedRangesChanged,
+        PlaybackManagerSource::MediaStream => return,
+    };
+    let weak = weak_element(element);
+    playback_manager.set_on_buffered_ranges_change(Some(Rc::new(move || {
+        with_live_element(&weak, |main_thread, element| {
+            queue_task(main_thread, element, buffered_ranges_changed);
+        });
+    })));
+    let weak = weak_element(element);
+    playback_manager.set_on_seekable_ranges_change(Some(Rc::new(move || {
+        with_live_element(&weak, |main_thread, element| {
+            step(main_thread, element, MediaStep::SeekableRangesChanged);
+        });
+    })));
+}
+
+fn listen_for_playback_manager_errors(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    let playback_manager = playback_manager(main_thread, element).expect("the element has a playback manager");
+    let weak = weak_element(element);
+    playback_manager.set_on_error(Some(Rc::new(move |error| {
+        with_live_element(&weak, |main_thread, element| {
+            let generation = media_core(&element).playback_manager.generation_of_current();
+            let message = ak::Utf16String::from_utf8(error.description());
+            hooks::media_playback_manager_error(main_thread, element, message.raw_identity(), generation);
+        });
+    })));
+}
+
+fn playback_manager_state_changed(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    // NB: Queue the readyState update as a task so that it will never run before the durationchange and loadedmetadata
+    //     events are fired. This ensures that readyState has a deterministic value in those events.
+    queue_task(main_thread, element, MediaTask::UpdateReadyStateIfHaveMetadata);
+
+    let state = playback_manager_state(main_thread, element);
+    if media_core(&element).has(MEDIA_SEEKING)
+        && !matches!(state, PlaybackState::BeginningSeek | PlaybackState::Seeking)
+    {
+        finish_seeking_element(main_thread, element);
+    }
+
+    step(main_thread, element, MediaStep::StartOrStopPlaybackPositionUpdateTimer);
+
+    if state == PlaybackState::Ended && media_core(&element).error_code.get() == MEDIA_ERROR_NONE {
+        step(
+            main_thread,
+            element,
+            MediaStep::UponCurrentPlaybackPositionPossiblyChanged,
+        );
+        reached_end_of_media_playback(main_thread, element);
+    }
+
+    upon_has_ended_playback_possibly_changed(main_thread, element);
+}
+
+fn report_playback_debug_info(main_thread: &mut MainThread<'_>, element: NodeRef, reports: bool) {
+    let Some(playback_manager) = playback_manager(main_thread, element) else {
+        return;
+    };
+    if !reports {
+        playback_manager.set_debug_info_reporter(None);
+        return;
+    }
+    let weak = weak_element(element);
+    playback_manager.set_debug_info_reporter(Some(Rc::new(move || {
+        with_live_element(&weak, |main_thread, element| {
+            step(main_thread, element, MediaStep::PlaybackDebugInfoReported);
+        });
+    })));
+}
+
+// Makes `playback_manager`, a reference that the caller gives up, the playback manager of the element whose core
+// `core` is, and lets go of the one it had.
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_media_adopt_playback_manager(core: &MediaCore, playback_manager: *const c_void) {
+    core.playback_manager.adopt(playback_manager.cast());
+}
+
+// Hands the changes of the playback manager of `element`, which it must have, to the element. The element must be
+// live, and the call made on the main thread.
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_media_listen_to_playback_manager(element: &NodeCell, source: PlaybackManagerSource) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, element) = unsafe { media_element(element) };
+    listen_to_playback_manager(&mut main_thread, element, source);
+}
+
+// As rust_html_media_listen_to_playback_manager(), for the errors of the playback manager.
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_media_listen_for_playback_manager_errors(element: &NodeCell) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, element) = unsafe { media_element(element) };
+    listen_for_playback_manager_errors(&mut main_thread, element);
+}
+
+// Has the playback manager of `element`, if any, report how it decodes and plays the media to the element, or stops it.
+// The element must be live, and the call made on the main thread.
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_media_report_playback_debug_info(element: &NodeCell, reports: bool) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, element) = unsafe { media_element(element) };
+    report_playback_debug_info(&mut main_thread, element, reports);
+}
+
+// Drops the latest report of the playback manager, if any, of the element whose core `core` is.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_media_clear_playback_debug_info(core: &MediaCore) {
+    if let Some(playback_manager) = core.playback_manager.get() {
+        playback_manager.clear_latest_debug_info();
+    }
+}
+
+// Stops handing the changes of the playback state of the playback manager, if any, to the element whose core `core` is.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_media_stop_following_playback_state(core: &MediaCore) {
+    if let Some(playback_manager) = core.playback_manager.get() {
+        playback_manager.set_on_playback_state_change(None);
+        playback_manager.set_on_seek_decided(None);
+        playback_manager.set_on_playback_state_settled_change(None);
+    }
+}
+
+// Stops handing any changes but its duration and errors of the playback manager, if any, to the element whose core
+// `core` is, as the element is finalized.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_media_stop_listening_to_playback_manager(core: &MediaCore) {
+    if let Some(playback_manager) = core.playback_manager.get() {
+        playback_manager.set_on_playback_state_change(None);
+        playback_manager.set_on_seek_decided(None);
+        playback_manager.set_on_playback_state_settled_change(None);
+        playback_manager.set_on_buffered_ranges_change(None);
+        playback_manager.set_on_seekable_ranges_change(None);
+    }
+}
+
+// Writes the range that the seekable attribute of `element` represents, and answers whether there is one. The element
+// must be live, and the call made on the main thread.
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_media_seekable_range(element: &NodeCell, start: &mut f64, end: &mut f64) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, element) = unsafe { media_element(element) };
+    let Some(range) = seekable_range(&mut main_thread, element) else {
+        return false;
+    };
+    (*start, *end) = range;
+    true
+}
+
 /// # Safety
 ///
 /// As for [`media_element`].
@@ -1831,16 +2232,6 @@ pub unsafe extern "C" fn rust_html_media_seek_element(element: &NodeCell, playba
     // SAFETY: Guaranteed by the caller.
     let (mut main_thread, element) = unsafe { media_element(element) };
     seek_element(&mut main_thread, element, playback_position, SeekMode::Accurate);
-}
-
-/// # Safety
-///
-/// As for [`media_element`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_seek_decided(element: &NodeCell, seek: bool) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
-    seek_decided(&mut main_thread, element, seek);
 }
 
 /// # Safety
@@ -2069,6 +2460,11 @@ pub unsafe extern "C" fn rust_html_media_element_task_ran(element: &NodeCell, ta
         MediaTask::FinishSeeking => finish_seeking_element(&mut main_thread, element),
         MediaTask::PauseIfEndedPlayback => pause_if_ended_playback(&mut main_thread, element),
         MediaTask::NotifyAboutTextTrackChange => notify_about_text_track_change(&mut main_thread, element),
+        MediaTask::UpdateReadyStateIfHaveMetadata => {
+            if media_core(&element).ready_state.get() >= HAVE_METADATA {
+                crate::html::media_data::update_ready_state(&mut main_thread, element);
+            }
+        }
         _ => {
             if !crate::html::media_data::media_data_task_ran(&mut main_thread, element, task, argument) {
                 unreachable!("C++ runs the steps of {task:?}");

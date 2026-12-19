@@ -27,10 +27,9 @@ use crate::dom::node_core::NodeType;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::strings::BorrowedString;
-use crate::dom::strings::units_equal_ascii;
 use crate::stage::MainThread;
 
-fn is_in_a_document_tree(node: NodeRef) -> bool {
+pub(crate) fn is_in_a_document_tree(node: NodeRef) -> bool {
     node.root().node_type() == NodeType::DOCUMENT_NODE
 }
 
@@ -45,10 +44,10 @@ fn first_base_elements(main_thread: &MainThread<'_>, document: NodeRef) -> (Opti
     while let Some(node) = next {
         if node.class_id().is_a(NodeClassId::HTMLBaseElement) {
             let element = node.as_element().expect("a base element is an element");
-            if with_href.is_none() && attribute_in_no_namespace(element, "href").is_some() {
+            if with_href.is_none() && attribute_in_no_namespace(element, ak::fly_string_raw!("href")).is_some() {
                 with_href = Some(node.into());
             }
-            if with_target.is_none() && attribute(element, "target").is_some() {
+            if with_target.is_none() && attribute(element, ak::fly_string_raw!("target")).is_some() {
                 with_target = Some(node.into());
             }
             if with_href.is_some() && with_target.is_some() {
@@ -115,8 +114,8 @@ pub(crate) fn attribute_change_steps(
     _old_value: Option<BorrowedString>,
     _value_changed: bool,
 ) {
-    let is_href = name.namespace().is_none() && units_equal_ascii(name.local_name().units(), "href");
-    let is_target = units_equal_ascii(name.as_string().units(), "target");
+    let is_href = name.namespace().is_none() && name.local_name().raw_identity() == ak::fly_string_raw!("href");
+    let is_target = name.as_string().raw_identity() == ak::fly_string_raw!("target");
     if (is_href || is_target) && is_in_a_document_tree(element) {
         first_base_elements_may_have_changed(main_thread, element, is_href);
     }

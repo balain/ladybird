@@ -14,9 +14,11 @@ use core::ffi::c_void;
 use ak::Utf16String;
 use libjs_rust::api::{Gc, MarkedVec, Realm, Trace, Vm};
 
+use crate::bindings::WebIdlResult;
+use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::gamepad::gamepad_button::GamepadButton;
 use crate::gamepad::gamepad_haptic_actuator::GamepadHapticActuator;
 use crate::gamepad::navigator_gamepad::{fire_a_gamepad_event, navigator_gamepad, select_an_unused_gamepad_index};
@@ -111,7 +113,7 @@ impl GamepadState {
 }
 
 unsafe extern "C" {
-    fn web_high_resolution_time_current_high_resolution_time(global_object: *mut c_void) -> f64;
+    fn web_high_resolution_time_current_high_resolution_time(settings_object: *mut c_void) -> f64;
     fn web_gamepad_normalize_axis_value(logical_value: i16, logical_minimum: i16, logical_maximum: i16) -> f64;
     fn web_gamepad_normalize_button_value(logical_value: i16, logical_minimum: i16, logical_maximum: i16) -> f64;
     fn web_gamepad_is_button_pressed(logical_value: i16, logical_minimum: i16, logical_maximum: i16) -> bool;
@@ -132,7 +134,11 @@ pub(crate) enum GamepadMappingType {
 
 pub(crate) fn current_high_resolution_time(window: &CppWindow) -> f64 {
     // SAFETY: The Window's global object is live.
-    unsafe { web_high_resolution_time_current_high_resolution_time(window.realm().global_object().as_ptr().cast()) }
+    unsafe {
+        web_high_resolution_time_current_high_resolution_time(
+            relevant_settings_object(window.realm().global_object()).as_ptr(),
+        )
+    }
 }
 
 struct InitializedInputs {
@@ -523,37 +529,40 @@ impl Gamepad {
         *self.latest_state.borrow_mut() = state;
     }
 
-    pub(crate) fn id(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn id(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.id.clone())
     }
 
-    pub(crate) fn index(&self, _: &mut CallContext) -> WebIdlResult<i32> {
+    pub(crate) fn index(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
         Ok(i32::try_from(self.index).expect("a gamepad index fits in a long"))
     }
 
-    pub(crate) fn connected(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn connected(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.connected.get())
     }
 
-    pub(crate) fn timestamp(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn timestamp(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.timestamp.get())
     }
 
-    pub(crate) fn mapping(&self, _: &mut CallContext) -> WebIdlResult<GamepadMappingType> {
+    pub(crate) fn mapping(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<GamepadMappingType> {
         Ok(self.mapping)
     }
 
-    pub(crate) fn axes(&self, _: &mut CallContext) -> WebIdlResult<Vec<f64>> {
+    pub(crate) fn axes(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Vec<f64>> {
         Ok(self.axes.borrow().clone())
     }
 
-    pub(crate) fn buttons<'vm>(&self, cx: &mut CallContext<'vm>) -> WebIdlResult<MarkedVec<'vm, Ref<GamepadButton>>> {
+    pub(crate) fn buttons<'vm>(
+        &self,
+        cx: &BrandedCallContext<'vm>,
+    ) -> WebIdlResult<MarkedVec<'vm, Ref<GamepadButton>>> {
         let buttons = MarkedVec::with_capacity(cx.vm(), self.buttons.len());
         buttons.extend_from_slice(&self.buttons);
         Ok(buttons)
     }
 
-    pub(crate) fn vibration_actuator(&self, _: &mut CallContext) -> WebIdlResult<Ref<GamepadHapticActuator>> {
+    pub(crate) fn vibration_actuator(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<GamepadHapticActuator>> {
         Ok(self
             .vibration_actuator
             .get()

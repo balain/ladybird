@@ -122,6 +122,22 @@ fn main_window_server_connection_id_function() -> Option<MainConnectionIdFunctio
     (address != 0).then(|| unsafe { std::mem::transmute::<usize, MainConnectionIdFunction>(address) })
 }
 
+/// The string that a framework exports as the constant `name`, where this system has the constant. Finding it searches
+/// every image loaded into the process, so `address_found_for_name` keeps what the first search found.
+fn string_constant_found_once(address_found_for_name: &OnceLock<usize>, name: &CStr) -> Option<CFStringRef> {
+    let address = *address_found_for_name.get_or_init(|| address_of_symbol(name) as usize) as *const CFStringRef;
+    // SAFETY: The symbol is the NSString constant of the name.
+    (!address.is_null()).then(|| unsafe { *address })
+}
+
+/// The string that a framework exports as the constant of a literal name, found once, where this system has it.
+macro_rules! string_constant {
+    ($name:literal) => {{
+        static ADDRESS_FOUND_FOR_NAME: OnceLock<usize> = OnceLock::new();
+        string_constant_found_once(&ADDRESS_FOUND_FOR_NAME, $name)
+    }};
+}
+
 /// Whether the layer trees that another process shows by the ID of their context can be made.
 pub fn contexts_are_available() -> bool {
     main_window_server_connection_id_function().is_some() && context_class().is_some()
@@ -241,11 +257,6 @@ impl Layer {
         set!(self, "setContentsScale:", scale);
     }
 
-    pub fn contents_are_flipped(&self) -> bool {
-        // SAFETY: `-contentsAreFlipped` answers a BOOL.
-        unsafe { send::<_, ObjcBool>(self.as_ptr(), sel!("contentsAreFlipped"), ()) != 0 }
-    }
-
     pub fn set_masks_to_bounds(&self, masks: bool) {
         set!(self, "setMasksToBounds:", yes_or_no(masks));
     }
@@ -293,7 +304,8 @@ impl Layer {
     /// The sublayers, bottom to top, replacing the ones it had.
     pub fn set_sublayers(&self, sublayers: &[&Layer]) {
         let pointers: Vec<CFTypeRef> = sublayers.iter().map(|layer| layer.as_ptr().cast_const()).collect();
-        let array = super::frameworks::CfRetained::array(&pointers);
+        // SAFETY: `sublayers` holds every layer.
+        let array = unsafe { super::frameworks::CfRetained::array(&pointers) };
         set!(self, "setSublayers:", array.as_ptr());
     }
 
@@ -335,7 +347,8 @@ impl Layer {
 
     pub fn set_filters(&self, filters: &[Id]) {
         let pointers: Vec<CFTypeRef> = filters.iter().map(|filter| filter.as_ptr().cast_const()).collect();
-        let array = super::frameworks::CfRetained::array(&pointers);
+        // SAFETY: `filters` holds every filter.
+        let array = unsafe { super::frameworks::CfRetained::array(&pointers) };
         set!(self, "setFilters:", array.as_ptr());
     }
 
@@ -343,15 +356,12 @@ impl Layer {
     /// The window server then tone maps the content to the headroom of the display it is on.
     pub fn let_show_high_dynamic_range(&self, shows_high_dynamic_range: bool) {
         if self.0.responds_to(sel!("setPreferredDynamicRange:")) {
-            let name = if shows_high_dynamic_range {
-                c"CADynamicRangeHigh"
+            let dynamic_range = if shows_high_dynamic_range {
+                string_constant!(c"CADynamicRangeHigh")
             } else {
-                c"CADynamicRangeStandard"
+                string_constant!(c"CADynamicRangeStandard")
             };
-            let dynamic_range = address_of_symbol(name).cast::<CFStringRef>();
-            if !dynamic_range.is_null() {
-                // SAFETY: The symbol is the NSString constant of the name.
-                let dynamic_range = unsafe { *dynamic_range };
+            if let Some(dynamic_range) = dynamic_range {
                 set!(self, "setPreferredDynamicRange:", dynamic_range);
                 return;
             }
@@ -371,15 +381,12 @@ impl Layer {
         if !self.0.responds_to(sel!("setToneMapMode:")) {
             return;
         }
-        let name = if may_tone_map {
-            c"CAToneMapModeAutomatic"
+        let tone_map_mode = if may_tone_map {
+            string_constant!(c"CAToneMapModeAutomatic")
         } else {
-            c"CAToneMapModeNever"
+            string_constant!(c"CAToneMapModeNever")
         };
-        let tone_map_mode = address_of_symbol(name).cast::<CFStringRef>();
-        if !tone_map_mode.is_null() {
-            // SAFETY: The symbol is the NSString constant of the name.
-            let tone_map_mode = unsafe { *tone_map_mode };
+        if let Some(tone_map_mode) = tone_map_mode {
             set!(self, "setToneMapMode:", tone_map_mode);
         }
     }
@@ -532,7 +539,8 @@ impl Context {
     pub fn create() -> Option<Self> {
         let connection_id = main_window_server_connection_id_function()?;
         let class = context_class()?;
-        let options = super::frameworks::CfRetained::dictionary(&[]);
+        // SAFETY: The dictionary has no entries.
+        let options = unsafe { super::frameworks::CfRetained::dictionary(&[]) };
         // SAFETY: `+contextWithCGSConnection:options:` takes the connection and a dictionary, and answers an
         // autoreleased context, which this retains.
         let context = unsafe {

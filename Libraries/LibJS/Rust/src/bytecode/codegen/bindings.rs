@@ -11,7 +11,6 @@ use crate::bytecode::operand::*;
 
 use super::context::Generator;
 use super::environment::BindingLocation;
-use super::environment::location_for_instructions;
 
 pub(super) fn emit_get_binding(
     generator: &mut Generator<'_>,
@@ -35,44 +34,38 @@ pub(super) fn emit_get_binding_at(
     // the binding lives in a known declarative environment. The dynamic forms
     // remain necessary for script and eval code, eval-poisoned scopes, and
     // `with`.
-    match (location_for_instructions(location), known_initialized) {
-        (Some(BindingLocation::Import(import_index)), _) => generator.put(op::GetImport {
-            dst,
-            identifier,
-            import_index,
-        }),
-        (Some(BindingLocation::Environment(cache)), true) => {
-            let value_feedback = generator.next_value_feedback();
-            generator.put(op::GetInitializedBinding {
-                value_feedback,
-                dst,
-                identifier,
-                cache,
-            });
+    match location {
+        Some(BindingLocation::Import(import_index)) => {
+            generator.note_binding_name(identifier);
+            generator.put_with_destination(op::GetImport { dst, import_index });
         }
-        (Some(BindingLocation::Environment(cache)), false) => {
+        Some(binding @ (BindingLocation::Mutable(cache) | BindingLocation::Immutable(cache))) => {
             let value_feedback = generator.next_value_feedback();
-            generator.put(op::GetBinding {
-                value_feedback,
-                dst,
-                identifier,
-                cache,
-            });
+            generator.note_binding_name(identifier);
+            if !known_initialized {
+                generator.put_with_destination(op::GetBinding {
+                    value_feedback,
+                    dst,
+                    cache,
+                });
+            } else if matches!(binding, BindingLocation::Immutable(_)) {
+                generator.put_with_destination(op::GetImmutableBinding {
+                    value_feedback,
+                    dst,
+                    cache,
+                });
+            } else {
+                generator.put_with_destination(op::GetInitializedBinding {
+                    value_feedback,
+                    dst,
+                    cache,
+                });
+            }
         }
-        (None, true) => {
+        None => {
             let cache = generator.next_environment_coordinate_cache();
             let value_feedback = generator.next_value_feedback();
-            generator.put(op::DynamicGetInitializedBinding {
-                value_feedback,
-                dst,
-                identifier,
-                cache,
-            });
-        }
-        (None, false) => {
-            let cache = generator.next_environment_coordinate_cache();
-            let value_feedback = generator.next_value_feedback();
-            generator.put(op::DynamicGetBinding {
+            generator.put_with_destination(op::DynamicGetBinding {
                 value_feedback,
                 dst,
                 identifier,
@@ -82,44 +75,21 @@ pub(super) fn emit_get_binding_at(
     }
 }
 
-pub(super) fn emit_get_callee_and_this_from_environment(
+pub(super) fn emit_dynamic_get_callee_and_this_from_environment(
     generator: &mut Generator<'_>,
     callee: Operand,
     this_value: Operand,
     identifier: IdentifierTableIndex,
 ) {
-    match location_for_instructions(generator.binding_location_for_identifier(identifier)) {
-        Some(BindingLocation::Environment(cache)) => {
-            let value_feedback = generator.next_value_feedback();
-            generator.put(op::GetCalleeAndThisFromEnvironment {
-                value_feedback,
-                callee,
-                this_value,
-                identifier,
-                cache,
-            });
-        }
-        Some(BindingLocation::Import(import_index)) => {
-            generator.put(op::GetImport {
-                dst: callee,
-                identifier,
-                import_index,
-            });
-            let undefined = generator.add_constant_undefined();
-            generator.emit_mov(this_value, undefined);
-        }
-        None => {
-            let cache = generator.next_environment_coordinate_cache();
-            let value_feedback = generator.next_value_feedback();
-            generator.put(op::DynamicGetCalleeAndThisFromEnvironment {
-                value_feedback,
-                callee,
-                this_value,
-                identifier,
-                cache,
-            });
-        }
-    }
+    let cache = generator.next_environment_coordinate_cache();
+    let value_feedback = generator.next_value_feedback();
+    generator.put(op::DynamicGetCalleeAndThisFromEnvironment {
+        value_feedback,
+        callee,
+        this_value,
+        identifier,
+        cache,
+    });
 }
 
 pub(super) fn emit_initialize_lexical_binding(
@@ -128,129 +98,77 @@ pub(super) fn emit_initialize_lexical_binding(
     src: Operand,
 ) {
     if let Some(cache) = generator.environment_coordinate_for_identifier(identifier) {
-        generator.put(op::InitializeLexicalBinding { identifier, src, cache });
+        generator.note_binding_name(identifier);
+        generator.put(op::InitializeLexicalBinding { cache, src });
     } else {
         let cache = generator.next_environment_coordinate_cache();
         generator.put(op::DynamicInitializeLexicalBinding { identifier, src, cache });
     }
 }
 
-pub(super) fn emit_initialize_variable_binding(
+pub(super) fn emit_set_lexical_binding(
     generator: &mut Generator<'_>,
     identifier: IdentifierTableIndex,
     src: Operand,
+    known_initialized: bool,
 ) {
-    // Var bindings are resolved from vm.variable_environment(), not from the
-    // current lexical environment. Use the generator's variable-environment
-    // anchor so nested lexical scopes do not affect the coordinate hops.
-    if let Some(cache) = generator.variable_environment_coordinate_for_identifier(identifier) {
-        generator.put(op::InitializeVariableBinding { identifier, src, cache });
-    } else {
-        let cache = generator.next_environment_coordinate_cache();
-        generator.put(op::DynamicInitializeVariableBinding { identifier, src, cache });
-    }
-}
-
-pub(super) fn emit_set_lexical_binding(generator: &mut Generator<'_>, identifier: IdentifierTableIndex, src: Operand) {
-    if let Some(cache) = generator.environment_coordinate_for_identifier(identifier) {
-        generator.put(op::SetLexicalBinding { identifier, src, cache });
+    // Only mutable bindings can use the direct store. Leave assignments to immutable
+    // names to SetMutableBinding, which checks the TDZ before strictness and can
+    // silently ignore an assignment to a named function expression in sloppy code.
+    if let Some(BindingLocation::Mutable(cache)) = generator.binding_location_for_identifier(identifier) {
+        generator.note_binding_name(identifier);
+        if known_initialized {
+            generator.put(op::SetInitializedBinding { cache, src });
+        } else {
+            generator.put(op::SetLexicalBinding { cache, src });
+        }
     } else {
         let cache = generator.next_environment_coordinate_cache();
         generator.put(op::DynamicSetLexicalBinding { identifier, src, cache });
     }
 }
 
-pub(super) fn emit_set_variable_binding(generator: &mut Generator<'_>, identifier: IdentifierTableIndex, src: Operand) {
-    // See emit_initialize_variable_binding for why var coordinates use a
-    // different lookup anchor than ordinary lexical operations.
-    if let Some(cache) = generator.variable_environment_coordinate_for_identifier(identifier) {
-        generator.put(op::SetVariableBinding { identifier, src, cache });
-    } else {
-        let cache = generator.next_environment_coordinate_cache();
-        generator.put(op::DynamicSetVariableBinding { identifier, src, cache });
-    }
-}
-
-pub(super) fn emit_typeof_binding(generator: &mut Generator<'_>, dst: Operand, identifier: IdentifierTableIndex) {
-    match location_for_instructions(generator.binding_location_for_identifier(identifier)) {
-        Some(BindingLocation::Environment(cache)) => {
-            generator.put(op::TypeofBinding { dst, identifier, cache });
-        }
-        Some(BindingLocation::Import(import_index)) => {
-            generator.put(op::GetImport {
-                dst,
-                identifier,
-                import_index,
-            });
-            generator.put(op::Typeof { dst, src: dst });
-        }
-        None => {
-            let cache = generator.next_environment_coordinate_cache();
-            generator.put(op::DynamicTypeofBinding { dst, identifier, cache });
-        }
-    }
-}
-
-pub(super) enum ResolvedBinding {
-    /// The environment ResolveBinding found the binding in, or null if the reference is unresolvable.
-    Environment {
-        environment: Operand,
-        identifier: IdentifierTableIndex,
-    },
-    /// Whether ResolveGlobalBinding found the binding of an identifier the compiler found no binding of before the
-    /// global environment, in which case it is stored with SetGlobal.
-    Global {
-        is_resolvable: Operand,
-        identifier: IdentifierTableIndex,
-        cache: u32,
-    },
-}
-
-pub(super) fn emit_set_resolved_binding(
+pub(super) fn emit_typeof_binding(
     generator: &mut Generator<'_>,
-    resolved_binding: &ResolvedBinding,
+    dst: Operand,
+    identifier: IdentifierTableIndex,
+    known_initialized: bool,
+) {
+    let location = generator.binding_location_for_identifier(identifier);
+    if location.is_none() {
+        let cache = generator.next_environment_coordinate_cache();
+        generator.put_with_destination(op::DynamicTypeofBinding { dst, identifier, cache });
+        return;
+    }
+    emit_get_binding_at(generator, dst, identifier, location, known_initialized);
+    generator.put_with_destination(op::Typeof { dst, src: dst });
+}
+
+/// Store through the result of ResolveGlobalBinding, which records whether the name was resolvable before the RHS.
+pub(super) fn emit_set_resolved_global(
+    generator: &mut Generator<'_>,
+    identifier: IdentifierTableIndex,
+    is_resolvable: Operand,
+    cache: u32,
     value: Operand,
 ) {
-    match resolved_binding {
-        ResolvedBinding::Environment {
-            environment,
-            identifier,
-        } => {
-            generator.put(op::SetResolvedBinding {
-                environment: *environment,
-                identifier: *identifier,
-                src: value,
-            });
-        }
-        ResolvedBinding::Global {
-            is_resolvable,
-            identifier,
-            cache,
-        } => {
-            let set_block = generator.new_label();
-            let unresolvable_block = generator.new_label();
-            let end_block = generator.new_label();
-            generator.emit_jump_if(*is_resolvable, set_block, unresolvable_block);
+    let unresolvable_block = generator.new_label();
+    let end_block = generator.new_label();
+    generator.jump_unless(is_resolvable, unresolvable_block);
+    generator.put(op::SetGlobal {
+        identifier,
+        src: value,
+        cache,
+    });
+    generator.jump(end_block);
 
-            generator.bind_reachable_label(set_block);
-            generator.put(op::SetGlobal {
-                identifier: *identifier,
-                src: value,
-                cache: *cache,
-            });
-            generator.put(op::Jump { target: end_block });
-
-            // NB: PutValue of an unresolvable reference throws a ReferenceError in strict mode code.
-            generator.bind_reachable_label(unresolvable_block);
-            let null = generator.add_constant_null();
-            generator.put(op::SetResolvedBinding {
-                environment: null,
-                identifier: *identifier,
-                src: value,
-            });
-            generator.put(op::Jump { target: end_block });
-
-            generator.bind_reachable_label(end_block);
-        }
-    }
+    // NB: PutValue of an unresolvable reference throws a ReferenceError in strict mode code.
+    generator.bind_label(unresolvable_block);
+    let null = generator.context.constants.add_null();
+    generator.put(op::SetResolvedBinding {
+        environment: null,
+        identifier,
+        src: value,
+    });
+    generator.bind_label(end_block);
 }

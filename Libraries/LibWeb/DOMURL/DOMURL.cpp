@@ -24,6 +24,7 @@ extern "C" {
 FlatPtr web_url_create_object_url_for_blob(FileAPI::Blob* blob);
 FlatPtr web_url_create_object_url_for_media_source(MediaSourceExtensions::MediaSource*);
 void web_url_revoke_object_url(FlatPtr raw_url);
+void web_url_resolve_a_blob_url(URL::FFI::RustUrl const* raw_url, void* resolved_url, void (*on_url)(void*, URL::FFI::RustUrl const*));
 }
 
 // https://w3c.github.io/FileAPI/#dfn-createObjectURL
@@ -62,7 +63,7 @@ extern "C" void web_url_revoke_object_url(FlatPtr raw_url)
     // NB: The browser process runs steps 3 to 7 over every process's entries. The steps below run them again here,
     //     for the entry this process created.
     auto& settings = HTML::current_settings_object();
-    Bindings::principal_host_defined_page(settings.realm()).client().page_did_remove_blob_url_entries(settings, { utf16_string_from_url_ascii(url_record->serialize()) });
+    settings.page().client().page_did_remove_blob_url_entries(settings, { utf16_string_from_url_ascii(url_record->serialize()) });
 
     // 3. Let entry be urlRecord’s blob URL entry.
     auto const& entry = url_record->blob_url_entry();
@@ -81,6 +82,15 @@ extern "C" void web_url_revoke_object_url(FlatPtr raw_url)
     // 7. Remove an entry from the Blob URL Store for url.
     // FIXME: Spec bug: https://github.com/w3c/FileAPI/issues/207, urlRecord should instead be passed through.
     FileAPI::remove_entry_from_blob_url_store(*url_record);
+}
+
+extern "C" void web_url_resolve_a_blob_url(URL::FFI::RustUrl const* raw_url, void* resolved_url, void (*on_url)(void*, URL::FFI::RustUrl const*))
+{
+    URL::URL url;
+    URL::URL::set_from_rust_callback(&url, raw_url);
+    url.set_blob_url_entry(FileAPI::resolve_a_blob_url(url));
+    auto rust_url = url.to_rust();
+    on_url(resolved_url, &rust_url);
 }
 
 // https://url.spec.whatwg.org/#concept-url-parser

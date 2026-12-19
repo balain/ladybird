@@ -13,7 +13,8 @@
 use std::env;
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+
+use ladybird_build_support::non_empty_environment_path;
 
 const ENDPOINTS: [&str; 4] = [
     "RequestClient",
@@ -29,11 +30,16 @@ const OUR_LIBRARIES: [&str; 3] = ["ak", "unicode", "url"];
 const THIRD_PARTY_LIBRARIES: [&str; 3] = ["curl", "sqlite3", "ssl"];
 
 /// The build directory that the crate is built in, such as Build/release, if it is built in one.
-fn find_build_directory(out_dir: &Path) -> Option<&Path> {
-    out_dir.ancestors().find(|directory| {
-        ["so", "dylib"]
-            .iter()
-            .any(|extension| directory.join(format!("lib/liblagom-ak.{extension}")).exists())
+fn find_build_directory(out_dir: &Path) -> Option<PathBuf> {
+    non_empty_environment_path("LADYBIRD_BUILD_DIRECTORY").or_else(|| {
+        out_dir
+            .ancestors()
+            .find(|directory| {
+                ["so", "dylib"]
+                    .iter()
+                    .any(|extension| directory.join(format!("lib/liblagom-ak.{extension}")).exists())
+            })
+            .map(Path::to_path_buf)
     })
 }
 
@@ -45,8 +51,10 @@ fn link_libraries_for_unit_tests(out_dir: &Path) {
         println!("cargo::rustc-link-arg=-Wl,-rpath,{}", directory.display());
     };
 
-    if let Some(build_directory) = build_directory {
-        link_directory(&build_directory.join("lib"));
+    if let Some(build_directory) = &build_directory {
+        link_directory(
+            &non_empty_environment_path("LADYBIRD_LIBRARY_DIRECTORY").unwrap_or_else(|| build_directory.join("lib")),
+        );
         // The build directory has the libraries that it does not take from the system here.
         let vcpkg_directories = std::fs::read_dir(build_directory.join("vcpkg_installed"));
         for triplet in vcpkg_directories.into_iter().flatten().flatten() {
@@ -82,33 +90,14 @@ fn link_libraries_for_unit_tests(out_dir: &Path) {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
-    let meta = manifest_dir.join("../../../Meta");
-    let generator = meta.join("Generators/generate_ipc_definitions.py");
-    println!("cargo:rerun-if-changed={}", generator.display());
-    // NB: The generator imports these from Meta/Utils.
-    for module in ["lexer.py", "utils.py"] {
-        println!("cargo:rerun-if-changed={}", meta.join("Utils").join(module).display());
-    }
-
-    println!("cargo:rerun-if-env-changed=PYTHON");
-    let python = env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
 
     link_libraries_for_unit_tests(&out_dir);
 
-    for endpoint in ENDPOINTS {
-        let definition = manifest_dir.join(format!("../{endpoint}.ipc"));
-        println!("cargo:rerun-if-changed={}", definition.display());
-        let status = Command::new(&python)
-            .arg(&generator)
-            .arg("--input")
-            .arg(&definition)
-            .arg("--rust-output")
-            .arg(out_dir.join(format!("{endpoint}Endpoint.rs")))
-            .status()?;
-        if !status.success() {
-            return Err(format!("IPC endpoint generation failed for {endpoint}").into());
-        }
-    }
-    Ok(())
+    ladybird_build_support::generate_ipc_rust_modules(ENDPOINTS.map(|endpoint| {
+        (
+            manifest_dir.join(format!("../{endpoint}.ipc")),
+            out_dir.join(format!("{endpoint}Endpoint.rs")),
+        )
+    }))
 }

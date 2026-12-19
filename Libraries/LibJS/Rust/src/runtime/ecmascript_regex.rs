@@ -7,12 +7,13 @@
 //! The compiled regular expressions of RegExp objects, which call the libregex_rust crate directly, where C++ code goes
 //! through the wrappers of Libraries/LibRegex/ECMAScriptRegex.cpp and RustRegex.cpp.
 
-use core::cell::RefCell;
+use core::cell::{Ref, RefCell};
 
 use ak::Utf16FlyString;
 use libregex_compiler::ast::Flags;
 use libregex_rust::regex::Regex;
 use libregex_rust::vm::VmResult;
+pub use libregex_rust::vm::{CompactMatchPair, MatchPair};
 
 use crate::utf16::Utf16View;
 
@@ -50,22 +51,12 @@ pub struct EcmaScriptNamedCaptureGroup {
     pub index: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MatchPair {
-    pub start: i32,
-    pub end: i32,
-}
-
-/// What rust_regex_find_all returns when the buffer it was given is too small for every match.
-const FIND_ALL_BUFFER_TOO_SMALL: i32 = -1;
-
-/// regex::ECMAScriptRegex. An exec leaves its captures in a buffer of the regex, which capture_slot() reads until the
-/// next exec.
+/// A compiled regular expression. An exec leaves its captures in a buffer that capture() reads until the next exec.
 pub struct EcmaScriptRegex {
     regex: Regex,
     named_groups: Vec<EcmaScriptNamedCaptureGroup>,
     capture_buffer: RefCell<Vec<i32>>,
-    find_all_buffer: RefCell<Vec<i32>>,
+    find_all_buffer: RefCell<Vec<CompactMatchPair>>,
 }
 
 impl EcmaScriptRegex {
@@ -106,7 +97,7 @@ impl EcmaScriptRegex {
     }
 
     /// Execute and fill internal capture buffer.
-    /// After a successful call, read results via capture_slot().
+    /// After a successful call, read results via capture().
     pub fn exec(&self, input: Utf16View<'_>, start_position: usize) -> MatchResult {
         let slots = self.total_groups() as usize * 2;
         let mut capture_buffer = self.capture_buffer.borrow_mut();
@@ -120,11 +111,20 @@ impl EcmaScriptRegex {
         MatchResult::from_vm_result(result)
     }
 
-    /// Read a capture slot from the internal buffer (after exec).
-    /// Even slots are start positions, odd slots are end positions.
-    /// Returns -1 for unmatched captures.
-    pub fn capture_slot(&self, slot: u32) -> i32 {
-        self.capture_buffer.borrow()[slot as usize]
+    /// Where capture group `group` of the last exec() matched, or nothing if it did not participate.
+    pub fn capture(&self, group: u32) -> Option<MatchPair> {
+        let capture_buffer = self.capture_buffer.borrow();
+        let first_slot = group as usize * 2;
+        let slots = capture_buffer.get(first_slot..first_slot + 2)?;
+        Some(MatchPair {
+            start: usize::try_from(slots[0]).ok()?,
+            end: usize::try_from(slots[1]).ok()?,
+        })
+    }
+
+    /// The whole match of the last exec(), which must have matched.
+    pub fn whole_match(&self) -> MatchPair {
+        self.capture(0).expect("a match captures group 0")
     }
 
     /// Test for a match without filling capture buffer.
@@ -155,44 +155,19 @@ impl EcmaScriptRegex {
         &self.named_groups
     }
 
-    /// Find all non-overlapping matches. Returns number of matches found, or a negative number when the step limit
-    /// was exceeded. A single search goes on at the next start position instead, and may still find a match, so
-    /// callers fall back to searching one match at a time.
-    /// Access results via find_all_match(i) after calling.
-    pub fn find_all(&self, input: Utf16View<'_>, start_position: usize) -> i32 {
-        let mut find_all_buffer = self.find_all_buffer.borrow_mut();
-        // Start with reasonable capacity; keep doubling until it fits.
-        if find_all_buffer.len() < 256 {
-            find_all_buffer.resize(256, 0);
-        }
-
-        loop {
-            let result = match input {
+    /// Find all non-overlapping matches, or nothing when the step limit was exceeded or a match is past u32 offsets.
+    pub fn find_all(&self, input: Utf16View<'_>, start_position: usize) -> Option<Ref<'_, [CompactMatchPair]>> {
+        {
+            let mut find_all_buffer = self.find_all_buffer.borrow_mut();
+            find_all_buffer.clear();
+            match input {
                 Utf16View::Ascii(bytes) | Utf16View::Latin1(bytes) => {
-                    self.regex
-                        .find_all_into_latin1(bytes, start_position, &mut find_all_buffer)
+                    self.regex.find_all_latin1(bytes, start_position, &mut find_all_buffer)
                 }
-                Utf16View::Utf16(code_units) => {
-                    self.regex
-                        .find_all_into(code_units, start_position, &mut find_all_buffer)
-                }
-            };
-            if result != FIND_ALL_BUFFER_TOO_SMALL {
-                return result;
+                Utf16View::Utf16(code_units) => self.regex.find_all(code_units, start_position, &mut find_all_buffer),
             }
-            let doubled_length = find_all_buffer.len() * 2;
-            find_all_buffer.resize(doubled_length, 0);
+            .ok()?;
         }
-    }
-
-    /// Get the i-th match from find_all results.
-    #[inline]
-    pub fn find_all_match(&self, index: i32) -> MatchPair {
-        let find_all_buffer = self.find_all_buffer.borrow();
-        let index = index as usize;
-        MatchPair {
-            start: find_all_buffer[index * 2],
-            end: find_all_buffer[index * 2 + 1],
-        }
+        Some(Ref::map(self.find_all_buffer.borrow(), Vec::as_slice))
     }
 }

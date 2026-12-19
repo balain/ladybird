@@ -102,6 +102,24 @@ macro_rules! tag_set {
 }
 pub(crate) use tag_set;
 
+/// Whether an `HtmlName` is one of the known tag names it is given, as in `tag_name_is_one_of!(name, "td", "th")`.
+/// NB: Every known tag name is a constant fly string, so this is a `match` on the raw word of the name.
+#[cfg(not(test))]
+macro_rules! tag_name_is_one_of {
+    ($name:expr, $($tag:tt),+ $(,)?) => {
+        matches!($name.raw_identity(), $($crate::known_names::tag_name_raw!($tag))|+)
+    };
+}
+
+// NB: Standalone Rust test binaries hold names as strings, which are compared by content.
+#[cfg(test)]
+macro_rules! tag_name_is_one_of {
+    ($name:expr, $($tag:tt),+ $(,)?) => {
+        $name.is_one_of(&[$($crate::known_names::tag_name!($tag)),+])
+    };
+}
+pub(crate) use tag_name_is_one_of;
+
 /// A single attribute on a start or end tag token.
 ///
 #[derive(Clone, Debug, Default)]
@@ -339,6 +357,18 @@ impl HtmlName {
         }
     }
 
+    /// The code units of the name.
+    pub fn to_utf16(&self) -> Vec<u16> {
+        #[cfg(not(test))]
+        {
+            self.0.to_utf16().into_owned()
+        }
+        #[cfg(test)]
+        {
+            self.0.encode_utf16().collect()
+        }
+    }
+
     pub fn is_one_of(&self, names: &[KnownName]) -> bool {
         #[cfg(not(test))]
         {
@@ -500,13 +530,6 @@ impl Token {
         Token {
             token_type: TokenType::Character,
             code_point,
-            ..Default::default()
-        }
-    }
-
-    pub fn new_eof() -> Self {
-        Token {
-            token_type: TokenType::EndOfFile,
             ..Default::default()
         }
     }

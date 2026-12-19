@@ -178,8 +178,10 @@ fn generate_stub<M: PortableMacroAssembler>(
             spare_bytes: ZoneVec::new_in(&zone),
             invalidation_points: ZoneVec::new_in(&zone),
             fused_probe_failure: None,
+            deferred_direct_calls: ZoneVec::new_in(&zone),
             deferred_allocations: ZoneVec::new_in(&zone),
             deferred_storage_growths: ZoneVec::new_in(&zone),
+            deferred_equality_calls: ZoneVec::new_in(&zone),
             absorbed_initializations: ZoneVec::new_in(&zone),
             inline_initializations: ZoneSet::new_in(&zone),
             // NB: The stub lowers no nodes.
@@ -296,7 +298,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             self.masm.store64(&at(cell, 8 * index), scratch);
         }
         let outside_the_cell = self.masm.new_label();
-        self.masm.load64(
+        self.masm.load32(
             scratch,
             &at(template, layout.call_environment_template_binding_values_offset),
         );
@@ -305,6 +307,22 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.add64(scratch, scratch, cell);
         self.masm
             .store64(&at(cell, layout.function_environment_binding_values), scratch);
+        // The low bits describe the slots in order. A final one bit marks the end.
+        let initialize = self.masm.new_label();
+        let undefined = self.masm.new_label();
+        let next = self.masm.new_label();
+        self.masm
+            .load32(heap, &at(template, layout.call_environment_template_initial_values));
+        self.masm.bind(initialize);
+        self.masm.branch_test64(Condition::NonZero, heap, 1, undefined);
+        self.masm.store_imm64(&at(scratch, 0), value::EMPTY);
+        self.masm.jump(next);
+        self.masm.bind(undefined);
+        self.masm.store_imm64(&at(scratch, 0), value::UNDEFINED);
+        self.masm.bind(next);
+        self.masm.add64_imm(scratch, scratch, 8);
+        self.masm.shr64_imm(heap, heap, 1);
+        self.masm.branch64_imm(Condition::NotEqual, heap, 1, initialize);
         self.masm.bind(outside_the_cell);
         // NB: The outer environment is the callee's environment, which stays
         //     compressed on the way.
@@ -434,13 +452,50 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             ecmascript_function,
         );
         if !construct && layout.object_flag_is_raw_native_function != 0 && runtime.raw_native_exception != 0 {
+            let not_native = self.masm.new_label();
             self.masm.branch_test32(
                 Condition::Zero,
                 temp,
                 u32::from(layout.object_flag_is_raw_native_function),
-                slow,
+                not_native,
             );
             self.emit_stub_native_call(slow, leave)?;
+            self.masm.bind(not_native);
+        }
+
+        // Binding only a receiver leaves the argument list intact. Use the ordinary ECMAScript
+        // call path for the target, including its realm and environment checks. A fallback still
+        // reads the original call from the caller's frame.
+        if !construct && layout.bound_function_class != 0 {
+            self.emit_load_class(temp, function_register);
+            self.masm
+                .branch64_imm(Condition::NotEqual, temp, layout.bound_function_class as i64, slow);
+            self.masm.load32(
+                temp,
+                &Address::new(function_register, layout.bound_function_argument_count as i32),
+            );
+            self.masm.branch32_imm(Condition::NotEqual, temp, 0, slow);
+            self.masm.load64(
+                receiver,
+                &Address::new(function_register, layout.bound_function_this as i32),
+            );
+            self.emit_load_compressed_cell(
+                function_register,
+                &Address::new(function_register, layout.bound_function_target as i32),
+            );
+            self.masm
+                .load16(temp, &Address::new(function_register, offsets.object_flags as i32));
+            self.masm.branch_test32(
+                Condition::Zero,
+                temp,
+                u32::from(layout.object_flag_is_ecmascript_function),
+                slow,
+            );
+            let this_local = self.stub_local(local::THIS);
+            self.masm.store64(&this_local, receiver);
+            let callee_local = self.stub_local(local::CALLEE);
+            self.box_cell_with_tag(temp, function_register, value::OBJECT_TAG);
+            self.masm.store64(&callee_local, temp);
         } else {
             self.masm.jump(slow);
         }
@@ -1139,8 +1194,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 displacement: layout.native_function_table_entry_function as i32,
             },
         );
-        self.masm.move64(registers[0], vm);
-        self.masm.call_register(scratch);
+        self.emit_raw_native_call(scratch);
         let [value_register, variant] = [M::RETURN_GPRS[0], M::RETURN_GPRS[1]];
         let threw = self.masm.new_label();
         self.masm.branch_test32(Condition::NonZero, variant, 0xFF, threw);

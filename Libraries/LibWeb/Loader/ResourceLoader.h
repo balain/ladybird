@@ -77,6 +77,10 @@ public:
     void prefetch_dns(GC::Ptr<DOM::Document>, URL::URL const&, URL::URL const& source_url);
     void preconnect(GC::Ptr<DOM::Document>, URL::URL const&, URL::URL const& source_url);
 
+    // Whether a speculative connection, lookup or prefetch may be made now, which it then counts as made.
+    static bool may_make_speculative_request();
+    static u64 speculative_requests_for_testing();
+
     static bool is_preloaded_hsts_host(String const& host);
 
     // Calls back with true when no RequestServer serves the key's requests.
@@ -121,6 +125,8 @@ public:
     [[nodiscard]] static NonnullRefPtr<PageNetworkLoader> create(Page&);
 
     virtual bool can_load() const override;
+    virtual bool content_blocking_enabled_for_url(Optional<URL::URL> const&) const override;
+    virtual void did_block_resource(URL::URL const&, Optional<Fetch::Infrastructure::Request::Destination> const&) override;
     virtual RefPtr<Fetch::Engine::NetworkTransportHandle> load(Fetch::Engine::NetworkLoadRequest&, OnHeadersReceived, OnDataReceived, OnCachedBodyAvailable, OnComplete, Requests::RequestClient::TransferLease) override;
 
 private:

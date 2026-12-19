@@ -10,19 +10,17 @@
 use core::ffi::c_void;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, GcRefCell, Object, Realm, Trace, Vm};
+use libjs_rust::api::{Gc, GcRefCell, Realm, Trace, Vm};
 
-use crate::bindings::conversions::ToJs;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
 use crate::bindings::interface::{
     Ref, Wrappable, allocate, cell_from_abi, with_temporary_execution_context_and_callbacks,
 };
-use crate::bindings::promise::{
-    TaskSource, WebIdlPromise, deferred_invoke, promise_realm, queue_a_global_task, reject_promise_with_exception,
-    resolve_promise,
-};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::promise::{TaskSource, deferred_invoke, queue_a_global_task};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::StoredPromise;
+use crate::bindings::{Exception, WebIdlResult};
 use crate::gamepad::gamepad::Gamepad;
 use crate::html::visibility_state::VisibilityState;
 use crate::platform::timer::CppTimer;
@@ -75,27 +73,24 @@ pub(crate) struct GamepadEffectParameters {
 
 #[derive(Clone, Trace)]
 struct HapticsCompletionSteps {
-    promise: WebIdlPromise,
-    queue_on: Option<Gc<Object>>,
+    promise: StoredPromise,
+    /// The realm of the global object to queue the task that resolves the promise on, if any.
+    queue_on: Option<Gc<Realm>>,
 }
 
-fn resolve_haptics_promise(vm: &Vm, promise: WebIdlPromise, result: GamepadHapticsResult) {
-    let realm = promise_realm(promise);
-    with_temporary_execution_context_and_callbacks(realm, || {
-        let result = Utf16String::from_ascii(result.as_str().as_bytes())
-            .to_js(&CallContext::new(vm, realm))
-            .expect("a string converts to a JS value");
-        resolve_promise(vm, promise, result);
+fn resolve_haptics_promise(vm: &Vm, promise: StoredPromise, result: GamepadHapticsResult) {
+    with_temporary_execution_context_and_callbacks(promise.realm(), || {
+        promise.resolve(vm, Utf16String::from_ascii(result.as_str().as_bytes()));
     });
 }
 
 impl HapticsCompletionSteps {
     fn run(self, vm: &Vm, result: GamepadHapticsResult) {
         match self.queue_on {
-            Some(global) => {
+            Some(global_realm) => {
                 queue_a_global_task(
                     vm,
-                    global,
+                    global_realm.global_object(),
                     TaskSource::Gamepad,
                     (self.promise, result),
                     |vm, (promise, result)| resolve_haptics_promise(vm, promise, result),
@@ -197,7 +192,7 @@ impl GamepadHapticActuator {
         gamepad_haptic_actuator
     }
 
-    pub(crate) fn effects(&self, _: &mut CallContext) -> WebIdlResult<Vec<GamepadHapticEffectType>> {
+    pub(crate) fn effects(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Vec<GamepadHapticEffectType>> {
         Ok(self.effects.clone())
     }
 
@@ -285,8 +280,8 @@ impl GamepadHapticActuator {
     // https://w3c.github.io/gamepad/#dom-gamepadhapticactuator-playeffect
     pub(crate) fn play_effect(
         this: &Ref<Self>,
-        cx: &mut CallContext,
-        promise: WebIdlPromise,
+        cx: &BrandedCallContext<'_>,
+        promise: StoredPromise,
         r#type: GamepadHapticEffectType,
         params: GamepadEffectParameters,
     ) -> WebIdlResult<()> {
@@ -294,7 +289,7 @@ impl GamepadHapticActuator {
 
         // 1. If params does not describe a valid effect of type type, return a promise rejected with a TypeError.
         if !Self::is_valid_effect(r#type, &params) {
-            reject_promise_with_exception(vm, promise, Exception::type_error("Invalid effect"));
+            promise.reject_with_exception(vm, Exception::type_error("Invalid effect"));
             return Ok(());
         }
 
@@ -302,9 +297,8 @@ impl GamepadHapticActuator {
         // 3. If document is null or document is not fully active or document's visibility state is "hidden", return a
         //    promise rejected with an "InvalidStateError" DOMException.
         if Self::current_document_is_hidden_or_inactive(vm) {
-            reject_promise_with_exception(
+            promise.reject_with_exception(
                 vm,
-                promise,
                 Exception::Dom(
                     "InvalidStateError",
                     Utf16String::from_utf8("Haptics are not allowed in a hidden document"),
@@ -316,9 +310,8 @@ impl GamepadHapticActuator {
         // 5. If this GamepadHapticActuator cannot play effects with type type, return a promise rejected with reason
         //    NotSupportedError.
         if !this.can_play_effect_with_type(r#type) {
-            reject_promise_with_exception(
+            promise.reject_with_exception(
                 vm,
-                promise,
                 Exception::Dom(
                     "NotSupportedError",
                     Utf16String::from_utf8("Gamepad does not support this effect"),
@@ -329,23 +322,22 @@ impl GamepadHapticActuator {
 
         let completion_steps = HapticsCompletionSteps {
             promise,
-            queue_on: Some(promise_realm(promise).global_object()),
+            queue_on: Some(promise.realm()),
         };
         Self::play_effect_with_completion_steps(*this, vm, r#type, params, completion_steps);
         Ok(())
     }
 
     // https://w3c.github.io/gamepad/#dom-gamepadhapticactuator-reset
-    pub(crate) fn reset(this: &Ref<Self>, cx: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
+    pub(crate) fn reset(this: &Ref<Self>, cx: &BrandedCallContext<'_>, promise: StoredPromise) -> WebIdlResult<()> {
         let vm = cx.vm();
 
         // 1. Let document be the current settings object's relevant global object's associated Document.
         // 2. If document is null or document is not fully active or document's visibility state is "hidden", return a
         //    promise rejected with an "InvalidStateError" DOMException.
         if Self::current_document_is_hidden_or_inactive(vm) {
-            reject_promise_with_exception(
+            promise.reject_with_exception(
                 vm,
-                promise,
                 Exception::Dom(
                     "InvalidStateError",
                     Utf16String::from_utf8("Haptics are not allowed in a hidden document"),

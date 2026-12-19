@@ -10,31 +10,90 @@ use core::cell::{Ref as CellRef, RefCell};
 use core::ffi::c_void;
 use core::ops::Deref;
 use core::ptr::NonNull;
+use std::rc::Rc;
 
 use ak::{Utf16String, Utf16StringUnits};
-use encoding_rs::UTF_8;
 use libjs_rust::api::{
-    ArrayBuffer, ArrayBufferShared, Gc, MarkedVec, Object, PrimitiveString, Realm, ThrowCompletionOr, Trace,
-    TypedArrayKind, Value, create_typed_array_on_buffer,
+    ArrayBuffer, ArrayBufferShared, Gc, MarkedVec, Object, Realm, ThrowCompletionOr, Trace, TypedArrayKind, Value, Vm,
+    create_typed_array_on_buffer,
 };
 
 use super::file::File;
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::{BufferSource, ToJs, UsvString};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, cell_from_abi, cell_if_abi, cell_into_abi};
-use crate::bindings::promise::{
-    ReactionSteps, WebIdlPromise, create_rejected_promise_from_exception, upon_fulfillment,
+use crate::bindings::environment_settings_object::settings_object_of_realm;
+use crate::bindings::interface::{
+    Inherits, Ref, Wrappable, allocate, cell_if_abi, cell_into_abi, with_temporary_execution_context_and_callbacks,
 };
+use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise, ToWorldValue, with_call_context};
 use crate::encoding::text_decoder_stream::TextDecoderStream;
+use crate::encoding::utf8;
+use crate::streams::algorithms::{CancelAlgorithm, PullAlgorithm};
 use crate::streams::readable_stream::ReadableStream;
 use crate::streams::readable_stream_default_reader::ReadableStreamDefaultReader;
 
 /// The result of get stream on a blob of the bytes in the realm, https://w3c.github.io/FileAPI/#blob-get-stream
 fn web_blob_get_stream_of(realm: Gc<Realm>, bytes: &[u8]) -> Ref<ReadableStream> {
-    // SAFETY: The realm is live, LibWeb copies the bytes, and it returns a new ReadableStream.
-    unsafe { cell_from_abi(web_blob_get_stream(realm.as_ptr().cast(), ak::Span::new(bytes))) }
+    let vm = Vm::of_this_thread();
+    // 1. Let stream be a new ReadableStream created in blob’s relevant Realm.
+    // NB: The realm may be that of another world than the main one, which the settings object does not tell apart.
+    let stream = allocate(vm, |_| ReadableStream::new(realm));
+
+    // 2. Set up stream with byte reading support.
+    with_call_context(vm, realm, |cx| {
+        ReadableStream::set_up_with_byte_reading_support(
+            stream,
+            cx,
+            PullAlgorithm::WithByteReadingSupport(None),
+            CancelAlgorithm::ReturnsResolvedUndefined,
+            0.0,
+        );
+    });
+
+    // FIXME: 3. Run the following steps in parallel:
+    //    1. While not all bytes of blob have been read:
+    //       NOTE: for simplicity the chunk is the entire buffer for now.
+    //       1. Let bytes be the byte sequence that results from reading a chunk from blob, or failure if a chunk cannot
+    //          be read.
+    let bytes = ChunkBytes(Rc::from(bytes));
+
+    //       2. Queue a global task on the file reading task source given blob’s relevant global object to perform the
+    //          following steps:
+    // NB: The global object is that of the principal realm, whose settings object the steps run with.
+    let settings_realm = settings_object_of_realm(vm, realm).realm();
+    queue_a_global_task(
+        vm,
+        settings_realm.global_object(),
+        TaskSource::FileReading,
+        (stream, bytes, settings_realm),
+        |vm, (stream, bytes, settings_realm)| {
+            with_temporary_execution_context_and_callbacks(settings_realm, || {
+                // 1. If bytes is failure, then error stream with a failure reason and abort these steps.
+                // 2. Let chunk be a new Uint8Array wrapping an ArrayBuffer containing bytes. If creating the
+                //    ArrayBuffer throws an exception, then error stream with that exception and abort these steps.
+                // 3. Enqueue chunk in stream.
+                // NB: The stream enqueues a chunk of the bytes, and errors itself with what that throws.
+                if !ReadableStream::enqueue_native_bytes_or_error(stream, vm, &bytes.0) {
+                    return;
+                }
+
+                // FIXME: Spec bug: https://github.com/w3c/FileAPI/issues/206
+                //
+                // We need to close the stream so that the stream will finish reading.
+                ReadableStream::close(stream, vm);
+            });
+        },
+    );
+
+    // 4. Return stream.
+    stream
 }
+
+/// The bytes of a chunk of a blob, which the task that enqueues them captures without copying them.
+#[derive(Clone, Trace)]
+struct ChunkBytes(#[gc(untraced)] Rc<[u8]>);
 
 /// The ArrayBuffer that reading all bytes fulfills its promise with.
 fn array_buffer_of(value: Value) -> Gc<ArrayBuffer> {
@@ -46,7 +105,9 @@ fn array_buffer_of(value: Value) -> Gc<ArrayBuffer> {
 
 unsafe extern "C" {
     fn web_blob_bytes_destroy(owner: *mut c_void);
-    fn web_blob_get_stream(realm: *mut c_void, bytes: ak::Span<'_, u8>) -> *mut c_void;
+    fn web_blob_bytes_to_immutable(owner: *const c_void, bytes: ak::Span<'_, u8>) -> *mut c_void;
+    fn web_blob_bytes_contents(owner: *const c_void, out_length: &mut usize) -> *const u8;
+    fn web_blob_bytes_holder_count(owner: *const c_void) -> usize;
 }
 
 /// The enumeration EndingType of FileAPI/Blob.idl.
@@ -85,7 +146,7 @@ impl Deref for AnyBlob {
 
 /// https://webidl.spec.whatwg.org/#js-interface
 impl ToJs for AnyBlob {
-    fn to_js(self, cx: &CallContext) -> ThrowCompletionOr<Value> {
+    fn to_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {
         match self {
             Self::Blob(blob) => blob.to_js(cx),
             Self::File(file) => file.to_js(cx),
@@ -154,9 +215,33 @@ impl ForeignBytes {
         }
     }
 
+    /// # Safety
+    ///
+    /// `owner` must be an owner that C++ hands over, which nothing else destroys.
+    unsafe fn from_owner(owner: NonNull<c_void>) -> Self {
+        let mut length = 0;
+        // SAFETY: The caller hands over a live owner.
+        let data = unsafe { web_blob_bytes_contents(owner.as_ptr(), &mut length) };
+        Self { owner, data, length }
+    }
+
     fn as_slice(&self) -> &[u8] {
         // SAFETY: The owner keeps the bytes alive and unchanged for as long as it lives.
         unsafe { ak::slice_from_raw_parts(self.data, self.length) }
+    }
+
+    /// How many hold the storage of the bytes, this one included.
+    fn holder_count(&self) -> usize {
+        // SAFETY: The owner is live, and nothing changes what it holds.
+        unsafe { web_blob_bytes_holder_count(self.owner.as_ptr()) }.max(1)
+    }
+
+    /// A new owner of the bytes as immutable bytes, which may be the same storage, or None if they cannot be allocated.
+    fn to_immutable(owner: *const c_void, bytes: &[u8]) -> Option<Self> {
+        // SAFETY: The owner, if there is one, is live, and the call borrows the bytes and hands over a new owner.
+        let owner = NonNull::new(unsafe { web_blob_bytes_to_immutable(owner, ak::Span::new(bytes)) })?;
+        // SAFETY: C++ hands the owner over.
+        Some(unsafe { Self::from_owner(owner) })
     }
 }
 
@@ -182,6 +267,41 @@ impl ByteSequence {
     }
 }
 
+/// Immutable bytes of a Blob that a message carries to the Blobs it creates, which any thread can own.
+pub(crate) struct SharedBytes(ForeignBytes);
+
+// SAFETY: The owner holds a Core::ImmutableBytes, whose storage nothing writes and whose holders are counted atomically,
+//         so any thread can read and destroy it.
+unsafe impl Send for SharedBytes {}
+
+impl SharedBytes {
+    /// Immutable bytes with a copy of the bytes, as a message from another process brings them, or None if they cannot
+    /// be allocated.
+    pub(crate) fn copy_of(bytes: &[u8]) -> Option<Self> {
+        ForeignBytes::to_immutable(core::ptr::null(), bytes).map(Self)
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    /// The owner of the bytes, which the caller hands over to C++.
+    pub(crate) fn into_owner(self) -> *mut c_void {
+        let owner = self.0.owner.as_ptr();
+        core::mem::forget(self);
+        owner
+    }
+
+    /// # Safety
+    ///
+    /// `owner` must be the owner of immutable bytes that C++ hands over, which nothing else destroys.
+    pub(crate) unsafe fn from_owner(owner: *mut c_void) -> Self {
+        let owner = NonNull::new(owner).expect("C++ hands over the owner of the bytes");
+        // SAFETY: The caller hands the owner over.
+        Self(unsafe { ForeignBytes::from_owner(owner) })
+    }
+}
+
 #[derive(Trace)]
 pub(crate) struct Blob {
     // https://w3c.github.io/FileAPI/#dfn-byte-sequence
@@ -196,13 +316,23 @@ pub(crate) struct Blob {
 
 impl Wrappable for Blob {
     const OWNS_EXTERNAL_MEMORY: bool = true;
-    const COUNTS_EXTERNAL_MEMORY_WHEN_ALLOCATED: bool = true;
 
+    // Each holder of bytes that several share reports its share, so that together they report the bytes once.
     fn external_memory_size(&self) -> usize {
         match &*self.byte_sequence.borrow() {
             ByteSequence::Owned(bytes) => bytes.capacity(),
-            ByteSequence::Foreign(bytes) => bytes.as_slice().len(),
+            ByteSequence::Foreign(bytes) => bytes.as_slice().len() / bytes.holder_count(),
         }
+    }
+
+    // Bytes that something else already holds were not made with the Blob, so allocating it frees none of them.
+    fn external_memory_size_when_allocated(&self) -> usize {
+        if let ByteSequence::Foreign(bytes) = &*self.byte_sequence.borrow()
+            && bytes.holder_count() > 1
+        {
+            return 0;
+        }
+        self.external_memory_size()
     }
 }
 
@@ -401,7 +531,7 @@ impl Blob {
 
     // https://w3c.github.io/FileAPI/#ref-for-dom-blob-blob
     pub(crate) fn construct(
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         blob_parts: Option<MarkedVec<'_, BlobPart>>,
         options: BlobPropertyBag,
     ) -> WebIdlResult<Self> {
@@ -426,19 +556,19 @@ impl Blob {
     }
 
     // https://w3c.github.io/FileAPI/#dfn-size
-    pub(crate) fn size(&self, _: &mut CallContext) -> WebIdlResult<u64> {
+    pub(crate) fn size(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u64> {
         Ok(self.raw_bytes().len() as u64)
     }
 
     // https://w3c.github.io/FileAPI/#dfn-type
-    pub(crate) fn r#type(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn r#type(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.r#type.clone())
     }
 
     // https://w3c.github.io/FileAPI/#dfn-slice
     pub(crate) fn slice(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         start: Option<i64>,
         end: Option<i64>,
         content_type: Option<Utf16String>,
@@ -512,46 +642,42 @@ impl Blob {
         )
     }
 
+    /// The result of get stream on the blob, in the realm, https://w3c.github.io/FileAPI/#blob-get-stream
+    pub(crate) fn get_stream(&self, realm: Gc<Realm>) -> Ref<ReadableStream> {
+        web_blob_get_stream_of(realm, &self.raw_bytes())
+    }
+
     // https://w3c.github.io/FileAPI/#dom-blob-stream
-    pub(crate) fn stream(&self, cx: &mut CallContext) -> WebIdlResult<Ref<ReadableStream>> {
+    pub(crate) fn stream(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<ReadableStream>> {
         // The stream() method, when invoked, must return the result of calling get stream on this.
         Ok(web_blob_get_stream_of(cx.realm(), &self.raw_bytes()))
     }
 
     // https://w3c.github.io/FileAPI/#dom-blob-text
-    pub(crate) fn text(&self, cx: &mut CallContext) -> WebIdlResult<WebIdlPromise> {
-        Ok(self.read_all_bytes_then(cx, |cx, _, bytes| {
+    pub(crate) fn text<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Promise<'w>> {
+        Ok(self.read_all_bytes_then(cx, |cx, (), bytes| {
             // NB: UTF-8 decode the bytes.
-            let bytes = array_buffer_of(bytes);
+            let bytes = array_buffer_of(bytes.raw());
             // SAFETY: Decoding the bytes neither runs script nor allocates a cell.
-            let text = unsafe {
-                BufferSource::ArrayBuffer(bytes).with_bytes(|bytes| {
-                    let (text, _) = UTF_8.decode_with_bom_removal(bytes);
-                    Utf16String::from_utf8(&text)
-                })
-            };
-            Ok(Value::from_string(PrimitiveString::create(cx.vm(), text)))
+            let text = unsafe { BufferSource::ArrayBuffer(bytes).with_bytes(utf8::decode_for_js) }?;
+            Ok(text.to_js(cx)?.to_world_value(cx))
         }))
     }
 
     // https://w3c.github.io/FileAPI/#dom-blob-arraybuffer
-    pub(crate) fn array_buffer(&self, cx: &mut CallContext) -> WebIdlResult<WebIdlPromise> {
-        Ok(self.read_all_bytes_then(cx, |cx, realm, bytes| {
+    pub(crate) fn array_buffer<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Promise<'w>> {
+        Ok(self.read_all_bytes_then(cx, |cx, (), bytes| {
             // NB: Return a new ArrayBuffer of the bytes.
-            let bytes = array_buffer_of(bytes);
+            let bytes = array_buffer_of(bytes.raw());
             // SAFETY: Copying the bytes neither runs script nor allocates a cell.
             let copy = unsafe { BufferSource::ArrayBuffer(bytes).with_bytes(<[u8]>::to_vec) };
-            Ok(Value::from_object(ArrayBuffer::create_from_bytes(
-                cx.vm(),
-                realm,
-                &copy,
-                ArrayBufferShared::No,
-            )))
+            let copy = ArrayBuffer::create_from_bytes(cx.vm(), cx.realm(), &copy, ArrayBufferShared::No);
+            Ok(Value::from_object(copy.upcast::<Object>()).to_world_value(cx))
         }))
     }
 
     // https://w3c.github.io/FileAPI/#dom-blob-textstream
-    pub(crate) fn text_stream(&self, cx: &mut CallContext) -> WebIdlResult<Ref<ReadableStream>> {
+    pub(crate) fn text_stream(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<ReadableStream>> {
         // 1. Let stream be the result of calling get stream on this.
         let stream = self.stream(cx)?;
 
@@ -572,20 +698,28 @@ impl Blob {
     }
 
     // https://w3c.github.io/FileAPI/#dom-blob-bytes
-    pub(crate) fn bytes(&self, cx: &mut CallContext) -> WebIdlResult<WebIdlPromise> {
-        Ok(self.read_all_bytes_then(cx, |cx, realm, bytes| {
+    pub(crate) fn bytes<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Promise<'w>> {
+        Ok(self.read_all_bytes_then(cx, |cx, (), bytes| {
             // NB: Return a new Uint8Array over the bytes.
-            let bytes = array_buffer_of(bytes);
-            let typed_array =
-                create_typed_array_on_buffer(cx.vm(), realm, TypedArrayKind::Uint8Array, bytes.byte_length(), bytes);
-            Ok(Value::from_object(typed_array.upcast::<Object>()))
+            let bytes = array_buffer_of(bytes.raw());
+            let typed_array = create_typed_array_on_buffer(
+                cx.vm(),
+                cx.realm(),
+                TypedArrayKind::Uint8Array,
+                bytes.byte_length(),
+                bytes,
+            );
+            Ok(Value::from_object(typed_array.upcast::<Object>()).to_world_value(cx))
         }))
     }
 
     /// Reads all bytes of a new stream of the blob, and returns the promise of transforming the promise of reading
-    /// them, which is fulfilled with an ArrayBuffer of the bytes, by the fulfillment handler, which is given the realm
-    /// of the call.
-    fn read_all_bytes_then(&self, cx: &mut CallContext, handler: ReactionSteps<Gc<Realm>>) -> WebIdlPromise {
+    /// them, which is fulfilled with an ArrayBuffer of the bytes, by the fulfillment handler.
+    fn read_all_bytes_then<'w>(
+        &self,
+        cx: &BrandedCallContext<'w>,
+        handler: world::ReactionSteps<()>,
+    ) -> world::Promise<'w> {
         let (vm, realm) = (cx.vm(), cx.realm());
 
         // NB: Get a stream of the blob, and a reader for it.
@@ -593,12 +727,14 @@ impl Blob {
         let reader = match ReadableStream::get_a_reader(stream, vm) {
             Ok(reader) => reader,
             // NB: If getting the reader throws, return a promise rejected with the exception.
-            Err(exception) => return create_rejected_promise_from_exception(vm, realm, exception),
+            Err(exception) => return StoredPromise::create_rejected_with_exception(vm, realm, exception).load(cx),
         };
 
-        // NB: Read all bytes from the reader, and transform the promise by the fulfillment handler.
+        // NB: Read all bytes from the reader, and transform the promise by the fulfillment handler. The stream, its
+        //     reader and the promise of reading are of the realm of the call, so the handler runs in that realm and
+        //     creates the result there, and the promise that this returns is of the world of the call.
         let promise = ReadableStreamDefaultReader::read_all_bytes_deprecated(vm, reader);
-        upon_fulfillment(vm, promise, realm, handler)
+        promise.react(vm, (), Some(handler), None).load(cx)
     }
 
     pub(crate) fn serialize(&self, serialized: &mut SerializationWriter) {
@@ -609,6 +745,16 @@ impl Blob {
         serialized.write_utf16_string(&self.r#type);
 
         // 2. Set serialized.[[ByteSequence]] to value’s underlying byte sequence.
+        // NB: A message hands the Blobs it creates in this process the same immutable bytes. Its routes out of the
+        //     process copy them.
+        if !serialized.is_for_storage() {
+            let shared_bytes = serialized.shares_bytes().then(|| self.share_bytes()).flatten();
+            serialized.write_bool(shared_bytes.is_some());
+            if let Some(shared_bytes) = shared_bytes {
+                serialized.write_shared_bytes(shared_bytes);
+                return;
+            }
+        }
         serialized.write_bytes(&self.raw_bytes());
     }
 
@@ -620,14 +766,38 @@ impl Blob {
         let r#type = serialized.read_utf16_string()?;
 
         // 2. Set value’s underlying byte sequence to serialized.[[ByteSequence]].
+        if !serialized.is_for_storage() && serialized.read_bool()? {
+            let shared_bytes = serialized.read_shared_bytes()?;
+            return Ok(Self {
+                byte_sequence: RefCell::new(ByteSequence::Foreign(shared_bytes.0)),
+                r#type,
+            });
+        }
         Ok(Self::new(serialized.read_bytes()?, r#type))
+    }
+
+    /// Immutable bytes with the contents of the Blob, which it refers to from then on, for a message to share. None if
+    /// they cannot be allocated.
+    fn share_bytes(&self) -> Option<SharedBytes> {
+        let mut byte_sequence = self.byte_sequence.borrow_mut();
+        let owner = match &*byte_sequence {
+            ByteSequence::Owned(_) => core::ptr::null(),
+            ByteSequence::Foreign(bytes) => bytes.owner.as_ptr().cast_const(),
+        };
+        let immutable_bytes = ForeignBytes::to_immutable(owner, byte_sequence.as_slice())?;
+        let shared_bytes = SharedBytes(ForeignBytes::to_immutable(
+            immutable_bytes.owner.as_ptr(),
+            immutable_bytes.as_slice(),
+        )?);
+        *byte_sequence = ByteSequence::Foreign(immutable_bytes);
+        Some(shared_bytes)
     }
 }
 
 impl Serializable for Blob {
     fn serialization_steps(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         serialized: &mut SerializationWriter,
         _for_storage: bool,
     ) -> WebIdlResult<()> {
@@ -635,7 +805,7 @@ impl Serializable for Blob {
         Ok(())
     }
 
-    fn deserialization_steps(_: &mut CallContext, serialized: &mut SerializationReader) -> WebIdlResult<Self> {
+    fn deserialization_steps(_: &BrandedCallContext<'_>, serialized: &mut SerializationReader) -> WebIdlResult<Self> {
         Self::deserialize(serialized)
     }
 }

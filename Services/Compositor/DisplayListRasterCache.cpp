@@ -13,14 +13,12 @@
 #include <Compositor/SkiaBackendContext.h>
 #include <Compositor/SkiaUtils.h>
 #include <Compositor/VideoFrameSkia.h>
-#include <LibCompositing/DisplayList/DisplayListCommand.h>
+#include <LibCompositing/DisplayList/DisplayListCommandsGenerated.h>
 #include <LibCompositing/DisplayList/DisplayListResources.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/ColorSpace.h>
 #include <LibGfx/Font/Font.h>
 #include <LibGfx/YUVData.h>
-#include <LibMediaCodecs/VideoFrame.h>
-#include <LibMediaCodecs/VideoSurface.h>
 
 #include <core/SkFont.h>
 #include <core/SkImage.h>
@@ -82,62 +80,10 @@ struct DisplayListRasterCache::VideoSinkImage {
     u64 frame_id { 0 };
     // Drawing is recorded here but read by the GPU afterwards, so the frame stays held, and its surface's pixels
     // with it, until a different frame is drawn in its place.
-    RefPtr<Media::VideoFrame const> drawn_frame;
+    Optional<RetainedVideoFrame> drawn_frame;
     RefPtr<Gfx::SkiaBackendContext> skia_backend_context;
     sk_sp<SkImage> image;
     Gfx::IntSize visible_size;
-};
-
-struct DisplayListRasterCache::RepeatedTileRaster {
-    AK_ALLOC_WITH_KMALLOC;
-
-    RepeatedTileRaster(Gfx::IntSize tile_size, RefPtr<Gfx::SkiaBackendContext> skia_backend_context, sk_sp<SkImage> image)
-        : tile_size(tile_size)
-        , skia_backend_context(move(skia_backend_context))
-        , image(move(image))
-    {
-    }
-
-    size_t byte_size() const { return static_cast<size_t>(tile_size.width()) * tile_size.height() * 4; }
-
-    Gfx::IntSize tile_size;
-    RefPtr<Gfx::SkiaBackendContext> skia_backend_context;
-    sk_sp<SkImage> image;
-    MonotonicTime last_used { MonotonicTime::now() };
-};
-
-struct DisplayListRasterCache::VectorImageRasters {
-    AK_ALLOC_WITH_KMALLOC;
-
-    explicit VectorImageRasters(RefPtr<Gfx::SkiaBackendContext> skia_backend_context)
-        : skia_backend_context(move(skia_backend_context))
-    {
-    }
-
-    struct Raster {
-        int raster_scale { 1 };
-        Gfx::IntRect rect_in_raster_pixels;
-        sk_sp<SkImage> image;
-        MonotonicTime last_used { MonotonicTime::now() };
-
-        size_t byte_size() const { return static_cast<size_t>(rect_in_raster_pixels.width()) * rect_in_raster_pixels.height() * 4; }
-    };
-
-    size_t total_byte_size() const
-    {
-        size_t total = 0;
-        for (auto const& raster : rasters)
-            total += raster.byte_size();
-        return total;
-    }
-
-    RefPtr<Gfx::SkiaBackendContext> skia_backend_context;
-
-    // The same image can be painted at several places in one frame (repeated SVG images, atlas-style images
-    // painted in many small slices), each with its own visible sub-rectangle, so a single image keeps a
-    // bounded set of rasters, most recently used first.
-    static constexpr size_t max_rasters = 32;
-    Vector<Raster> rasters;
 };
 
 struct DisplayListRasterCache::TextBlob {
@@ -193,6 +139,14 @@ void DisplayListRasterCache::forget_image_frames(ReadonlySpan<u64> image_frame_i
         m_layer_image_filter_cache = nullptr;
     for (auto id : image_frame_ids)
         m_image_frame_images.remove(id);
+}
+
+void DisplayListRasterCache::forget_images_of_image_frames()
+{
+    // Filters retain the images of the image frames that they were made with.
+    if (!m_image_frame_images.is_empty())
+        m_layer_image_filter_cache = nullptr;
+    m_image_frame_images.clear();
 }
 
 DisplayListRasterCache::LayerImageFilterCache& DisplayListRasterCache::ensure_layer_image_filter_cache()
@@ -288,22 +242,7 @@ void DisplayListRasterCache::forget_video_sink(Media::VideoSinkHandle handle)
     m_video_sink_images.remove(handle.value());
 }
 
-void DisplayListRasterCache::forget_vector_images_other_than(ReadonlySpan<u64> drawn_vector_image_ids)
-{
-    if (m_vector_image_rasters.is_empty())
-        return;
-    HashTable<u64> drawn;
-    for (auto id : drawn_vector_image_ids)
-        drawn.set(id);
-    m_vector_image_rasters.remove_all_matching([&](auto id, auto const& rasters) {
-        if (drawn.contains(id))
-            return false;
-        m_vector_image_raster_cache_bytes -= rasters->total_byte_size();
-        return true;
-    });
-}
-
-sk_sp<SkImage> DisplayListRasterCache::image_for_video_sink(Media::VideoSinkHandle handle, Media::VideoFrame const& frame, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context, Gfx::IntSize& visible_size)
+sk_sp<SkImage> DisplayListRasterCache::image_for_video_sink(Media::VideoSinkHandle handle, RetainedVideoFrame const& frame, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context, Gfx::IntSize& visible_size)
 {
     auto& cached_image = *m_video_sink_images.ensure(handle.value(), [] { return make<VideoSinkImage>(); });
     auto cached_image_matches = [&] {
@@ -311,7 +250,7 @@ sk_sp<SkImage> DisplayListRasterCache::image_for_video_sink(Media::VideoSinkHand
             return false;
         if (cached_image.skia_backend_context != skia_backend_context)
             return false;
-        return cached_image.frame_id == frame.id();
+        return cached_image.frame_id == frame.view().id;
     }();
     if (cached_image_matches) {
         cached_image.drawn_frame = frame;
@@ -319,161 +258,16 @@ sk_sp<SkImage> DisplayListRasterCache::image_for_video_sink(Media::VideoSinkHand
         return cached_image.image;
     }
 
-    auto image = sk_image_from_video_frame(frame, skia_backend_context);
+    auto image = sk_image_from_video_frame(frame.view(), skia_backend_context);
     if (!image)
         return nullptr;
 
-    cached_image.frame_id = frame.id();
+    cached_image.frame_id = frame.view().id;
     cached_image.drawn_frame = frame;
     cached_image.skia_backend_context = skia_backend_context;
     cached_image.image = image;
-    cached_image.visible_size = frame.size().to_type<int>();
+    cached_image.visible_size = size_of(frame.view());
     visible_size = cached_image.visible_size;
-    return image;
-}
-
-sk_sp<SkImage> DisplayListRasterCache::repeated_tile_raster(u64 tile_key, Gfx::IntSize tile_size, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context)
-{
-    auto cached_raster = m_repeated_tile_rasters.find(tile_key);
-    if (cached_raster == m_repeated_tile_rasters.end())
-        return nullptr;
-
-    auto& raster = *cached_raster->value;
-    if (raster.tile_size != tile_size)
-        return nullptr;
-    if (raster.skia_backend_context.ptr() != skia_backend_context.ptr())
-        return nullptr;
-
-    raster.last_used = MonotonicTime::now();
-    return raster.image;
-}
-
-void DisplayListRasterCache::add_repeated_tile_raster(u64 tile_key, Gfx::IntSize tile_size, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context, sk_sp<SkImage> image)
-{
-    // When the budget is exceeded, evict the rasters that no recent frame drew. If the tiles in use still leave no
-    // room, skip caching this one instead of evicting tiles in use, so that tiles that one frame draws together do not
-    // evict each other and get rebuilt on every frame. Sweeps happen at most once per idle duration, so a working set
-    // that overflows the budget does not rescan the cache for every tile it skips.
-    constexpr size_t max_repeated_tile_raster_bytes = 32 * MiB;
-    constexpr auto repeated_tile_raster_idle_duration = AK::Duration::from_milliseconds(250);
-    if (auto existing = m_repeated_tile_rasters.take(tile_key); existing.has_value())
-        m_repeated_tile_raster_bytes -= (*existing)->byte_size();
-    auto raster = make<RepeatedTileRaster>(tile_size, skia_backend_context, move(image));
-    if (m_repeated_tile_raster_bytes + raster->byte_size() > max_repeated_tile_raster_bytes) {
-        auto now = MonotonicTime::now();
-        if (now - m_repeated_tile_raster_cache_sweep_time < repeated_tile_raster_idle_duration)
-            return;
-        m_repeated_tile_raster_cache_sweep_time = now;
-        m_repeated_tile_rasters.remove_all_matching([&](auto, auto const& cached_raster) {
-            if (now - cached_raster->last_used < repeated_tile_raster_idle_duration)
-                return false;
-            m_repeated_tile_raster_bytes -= cached_raster->byte_size();
-            return true;
-        });
-        if (m_repeated_tile_raster_bytes + raster->byte_size() > max_repeated_tile_raster_bytes)
-            return;
-    }
-    m_repeated_tile_raster_bytes += raster->byte_size();
-    m_repeated_tile_rasters.set(tile_key, move(raster));
-}
-
-sk_sp<SkImage> DisplayListRasterCache::vector_image_raster(DisplayListResourceId id, int raster_scale, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context, Gfx::IntRect visible_rect_in_raster_pixels, Gfx::IntRect& raster_rect_in_raster_pixels)
-{
-    auto cached_rasters = m_vector_image_rasters.find(id.value());
-    if (cached_rasters == m_vector_image_rasters.end())
-        return nullptr;
-
-    auto& rasters = *cached_rasters->value;
-    if (rasters.skia_backend_context.ptr() != skia_backend_context.ptr())
-        return nullptr;
-
-    for (size_t i = 0; i < rasters.rasters.size(); ++i) {
-        if (rasters.rasters[i].raster_scale != raster_scale || !rasters.rasters[i].rect_in_raster_pixels.contains(visible_rect_in_raster_pixels))
-            continue;
-        if (i != 0) {
-            auto raster = move(rasters.rasters[i]);
-            rasters.rasters.remove(i);
-            rasters.rasters.prepend(move(raster));
-        }
-        rasters.rasters.first().last_used = MonotonicTime::now();
-        raster_rect_in_raster_pixels = rasters.rasters.first().rect_in_raster_pixels;
-        return rasters.rasters.first().image;
-    }
-    return {};
-}
-
-bool DisplayListRasterCache::has_rasterized_vector_image(DisplayListResourceId id, int raster_scale) const
-{
-    auto cached_rasters = m_vector_image_rasters.find(id.value());
-    if (cached_rasters == m_vector_image_rasters.end())
-        return false;
-    return cached_rasters->value->rasters.contains([&](auto const& raster) { return raster.raster_scale == raster_scale; });
-}
-
-bool DisplayListRasterCache::reserve_vector_image_raster(DisplayListResourceId id, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context, Gfx::IntRect rect_in_raster_pixels)
-{
-    auto& rasters = *m_vector_image_rasters.ensure(id.value(), [&] {
-        return make<VectorImageRasters>(skia_backend_context);
-    });
-
-    if (rasters.skia_backend_context.ptr() != skia_backend_context.ptr()) {
-        m_vector_image_raster_cache_bytes -= rasters.total_byte_size();
-        rasters.rasters.clear();
-        rasters.skia_backend_context = skia_backend_context;
-    }
-
-    // When the budget is exceeded, evict rasters that are not part of the active working set (not used
-    // recently). If everything is recently used, the live working set genuinely exceeds the budget; then skip
-    // caching this raster instead of evicting hot entries, so an oversized page degrades to direct replay for
-    // the overflow instead of thrashing the whole cache. Sweeps happen at most once per idle duration, so a
-    // working set that overflows the budget does not rescan the cache for every image it skips.
-    constexpr size_t max_vector_image_raster_cache_bytes = 64 * MiB;
-    constexpr auto vector_image_raster_idle_duration = AK::Duration::from_milliseconds(250);
-    auto raster_bytes = static_cast<size_t>(rect_in_raster_pixels.width()) * rect_in_raster_pixels.height() * 4;
-    auto fits_in_budget = [&] {
-        return m_vector_image_raster_cache_bytes + m_vector_image_raster_cache_reserved_bytes + raster_bytes <= max_vector_image_raster_cache_bytes;
-    };
-    if (!fits_in_budget()) {
-        auto now = MonotonicTime::now();
-        if (now - m_vector_image_raster_cache_sweep_time < vector_image_raster_idle_duration)
-            return false;
-        m_vector_image_raster_cache_sweep_time = now;
-        for (auto& it : m_vector_image_rasters) {
-            it.value->rasters.remove_all_matching([&](auto const& raster) {
-                if (now - raster.last_used < vector_image_raster_idle_duration)
-                    return false;
-                m_vector_image_raster_cache_bytes -= raster.byte_size();
-                return true;
-            });
-        }
-        if (!fits_in_budget())
-            return false;
-    }
-
-    // Reserve before rasterizing: the records of an image can create other cached rasters while they are painted.
-    m_vector_image_raster_cache_reserved_bytes += raster_bytes;
-    return true;
-}
-
-sk_sp<SkImage> DisplayListRasterCache::finish_vector_image_raster(DisplayListResourceId id, int raster_scale, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context, Gfx::IntRect rect_in_raster_pixels, sk_sp<SkImage> image)
-{
-    auto raster_bytes = static_cast<size_t>(rect_in_raster_pixels.width()) * rect_in_raster_pixels.height() * 4;
-    m_vector_image_raster_cache_reserved_bytes -= raster_bytes;
-    if (!image)
-        return {};
-
-    auto& rasters = *m_vector_image_rasters.ensure(id.value(), [&] {
-        return make<VectorImageRasters>(skia_backend_context);
-    });
-    if (rasters.skia_backend_context.ptr() != skia_backend_context.ptr()) {
-        m_vector_image_raster_cache_bytes -= rasters.total_byte_size();
-        rasters.rasters.clear();
-        rasters.skia_backend_context = skia_backend_context;
-    }
-    if (rasters.rasters.size() == VectorImageRasters::max_rasters)
-        m_vector_image_raster_cache_bytes -= rasters.rasters.take_last().byte_size();
-    rasters.rasters.prepend({ raster_scale, rect_in_raster_pixels, image });
-    m_vector_image_raster_cache_bytes += raster_bytes;
     return image;
 }
 

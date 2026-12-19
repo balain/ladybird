@@ -184,6 +184,27 @@ struct RetainedContainerStyleContext<'a> {
     tree_counting: Option<(u64, u64)>,
 }
 
+/// Whether the value of a `style()` feature reads the attributes of the container.
+fn style_feature_reads_attributes(feature: &crate::css::parser::query_parser::StyleFeature) -> bool {
+    use crate::css::parser::arbitrary_substitution::contains_attr_function;
+    use crate::css::parser::query_parser::{StyleFeature, StyleRangeValue};
+    let range_value_reads = |value: &StyleRangeValue| match value {
+        StyleRangeValue::Components(values) => contains_attr_function(values),
+        StyleRangeValue::Property(_) => false,
+    };
+    match feature {
+        StyleFeature::Boolean(_) => false,
+        StyleFeature::Plain { value, .. } => contains_attr_function(value),
+        StyleFeature::Range {
+            left, middle, right, ..
+        } => {
+            range_value_reads(left)
+                || range_value_reads(middle)
+                || right.as_ref().is_some_and(|(_, value)| range_value_reads(value))
+        }
+    }
+}
+
 /// Whether one of the container conditions asks a `style()` question.
 pub(super) fn conditions_ask_container_style(
     containers: &[std::sync::Arc<crate::css::container_conditions::ContainerConditionsData>],
@@ -199,6 +220,14 @@ pub(super) fn conditions_ask_container_style(
 }
 
 impl RetainedState {
+    /// Whether a style() container query read the attributes of `node` as a container.
+    pub(super) fn style_queries_read_attributes_of(&self, node: StyleNodeID) -> bool {
+        self.containers_whose_attributes_style_queries_read
+            .lock()
+            .expect("the containers are never held across a panic")
+            .contains(&node)
+    }
+
     /// What lengths resolve against as a record computes them, as the host takes them from an
     /// element's computed style: the record's font metrics and writing mode, the root's font
     /// metrics and the viewport, with no container to resolve container-relative lengths
@@ -371,21 +400,22 @@ impl RetainedState {
         ])
     }
 
-    /// Keep for the host what container-relative units of `unit_mask` read of the subject's
-    /// containers, for a subject whose inline axis is or is not the horizontal one.
-    pub(super) fn note_container_unit_reads_for_host(
+    pub(super) fn note_length_reads_for_host(
         &mut self,
         node: StyleNodeID,
-        unit_mask: u8,
-        inline_axis_is_horizontal: bool,
+        (reads_width, reads_height): (bool, bool),
         subject_is_pseudo_element: bool,
+        reads_viewport: bool,
     ) {
-        let (reads_width, reads_height) =
-            crate::css::style_compute::container_relative_axes_read(unit_mask, inline_axis_is_horizontal);
         let mut verdict = ContainerVerdict {
-            depends_on_size: true,
+            depends_on_size: reads_width || reads_height,
             ..Default::default()
         };
+        if reads_viewport {
+            verdict
+                .effects
+                .push((node, FfiContainerEffectKind::SubjectViewportDependency));
+        }
         for (reads, axis_is_horizontal) in [(reads_width, true), (reads_height, false)] {
             if !reads {
                 continue;
@@ -566,11 +596,32 @@ impl RetainedState {
                 );
             }
             let mut length = self.record_length_resolution_context(view.payloads, view.dependency_flags)?;
+            let mut root_metrics_zoom = document.root_effective_zoom;
             if let Some(root_font) = records.root_font() {
                 (
                     length.root_font_metrics,
                     length.root_font_metrics_depend_on_viewport_metrics,
                 ) = root_font.font_metrics();
+                root_metrics_zoom = root_font.effective_zoom();
+            }
+            // NB: The container's size is laid out with its effective zoom applied, and so are its font metrics, so
+            //     the query's lengths resolve with that zoom too, as the container's own lengths do. That compares
+            //     them in CSS pixels, as if neither were zoomed.
+            let zoom = f64::from(view.longhands().effective_zoom());
+            if self.projection.adjustment_facts(candidate) & bridge::element_adjustment_fact::IS_SVG_ELEMENT == 0 {
+                length.zoom = zoom;
+                // NB: The root font metrics are zoomed by the zoom of the record they come from.
+                let root_zoom = if root_metrics_zoom > 0.0 {
+                    zoom / root_metrics_zoom
+                } else {
+                    zoom
+                };
+                let root = &mut length.root_font_metrics;
+                root.font_size *= root_zoom;
+                root.x_height *= root_zoom;
+                root.cap_height *= root_zoom;
+                root.zero_advance *= root_zoom;
+                root.line_height *= root_zoom;
             }
             // A container-relative length in the query resolves against the container's own query
             // container, the nearest above it eligible for the axis, or the viewport.
@@ -615,6 +666,8 @@ impl RetainedState {
                 });
             }
             let read_sibling_position = std::cell::Cell::new(false);
+            let read_attributes = std::cell::Cell::new(false);
+            let container_attributes = std::cell::OnceCell::new();
             let tree_counting = || {
                 read_sibling_position.set(true);
                 self.sibling_position(candidate)
@@ -693,6 +746,23 @@ impl RetainedState {
                         return MatchResult::Unknown;
                     };
                     let mut read = false;
+                    // https://drafts.csswg.org/css-conditional-5/#style-container
+                    // The query value is computed with respect to the container, so an `attr()` in it reads the
+                    // container's attributes.
+                    let attributes = style_feature_reads_attributes(feature).then(|| {
+                        read_attributes.set(true);
+                        container_attributes.get_or_init(|| {
+                            let attributes = super::custom_property_cascade::SubstitutionAttributes::of(
+                                &self.projection,
+                                candidate,
+                                self.html_element_namespace,
+                            );
+                            crate::css::custom_properties::ContainerAttributes {
+                                attributes: attributes.to_map(),
+                                names_are_ascii_case_insensitive: attributes.names_are_ascii_case_insensitive(),
+                            }
+                        })
+                    });
                     let result = crate::css::custom_properties::evaluate_retained_container_style_feature(
                         context.store,
                         context.registry,
@@ -700,6 +770,7 @@ impl RetainedState {
                         &length,
                         context.color,
                         context.tree_counting,
+                        attributes,
                         &mut read,
                     );
                     read_sibling_position.set(read_sibling_position.get() || read);
@@ -717,6 +788,13 @@ impl RetainedState {
                     candidate,
                     StructuralRead::SiblingPositionValue,
                 );
+            }
+            // NB: An attribute of the container changing is what moves the answer, which no record of it may read.
+            if read_attributes.get() {
+                self.containers_whose_attributes_style_queries_read
+                    .lock()
+                    .expect("the containers are never held across a panic")
+                    .insert(candidate);
             }
             if resolved_viewport_relative_length {
                 verdict

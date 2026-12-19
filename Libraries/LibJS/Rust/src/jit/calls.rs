@@ -15,21 +15,23 @@ use libjs_runtime_macros::{jit_abi, jit_function_address};
 
 use super::code::EntryStatus;
 use super::entry_exit::{can_enter_jit_code, enter_jit_code};
-use super::{frame_of, frames_above};
+use super::{frame_of, visit_frames_above};
 use crate::bytecode::encoding::Operand;
 use crate::bytecode::executable::{Executable, PropertyLookupCache};
 use crate::bytecode::instruction::OpCode;
 use crate::bytecode::instruction_at;
 use crate::bytecode::op;
-use crate::bytecode::property_access::remember_vm_cache_get;
+use crate::bytecode::property_access::{
+    cached_property_slot, call_cached_getter, get_after_property_cache_miss, remember_vm_cache_get,
+};
 use crate::gc::root::MarkedVec;
-use crate::interpreter::runtime_functions::{Runtime, RuntimeFunctions, SlowPathControl, handle_asm_exception};
-use crate::interpreter::slow_paths;
+use crate::interpreter::runtime_functions::{SlowPathControl, handle_asm_exception};
 use crate::interpreter::slow_paths::calls::{
-    ArgumentStorage, CallType, execute_asm_call, record_callback, throw_error, throw_if_needed_for_asm_call,
+    ArgumentStorage, CallType, call_with_spread_of_rest_parameter, execute_call_with_arguments, field_initializer,
+    record_callback, super_call_with_arguments, throw_if_needed_for_call,
 };
 use crate::interpreter::slow_paths::feedback::record_forwarded_call;
-use crate::interpreter::slow_paths::property_access::{CachedAccessors, try_get_by_id_cache_with};
+use crate::interpreter::slow_paths::{self, throw_error};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::execution_context::ExecutionContext;
@@ -43,7 +45,7 @@ use crate::runtime::abstract_operations::{
 };
 use crate::runtime::array::Array;
 use crate::runtime::bound_function::BoundFunction;
-use crate::runtime::completion::Must;
+use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::ecmascript_function_object::{as_ecmascript_function_object, value_as_ecmascript_function_object};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -270,16 +272,10 @@ fn push_construct_frame(
         vm.bind_this_in_inline_frame(function, callee_frame_ref, Value::from_object(this_argument));
 
         // b. Let initializeResult be Completion(InitializeInstanceElements(thisArgument, F)).
-        let initialize_result = this_argument.initialize_instance_elements(vm, function);
-
         // c. If initializeResult is an abrupt completion, then
-        if let Err(throw) = initialize_result {
-            // i. Remove calleeContext from the execution context stack and restore callerContext as the running execution context.
-            vm.unwind_inline_frame_for_exception();
-
-            // ii. Return ? initializeResult.
-            return Err(handle_asm_exception(vm, site.pc, throw.value()));
-        }
+        //    i. Remove calleeContext from the execution context stack and restore callerContext as the running execution context.
+        //    ii. Return ? initializeResult.
+        // NB: The bytecode of the constructor does this before anything else.
     }
 
     // 7. Let constructorEnv be the LexicalEnvironment of calleeContext.
@@ -594,37 +590,22 @@ fn call_from_jit_or_generic(
     if let Some(control) = call_from_jit(vm, site, callee, this_value, arguments, unwrap_depth) {
         return control;
     }
-    let mut result = Value::UNDEFINED;
-    if let Err(throw) = execute_asm_call(
-        CallType::Call,
-        vm,
-        callee,
-        this_value,
-        arguments,
-        &mut result,
-        crate::bytecode::property_access::Strict::No,
-    ) {
-        return handle_asm_exception(vm, site.pc, throw.value());
+    match execute_call_with_arguments(CallType::Call, vm, callee, this_value, arguments) {
+        Ok(result) => site.store_result(result),
+        Err(throw) => handle_asm_exception(vm, site.pc, throw.value()),
     }
-    site.store_result(result)
 }
 
-/// Runs the generic slow path of a call instruction, and stores its result in the frame if the call returned normally.
-/// A callee frame the slow path pushed for the interpreter to run runs to completion here, since the frame's JIT code
-/// waits for the call.
+/// Store the result of a generic call or run the frame the slow path pushed. The caller's JIT code
+/// waits here until the call completes.
 fn finish_generic_call(vm: &Vm, site: &JitCallSite, control: SlowPathControl, result: Value) -> SlowPathControl {
     if control.continues_in_frame() {
         frame_of(site.frame).slots()[site.dst as usize].set(result);
-        return control;
+    } else if control == SlowPathControl::ENTER_FRAME {
+        let callee = vm.running_execution_context().expect("the callee is running");
+        return run_callee_frame_from_jit(vm, site, callee);
     }
-    let Some(running) = vm.running_execution_context() else {
-        return control;
-    };
-    if control.0 < 0 || running == site.frame || frame_of(running).caller_frame.get() != site.frame.as_ptr() {
-        // NB: An exception went to a handler in this frame, or unwound it.
-        return control;
-    }
-    run_callee_frame_from_jit(vm, site, running)
+    control
 }
 
 /// `i64 libjs_jit_call(VM*, ExecutionContext*, u32 pc)`: runs the call instruction at `pc` of the frame, the running
@@ -678,7 +659,7 @@ pub unsafe extern "C" fn libjs_jit_call(vm: *const Vm, frame: *mut ExecutionCont
                 this_value,
                 arguments: [],
             };
-            let control = slow_paths::call_slow_path(vm, pc, call, &mut values, &arguments);
+            let control = slow_paths::calls::call_impl(vm, pc, call, &mut values, &arguments);
             finish_generic_call(vm, &site, control, values.dst)
         }
         _ if opcode == OpCode::CallConstruct as u8 => {
@@ -706,7 +687,7 @@ pub unsafe extern "C" fn libjs_jit_call(vm: *const Vm, frame: *mut ExecutionCont
                 callee,
                 arguments: [],
             };
-            let control = slow_paths::call_construct_slow_path(vm, pc, call, &mut values, &arguments);
+            let control = slow_paths::calls::call_construct_impl(vm, pc, call, &mut values, &arguments);
             finish_generic_call(vm, &site, control, values.dst)
         }
         _ if opcode == OpCode::SuperCall as u8 => {
@@ -717,16 +698,7 @@ pub unsafe extern "C" fn libjs_jit_call(vm: *const Vm, frame: *mut ExecutionCont
             storage.fill_from(vm, operands.iter().map(|operand| load(*operand)));
             let arguments = storage.values();
             let super_constructor = load(call.super_constructor);
-            if let Some(control) = super_call_from_jit(vm, &site, call.call_feedback, super_constructor, &arguments) {
-                return control.0;
-            }
-            let mut values = op::SuperCallValues {
-                dst: Value::EMPTY,
-                super_constructor,
-                arguments: [],
-            };
-            let control = slow_paths::super_call_slow_path(vm, pc, call, &mut values, &arguments);
-            finish_generic_call(vm, &site, control, values.dst)
+            super_call_from_jit(vm, &site, call.call_feedback, super_constructor, &arguments)
         }
         _ if opcode == OpCode::SuperCallWithForwardedArguments as u8 => {
             let call = instruction!(SuperCallWithForwardedArguments);
@@ -735,15 +707,13 @@ pub unsafe extern "C" fn libjs_jit_call(vm: *const Vm, frame: *mut ExecutionCont
             storage.fill_from_passed_arguments(vm, frame_ref);
             let arguments = storage.values();
             let super_constructor = load(call.super_constructor);
-            if let Some(control) = super_call_from_jit(vm, &site, call.call_feedback, super_constructor, &arguments) {
-                return control.0;
-            }
-            let mut values = op::SuperCallWithForwardedArgumentsValues {
-                dst: Value::EMPTY,
-                super_constructor,
-            };
-            let control = Runtime::super_call_with_forwarded_arguments(vm, pc, call, &mut values);
-            finish_generic_call(vm, &site, control, values.dst)
+            super_call_from_jit(vm, &site, call.call_feedback, super_constructor, &arguments)
+        }
+        _ if opcode == OpCode::CallFieldInitializer as u8 => {
+            let call = instruction!(CallFieldInitializer);
+            let site = site(call.dst, op::CallFieldInitializer::LENGTH);
+            let initializer = Value::from_object(field_initializer(vm, call.index));
+            call_from_jit_or_generic(vm, &site, initializer, load(call.object), &[], 0)
         }
         _ if opcode == OpCode::CallDirectEval as u8 => {
             let call = instruction!(CallDirectEval);
@@ -758,7 +728,7 @@ pub unsafe extern "C" fn libjs_jit_call(vm: *const Vm, frame: *mut ExecutionCont
                 this_value: load(call.this_value),
                 arguments: [],
             };
-            let control = slow_paths::call_direct_eval_slow_path(vm, pc, call, &mut values, &arguments);
+            let control = slow_paths::call_direct_eval(vm, pc, call, &mut values, &arguments);
             finish_generic_call(vm, &site, control, values.dst)
         }
         _ if opcode == OpCode::CallWithArgumentArray as u8 => {
@@ -770,8 +740,26 @@ pub unsafe extern "C" fn libjs_jit_call(vm: *const Vm, frame: *mut ExecutionCont
                 this_value: load(call.this_value),
                 arguments: load(call.arguments),
             };
-            let control = Runtime::call_with_argument_array(vm, pc, call, &mut values);
+            let control = slow_paths::call_with_argument_array(vm, pc, call, &mut values);
             finish_generic_call(vm, &site, control, values.dst)
+        }
+        _ if opcode == OpCode::CallWithRestArguments as u8 => {
+            let call = instruction!(CallWithRestArguments);
+            let site = site(call.dst, op::CallWithRestArguments::LENGTH);
+            let callee = load(call.callee);
+            let this_value = load(call.this_value);
+            slow_paths::feedback::record_call(
+                vm,
+                call.call_feedback,
+                callee,
+                crate::bytecode::feedback::call_feedback_flags::NONE,
+            );
+            call_with_spread_of_rest_parameter(vm, pc, call.rest_index, load(call.rest), |arguments| {
+                if let Err(throw) = throw_if_needed_for_call(vm, callee, CallType::Call) {
+                    return handle_asm_exception(vm, pc, throw.value());
+                }
+                call_from_jit_or_generic(vm, &site, callee, this_value, arguments, 0)
+            })
         }
         _ if opcode == OpCode::CallDirectEvalWithArgumentArray as u8 => {
             let call = instruction!(CallDirectEvalWithArgumentArray);
@@ -782,7 +770,7 @@ pub unsafe extern "C" fn libjs_jit_call(vm: *const Vm, frame: *mut ExecutionCont
                 this_value: load(call.this_value),
                 arguments: load(call.arguments),
             };
-            let control = Runtime::call_direct_eval_with_argument_array(vm, pc, call, &mut values);
+            let control = slow_paths::call_direct_eval_with_argument_array(vm, pc, call, &mut values);
             finish_generic_call(vm, &site, control, values.dst)
         }
         _ if opcode == OpCode::CallConstructWithArgumentArray as u8 => {
@@ -791,10 +779,9 @@ pub unsafe extern "C" fn libjs_jit_call(vm: *const Vm, frame: *mut ExecutionCont
             let mut values = op::CallConstructWithArgumentArrayValues {
                 dst: Value::EMPTY,
                 callee: load(call.callee),
-                this_value: load(call.this_value),
                 arguments: load(call.arguments),
             };
-            let control = Runtime::call_construct_with_argument_array(vm, pc, call, &mut values);
+            let control = slow_paths::call_construct_with_argument_array(vm, pc, call, &mut values);
             finish_generic_call(vm, &site, control, values.dst)
         }
         _ if opcode == OpCode::SuperCallWithArgumentArray as u8 => {
@@ -805,7 +792,7 @@ pub unsafe extern "C" fn libjs_jit_call(vm: *const Vm, frame: *mut ExecutionCont
                 super_constructor: load(call.super_constructor),
                 arguments: load(call.arguments),
             };
-            let control = Runtime::super_call_with_argument_array(vm, pc, call, &mut values);
+            let control = slow_paths::super_call_with_argument_array(vm, pc, call, &mut values);
             finish_generic_call(vm, &site, control, values.dst)
         }
         _ => unreachable!("libjs_jit_call runs call instructions only"),
@@ -813,16 +800,16 @@ pub unsafe extern "C" fn libjs_jit_call(vm: *const Vm, frame: *mut ExecutionCont
     control.0
 }
 
-/// Steps 1, 2, 5 and 6 of the evaluation of `super(...)` from JIT code, for a super constructor that is an ECMAScript
-/// function: it constructs in an inline frame linked to the call site's frame, like a construct. BindThisFromSuperCall
-/// does steps 7 and later. Returns nothing for other super constructors.
+/// Steps 1, 2, 5 and 6 of the evaluation of `super(...)` from JIT code. A super constructor that is an ECMAScript
+/// function constructs in an inline frame linked to the call site's frame, like a construct. BindThisFromSuperCall does
+/// steps 7 and later.
 fn super_call_from_jit(
     vm: &Vm,
     site: &JitCallSite,
     call_feedback: u16,
     super_constructor: Value,
     arguments: &[Value],
-) -> Option<SlowPathControl> {
+) -> SlowPathControl {
     if let Some(function) = value_as_ecmascript_function_object(super_constructor)
         && constructs_in_inline_frame(vm, function)
     {
@@ -834,15 +821,20 @@ fn super_call_from_jit(
             super_constructor,
             crate::bytecode::feedback::call_feedback_flags::SAW_CONSTRUCT,
         );
-        return Some(construct_ecmascript_function_from_jit(
-            vm,
-            site,
-            function,
-            new_target.as_function(),
-            arguments,
-        ));
+        return construct_ecmascript_function_from_jit(vm, site, function, new_target.as_function(), arguments);
     }
-    None
+    let mut result = Value::EMPTY;
+    let control = super_call_with_arguments(
+        vm,
+        site.pc,
+        site.return_pc,
+        site.dst,
+        super_constructor,
+        arguments,
+        call_feedback,
+        &mut result,
+    );
+    finish_generic_call(vm, site, control, result)
 }
 
 /// `g(...arguments)`, built as NewArray, ArrayAppend of the arguments object the code never created and
@@ -874,7 +866,7 @@ fn call_spreading_arguments_from_jit(
         return handle_asm_exception(vm, pc, completion.value());
     }
     let callee = slots[call.callee.0 as usize].get();
-    if let Err(throw) = throw_if_needed_for_asm_call(vm, callee, CallType::Call) {
+    if let Err(throw) = throw_if_needed_for_call(vm, callee, CallType::Call) {
         return handle_asm_exception(vm, pc, throw.value());
     }
     let this_value = slots[call.this_value.0 as usize].get();
@@ -972,12 +964,19 @@ pub unsafe extern "C" fn libjs_jit_finish_direct_call(
     let frame = NonNull::new(frame).expect("JIT code passes its frame");
     let frame_ref = frame_of(frame);
     let executable = Executable::from_head(frame_ref.executable.get().expect("the frame runs an executable"));
-    let call = instruction_at::<op::Call>(&executable, pc);
+    // NB: The call stub makes the calls of CallWithRestArguments instructions too.
+    let (length, dst) = if executable.bytecode()[pc as usize] == OpCode::CallWithRestArguments as u8 {
+        let call = instruction_at::<op::CallWithRestArguments>(&executable, pc);
+        (op::CallWithRestArguments::LENGTH, call.dst)
+    } else {
+        let call = instruction_at::<op::Call>(&executable, pc);
+        (call.length(), call.dst)
+    };
     let site = JitCallSite {
         frame,
         pc,
-        return_pc: pc + call.length(),
-        dst: call.dst.0.into(),
+        return_pc: pc + length,
+        dst: dst.0.into(),
     };
     finish_direct_call_frames(vm, frame, &site, status).0
 }
@@ -992,9 +991,10 @@ fn finish_direct_call_frames(
 ) -> SlowPathControl {
     // NB: The callee's frame, and the frames of the calls it inlined that its exit materialized, run in the
     //     interpreter from now on.
-    for callee_frame in frames_above(vm, frame).expect("the calling frame is on the running frame's chain") {
+    visit_frames_above(vm, frame, |callee_frame| {
         frame_of(callee_frame).runs_jit_code.set(false);
-    }
+    })
+    .expect("the calling frame is on the running frame's chain");
     if status != EntryStatus::ExitInterpreter as u64 {
         let callee_frame = vm.running_execution_context().expect("the callee frame is running");
         if frame_of(callee_frame).program_counter.get() == 0 {
@@ -1183,10 +1183,6 @@ pub unsafe extern "C" fn libjs_jit_construct_this(
     // 2. Let kind be F.[[ConstructorKind]].
     // 3. If kind is base, then
     if function.constructor_kind() == ConstructorKind::Base {
-        // NB: InitializeInstanceElements runs in the constructor's frame, which the runtime pushes.
-        if function.has_class_data() && (function.private_methods_count() != 0 || function.fields_count() != 0) {
-            return declined;
-        }
         // a. Let thisArgument be ? OrdinaryCreateFromConstructor(newTarget, "%Object.prototype%").
         // NB: With room for the properties the constructor is known to add.
         let this_argument =
@@ -1543,28 +1539,54 @@ pub extern "C" fn libjs_jit_slice_arguments(vm: &Vm, frame: &ExecutionContext, s
 
 /// The GetById slow path of JIT code, before the full one. Generic GetById nodes have no inline cache check, so this
 /// tries the property lookup cache first, like the interpreter's GetById does. Getters found there are called the way
-/// calls from JIT code call their callees. Returns nothing if the full slow path should run.
+/// calls from JIT code call their callees where they can be, and called as the full slow path calls them otherwise.
+/// Returns nothing if the full slow path should run.
 pub fn get_by_id_from_jit(
     vm: &Vm,
     pc: u32,
     instruction: &op::GetById,
     values: &mut op::GetByIdValues,
 ) -> Option<SlowPathControl> {
+    if !values.base.is_object() {
+        return None;
+    }
+    let object = values.base.as_object();
     let executable = vm.current_executable();
     let cache = executable.property_lookup_cache(instruction.cache as usize);
-    let value = try_get_by_id_cache_with(values.base, cache, CachedAccessors::Return);
+    let mut finish = |result: ThrowCompletionOr<Value>| {
+        Some(match result {
+            Ok(result) => {
+                values.dst = result;
+                SlowPathControl::continue_at(pc + op::GetById::LENGTH)
+            }
+            Err(throw) => handle_asm_exception(vm, pc, throw.value()),
+        })
+    };
+    let Some(value) = cached_property_slot(object, cache, 0) else {
+        // We already know the base is an object and this access missed the cache.
+        // Going through get_by_id() would probe the same entries again.
+        let key = executable.get_property_key(&instruction.property);
+        return finish(if object.is_proxy_object() {
+            object.get(vm, key)
+        } else {
+            get_after_property_cache_miss(vm, object, key, values.base, cache, 0)
+        });
+    };
     if value == Value::EMPTY {
         return None;
     }
     if !value.is_accessor() {
-        values.dst = value;
-        return Some(SlowPathControl::continue_at(pc + op::GetById::LENGTH));
+        return finish(Ok(value));
     }
-    let function = value
-        .as_accessor()
-        .getter()
+    let getter = value.as_accessor().getter(vm);
+    let Some(function) = getter
         .and_then(as_ecmascript_function_object)
-        .filter(|function| function.can_inline_call() && vm.is_in_current_realm(function.as_function_object_gc()))?;
+        .filter(|function| function.can_inline_call() && vm.is_in_current_realm(function.as_function_object_gc()))
+    else {
+        // OPTIMIZATION: Other getters, like the native ones of host objects, are called here as well, rather than by
+        //               the full slow path after it has found the same accessor through the same cache again.
+        return finish(call_cached_getter(vm, getter, values.base));
+    };
     let frame = vm.running_execution_context().expect("a frame is running");
     let site = JitCallSite {
         frame,

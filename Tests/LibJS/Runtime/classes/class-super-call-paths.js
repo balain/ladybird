@@ -28,6 +28,42 @@ describe("construct results of derived constructors", () => {
         });
     });
 
+    test("falling through a derived constructor needs an initialized receiver", () => {
+        class Base {
+            constructor(fail) {
+                if (fail) throw new Error("failed");
+                return { target: new.target };
+            }
+        }
+        class Conditional extends Base {
+            constructor(skip) {
+                if (!skip) super(false);
+            }
+        }
+        class Caught extends Base {
+            constructor(fail) {
+                try {
+                    super(fail);
+                } catch {}
+            }
+        }
+        class Derived extends Base {
+            field = this.target;
+            constructor() {
+                super(false);
+            }
+        }
+        repeat(i => {
+            expect(new Derived().field).toBe(Derived);
+            expect(new Conditional(false).target).toBe(Conditional);
+            expect(new Caught(false).target).toBe(Caught);
+            if (i % 100 === 0) {
+                expect(() => new Conditional(true)).toThrow(ReferenceError);
+                expect(() => new Caught(true)).toThrow(ReferenceError);
+            }
+        });
+    });
+
     test("a primitive return without super() is a TypeError", () => {
         class A {}
         class B extends A {
@@ -56,6 +92,32 @@ describe("arguments of super()", () => {
             expect(new Spread(i, 1, 2).args).toEqual([1, 2, i]);
             expect(new Default(i, undefined).args).toEqual([i, undefined]);
             expect(new Default().args).toEqual([]);
+        });
+    });
+
+    test("spread super calls bind the returned object before initializing fields", () => {
+        class Parent extends Object {
+            constructor(mode, value) {
+                if (mode === "missing") return;
+                if (mode === "invalid") return 42;
+                if (mode === "replace") return { value };
+                super();
+                this.value = value;
+            }
+        }
+        class Child extends Parent {
+            field = this.value + 1;
+            constructor(...args) {
+                super(...args);
+            }
+        }
+        repeat(i => {
+            expect(new Child("normal", i).field).toBe(i + 1);
+            expect(new Child("replace", i)).toEqual({ value: i, field: i + 1 });
+            if (i % 100 === 0) {
+                expect(() => new Child("missing")).toThrow(ReferenceError);
+                expect(() => new Child("invalid")).toThrow(TypeError);
+            }
         });
     });
 

@@ -9,14 +9,10 @@
 use super::*;
 
 fn wheel_delta_in_css_pixels(event: &MouseEvent) -> FloatPoint {
-    let delta = FloatPoint {
+    FloatPoint {
         x: event.wheel_delta_x as f32,
         y: event.wheel_delta_y as f32,
-    };
-    if (event.modifiers & KeyModifier::Mod_Shift).is_empty() {
-        return delta;
     }
-    FloatPoint { x: delta.y, y: delta.x }
 }
 
 fn result_of_step_that_finds_nothing_to_scroll(
@@ -263,6 +259,7 @@ impl ContextState {
         // reach: one that moves the pointer in the page alone would have frames of its animations report content under
         // a pointer that is not there.
         self.note_pointer_position(None);
+        self.forget_scrollers_in_use();
         self.animated_content_was_under_pointer = false;
         self.last_reported_scroll_momentum_step = None;
         self.reported_scroll_momentum_was_interrupted = false;

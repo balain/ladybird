@@ -12,9 +12,9 @@ use libjs_rust::api::{Gc, Realm, Trace};
 use crate::bindings::conversions::ToJs;
 use crate::bindings::global_object::relevant_global_object;
 use crate::bindings::interface::{Inherits, Wrappable, allocate};
-use crate::bindings::promise::{WebIdlPromise, create_promise};
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::file_api::blob::{BlobPropertyBag, EndingType};
 use crate::file_api::file::{File, FilePropertyBag};
 use crate::file_system::entry::{
@@ -83,9 +83,9 @@ impl FileSystemFileHandle {
     }
 
     // https://fs.spec.whatwg.org/#dom-filesystemfilehandle-getfile
-    pub(crate) fn get_file(&self, cx: &mut CallContext) -> WebIdlResult<WebIdlPromise> {
+    pub(crate) fn get_file<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Promise<'w>> {
         // 1. Let result be a new promise.
-        let result = create_promise(cx.vm(), self.handle.realm());
+        let result = StoredPromise::create(cx.vm(), self.handle.realm());
 
         // 2. Let locator be this's locator.
         let locator = self.handle.queued_locator();
@@ -141,18 +141,18 @@ impl FileSystemFileHandle {
         );
 
         // 5. Return result.
-        Ok(result)
+        Ok(result.load(cx))
     }
 
     // https://fs.spec.whatwg.org/#dom-filesystemfilehandle-createwritable
-    pub(crate) fn create_writable(
+    pub(crate) fn create_writable<'w>(
         &self,
-        cx: &mut CallContext,
+        cx: &mut BrandedCallContext<'w>,
         options: FileSystemCreateWritableOptions,
-    ) -> WebIdlResult<WebIdlPromise> {
+    ) -> WebIdlResult<world::Promise<'w>> {
         // 1. Let result be a new promise.
         // 3. Let realm be this's relevant Realm.
-        let result = create_promise(cx.vm(), self.handle.realm());
+        let result = StoredPromise::create(cx.vm(), self.handle.realm());
 
         // 2. Let locator be this's locator.
         let locator = self.handle.queued_locator();
@@ -211,18 +211,18 @@ impl FileSystemFileHandle {
         );
 
         // 6. Return result.
-        Ok(result)
+        Ok(result.load(cx))
     }
 
     // https://fs.spec.whatwg.org/#dom-filesystemfilehandle-createsyncaccesshandle
-    pub(crate) fn create_sync_access_handle(
+    pub(crate) fn create_sync_access_handle<'w>(
         &self,
-        cx: &mut CallContext,
+        cx: &mut BrandedCallContext<'w>,
         options: FileSystemCreateSyncAccessHandleOptions,
-    ) -> WebIdlResult<WebIdlPromise> {
+    ) -> WebIdlResult<world::Promise<'w>> {
         // 1. Let result be a new promise.
         // 3. Let realm be this's relevant Realm.
-        let result = create_promise(cx.vm(), self.handle.realm());
+        let result = StoredPromise::create(cx.vm(), self.handle.realm());
 
         // 2. Let locator be this's locator.
         let locator = self.handle.queued_locator();
@@ -297,7 +297,7 @@ impl FileSystemFileHandle {
         );
 
         // 7. Return result.
-        Ok(result)
+        Ok(result.load(cx))
     }
 }
 
@@ -307,7 +307,7 @@ impl FileSystemFileHandle {
 impl Serializable for FileSystemFileHandle {
     fn serialization_steps(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         serialized: &mut SerializationWriter,
         _for_storage: bool,
     ) -> WebIdlResult<()> {
@@ -315,7 +315,7 @@ impl Serializable for FileSystemFileHandle {
         Ok(())
     }
 
-    fn deserialization_steps(cx: &mut CallContext, serialized: &mut SerializationReader) -> WebIdlResult<Self> {
+    fn deserialization_steps(cx: &BrandedCallContext<'_>, serialized: &mut SerializationReader) -> WebIdlResult<Self> {
         Ok(Self {
             handle: FileSystemHandle::deserialize(cx, serialized, Some(FileSystemHandleKind::File))?,
         })

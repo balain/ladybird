@@ -1,7 +1,9 @@
 #include <LibCore/SharedVersion.h>
+#include <LibCompositing/Types.h>
 #include <LibGfx/Color.h>
 #include <LibGfx/Rect.h>
 #include <LibHTTP/Cookie/Cookie.h>
+#include <LibHTTP/Header.h>
 #include <LibIPC/File.h>
 #include <LibIPC/TransportHandle.h>
 #include <LibURL/URL.h>
@@ -55,14 +57,21 @@
 #include <LibWebCommon/Page/Translation.h>
 #include <LibWebCommon/Page/TextReplacement.h>
 #include <LibWebCommon/Page/WritingSuggestion.h>
+#include <LibWebCommon/Page/PointerLockResponse.h>
 #include <LibWebCommon/Page/ViewportIsFullscreen.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
+#include <LibWebCommon/HTML/SerializationRecords.h>
+#include <LibWebCommon/ServiceWorker/CacheStorageTypes.h>
+#include <LibWebCommon/ServiceWorker/ServiceWorkerTypes.h>
 #include <LibWebCommon/StorageAPI/StorageAreaId.h>
 #include <LibWebCommon/StorageAPI/StorageEndpoint.h>
 #include <LibWebCommon/WebDriver/BiDi.h>
 #include <LibWebCommon/WebDriver/Capabilities.h>
 #include <LibWebCommon/WebDriver/Response.h>
 #include <LibWebCommon/WebDriver/UserPrompt.h>
+#include <LibWebCommon/WebExtensions/ContentScriptsCodecs.h>
+#include <LibWebCommon/WebExtensions/ExtensionViewType.h>
+#include <LibWebCommon/WebView/AccessibilityNodeData.h>
 #include <LibWebCommon/WebView/Attribute.h>
 #include <LibWebCommon/WebView/BrowsingBehavior.h>
 #include <LibWebCommon/WebView/DOMNodeProperties.h>
@@ -92,15 +101,17 @@ endpoint WebContentServer routed by Web::PageId page_id
     [NotRouted] get_window_handle(Web::PageId page_id) => (String handle)
     set_window_handle(Web::PageId page_id, String handle) =|
 
-    run_webdriver_command(Web::PageId page_id, u64 command_id, Optional<Web::HTML::CrossProcessId> navigable_id, String name, JsonValue payload, Vector<String> arguments) =|
+    // A command that takes a screenshot names the one the Browser asked the compositor for.
+    run_webdriver_command(Web::PageId page_id, u64 command_id, Optional<Web::HTML::CrossProcessId> navigable_id, String name, JsonValue payload, Vector<String> arguments, Optional<Compositing::ScreenshotRequestId> screenshot_request_id) =|
     run_webdriver_user_prompt_handling(Web::PageId page_id, u64 request_id) =|
     did_handle_webdriver_mouse_event(Web::PageId page_id, u64 request_id) =|
     set_webdriver_session_config(Web::PageId page_id, Web::WebDriver::UserPromptHandler user_prompt_handler, Web::WebDriver::PageLoadStrategy page_load_strategy, bool strict_file_interactability, JsonValue timeouts) =|
-    run_webdriver_bidi_command(Web::PageId page_id, u64 command_id, Web::HTML::CrossProcessId navigable_id, String method, JsonValue params) =|
+    run_webdriver_bidi_command(Web::PageId page_id, u64 command_id, Web::HTML::CrossProcessId navigable_id, String method, JsonValue params, Optional<Compositing::ScreenshotRequestId> screenshot_request_id) =|
     set_webdriver_bidi_session_state(Web::WebDriver::BiDiSessionState state) =|
     resolve_webdriver_bidi_network_interception(Web::Fetch::Infrastructure::FetchControllerToken controller, Web::Fetch::Engine::ContinuationId continuation, Web::Fetch::Engine::NetworkDecision decision, Optional<u64> answer_id) =|
     connect_to_web_ui(Web::PageId page_id, IPC::TransportHandle handle) =|
     connect_to_request_server(IPC::TransportHandle handle, int client_id, Optional<Utf16String> top_level_site) =|
+    media_server_connection_ready(Optional<IPC::TransportHandle> handle) =|
     connect_to_test_endpoint(IPC::TransportHandle handle) =|
     disconnect_from_image_decoder() =|
     connect_to_compositor_process(IPC::TransportHandle handle, IPC::TransportHandle render_clock_handle) =|
@@ -114,6 +125,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     populate_navigation(Web::PageId page_id, Web::HTML::NavigationPopulation population) =|
     stop_loading(Web::PageId page_id) =|
     set_ongoing_navigation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) =|
+    adopt_held_navigation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) =|
     navigate_to_a_fragment(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, URL::URL url, Web::HTML::HistoryHandlingBehavior history_handling, Web::HTML::UserNavigationInvolvement user_involvement, Utf16String navigation_id) =|
     navigate_to_a_javascript_url(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, URL::URL url, Web::HTML::HistoryHandlingBehavior history_handling, URL::Origin initiator_origin, Web::HTML::NavigationSourceSnapshot source_snapshot_params, Web::HTML::UserNavigationInvolvement user_involvement, Web::ContentSecurityPolicy::Directives::NavigationType csp_navigation_type, Utf16String navigation_id) =|
     run_navigation_unload_check(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::UnloadPromptShown unload_prompt_shown) =|
@@ -126,6 +138,8 @@ endpoint WebContentServer routed by Web::PageId page_id
     take_text_directive_user_activation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, u64 request_id) =|
     close_traversable_from_script(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
     run_focusing_steps_for_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::FocusTrigger focus_trigger) =|
+    navigate_focus_sequentially_into_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, bool forward) =|
+    navigate_focus_sequentially_from_container_of(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, bool forward) =|
     focus_window_of_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
     set_opener_of_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId opener_navigable_id) =|
     begin_hosting_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryDescriptor current_history_entry, Web::HTML::VisibilityState system_visibility_state) =|
@@ -141,8 +155,10 @@ endpoint WebContentServer routed by Web::PageId page_id
     populate_history_entry_document(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Optional<Web::Bindings::NavigationType> navigation_type, bool ongoing_navigation_is_traversal, Web::HTML::NavigationPopulation population) =|
     run_changing_navigable_history_job(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Web::HTML::UserNavigationInvolvement user_involvement, Optional<Web::Bindings::NavigationType> navigation_type, Optional<Utf16String> finalized_navigation_id, bool ongoing_navigation_is_traversal, bool needs_population) =|
     clear_ongoing_history_traversal(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id) =|
-    apply_changing_navigable_continuation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity target_entry, u64 script_history_length, u64 script_history_index, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries_for_navigation_api, Web::HTML::HistoryEntryUpdates updates) =|
-    unload_displayed_document_and_apply_changing_navigable_continuation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity target_entry, u64 script_history_length, u64 script_history_index, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries_for_navigation_api, Web::HTML::HistoryEntryUpdates updates) =|
+    apply_changing_navigable_continuation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity target_entry, u64 script_history_length, u64 script_history_index, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries_for_navigation_api, Web::HTML::HistoryEntryUpdates updates, bool hold_parser_start) =|
+    unload_displayed_document_and_apply_changing_navigable_continuation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity target_entry, u64 script_history_length, u64 script_history_index, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries_for_navigation_api, Web::HTML::HistoryEntryUpdates updates, bool hold_parser_start) =|
+    // Lets the parser of a document whose parser start the continuation that activated it held start.
+    release_held_parser_start(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id) =|
     run_descendant_unload_task(Web::PageId page_id, Web::HTML::CrossProcessId unload_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ChildNavigableDestruction child_navigable_destruction, Web::HTML::StopHostingAfterUnload stop_hosting_after_unload) =|
     continue_child_navigable_destruction(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
     abort_navigable_document(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
@@ -158,9 +174,13 @@ endpoint WebContentServer routed by Web::PageId page_id
     set_viewport(Web::PageId page_id, Web::DevicePixelSize size, double device_pixel_ratio, Web::ViewportIsFullscreen is_fullscreen) =|
     set_viewport_is_fullscreen(Web::PageId page_id, Web::ViewportIsFullscreen is_fullscreen) =|
     deny_fullscreen_window(Web::PageId page_id) =|
+    answer_pointer_lock_request(Web::PageId page_id, Web::PointerLockResponse response) =|
+    end_middle_button_scroll_for_press(Web::PageId page_id, u64 input_event_id) =|
+    take_pointer_lock(Web::PageId page_id) =|
 
     key_event(Web::PageId page_id, Web::KeyEvent event) =|
     mouse_event(Web::PageId page_id, Web::MouseEvent event) =|
+    update_hover_in_hosted_root(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Optional<Web::CSSPixelPoint> position, Web::CSSPixelPoint screen_position, u32 buttons, u32 modifiers) =|
     mouse_event_in_hosted_root(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::MouseEvent event) =|
     pinch_event_in_hosted_root(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::PinchEvent event) =|
     drag_event(Web::PageId page_id, Web::DragEvent event) =|
@@ -178,6 +198,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     storage_area_changed(Web::StorageAPI::StorageAreaId area_id, Optional<Utf16String> key, Optional<Utf16String> old_value, Optional<Utf16String> new_value, String url) =|
     storage_area_write_acknowledged(Web::StorageAPI::StorageAreaId area_id) =|
     storage_area_write_refused(Web::StorageAPI::StorageAreaId area_id, Vector<Utf16String> keys, Vector<Utf16String> values) =|
+    storage_area_write_failed(Web::StorageAPI::StorageAreaId area_id) =|
     storage_area_reset(Web::StorageAPI::StorageAreaId area_id, Vector<Utf16String> keys, Vector<Utf16String> values) =|
     indexed_db_events(u64 client_id, ByteBuffer events) =|
     inspect_dom_node(Web::PageId page_id, WebView::DOMNodeProperties::Type property_type, Web::UniqueNodeID node_id, Optional<Web::CSS::PseudoElement> pseudo_element, JsonValue options) =|
@@ -197,7 +218,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     clear_grid_highlight(Web::PageId page_id, Web::UniqueNodeID node_id) =|
     inspect_accessibility_tree(Web::PageId page_id) =|
     request_accessibility_tree(Web::PageId page_id) =|
-    perform_accessibility_action(Web::PageId page_id, i64 node_id, String action, Optional<double> value) =|
+    perform_accessibility_action(Web::PageId page_id, i64 node_id, String action, WebView::AccessibilityActionValue value) =|
     get_node_id_at_position(Web::PageId page_id, u64 request_id, Web::DevicePixelPoint position) =|
 
     js_console_input(Web::PageId page_id, String js_source) =|
@@ -238,17 +259,20 @@ endpoint WebContentServer routed by Web::PageId page_id
     clone_dom_node(Web::PageId page_id, Web::UniqueNodeID node_id) =|
     remove_dom_node(Web::PageId page_id, Web::UniqueNodeID node_id) =|
 
-    take_document_screenshot(Web::PageId page_id) =|
-    take_dom_node_screenshot(Web::PageId page_id, Web::UniqueNodeID node_id) =|
+    // Has the compositor take the screenshot the Browser asked it for.
+    take_document_screenshot(Web::PageId page_id, Compositing::ScreenshotRequestId request_id, bool from_the_viewport) =|
+    take_dom_node_screenshot(Web::PageId page_id, Compositing::ScreenshotRequestId request_id, Web::UniqueNodeID node_id) =|
+    // The Browser has the screenshot, or no longer wants it, so a compositor that replaces a lost one isn't told of it.
+    screenshot_finished(Web::PageId page_id, Compositing::ScreenshotRequestId request_id) =|
 
     request_internal_page_info(Web::PageId page_id, WebView::PageInfoType type) =|
     describe_owners_of_visual_context_nodes(Web::PageId page_id, Vector<u32> spatial_node_indices, Vector<u32> effect_node_indices) =|
 
     get_selected_text(Web::PageId page_id, u64 request_id) =|
     generate_text_fragment_url(Web::PageId page_id, u64 request_id, u64 generation_id) =|
-    get_selected_text_for_lookup(Web::PageId page_id, u64 request_id) =|
-    select_word_for_dictionary_lookup(Web::PageId page_id, u64 request_id, Web::DevicePixelPoint position) =|
-    cut_selected_text(Web::PageId page_id, u64 request_id) =|
+    get_dictionary_lookup(Web::PageId page_id, u64 request_id, Optional<Web::DevicePixelPoint> position) =|
+    copy_selection(Web::PageId page_id) =|
+    cut_selection(Web::PageId page_id) =|
     select_all(Web::PageId page_id) =|
     undo(Web::PageId page_id) =|
     redo(Web::PageId page_id) =|
@@ -265,6 +289,7 @@ endpoint WebContentServer routed by Web::PageId page_id
 
     set_content_blocking_policy(Web::PageId page_id, bool enabled, Vector<String> disabled_sites) =|
     set_content_blockers(Core::AnonymousBuffer patterns) =|
+    set_urls_that_extensions_observe(Vector<String> patterns) =|
 
     set_force_dark_settings(Web::PageId page_id, bool enabled, HashMap<String, bool> per_host) =|
     set_force_dark_for_local_roots(Web::PageId page_id, bool enabled) =|
@@ -275,11 +300,13 @@ endpoint WebContentServer routed by Web::PageId page_id
     set_preferred_languages(Web::PageId page_id, Vector<String> preferred_languages) =|
     set_browsing_behavior(Web::PageId page_id, WebView::BrowsingBehavior browsing_behavior) =|
     set_enable_global_privacy_control(Web::PageId page_id, bool enable) =|
+    set_network_prediction_enabled(Web::PageId page_id, bool enabled) =|
     set_spell_checking_available(Web::PageId page_id, bool available) =|
     set_writing_suggestions_available(Web::PageId page_id, bool available) =|
     set_geolocation_emulated_position(Web::PageId page_id, WebView::GeolocationPositionData position, Optional<u16> error_code) =|
     geolocation_position_response(Web::PageId page_id, u64 request_id, WebView::GeolocationPositionData position, Optional<u16> error_code) =|
     permission_request_completed(Web::PageId page_id, u64 request_id, Web::Permissions::EffectiveState state) =|
+    did_answer_extension_popup_request_for_testing(Web::PageId page_id, u64 request_id, String answer) =|
     notification_shown(Web::PageId page_id, u64 notification_id) =|
     notification_show_failed(Web::PageId page_id, u64 notification_id) =|
     notification_clicked(Web::PageId page_id, u64 notification_id) =|
@@ -290,7 +317,9 @@ endpoint WebContentServer routed by Web::PageId page_id
     set_focused_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
     consume_user_activation(Web::PageId page_id, Web::HTML::UserActivationConsumption consumption) =|
     notify_about_user_activation(Web::PageId page_id, Web::HTML::CrossProcessId document_id) =|
-    set_is_scripting_enabled(Web::PageId page_id, bool is_scripting_enabled) =|
+    set_top_level_traversable_is_closable_by_script(Web::PageId page_id, bool closable) =|
+    set_page_is_never_rendered(Web::PageId page_id, bool is_never_rendered) =|
+    set_extension_view(Web::PageId page_id, Web::WebExtensions::ExtensionViewType type, Optional<u64> tab_id, Optional<u64> window_id) =|
     set_zoom_level(Web::PageId page_id, double zoom_level) =|
     set_maximum_frames_per_second(Web::PageId page_id, double maximum_frames_per_second) =|
     set_screen_shows_high_dynamic_range(Web::PageId page_id, bool screen_shows_high_dynamic_range) =|
@@ -302,6 +331,18 @@ endpoint WebContentServer routed by Web::PageId page_id
     reset_zoom(Web::PageId page_id) =|
 
     handle_file_return(Web::PageId page_id, i32 error, Optional<IPC::File> file, i32 request_id) =|
+    handle_extension_resource_return(Web::PageId page_id, i32 request_id, Optional<ByteBuffer> data, Vector<HTTP::Header> response_headers) =|
+    set_hosted_extension(String uuid, String bootstrap_json) =|
+    hosted_extension_did_unload() =|
+    deliver_extension_api_response(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 request_id, Optional<String> error, Optional<String> result_json) =|
+    deliver_extension_event(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 token, String event_name, String arguments_json) =|
+    deliver_extension_web_request_event(Web::PageId page_id, Web::HTML::CrossProcessId document_id, u64 token, String event_name, String arguments_json, bool is_request_of_this_process) =|
+    deliver_extension_response_filter_data(Web::PageId page_id, Web::HTML::CrossProcessId document_id, u64 filter_id, ByteBuffer data) =|
+    end_extension_response_filter(Web::PageId page_id, Web::HTML::CrossProcessId document_id, u64 filter_id, Optional<String> error) =|
+    check_responsiveness(Web::PageId page_id, u64 token) =|
+    retire_extension_event(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 token) =|
+    inject_extension_content(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id, u64 token, Web::WebExtensions::ContentInjection injection) =|
+    cancel_extension_content_injections(Web::PageId page_id, String extension_uuid, u64 extension_load_serial) =|
     blob_url_entry_removed(Utf16String url) =|
     did_delete_all_cookies(Web::PageId page_id, u64 request_id) =|
 
@@ -316,9 +357,9 @@ endpoint WebContentServer routed by Web::PageId page_id
     color_picker_update(Web::PageId page_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state) =|
     date_picker_closed(Web::PageId page_id, Optional<Utf16String> picked_value) =|
     file_picker_closed(Web::PageId page_id, Vector<Web::HTML::SelectedFile> selected_files) =|
-    select_dropdown_closed(Web::PageId page_id, Optional<u32> selected_item_id) =|
+    select_dropdown_closed(Web::PageId page_id, u64 request_id, Optional<u32> selected_item_id) =|
 
-    retrieved_clipboard_entries(Web::PageId page_id, u64 request_id, Vector<Web::Clipboard::SystemClipboardItem> items) =|
+    retrieved_clipboard_entries(Web::PageId page_id, u64 request_id, Optional<Vector<Web::Clipboard::SystemClipboardItem>> items) =|
     did_check_spelling(Web::PageId page_id, u64 request_id, Vector<Web::SpellingError> errors) =|
     did_get_writing_suggestion(Web::PageId page_id, u64 request_id, Optional<Web::WritingSuggestion> suggestion) =|
     did_find_text_replacement(Web::PageId page_id, u64 request_id, Optional<Web::TextReplacement> replacement) =|
@@ -330,6 +371,8 @@ endpoint WebContentServer routed by Web::PageId page_id
     accept_spelling_word(Web::PageId page_id, Utf16String word) =|
     forget_accepted_spelling_words(Web::PageId page_id) =|
     did_complete_spelling_menu_action_for_testing(Web::PageId page_id, String menu) =|
+
+    copy_context_menu_image(Web::PageId page_id) =|
 
     toggle_media_play_state(Web::PageId page_id) =|
     toggle_media_mute_state(Web::PageId page_id) =|
@@ -347,6 +390,20 @@ endpoint WebContentServer routed by Web::PageId page_id
     set_document_cookie_version_index(Web::PageId page_id, i64 document_id, Core::SharedVersionIndex document_index) =|
     cookies_changed(Web::PageId page_id, Vector<HTTP::Cookie::Cookie> cookies) =|
     broadcast_channel_message(Web::HTML::BroadcastChannelMessage message) =|
+    service_worker_job_settled(u64 request_id, Web::ServiceWorker::ServiceWorkerJobResult result) =|
+    service_worker_registration_lookup_finished(u64 request_id, Vector<Web::ServiceWorker::ServiceWorkerRegistrationSnapshot> registrations) =|
+    service_worker_registration_state_changed(u64 registration_id, Web::ServiceWorker::ServiceWorkerRegistrationSlot target, Optional<Web::ServiceWorker::ServiceWorkerDescriptor> source) =|
+    service_worker_state_changed(Web::ServiceWorker::ServiceWorkerDescriptor worker) =|
+    service_worker_update_found(u64 registration_id) =|
+    service_worker_registration_update_via_cache_changed(u64 registration_id, Web::ServiceWorker::ServiceWorkerUpdateViaCache update_via_cache) =|
+    service_worker_ready(u64 request_id, Web::ServiceWorker::ServiceWorkerRegistrationSnapshot registration) =|
+    service_worker_message_to_client(Web::HTML::EnvironmentId client_id, Web::ServiceWorker::ServiceWorkerDescriptor source, URL::Origin origin, Web::HTML::SerializedTransferRecord message) =|
+    navigation_preload_settled(u64 request_id, Optional<Web::ServiceWorker::ServiceWorkerNavigationPreloadState> state) =|
+    cache_storage_operation_finished(u64 request_id, Web::ServiceWorker::CacheStorageResult result) =|
+    request_service_worker_client_snapshots(Web::PageId page_id, u64 gather_id, Vector<Web::HTML::EnvironmentId> client_ids) =|
+    navigate_service_worker_client(Web::PageId page_id, u64 navigation_id, Web::HTML::EnvironmentId client_id, URL::URL url) =|
+    service_worker_controller_changed(Web::HTML::EnvironmentId client_id, Web::ServiceWorker::ServiceWorkerDescriptor controller) =|
+    service_worker_fetch_channel_ready(u64 request_id, bool should_skip_fetch_events, Optional<IPC::TransportHandle> handle) =|
 
     did_worker_agent_fail_loading_script(Web::HTML::WorkerAgentOwnerToken owner_token) =|
     did_worker_agent_report_content_security_policy_violation(Web::HTML::WorkerAgentOwnerToken owner_token, u64 policy_index, String effective_directive, URL::URL resource) =|

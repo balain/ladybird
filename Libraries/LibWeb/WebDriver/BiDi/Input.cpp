@@ -65,10 +65,10 @@ static ErrorOr<GC::Ref<DOM::Element>, Error> get_element_from_input_element_orig
     auto& settings = document->relevant_settings_object();
 
     // 6. Let element be the result of trying to deserialize remote reference with reference, realm, and session.
-    auto element_value = TRY(deserialize_shared_reference(reference, settings));
+    auto element_node = TRY(deserialize_shared_reference(reference, settings));
 
     // 7. If element doesn't implement Element return error with error code no such element.
-    auto* element = element_value.is_object() ? Bindings::impl_from<DOM::Element>(&element_value.as_object()) : nullptr;
+    auto* element = as_if<DOM::Element>(*element_node);
     if (!element)
         return Error::from_code(ErrorCode::NoSuchElement, "The origin is not an element"sv);
 
@@ -91,7 +91,7 @@ struct ActionsInFlight : RefCounted<ActionsInFlight> {
 
     AK_ALLOC_WITH_KMALLOC;
 
-    Optional<GC::Root<JS::Cell>> executor;
+    Optional<GC::Root<GC::Cell>> executor;
     GC::Root<GC::Function<void(Response)>> on_complete;
     bool completed { false };
 };

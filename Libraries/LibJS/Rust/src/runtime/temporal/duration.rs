@@ -22,6 +22,7 @@ use crate::runtime::abstract_operations::{RoundingMode, ordinary_create_from_con
 use crate::runtime::big_fraction::BigFraction;
 use crate::runtime::big_int::SignedBigInteger;
 use crate::runtime::big_int_algorithms;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::date::{HOURS_PER_DAY, get_utc_epoch_nanoseconds};
 use crate::runtime::error::ErrorKind;
@@ -964,7 +965,7 @@ pub fn to_temporal_partial_duration_record(
                 &[property, &value],
             )?))
         };
-    let names = &vm.names;
+    let names = &NAMES;
 
     // 4. Let days be ? Get(temporalDurationLike, "days").
     // 5. If days is not undefined, set result.[[Days]] to ? ToIntegerIfIntegral(days).
@@ -1363,10 +1364,16 @@ pub fn compute_nudge_window(
         let weeks = round_number_to_increment(duration.date.weeks + until_result.weeks, increment, RoundingMode::Trunc);
 
         // f. Let r1 be weeks.
-        let r1 = weeks;
+        // FIXME: The spec ignores additionalShift here. Do what it settles on in
+        //        https://github.com/tc39/proposal-temporal/issues/3310
+        let r1 = if additional_shift {
+            weeks + signed_increment
+        } else {
+            weeks
+        };
 
         // g. Let r2 be weeks + increment × sign.
-        let r2 = weeks + signed_increment;
+        let r2 = r1 + signed_increment;
 
         // h. Let startDuration be ? AdjustDateDurationRecord(duration.[[Date]], 0, r1).
         let start_date_duration = adjust_date_duration_record(vm, &duration.date, 0.0, Some(r1), None)?;
@@ -1384,10 +1391,16 @@ pub fn compute_nudge_window(
         let days = round_number_to_increment(duration.date.days, increment, RoundingMode::Trunc);
 
         // c. Let r1 be days.
-        let r1 = days;
+        // FIXME: The spec ignores additionalShift here. Do what it settles on in
+        //        https://github.com/tc39/proposal-temporal/issues/3310
+        let r1 = if additional_shift {
+            days + signed_increment
+        } else {
+            days
+        };
 
         // d. Let r2 be days + increment × sign.
-        let r2 = days + signed_increment;
+        let r2 = r1 + signed_increment;
 
         // e. Let startDuration be ? AdjustDateDurationRecord(duration.[[Date]], r1).
         let start_date_duration = adjust_date_duration_record(vm, &duration.date, r1, None, None)?;
@@ -1524,8 +1537,7 @@ pub fn nudge_to_calendar_unit(
             nudge_window = recompute_nudge_window()?;
 
             // ii. Assert: nudgeWindow.[[StartEpochNs]] ≤ destEpochNs ≤ nudgeWindow.[[EndEpochNs]].
-            assert!(nudge_window.start_epoch_ns <= *dest_epoch_ns);
-            assert!(*dest_epoch_ns <= nudge_window.end_epoch_ns);
+            // NB: This is checked below, as it does not always hold.
 
             // iii. Set didExpandCalendarUnit to true.
             did_expand_calendar_unit = true;
@@ -1539,8 +1551,7 @@ pub fn nudge_to_calendar_unit(
             nudge_window = recompute_nudge_window()?;
 
             // ii. Assert: nudgeWindow.[[EndEpochNs]] ≤ destEpochNs ≤ nudgeWindow.[[StartEpochNs]].
-            assert!(nudge_window.end_epoch_ns <= *dest_epoch_ns);
-            assert!(*dest_epoch_ns <= nudge_window.start_epoch_ns);
+            // NB: This is checked below, as it does not always hold.
 
             // iii. Set didExpandCalendarUnit to true.
             did_expand_calendar_unit = true;
@@ -1565,7 +1576,20 @@ pub fn nudge_to_calendar_unit(
     let end_duration = nudge_window.end_duration;
 
     // 13. Assert: startEpochNs ≠ endEpochNs.
-    assert!(start_epoch_ns != end_epoch_ns);
+    // FIXME: Next to a day that the time zone skips, the window can be empty or miss the destination. Do what
+    //        https://github.com/tc39/proposal-temporal/issues/3310 settles on instead of throwing.
+    let window_contains_destination = if sign == 1 {
+        (&start_epoch_ns..=&end_epoch_ns).contains(&dest_epoch_ns)
+    } else {
+        (&end_epoch_ns..=&start_epoch_ns).contains(&dest_epoch_ns)
+    };
+    if !window_contains_destination || start_epoch_ns == end_epoch_ns {
+        return vm.throw_completion(
+            ErrorKind::RangeError,
+            ErrorType::TemporalRoundingNearTimeZoneTransition,
+            &[],
+        );
+    }
 
     // 14. Let progress be (destEpochNs - startEpochNs) / (endEpochNs - startEpochNs).
     let progress_numerator = dest_epoch_ns - &start_epoch_ns;
@@ -1686,7 +1710,8 @@ pub fn nudge_to_zoned_time(
     let day_span = time_duration_from_epoch_nanoseconds_difference(&end_epoch_ns, &start_epoch_ns);
 
     // 8. Assert: TimeDurationSign(daySpan) = sign.
-    assert!(time_duration_sign(&day_span) == sign);
+    // FIXME: The span is zero if the time zone skips endDate, so this does not assert. Do what
+    //        https://github.com/tc39/proposal-temporal/issues/3310 settles on.
 
     // 9. Let unitLength be the value in the "Length in Nanoseconds" column of the row of Table 21 whose "Value" column contains unit.
     let unit_length = temporal_unit_length_in_nanoseconds(unit);
@@ -1776,10 +1801,13 @@ pub fn nudge_to_day_or_time(
     let diff_time = add_time_duration(vm, &rounded_time, &-&time_duration).must();
 
     // 5. Let wholeDays be truncate(TotalTimeDuration(timeDuration, DAY)).
-    let whole_days = total_time_duration(&time_duration, Unit::Day).to_double().trunc();
+    // NB: As a double, the total of a time just short of a whole number of days can round up to that number.
+    let whole_days = &time_duration / &*NANOSECONDS_PER_DAY;
+    let whole_days = big_int_algorithms::to_double(&whole_days);
 
     // 6. Let roundedWholeDays be truncate(TotalTimeDuration(roundedTime, DAY)).
-    let rounded_whole_days = total_time_duration(&rounded_time, Unit::Day).to_double().trunc();
+    let rounded_whole_days = &rounded_time / &*NANOSECONDS_PER_DAY;
+    let rounded_whole_days = big_int_algorithms::to_double(&rounded_whole_days);
 
     // 7. Let dayDelta be roundedWholeDays - wholeDays.
     let day_delta = rounded_whole_days - whole_days;

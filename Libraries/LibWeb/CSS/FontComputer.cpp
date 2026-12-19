@@ -26,6 +26,7 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/Fetch/Response.h>
+#include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/Layout/LayoutRustBridge.h>
@@ -58,12 +59,14 @@ FontComputer::FontComputer(HTML::EnvironmentSettingsObject& environment_settings
     : m_environment_settings_object(environment_settings_object)
     , m_font_cascade_memo(FontCascadeMemo::create())
 {
+    bump_environment_generation();
 }
 
 FontComputer::FontComputer(DOM::Document& document)
     : m_document(document)
     , m_font_cascade_memo(FontCascadeMemo::create())
 {
+    bump_environment_generation();
 }
 
 FontComputer::~FontComputer() = default;
@@ -262,6 +265,51 @@ static void for_each_nested_font_rule(Parser::ValueParserFFI::NativeRuleList con
     });
 }
 
+// What an @font-palette-values rule declares, and the families it declares it for.
+struct DeclaredFontPaletteValues {
+    Utf16FlyString name;
+    Vector<Utf16FlyString> families;
+    FontPaletteValues values;
+    // Where each palette entry's override is in values.override_colors.
+    HashMap<u16, size_t> override_positions;
+};
+
+static Utf16FlyString fly_string_from_ffi(Parser::ValueParserFFI::FfiUtf16View view)
+{
+    return Utf16FlyString::from_utf16({ reinterpret_cast<char16_t const*>(view.utf16), view.length });
+}
+
+static DeclaredFontPaletteValues font_palette_values_declared_by(RustRuleView const& rule)
+{
+    VERIFY(rule.type() == RustRule::Type::FontPaletteValues);
+    DeclaredFontPaletteValues declared;
+    auto base_palette = Parser::ValueParserFFI::rust_rule_view_font_palette_values(
+        &rule.ffi_view(), &declared,
+        [](void* context, Parser::ValueParserFFI::FfiUtf16View name) {
+            static_cast<DeclaredFontPaletteValues*>(context)->name = fly_string_from_ffi(name);
+        },
+        [](void* context, Parser::ValueParserFFI::FfiUtf16View family) {
+            static_cast<DeclaredFontPaletteValues*>(context)->families.append(fly_string_from_ffi(family));
+        },
+        [](void* context, u16 index, u32 argb) {
+            // NB: A palette has at most 65535 entries, so the last index names none. Of the overrides of one entry, the
+            //     last applies, so at most one per entry is kept.
+            if (index == NumericLimits<u16>::max())
+                return;
+            auto& declared = *static_cast<DeclaredFontPaletteValues*>(context);
+            auto color = Gfx::Color::from_bgra(argb);
+            if (auto position = declared.override_positions.get(index); position.has_value()) {
+                declared.values.override_colors[*position].color = color;
+                return;
+            }
+            declared.override_positions.set(index, declared.values.override_colors.size());
+            declared.values.override_colors.append({ index, color });
+        });
+    declared.values.base_palette = base_palette.kind;
+    declared.values.base_palette_index = base_palette.index;
+    return declared;
+}
+
 static void append_font_feature_values(StyleScope const& style_scope, Utf16FlyString const& family_name, FontFeatureValues& font_feature_values)
 {
     // https://drafts.csswg.org/css-fonts/#font-feature-values-syntax
@@ -273,12 +321,21 @@ static void append_font_feature_values(StyleScope const& style_scope, Utf16FlySt
     // FIXME: We only account for Author stylesheets here, we should also account for UserAgent and User
     style_scope.for_each_active_css_style_sheet([&](CSS::StyleSheetState const& sheet) {
         sheet.for_each_effective_rule_data(TraversalOrder::Preorder, [&](RustRuleView const& rule, Utf16View) {
+            // https://drafts.csswg.org/css-fonts-4/#font-palette-values
+            // NB: A later rule of the same name replaces an earlier one, and a rule without a font-family descriptor
+            //     applies to no font.
+            if (rule.type() == RustRule::Type::FontPaletteValues) {
+                auto declared = font_palette_values_declared_by(rule);
+                if (any_of(declared.families, [&](auto const& family) { return family.equals_ignoring_ascii_case(family_name); }))
+                    font_feature_values.palettes.set(move(declared.name), move(declared.values));
+                return;
+            }
             if (rule.type() != RustRule::Type::FontFeatureValues)
                 return;
             auto values = rule.font_feature_values();
             bool matches_family = false;
             for (size_t index = 0; index < values.family_count(); ++index) {
-                if (values.family_at(index) == family_name.view()) {
+                if (values.family_at(index).equals_ignoring_ascii_case(family_name.view())) {
                     matches_family = true;
                     break;
                 }
@@ -293,7 +350,7 @@ static void append_font_feature_values(StyleScope const& style_scope, Utf16FlySt
                 values.for_each_entry(kind, [&](auto key, auto values) {
                     Vector<u32> copy;
                     copy.append(values.data(), values.size());
-                    font_feature_values.set({ kind, Utf16FlyString::from_utf16(key) }, move(copy));
+                    font_feature_values.features.set({ kind, Utf16FlyString::from_utf16(key) }, move(copy));
                 });
             }
         });
@@ -314,7 +371,7 @@ FontFeatureValues FontComputer::font_feature_values_in_scope(Utf16FlyString cons
     // https://drafts.csswg.org/css-scoping/#shadow-names
     // Feature value names are global tree-scoped names: a shadow tree sees the names of the tree its host is in,
     // and its own declarations take precedence over them.
-    auto const* scope_root = m_document->style_computer().shadow_root_for_tree_scope(tree_scope);
+    auto const* scope_root = as_if<DOM::ShadowRoot>(StyleEngineFFI::style_engine_shadow_root_for_tree_scope(m_document->style_computer().style_engine().host(), m_document.ptr(), tree_scope.value()));
     if (!scope_root)
         return font_feature_values;
     if (auto const* host = scope_root->host())
@@ -333,12 +390,18 @@ NonnullRefPtr<FontFeatureValuesByScope const> FontComputer::font_feature_values_
         bool declares = false;
         style_scope.for_each_active_css_style_sheet([&](CSS::StyleSheetState const& sheet) {
             for_each_nested_font_rule(sheet.native_rules().handle(), [&](RustRuleView const& rule) {
+                if (rule.type() == RustRule::Type::FontPaletteValues) {
+                    declares = true;
+                    for (auto const& family : font_palette_values_declared_by(rule).families)
+                        families.set(family.to_ascii_lowercase());
+                    return;
+                }
                 if (rule.type() != RustRule::Type::FontFeatureValues)
                     return;
                 declares = true;
                 auto values = rule.font_feature_values();
                 for (size_t index = 0; index < values.family_count(); ++index)
-                    families.set(Utf16FlyString::from_utf16(values.family_at(index)));
+                    families.set(Utf16FlyString::from_utf16(values.family_at(index)).to_ascii_lowercase());
             });
         });
         return declares;
@@ -381,10 +444,16 @@ FontFeatureValues const& FontComputer::font_feature_values_for_family(Utf16FlySt
     return m_font_feature_values_cache.ensure(move(key), [&] { return move(font_feature_values); });
 }
 
+// The font of the initial values of font-family (serif) and font-size (medium, 16px), which font-relative lengths
+// outside an element, such as those of a media query, use.
 Gfx::Font const& FontComputer::initial_font()
 {
-    // FIXME: This is not correct.
-    static auto const& font = Platform::FontPlugin::the().default_font(12).release_nonnull().leak_ref();
+    static auto const& font = [] -> Gfx::Font const& {
+        auto& plugin = Platform::FontPlugin::the();
+        if (auto font = Gfx::FontDatabase::the().get(plugin.generic_font_name(Platform::GenericFont::Serif), 12, 400, Gfx::FontWidth::Normal, 0))
+            return font.release_nonnull().leak_ref();
+        return plugin.default_font(12).release_nonnull().leak_ref();
+    }();
     return font;
 }
 
@@ -401,10 +470,17 @@ void FontComputer::clear_computed_font_cache(Utf16FlyString const& family_name)
     Vector<Utf16FlyString> family_names;
     family_names.append(family_name);
     bump_environment_generation();
-    m_font_cascade_memo->forget_matching(m_environment_generation, [&](auto const& key, auto const&) {
+    Vector<Gfx::FontCascadeList const*> invalidated_font_lists;
+    m_font_cascade_memo->forget_matching(m_environment_generation, [&](auto const& key, [[maybe_unused]] auto const& font_list) {
+#ifdef AK_OS_MACOS
+        if (generic_font_uses_feature_values_for_family(key, family_name)) {
+            invalidated_font_lists.append(font_list.ptr());
+            return true;
+        }
+#endif
         return computed_font_families_reference_any_family(key.font_families, family_names);
     });
-    record_font_input_changes(family_names, {});
+    record_font_input_changes(family_names, invalidated_font_lists);
 }
 
 void FontComputer::invalidate_changed_font_cascades(Vector<Utf16FlyString> const& family_names)
@@ -540,7 +616,10 @@ void FontComputer::did_end_flown_style_drain()
 // m_environment_generation.
 void FontComputer::bump_environment_generation()
 {
-    ++m_environment_generation;
+    // NB: No two font computers ever share a generation, so a font that one of them chose never passes for a font of
+    //     another, for example after a canvas moves to another document.
+    static Atomic<u64> s_next_environment_generation { 1 };
+    m_environment_generation = s_next_environment_generation.fetch_add(1);
     m_font_face_snapshot = nullptr;
 }
 
@@ -563,10 +642,14 @@ NonnullRefPtr<FontFaceSnapshot const> FontComputer::font_face_snapshot() const
                 .rendering_state = face->rendering_state_without_requesting(),
                 .unicode_ranges = face->unicode_ranges(),
                 .size_adjust = face->size_adjust(),
+                .metrics_overrides = face->metrics_overrides(),
+                .feature_settings = face->feature_settings(),
+                .variation_settings = face->variation_settings(),
                 .has_urls = face->has_urls(),
                 .is_unusable = face->is_unusable_for_rendering(),
                 .has_non_default_unicode_range = face->has_non_default_unicode_range(),
                 .weight_descriptor_is_auto = face->weight_descriptor_is_auto(),
+                .width_descriptor = face->width_descriptor(),
             });
         }
         table.set(key, move(snapshot_faces));
@@ -577,7 +660,7 @@ NonnullRefPtr<FontFaceSnapshot const> FontComputer::font_face_snapshot() const
 
 void FontComputer::clear_font_feature_values_cache(Utf16FlyString const& family_name)
 {
-    m_font_feature_values_cache.remove_all_matching([&](auto const& key, auto const&) { return key.family_name == family_name; });
+    m_font_feature_values_cache.remove_all_matching([&](auto const& key, auto const&) { return key.family_name.equals_ignoring_ascii_case(family_name); });
     m_font_feature_values_by_scope = nullptr;
 }
 
@@ -666,6 +749,11 @@ void FontComputer::unregister_font_face(NonnullRefPtr<FontFaceState> face)
 
 void FontComputer::synchronize_font_face_order(Vector<NonnullRefPtr<FontFaceState>> const& font_source_order)
 {
+    begin_font_face_change_batch();
+    ScopeGuard finish_font_face_change_batch = [&] {
+        end_font_face_change_batch();
+    };
+
     for (auto& entry : m_font_faces) {
         if (entry.value.size() < 2)
             continue;
@@ -752,6 +840,13 @@ GC::Ptr<FontLoader> FontComputer::load_font_face(ReadonlySpan<FontLoader::Source
 
 void FontComputer::forget_font_feature_values_declared_by(RustRuleView const& rule)
 {
+    if (rule.type() == RustRule::Type::FontPaletteValues) {
+        for (auto const& family : font_palette_values_declared_by(rule).families) {
+            clear_computed_font_cache(family);
+            clear_font_feature_values_cache(family);
+        }
+        return;
+    }
     auto values = rule.font_feature_values();
     for (size_t index = 0; index < values.family_count(); ++index) {
         auto family = Utf16FlyString::from_utf16(values.family_at(index));
@@ -763,7 +858,7 @@ void FontComputer::forget_font_feature_values_declared_by(RustRuleView const& ru
 void FontComputer::forget_font_feature_values_declared_in(StyleSheetState const& sheet)
 {
     for_each_nested_font_rule(sheet.native_rules().handle(), [this](RustRuleView const& rule) {
-        if (rule.type() == RustRule::Type::FontFeatureValues)
+        if (rule.type() == RustRule::Type::FontFeatureValues || rule.type() == RustRule::Type::FontPaletteValues)
             forget_font_feature_values_declared_by(rule);
     });
 }
@@ -795,8 +890,8 @@ void FontComputer::load_fonts_from_sheet(StyleSheetState& sheet)
         if (rule.type() == RustRule::Type::FontFace) {
             auto descriptors = rule.descriptors();
             auto should_be_css_connected = effective_font_rules.contains(rule.identity())
-                && descriptors.descriptor(DescriptorNameAndID::from_id(DescriptorID::FontFamily))
-                && descriptors.descriptor(DescriptorNameAndID::from_id(DescriptorID::Src));
+                && descriptors.descriptor(DescriptorID::FontFamily)
+                && descriptors.descriptor(DescriptorID::Src);
             auto connected_font_face = sheet.css_connected_font_face(rule.identity());
             if (!should_be_css_connected) {
                 if (connected_font_face)
@@ -810,7 +905,7 @@ void FontComputer::load_fonts_from_sheet(StyleSheetState& sheet)
             // https://drafts.csswg.org/css-font-loading/#font-face-css-connection
             // A CSS @font-face rule automatically defines a corresponding FontFace object, which is automatically
             // placed in the document's font source when the rule is parsed. This FontFace object is CSS-connected.
-            auto font_face = FontFaceState::create_css_connected(HTML::relevant_realm(document()), rule.identity(), sheet);
+            auto font_face = FontFaceState::create_css_connected(document().relevant_settings_object(), rule.identity(), sheet);
             document().fonts()->add_css_connected_font(font_face);
         }
     });
@@ -835,11 +930,12 @@ void FontComputer::unload_fonts_from_sheet(StyleSheetState& sheet)
     });
 }
 
-Optional<FontComputer&> font_computer_for_font_source(JS::Object& global)
+Optional<FontComputer&> font_computer_for_font_source(HTML::EnvironmentSettingsObject& settings_object)
 {
-    if (auto* window = HTML::window_from_global_object(global))
+    auto& global = settings_object.global_object_impl();
+    if (auto* window = as_if<HTML::Window>(global))
         return window->associated_document().font_computer();
-    if (auto* worker_global_scope = Bindings::worker_global_scope_from_global_object(global))
+    if (auto* worker_global_scope = as_if<HTML::WorkerGlobalScope>(global))
         return worker_global_scope->font_computer();
     return {};
 }

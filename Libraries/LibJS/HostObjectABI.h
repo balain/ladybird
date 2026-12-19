@@ -179,15 +179,18 @@ typedef struct JSHostObjectHooks {
     JSCompletion (*own_property_keys)(JSObject*, JSValueSink* keys);
     bool (*is_cacheable_for_inherited_property)(JSObject*);
     void* (*error_data)(JSObject*);
-    // Runs during garbage collection and must not allocate.
-    void (*finalize)(JSObject*);
     // Optional, and only for classes without a get hook. Answers [[Get]] of the array index `index` with the value of
     // the own property there, if the hook can tell without running code; otherwise it returns the empty value, and
     // [[Get]] goes on as it would without it.
     JSCompletion (*get_indexed_value)(JSObject*, uint32_t index);
+    // Optional. For an exotic [[GetOwnProperty]] that can answer whether the array index is present
+    // without fetching its value or throwing. A class providing both indexed hooks must use
+    // ordinary indexed storage for indices that get_indexed_value leaves unanswered.
+    bool (*has_own_index)(JSObject*, uint32_t index);
     // Optional. Runs when script makes the identity of the object outlive the references to it: when the object is
     // held weakly, by a WeakRef, a WeakMap, a WeakSet or a FinalizationRegistry, or gains a private element. An
     // embedder that drops an object it can recreate must keep this one from then on. The hook must not run code.
+    // Its class must have JS_HOST_CLASS_IS_PLATFORM_OBJECT.
     void (*preserve_identity)(JSObject*);
 } JSHostObjectHooks;
 

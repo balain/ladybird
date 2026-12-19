@@ -6,38 +6,40 @@
 
 //! MediaStreamTrackEvent, https://w3c.github.io/mediacapture-main/#mediastreamtrackevent
 
-use core::ffi::c_void;
-use core::ptr::NonNull;
+use core::mem::offset_of;
 
 use ak::Utf16String;
 use libjs_rust::api::{Gc, Realm, Trace, Vm};
 
-use crate::bindings::conversions::CppInterface;
-use crate::bindings::cpp_cell::CppCell;
-use crate::bindings::event_target::CppEvent;
-use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
-use crate::css::css_rule::wrap_cpp_cell;
-use crate::dom::event::EventInit;
+use super::media_stream_track::AnyMediaStreamTrack;
+use crate::bindings::WebIdlResult;
+use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::world::BrandedCallContext;
+use crate::dom::event::{Event, EventInit};
 
 /// The dictionary MediaStreamTrackEventInit of MediaCapture/MediaStreamTrackEvent.idl.
 pub(crate) struct MediaStreamTrackEventInit {
     pub(crate) parent: EventInit,
-    pub(crate) track: CppInterface,
+    pub(crate) track: AnyMediaStreamTrack,
 }
 
 // https://w3c.github.io/mediacapture-main/#mediastreamtrackevent
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct MediaStreamTrackEvent {
-    event: CppEvent,
-    track: CppCell,
+    event: Event,
+    track: AnyMediaStreamTrack,
 }
 
-impl Wrappable for MediaStreamTrackEvent {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.event.as_cpp_parent()
+impl Inherits<Event> for MediaStreamTrackEvent {
+    const PARENT_IS_AT_START: bool = offset_of!(Self, event) == 0;
+
+    fn parent(&self) -> &Event {
+        &self.event
     }
 }
+
+impl Wrappable for MediaStreamTrackEvent {}
 
 impl MediaStreamTrackEvent {
     pub(crate) fn create(
@@ -45,40 +47,27 @@ impl MediaStreamTrackEvent {
         realm: Gc<Realm>,
         event_name: &Utf16String,
         event_init: &EventInit,
-        track: CppCell,
+        track: AnyMediaStreamTrack,
     ) -> Ref<MediaStreamTrackEvent> {
-        let event = CppEvent::create_for_owner(
-            realm,
-            event_name,
-            event_init.bubbles,
-            event_init.cancelable,
-            event_init.composed,
-        );
-        let object = allocate(vm, |_| MediaStreamTrackEvent { event, track });
-        object.event.set_owner(object);
-        object
+        let event = Event::new::<MediaStreamTrackEvent>(realm, event_name, event_init);
+        allocate(vm, |_| MediaStreamTrackEvent { event, track })
     }
 
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: MediaStreamTrackEventInit,
     ) -> WebIdlResult<Ref<MediaStreamTrackEvent>> {
-        let track = event_init_dict.track.cell();
         Ok(Self::create(
             cx.vm(),
             cx.realm(),
             &r#type,
             &event_init_dict.parent,
-            track,
+            event_init_dict.track,
         ))
     }
 
-    pub(crate) fn event(&self) -> &CppEvent {
-        &self.event
-    }
-
-    pub(crate) fn track(&self, cx: &mut CallContext) -> WebIdlResult<CppInterface> {
-        Ok(wrap_cpp_cell(cx, &self.track))
+    pub(crate) fn track(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<AnyMediaStreamTrack> {
+        Ok(self.track)
     }
 }

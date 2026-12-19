@@ -22,7 +22,6 @@
 #include <LibIPC/Limits.h>
 #include <LibIPC/Transport.h>
 #include <LibIPC/TransportHandle.h>
-#include <LibMediaClient/Client.h>
 #include <LibWeb/Compositor/RenderClock.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/Canvas/PredefinedColorSpace.h>
@@ -30,6 +29,7 @@
 #include <LibWeb/HTML/HTMLCanvasElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
+#include <LibWeb/MediaClient/Client.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/ImageCodecPlugin.h>
@@ -258,14 +258,14 @@ CompositorConnection::~CompositorConnection()
     m_poster->detach_from_transport();
 }
 
-// A screenshot of what the compositor composes for a context, on its way to the Paint thread, which asks for it after
+// The frame of a screenshot the Browser asked for, on its way to the Paint thread, which names it to the compositor after
 // the frames handed to it before.
 struct ScreenshotRequestForPaintThread {
     AK_ALLOC_WITH_KMALLOC;
 
     Web::CompositorContextId context_id;
     Compositing::ScreenshotRequestId request_id;
-    Gfx::ShareableBitmap target;
+    Gfx::IntSize size;
     Gfx::IntPoint origin;
 };
 
@@ -333,7 +333,7 @@ AnimatedImageState CompositorConnection::animated_image_state_for_testing(u64 fr
     return { .is_animating = response->is_animating(), .frame_index = response->frame_index(), .shown_frame_index = response->shown_frame_index(), .loops_completed = response->loops_completed() };
 }
 
-void CompositorConnection::add_video_sink(Media::VideoSinkHandle video_sink_handle, NonnullRefPtr<Compositing::VideoFramePresentationPage> presentation_page)
+void CompositorConnection::add_video_sink(Compositing::VideoSinkHandle video_sink_handle, NonnullRefPtr<Compositing::VideoFramePresentationPage> presentation_page)
 {
     if (!can_send_message_to_compositor())
         return;
@@ -341,14 +341,14 @@ void CompositorConnection::add_video_sink(Media::VideoSinkHandle video_sink_hand
     async_add_video_sink(video_sink_handle, move(presentation_page));
 }
 
-void CompositorConnection::remove_video_sink(Media::VideoSinkHandle video_sink_handle)
+void CompositorConnection::remove_video_sink(Compositing::VideoSinkHandle video_sink_handle)
 {
     if (!can_send_message_to_compositor())
         return;
     async_remove_video_sink(video_sink_handle);
 }
 
-void CompositorConnection::release_video_frame_hold(Media::VideoSinkHandle video_sink_handle, u64 generation)
+void CompositorConnection::release_video_frame_hold(Compositing::VideoSinkHandle video_sink_handle, u64 generation)
 {
     if (!can_send_message_to_compositor())
         return;
@@ -450,16 +450,43 @@ bool CompositorConnection::rasterize_last_recording(Layout::RustFFI::DocumentHos
     // The compositor draws straight into the target, so it has to be memory both processes can map.
     VERIFY(target->anonymous_buffer().is_valid());
     auto token = m_next_rasterization_token++;
-    return did_rasterize(Layout::RustFFI::render_state_rasterize_last_recording(to_ffi_with_one_reference(), m_poster->to_ffi_with_one_reference(), token, &document_host, &read, target.ptr()));
+    return did_rasterize(Layout::RustFFI::render_state_rasterize_last_recording(m_poster->to_ffi_with_one_reference(), token, &document_host, &read, target.ptr()));
 }
 
-bool CompositorConnection::rasterize_element(Layout::RustFFI::DocumentHost const& document_host, Layout::BegunRead const& read, Compositing::RustFFI::NodeSlotId viewport, Layout::RustFFI::FfiRecordingInputs const& inputs, Compositing::RustFFI::NodeSlotId element, Layout::RustFFI::FfiRecordingPublishCallbacks const& publish, Optional<CSSPixelSize> maximum_size, Optional<CSSPixelPoint> point_in_viewport, Layout::RustFFI::FfiElementRasterTarget const& target, CSSPixelSize& size, CSSPixelPoint& point_in_raster)
+Optional<Snapshot> CompositorConnection::snapshot_image(Layout::RustFFI::FfiImageRasterization const& image, Gfx::IntSize size)
 {
     if (!can_send_message_to_compositor())
-        return false;
+        return {};
 
     auto token = m_next_rasterization_token++;
-    return did_rasterize(Layout::RustFFI::render_state_rasterize_element(to_ffi_with_one_reference(), m_poster->to_ffi_with_one_reference(), token, &document_host, &read, viewport, inputs, element, publish, maximum_size.has_value() ? &*maximum_size : nullptr, point_in_viewport.has_value() ? &*point_in_viewport : nullptr, target, &size, &point_in_raster));
+    if (!did_rasterize(Layout::RustFFI::render_state_snapshot_image(m_poster->to_ffi_with_one_reference(), token, &image, size)))
+        return {};
+    return Snapshot { *this, token };
+}
+
+Optional<Snapshot> CompositorConnection::snapshot_element(DOM::Document const& document, Layout::RustFFI::DocumentHost const& document_host, Layout::BegunRead const& read, Compositing::RustFFI::NodeSlotId viewport, Layout::RustFFI::FfiRecordingInputs const& inputs, ReadonlySpan<GC::Ref<DOM::Range>> text_fragment_ranges, Compositing::RustFFI::NodeSlotId element, Layout::RustFFI::FfiRecordingPublishCallbacks const& publish, Optional<CSSPixelSize> maximum_size, Optional<CSSPixelPoint> point_in_viewport, CSSPixelSize& size, CSSPixelPoint& point_in_raster)
+{
+    if (!can_send_message_to_compositor())
+        return {};
+
+    auto token = m_next_rasterization_token++;
+    if (!did_rasterize(Layout::RustFFI::render_state_snapshot_element(m_poster->to_ffi_with_one_reference(), token, &document, &document_host, &read, viewport, inputs, text_fragment_ranges, element, publish, maximum_size.has_value() ? &*maximum_size : nullptr, point_in_viewport.has_value() ? &*point_in_viewport : nullptr, &size, &point_in_raster)))
+        return {};
+    return Snapshot { *this, token };
+}
+
+Optional<Gfx::FloatRect> CompositorConnection::drag_image_for_testing(Web::CompositorContextId context_id, Gfx::IntPoint pixel, Optional<Gfx::Color>& pixel_color)
+{
+    if (!can_send_message_to_compositor())
+        return {};
+
+    auto response = send_sync_but_allow_failure<Messages::CompositorWebContentServer::DragImageForTesting>(context_id, pixel);
+    if (!response) {
+        did_lose_compositor();
+        return {};
+    }
+    pixel_color = response->pixel_color();
+    return response->rect();
 }
 
 bool CompositorConnection::did_rasterize(Layout::RustFFI::RasterizationOutcome outcome)
@@ -476,7 +503,7 @@ bool CompositorConnection::did_rasterize(Layout::RustFFI::RasterizationOutcome o
     VERIFY_NOT_REACHED();
 }
 
-void CompositorConnection::bring_video_sink_up_to_date(Media::VideoSinkHandle video_sink_handle, Optional<MonotonicTime> deadline)
+void CompositorConnection::bring_video_sink_up_to_date(Compositing::VideoSinkHandle video_sink_handle, Optional<MonotonicTime> deadline)
 {
     if (!can_send_message_to_compositor())
         return;
@@ -728,23 +755,33 @@ void CompositorConnection::hurry_rendering_opportunity(Web::CompositorContextId 
     async_hurry_rendering_opportunity(context_id);
 }
 
-void CompositorConnection::request_screenshot(Web::CompositorContextId context_id, NonnullRefPtr<Gfx::Bitmap> target_bitmap, Gfx::IntPoint origin, Function<void(ScreenshotResult)>&& callback)
+bool CompositorConnection::name_screenshot_frame(Web::CompositorContextId context_id, Compositing::ScreenshotRequestId request_id, Gfx::IntSize size, Gfx::IntPoint origin)
 {
     if (!can_send_message_to_compositor()) {
         // A transport that has closed may not have told the page yet.
         did_lose_compositor();
-        if (callback)
-            callback(ScreenshotResult::CompositorLost);
-        return;
+        return false;
     }
 
-    // The compositor paints straight into the target, so it has to be memory both processes can map.
-    VERIFY(target_bitmap->anonymous_buffer().is_valid());
-    auto shareable_bitmap = Gfx::ShareableBitmap { target_bitmap, Gfx::ShareableBitmap::ConstructWithKnownGoodBitmap };
-    auto request_id = Compositing::ScreenshotRequestId { m_next_screenshot_request_id++ };
-    m_screenshots.set(request_id, PendingScreenshot { move(target_bitmap), move(callback) });
     // The screenshot is of what the compositor composes, so it goes after the frames handed to the Paint thread before.
-    paint_stage_request_screenshot(new ScreenshotRequestForPaintThread { context_id, request_id, move(shareable_bitmap), origin });
+    paint_stage_request_screenshot(new ScreenshotRequestForPaintThread { context_id, request_id, size, origin });
+    return true;
+}
+
+void CompositorConnection::prepare_remote_descendants_for_screenshot(Web::CompositorContextId context_id, Compositing::ScreenshotRequestId request_id, Function<void()>&& callback)
+{
+    if (!can_send_message_to_compositor()) {
+        callback();
+        return;
+    }
+    m_remote_descendant_preparations.set(request_id, move(callback));
+    async_prepare_remote_descendants_for_screenshot(request_id, context_id);
+}
+
+void CompositorConnection::remote_descendants_prepared_for_screenshot(Compositing::ScreenshotRequestId request_id)
+{
+    if (auto callback = m_remote_descendant_preparations.take(request_id); callback.has_value())
+        (*callback)();
 }
 
 void CompositorConnection::key_event(u64 page_id, Web::KeyEvent event)
@@ -796,6 +833,16 @@ void CompositorConnection::animated_content_moved_under_pointer(Web::CompositorC
     }
 }
 
+void CompositorConnection::raster_scale_of_embedding_changed(Web::CompositorContextId context_id, double raster_scale)
+{
+    for (auto& navigable : Web::HTML::all_local_navigables()) {
+        if (!navigable.has_compositor_context() || navigable.compositor_context().id() != context_id)
+            continue;
+        navigable.adopt_compositor_raster_scale_of_embedding(raster_scale);
+        return;
+    }
+}
+
 void CompositorConnection::overlay_scrollbar_visibilities_changed(Vector<Web::OverlayScrollbarVisibility> visibilities)
 {
     // Each scroller belongs to the active document of one of our navigables, which takes its scrollbar's visibility.
@@ -810,23 +857,6 @@ void CompositorConnection::overlay_scrollbar_visibilities_changed(Vector<Web::Ov
 void CompositorConnection::placeholder_canvas_committed(Compositing::CanvasId canvas_id, Gfx::IntSize size, bool origin_clean)
 {
     Web::HTML::HTMLCanvasElement::placeholder_frame_committed(canvas_id, size, origin_clean);
-}
-
-void CompositorConnection::prepare_remote_descendants_for_screenshot(Web::CompositorContextId context_id, Function<void()>&& callback)
-{
-    if (!can_send_message_to_compositor()) {
-        callback();
-        return;
-    }
-    auto request_id = m_next_remote_descendant_preparation_id++;
-    m_remote_descendant_preparations.set(request_id, move(callback));
-    async_prepare_remote_descendants_for_screenshot(context_id, request_id);
-}
-
-void CompositorConnection::remote_descendants_prepared_for_screenshot(u64 request_id)
-{
-    if (auto callback = m_remote_descendant_preparations.take(request_id); callback.has_value())
-        (*callback)();
 }
 
 void CompositorConnection::paint_contexts_for_screenshot(u64 preparation_id, Vector<Web::CompositorContextId> context_ids)
@@ -858,26 +888,6 @@ void CompositorConnection::paint_contexts_for_screenshot(u64 preparation_id, Vec
     async_did_paint_contexts_for_screenshot(preparation_id);
 }
 
-void CompositorConnection::did_complete_screenshot(Compositing::ScreenshotRequestId request_id)
-{
-    auto pending_screenshot = take_screenshot(request_id);
-    if (!pending_screenshot.has_value())
-        return;
-
-    if (pending_screenshot->callback)
-        pending_screenshot->callback(ScreenshotResult::Taken);
-}
-
-void CompositorConnection::did_fail_screenshot(Compositing::ScreenshotRequestId request_id)
-{
-    auto pending_screenshot = take_screenshot(request_id);
-    if (!pending_screenshot.has_value())
-        return;
-
-    if (pending_screenshot->callback)
-        pending_screenshot->callback(ScreenshotResult::Failed);
-}
-
 void CompositorConnection::did_lose_compositor()
 {
     if (m_has_lost_compositor)
@@ -890,25 +900,14 @@ void CompositorConnection::did_lose_compositor()
     if (on_compositor_lost)
         on_compositor_lost();
 
-    for (auto& entry : m_screenshots) {
-        if (entry.value.callback)
-            entry.value.callback(ScreenshotResult::CompositorLost);
-    }
-    m_screenshots.clear();
-
     // Nothing will answer the preparations now, and a screenshot that waits for one goes on without a compositor.
-    for (auto& entry : exchange(m_remote_descendant_preparations, {}))
-        entry.value();
+    for (auto& [_, callback] : exchange(m_remote_descendant_preparations, {}))
+        callback();
 }
 
 bool CompositorConnection::can_send_message_to_compositor() const
 {
     return !m_has_lost_compositor && is_open();
-}
-
-Optional<CompositorConnection::PendingScreenshot> CompositorConnection::take_screenshot(Compositing::ScreenshotRequestId request_id)
-{
-    return m_screenshots.take(request_id);
 }
 
 }
@@ -1000,7 +999,7 @@ extern "C" WEB_API bool web_compositor_connection_register_image_frames(Web::Com
 extern "C" WEB_API bool web_compositor_post_screenshot_request(void* poster, void* request_pointer)
 {
     auto request = adopt_own(*static_cast<Web::Compositor::ScreenshotRequestForPaintThread*>(request_pointer));
-    auto encoded_message = MUST(Messages::CompositorWebContentServer::RequestScreenshot::static_encode(request->context_id, request->request_id, request->target, request->origin));
+    auto encoded_message = MUST(Messages::CompositorWebContentServer::ScreenshotFrameReady::static_encode(request->request_id, request->context_id, request->size, request->origin));
     return static_cast<IPC::ThreadSafeMessagePoster*>(poster)->try_post(encoded_message);
 }
 
@@ -1022,7 +1021,9 @@ extern "C" WEB_API bool web_compositor_stage_rasterization(void* poster, u64 tok
     staged_image_frame_ids.ensure_capacity(staged_image_frames.size());
     for (auto const* image_frame : staged_image_frames)
         staged_image_frame_ids.unchecked_append(Compositing::ImageFrameResourceId { image_frame->id() });
-    auto& target = const_cast<Gfx::Bitmap&>(*static_cast<Gfx::Bitmap const*>(target_bitmap));
-    auto encoded_message = MUST(Messages::CompositorWebContentServer::StageRasterization::static_encode(token, Web::Compositor::descriptions_of_fonts(staged_fonts), staged_image_frame_ids, Gfx::ShareableBitmap { target, Gfx::ShareableBitmap::ConstructWithKnownGoodBitmap }));
+    Optional<Gfx::ShareableBitmap> target;
+    if (target_bitmap)
+        target = Gfx::ShareableBitmap { const_cast<Gfx::Bitmap&>(*static_cast<Gfx::Bitmap const*>(target_bitmap)), Gfx::ShareableBitmap::ConstructWithKnownGoodBitmap };
+    auto encoded_message = MUST(Messages::CompositorWebContentServer::StageRasterization::static_encode(token, Web::Compositor::descriptions_of_fonts(staged_fonts), staged_image_frame_ids, move(target)));
     return message_poster.try_post(encoded_message);
 }

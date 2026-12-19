@@ -18,13 +18,9 @@ use core::ptr::NonNull;
 use libgc_api::capi::GCVisitor;
 use libgc_api::{Trace, Visitor};
 
-use super::attr::NamedNodeMapCore;
-use super::collection::CollectionCore;
-use super::event::EventCore;
 use super::node::heap_region_base;
 use super::node_class::NodeClassId;
 use super::prefix::EventTargetPrefix;
-use super::range::RangeCore;
 
 /// The start of the cell a GC::Member names, or none for null.
 #[inline(always)]
@@ -81,6 +77,7 @@ pub(super) use member_fields;
 
 /// A field that holds a GC-allocated wrappable that is no node, such as a DOMTokenList, or null, laid out as C++'s
 /// GC::Member: a compressed cell pointer in 32 bits, with 0 for null.
+#[derive(Default)]
 #[repr(transparent)]
 pub(crate) struct WrappableMember(core::cell::Cell<u32>);
 
@@ -96,6 +93,13 @@ impl WrappableMember {
     #[inline(always)]
     pub(crate) fn get(&self) -> Option<NonNull<c_void>> {
         member_cell_address(self.0.get())
+    }
+
+    /// Stores null, as GC::Member's assignment of null does, through the write barrier hook.
+    #[inline(always)]
+    pub(crate) fn clear(&self) {
+        libgc_api::member::write_barrier(self.0.as_ptr(), 0);
+        self.0.set(0);
     }
 
     /// Stores the cell that starts at `cell`, as GC::Member's assignment does, through the write barrier hook.
@@ -131,61 +135,6 @@ pub unsafe extern "C" fn rust_dom_trace_event_target(cell: *const c_void, visito
 unsafe fn trace_as<T: Trace + 'static>(cell: *const c_void, visitor: &mut Visitor<'_>) {
     // SAFETY: Guaranteed by the caller.
     unsafe { &*cell.cast::<T>() }.trace(visitor);
-}
-
-/// Traces the core `core` of a cell that is no event target, which C++ embeds in the cell.
-///
-/// # Safety
-///
-/// `core` must be the core of a live cell, and `visitor` a visitor LibGC passed the cell's visit_edges().
-#[inline(always)]
-unsafe fn trace_core<T: Trace + 'static>(core: &T, visitor: *mut GCVisitor) {
-    // SAFETY: Guaranteed by the caller.
-    core.trace(&mut unsafe { Visitor::from_raw(visitor) });
-}
-
-/// Traces the fields of an EventCore, see the module.
-///
-/// # Safety
-///
-/// See trace_core().
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_trace_event_core(core: &EventCore, visitor: *mut GCVisitor) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { trace_core(core, visitor) };
-}
-
-/// Traces the fields of a RangeCore, see the module.
-///
-/// # Safety
-///
-/// See trace_core().
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_trace_range_core(core: &RangeCore, visitor: *mut GCVisitor) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { trace_core(core, visitor) };
-}
-
-/// Traces the fields of a CollectionCore, see the module.
-///
-/// # Safety
-///
-/// See trace_core().
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_trace_collection_core(core: &CollectionCore, visitor: *mut GCVisitor) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { trace_core(core, visitor) };
-}
-
-/// Traces the fields of a NamedNodeMapCore, see the module.
-///
-/// # Safety
-///
-/// See trace_core().
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_trace_named_node_map_core(core: &NamedNodeMapCore, visitor: *mut GCVisitor) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { trace_core(core, visitor) };
 }
 
 #[cfg(test)]

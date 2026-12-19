@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <AK/AtomicRefCounted.h>
 #include <AK/Forward.h>
 #include <AK/RefPtr.h>
 #include <AK/Variant.h>
@@ -71,6 +72,7 @@ NonnullRefPtr<PendingResponse> nonstandard_resource_loader_file_or_http_network_
 NonnullRefPtr<PendingResponse> cors_preflight_fetch(Infrastructure::FetchParams const&);
 // Stopping the transport ends the load, and cancels the channel if it is open or still holds unread bytes.
 FETCH_API NonnullRefPtr<Engine::WholeBodyTransport> create_whole_body_transport(Engine::FetchBodyDeliveryGate&, Engine::FetchByteChannel&, NonnullRefPtr<Engine::FetchLoad>);
+void remove_blocked_query_parameters(Infrastructure::FetchParams const&);
 void set_sec_fetch_dest_header(Infrastructure::Request&);
 void set_sec_fetch_mode_header(Infrastructure::Request&);
 void set_sec_fetch_site_header(Infrastructure::Request&);
@@ -81,6 +83,17 @@ void append_user_agent_client_hints_for_request(Infrastructure::Request&);
 FETCH_API Utf16String network_request_failed_error_message(Optional<StringView> error_message);
 
 FETCH_API void set_http_memory_cache_enabled(bool enabled);
+// URLs that the embedder names, which any thread may ask about.
+class FETCH_API URLSet : public AtomicRefCounted<URLSet> {
+public:
+    virtual ~URLSet() = default;
+    virtual bool contains(URL::URL const&) const = 0;
+};
+// Sets the URLs whose responses the HTTP memory cache neither serves nor stores, so that each of their requests goes to
+// the network, or no such URLs.
+FETCH_API void set_urls_that_bypass_http_memory_cache(RefPtr<URLSet const>);
+// Sets the URLs whose responses a CORS request of the origin reads as if they were of its own origin, or no such URLs.
+FETCH_API void set_urls_readable_by_origin(URL::Origin const&, RefPtr<URLSet const>);
 FETCH_API bool http_memory_cache_enabled();
 FETCH_API void clear_http_memory_cache_entries();
 FETCH_API size_t http_memory_cache_partition_count_for_testing();

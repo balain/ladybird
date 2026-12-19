@@ -43,10 +43,12 @@ use crate::css::parser::query_parser::{
 use crate::css::parser::syntax::{SyntaxNode, SyntaxType, parse_syntax_values, parse_with_syntax_component_values};
 use crate::css::parser::value_parser::{
     FfiValueParsingContext, FfiValueParsingContextKind, ParseContext, RandomFunctionIndex, is_css_wide_keyword,
+    is_valid_custom_ident,
 };
 use crate::css::property_metadata::property_id;
 use crate::css::serialize::{
-    normalized_component_values_equal, serialize_component_values_to_utf16, serialize_resolved_style_value_to_utf16,
+    component_values_text_equal, normalized_component_values_equal, serialize_component_values_to_utf16,
+    serialize_resolved_style_value_to_utf16,
 };
 use crate::css::style_value::RetainedString;
 use crate::css::style_value::RetainedStyleValueData;
@@ -771,16 +773,16 @@ impl CustomPropertyRegistry {
         let value = match value.to_css_wide_keyword() {
             // https://drafts.csswg.org/css-mixins/#resolve-function-styles
             // On result, all CSS-wide keywords are left unresolved.
-            Some(keyword) if *name != Utf16FlyString::from_utf8("result") => {
+            Some(keyword) if *name != ak::fly_string!("result") => {
                 let resolved = match keyword {
                     keyword::INITIAL => initial(),
                     keyword::INHERIT => inherited_value(),
                     // Unset is the same as inherit for an inherited property, and every unregistered
                     // custom property inherits.
-                    // FIXME: Roll revert and revert-layer back to a declaration of the custom property from
-                    //        a lower cascade layer or origin when there is one, instead of treating them as
-                    //        unset.
-                    keyword::UNSET | keyword::REVERT | keyword::REVERT_LAYER => {
+                    // FIXME: Roll revert, revert-layer and revert-rule back to a declaration of the custom property
+                    //        from a lower cascade layer, origin or rule when there is one, instead of treating them
+                    //        as unset.
+                    keyword::UNSET | keyword::REVERT | keyword::REVERT_LAYER | keyword::REVERT_RULE => {
                         if registration.is_some_and(|registration| !registration.inherits) {
                             initial()
                         } else {
@@ -922,7 +924,7 @@ fn random_base_values_for_registered_value(
 
 impl CustomPropertyStore {
     /// An element's animated custom property values laid over its own environment, `base`.
-    fn animation_overlay(
+    pub(crate) fn animation_overlay(
         animated: impl ExactSizeIterator<Item = (usize, CustomPropertyEntry)>,
         base: Option<Arc<Self>>,
     ) -> Self {
@@ -1264,6 +1266,8 @@ impl CustomPropertyStore {
 
 const MAX_SUBSTITUTED_TOKEN_COUNT: usize = 16384;
 const MAX_SUBSTITUTION_RECURSION_DEPTH: u32 = 64;
+// NB: An ident() makes a single token of any number of pieces, so its length is not bounded by the token count.
+const MAX_IDENT_FUNCTION_LENGTH: usize = 65536;
 
 pub(crate) enum NativeVarResolution {
     Resolved {
@@ -1373,7 +1377,6 @@ struct ASFResolutionContext<'a> {
     /// The queried element's sibling count and index, which tree-counting functions in a style
     /// query resolve against, where they are known.
     style_query_tree_counting: Option<(u64, u64)>,
-    /// Where whether a style query reads the sibling position is noted.
     style_query_dependencies: Option<&'a mut Option<Box<StyleQueryDependencies>>>,
     custom_property_finalization: CustomPropertyFinalization<'a>,
     registered_value_reads: Option<&'a mut RegisteredValueReads>,
@@ -1384,9 +1387,37 @@ struct ASFResolutionContext<'a> {
     token_cache: Option<&'a mut CustomPropertyTokenCache>,
     /// Where the custom properties of the element the substitution under way looks up are noted, if anywhere.
     element_property_reads: Option<&'a mut HashSet<Utf16FlyString>>,
+    /// Gives the base value of a random caching key of the element substituted for, from its name and whether the
+    /// key's element is null. A random-item() has no item to pick without it.
+    random_base_value: Option<&'a DrawRandomBaseValue<'a>>,
+    /// The property whose value the substitution under way is for, which names the random caching keys of its
+    /// random-item() functions, and how many of those it substituted so far.
+    random_item_property: Option<SubstitutedProperty>,
+    random_items_substituted: usize,
+    /// Whether the substitution under way is of an if() condition, whose style queries compare what it substitutes.
+    in_condition: bool,
+}
+
+/// A property a value is substituted for.
+#[derive(Clone)]
+enum SubstitutedProperty {
+    Longhand(u16),
+    Custom(Utf16FlyString),
 }
 
 impl ASFResolutionContext<'_> {
+    fn note_style_query_container_units(&mut self, mask: u8) {
+        if mask == 0 {
+            return;
+        }
+        if let Some(reads) = self.registered_value_reads.as_deref_mut() {
+            reads.container_unit_mask |= mask;
+        }
+        if let Some(dependencies) = self.style_query_dependencies.as_deref_mut() {
+            dependencies.get_or_insert_default().container_unit_mask |= mask;
+        }
+    }
+
     fn note_style_query_sibling_position_dependency(&mut self) {
         if let Some(reads) = self.registered_value_reads.as_deref_mut() {
             reads.sibling_position = true;
@@ -1397,11 +1428,11 @@ impl ASFResolutionContext<'_> {
     }
 }
 
-/// What the style queries of one resolution read beside the custom properties: whether they
-/// read the element's sibling position.
+/// What the style queries of one resolution read besides the custom properties.
 #[derive(Clone, Default)]
 pub(crate) struct StyleQueryDependencies {
     pub(crate) sibling_position: bool,
+    pub(crate) container_unit_mask: u8,
 }
 
 /// The tokens of each value by its address, with the value where nothing else keeps it for as long as the cache.
@@ -1436,7 +1467,8 @@ pub(crate) fn single_css_wide_keyword(tokens: &[ComponentValue]) -> Option<&[u16
         || keyword.eq_ignore_ascii_case("initial")
         || keyword.eq_ignore_ascii_case("unset")
         || keyword.eq_ignore_ascii_case("revert")
-        || keyword.eq_ignore_ascii_case("revert-layer"))
+        || keyword.eq_ignore_ascii_case("revert-layer")
+        || keyword.eq_ignore_ascii_case("revert-rule"))
     .then_some(keyword)
 }
 
@@ -1515,21 +1547,11 @@ fn cached_tokens(
 fn tokens_for_function_value(data: &StyleValueData) -> (ComponentValueList, bool, bool) {
     if let StyleValueData::Unresolved(unresolved_payload) = data {
         let presence_attr = &unresolved_payload.presence().attr;
-        let presence_dashed_function = &unresolved_payload.presence().dashed_function;
-        let presence_env = &unresolved_payload.presence().env;
-        let presence_if = &unresolved_payload.presence().if_;
-        let presence_inherit = &unresolved_payload.presence().inherit;
-        let presence_var = &unresolved_payload.presence().var;
         return (
             ComponentValueSlice::from(&unresolved_payload.components())
                 .trim_whitespace()
                 .to_owned(),
-            *presence_var
-                || *presence_attr
-                || *presence_dashed_function
-                || *presence_env
-                || *presence_if
-                || *presence_inherit,
+            unresolved_payload.presence().has_any(),
             *presence_attr,
         );
     }
@@ -1670,6 +1692,11 @@ fn compute_element_custom_property(
             function_local_scopes: Vec::new(),
             token_cache: context.token_cache.as_deref_mut(),
             element_property_reads: context.element_property_reads.as_deref_mut(),
+            random_item_property: Some(SubstitutedProperty::Custom(name.clone())),
+            random_items_substituted: 0,
+            // NB: The element keeps what the custom property computes to, which an if() condition substituting it
+            //     must not change.
+            in_condition: false,
             ..*context
         };
 
@@ -1747,6 +1774,7 @@ pub(crate) fn resolve_element_custom_properties(
         element_store: Some(store),
         element_values: Some(&mut FastMap::default()),
         token_cache: Some(&mut environment.token_cache),
+        random_base_value: inputs.random_base_value,
         ..Default::default()
     };
 
@@ -1777,6 +1805,44 @@ pub(crate) fn resolve_element_custom_properties(
         .collect();
 
     (values, reads)
+}
+
+/// A registered value of the element, computed where an if() condition substitutes it: a style query compares the
+/// computed value, which a value held as parsed need not spell the same, so it computes against what style queries
+/// resolve against. A value already computed comes back unchanged.
+fn computed_for_condition(
+    registry: Option<&CustomPropertyRegistry>,
+    name: &Utf16FlyString,
+    value: RetainedStyleValueData,
+    context: &ASFResolutionContext,
+) -> RetainedStyleValueData {
+    if !context.in_condition {
+        return value;
+    }
+    let (Some(registry), Some(length)) = (registry, context.style_query_length_resolution_context) else {
+        return value;
+    };
+    if registry
+        .registrations
+        .get(name)
+        .is_none_or(|registration| matches!(*registration.syntax, SyntaxNode::Universal))
+    {
+        return value;
+    }
+    let absolutization = crate::css::absolutize::AbsolutizationContext {
+        length,
+        scheme: None,
+        resolved_viewport_relative_length: Cell::new(false),
+        tree_counting: context.style_query_tree_counting,
+        random_base_values: &[],
+        document_base_url: &registry.document_base_url,
+        style_sheet_resource_context: None,
+        current_color: None,
+    };
+    match crate::css::absolutize::absolutize(value.data(), &absolutization) {
+        Some(crate::css::absolutize::Absolutized::Changed(computed)) => computed,
+        _ => value,
+    }
 }
 
 fn computed_property_tokens(value: &RetainedStyleValueData, context: &mut ASFResolutionContext) -> TokenResolution {
@@ -1844,11 +1910,12 @@ fn resolve_css_wide_keyword(
             .map(RetainedString::units)
             .map_or(TokenResolution::Invalid, TokenResolution::from_source);
     }
-    // FIXME: Roll `revert` and `revert-layer` back to a declaration of the custom property from a lower cascade layer
-    //        or origin when there is one, instead of treating them as `unset`.
+    // FIXME: Roll `revert`, `revert-layer` and `revert-rule` back to a declaration of the custom property from a lower
+    //        cascade layer, origin or rule when there is one, instead of treating them as `unset`.
     let is_unset = keyword.eq_ignore_ascii_case("unset")
         || keyword.eq_ignore_ascii_case("revert")
-        || keyword.eq_ignore_ascii_case("revert-layer");
+        || keyword.eq_ignore_ascii_case("revert-layer")
+        || keyword.eq_ignore_ascii_case("revert-rule");
     if keyword.eq_ignore_ascii_case("inherit")
         || is_unset && registration.is_none_or(|registration| registration.inherits)
     {
@@ -2078,7 +2145,10 @@ fn resolve_custom_property_with_lookup(
         );
 
         return match computed_value {
-            Ok(value) => computed_property_tokens(&value, context),
+            Ok(value) => {
+                let value = computed_for_condition(registry, name, value, context);
+                computed_property_tokens(&value, context)
+            }
             Err(()) => TokenResolution::NotHandled,
         };
     }
@@ -2110,6 +2180,9 @@ fn resolve_custom_property_with_lookup(
         } else {
             TokenResolution::Resolved(tokens.as_ref().clone())
         }
+    } else if context.in_condition {
+        let value = computed_for_condition(registry, name, entry.value.clone(), context);
+        computed_property_tokens(&value, context)
     } else {
         TokenResolution::Resolved(cached_value_tokens(data, context).as_ref().clone())
     };
@@ -2136,6 +2209,36 @@ fn resolve_custom_property_with_lookup(
     result
 }
 
+/// Substitute the first argument to var() or inherit() and parse it as a custom property name.
+fn substitute_custom_property_name<'a>(
+    store: Option<&CustomPropertyStore>,
+    registry: Option<&CustomPropertyRegistry>,
+    argument: &'a [ComponentValue],
+    context: &mut ASFResolutionContext,
+    recursion_depth: u32,
+) -> Result<Option<Cow<'a, Utf16FlyString>>, ()> {
+    fn parse(tokens: &[ComponentValue]) -> Option<Cow<'_, Utf16FlyString>> {
+        let [value] = trim_whitespace(tokens) else {
+            return None;
+        };
+        let name = value.ident_string()?;
+        name.starts_with_ascii("--").then(|| name.fly_string())
+    }
+
+    // A literal name has no functions to substitute. Read it without copying its tokens.
+    // At the recursion limit let substitute_tokens() record the failed substitution.
+    if recursion_depth <= MAX_SUBSTITUTION_RECURSION_DEPTH
+        && let Some(name) = parse(argument)
+    {
+        return Ok(Some(name));
+    }
+    match substitute_tokens(store, registry, argument, context, recursion_depth) {
+        TokenResolution::Resolved(tokens) => Ok(parse(&tokens).map(|name| Cow::Owned(name.into_owned()))),
+        TokenResolution::Invalid | TokenResolution::Cyclic => Ok(None),
+        TokenResolution::NotHandled => Err(()),
+    }
+}
+
 fn replace_var_function(
     store: Option<&CustomPropertyStore>,
     registry: Option<&CustomPropertyRegistry>,
@@ -2153,17 +2256,11 @@ fn replace_var_function(
     // 2. Substitute arbitrary substitution functions in first arg, then parse it as a <custom-property-name>.
     //    If parsing returned a <custom-property-name>, let result be the computed value of the corresponding custom
     //    property on el. Otherwise, let result be the guaranteed-invalid value.
-    let substituted_first = match substitute_tokens(store, registry, first_argument, context, recursion_depth + 1) {
-        TokenResolution::Resolved(tokens) => tokens,
-        TokenResolution::Invalid | TokenResolution::Cyclic => ComponentValueList::default(),
-        TokenResolution::NotHandled => return TokenResolution::NotHandled,
-    };
-    let name = match trim_whitespace(&substituted_first) {
-        [value] => value.ident_string().filter(|name| name.starts_with_ascii("--")),
-        _ => None,
+    let Ok(name) = substitute_custom_property_name(store, registry, first_argument, context, recursion_depth + 1)
+    else {
+        return TokenResolution::NotHandled;
     };
     if let Some(name) = name {
-        let name = name.fly_string();
         match resolve_custom_property(store, registry, &name, context, recursion_depth) {
             TokenResolution::Cyclic if comma.is_none() => return TokenResolution::Cyclic,
             TokenResolution::Invalid | TokenResolution::Cyclic => {}
@@ -2175,7 +2272,13 @@ fn replace_var_function(
     };
     // 4. If result contains the guaranteed-invalid value, and second arg was provided, set result to the result of
     //    substitute arbitrary substitution functions on second arg.
-    substitute_tokens(store, registry, &arguments[comma + 1..], context, recursion_depth + 1)
+    substitute_tokens(
+        store,
+        registry,
+        trim_whitespace(&arguments[comma + 1..]),
+        context,
+        recursion_depth + 1,
+    )
 }
 
 fn replace_inherit_function(
@@ -2188,17 +2291,11 @@ fn replace_inherit_function(
     // https://drafts.csswg.org/css-values-5/#replace-an-inherit-function
     let comma = arguments.iter().position(ComponentValue::is_comma);
     let first_argument = &arguments[..comma.unwrap_or(arguments.len())];
-    let substituted_first = match substitute_tokens(store, registry, first_argument, context, recursion_depth + 1) {
-        TokenResolution::Resolved(tokens) => tokens,
-        TokenResolution::Invalid | TokenResolution::Cyclic => ComponentValueList::default(),
-        TokenResolution::NotHandled => return TokenResolution::NotHandled,
-    };
-    let name = match trim_whitespace(&substituted_first) {
-        [value] => value.ident_string().filter(|name| name.starts_with_ascii("--")),
-        _ => None,
+    let Ok(name) = substitute_custom_property_name(store, registry, first_argument, context, recursion_depth + 1)
+    else {
+        return TokenResolution::NotHandled;
     };
     if let Some(name) = name {
-        let name = name.fly_string();
         let local_scope = context.function_local_scopes.pop();
         let inherited_store = if local_scope.is_some() {
             store
@@ -2228,7 +2325,13 @@ fn replace_inherit_function(
     let Some(comma) = comma else {
         return TokenResolution::Invalid;
     };
-    substitute_tokens(store, registry, &arguments[comma + 1..], context, recursion_depth + 1)
+    substitute_tokens(
+        store,
+        registry,
+        trim_whitespace(&arguments[comma + 1..]),
+        context,
+        recursion_depth + 1,
+    )
 }
 
 fn replace_env_function(
@@ -2289,7 +2392,13 @@ fn replace_env_function(
     let Some(comma) = comma else {
         return TokenResolution::Invalid;
     };
-    substitute_tokens(store, registry, &arguments[comma + 1..], context, recursion_depth + 1)
+    substitute_tokens(
+        store,
+        registry,
+        trim_whitespace(&arguments[comma + 1..]),
+        context,
+        recursion_depth + 1,
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2474,10 +2583,14 @@ impl StyleRangeValue {
             StyleValueData::Number { value } => (CanonicalNumericType::Number, value),
             StyleValueData::Integer { value } => (CanonicalNumericType::Number, f64::from(value)),
             StyleValueData::Percentage { value } => (CanonicalNumericType::Percentage, value),
-            StyleValueData::Length { value, unit } => (
-                CanonicalNumericType::Length,
-                CalcNumericValue::Length { value, unit }.to_canonical_number(length_resolution),
-            ),
+            StyleValueData::Length { value, unit } => {
+                let mask = crate::css::style_compute::container_relative_length_unit_bit(unit);
+                context.note_style_query_container_units(mask);
+                (
+                    CanonicalNumericType::Length,
+                    CalcNumericValue::Length { value, unit }.to_canonical_number(length_resolution),
+                )
+            }
             StyleValueData::Angle { value, unit } => (
                 CanonicalNumericType::Angle,
                 CalcNumericValue::Angle { value, unit }.to_canonical_number(length_resolution),
@@ -2503,7 +2616,9 @@ impl StyleRangeValue {
                 (CanonicalNumericType::Number, value as f64)
             }
             StyleValueData::Calculated { .. } => {
-                if crate::css::style_compute::collect_external_value_dependencies(value).uses_tree_counting_function {
+                let dependencies = crate::css::style_compute::collect_external_value_dependencies(value);
+                context.note_style_query_container_units(dependencies.container_relative_length_unit_mask);
+                if dependencies.uses_tree_counting_function {
                     context.note_style_query_sibling_position_dependency();
                 }
                 match tree_counting
@@ -2529,12 +2644,12 @@ impl StyleRangeValue {
 
     // https://drafts.csswg.org/css-conditional-5/#style-container
     fn compare(self, comparison: FeatureComparison, other: Self) -> bool {
-        // A unitless zero compares with any dimension.
-        let is_dimension = |kind| !matches!(kind, CanonicalNumericType::Number | CanonicalNumericType::Percentage);
+        // https://drafts.csswg.org/css-values-4/#zero-value
+        // A unitless zero compares with a length, as it parses as one, but not with other dimensions.
         let is_unitless_zero = |value: Self| value.kind == CanonicalNumericType::Number && value.value == 0.0;
         if self.kind != other.kind
-            && !(is_unitless_zero(self) && is_dimension(other.kind))
-            && !(is_unitless_zero(other) && is_dimension(self.kind))
+            && !(is_unitless_zero(self) && other.kind == CanonicalNumericType::Length)
+            && !(is_unitless_zero(other) && self.kind == CanonicalNumericType::Length)
         {
             return false;
         }
@@ -2738,7 +2853,10 @@ fn evaluate_named_style_feature(
     let query = trim_whitespace(query);
 
     if let Some(keyword) = single_css_wide_keyword(query) {
-        if keyword.eq_ignore_ascii_case("revert") || keyword.eq_ignore_ascii_case("revert-layer") {
+        if keyword.eq_ignore_ascii_case("revert")
+            || keyword.eq_ignore_ascii_case("revert-layer")
+            || keyword.eq_ignore_ascii_case("revert-rule")
+        {
             return ConditionEvaluation::Match(false);
         }
         let expected = if keyword.eq_ignore_ascii_case("initial")
@@ -2806,11 +2924,21 @@ fn evaluate_named_style_feature(
             registry, syntax, &computed, query, context,
         ));
     }
-    ConditionEvaluation::Match(normalized_component_values_equal(trim_whitespace(&computed), query))
+    // https://drafts.csswg.org/css-conditional-5/#style-container
+    // NB: The computed value of an unregistered custom property is its text as written, so a query value matches only
+    //     the same text, its numbers spelled and its whitespace kept as they are.
+    ConditionEvaluation::Match(component_values_text_equal(trim_whitespace(&computed), query))
+}
+
+/// The attributes of a query container, which an `attr()` in a style query value reads.
+pub(crate) struct ContainerAttributes {
+    pub(crate) attributes: HashMap<Vec<u16>, Vec<u16>>,
+    pub(crate) names_are_ascii_case_insensitive: bool,
 }
 
 /// Evaluate a container query's style feature against a container's retained style: its
-/// custom-property environment, and lengths and colors as its record computes them.
+/// custom-property environment, and lengths and colors as its record computes them, and its attributes.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_retained_container_style_feature(
     store: Option<&CustomPropertyStore>,
     registry: &CustomPropertyRegistry,
@@ -2818,10 +2946,14 @@ pub(crate) fn evaluate_retained_container_style_feature(
     length_resolution_context: &crate::css::style_compute::FfiLengthResolutionContext,
     color_resolution_input: crate::css::color_resolution::ColorResolutionInput<'_>,
     tree_counting: Option<(u64, u64)>,
+    attributes: Option<&ContainerAttributes>,
     read_sibling_position: &mut bool,
 ) -> MatchResult {
     let mut dependencies = None;
     let mut context = ASFResolutionContext {
+        attributes: attributes.map(|attributes| &attributes.attributes),
+        attribute_names_are_ascii_case_insensitive: attributes
+            .is_some_and(|attributes| attributes.names_are_ascii_case_insensitive),
         inheritance_store: store.and_then(|store| store.inheritance_parent.as_deref()),
         style_query_length_resolution_context: Some(length_resolution_context),
         style_query_color_resolution_input: Some(color_resolution_input),
@@ -3057,7 +3189,7 @@ fn evaluate_a_custom_function<'a>(
     // 6. If custom function has a return type, create a custom property registration with the name "result", a syntax
     //    of the return type, an inherit flag of "false", and no initial value. Add the registration to registrations.
     // NB: Custom functions always have a return type, defaulting to the universal syntax.
-    let result_name = Utf16FlyString::from_utf16(&b"result".map(u16::from));
+    let result_name = ak::fly_string!("result");
     registrations.insert(
         result_name.clone(),
         FunctionLocalRegistration {
@@ -3300,6 +3432,281 @@ fn replace_a_dashed_function(
     )
 }
 
+fn replace_ident_function(
+    store: Option<&CustomPropertyStore>,
+    registry: Option<&CustomPropertyRegistry>,
+    arguments: &[ComponentValue],
+    context: &mut ASFResolutionContext,
+    recursion_depth: u32,
+) -> TokenResolution {
+    // https://drafts.csswg.org/css-values-5/#replace-an-ident-function
+    // 1. Let arg be the first item of arguments.
+    // NOTE: ident() only takes a single argument.
+    // 2. Substitute arbitrary substitution functions in arg, then parse it as <ident-arg>+. If that returns failure,
+    //    return the guaranteed-invalid value. Otherwise, let pieces be the result.
+    let pieces = match substitute_tokens(store, registry, arguments, context, recursion_depth + 1) {
+        TokenResolution::Resolved(pieces) => pieces,
+        result => return result,
+    };
+    // 3. Replace each item in pieces with its computed value. If any item does not, at this point, become a string,
+    //    integer, or ident, return the guaranteed-invalid value.
+    // 4. Serialize each item in pieces, then concatenate the list.
+    // NB: A string or an ident contributes its value, and an integer its digits.
+    let mut identifier = Vec::new();
+    for piece in pieces.iter().filter(|piece| !piece.is_whitespace()) {
+        let text: Cow<'_, [u16]> = match &piece.kind {
+            ComponentKind::Token(ParserTokenKind::Ident(value) | ParserTokenKind::String(value)) => {
+                Cow::Borrowed(value.as_ref())
+            }
+            ComponentKind::Token(ParserTokenKind::Number {
+                value,
+                number_type: CssNumberType::Integer | CssNumberType::IntegerWithExplicitSign,
+            }) => Cow::Owned(format!("{}", *value as i64).encode_utf16().collect()),
+            ComponentKind::Function { .. } => {
+                let Some(value) = computed_integer(std::slice::from_ref(piece), registry, context) else {
+                    return TokenResolution::Invalid;
+                };
+                Cow::Owned(format!("{value}").encode_utf16().collect())
+            }
+            _ => return TokenResolution::Invalid,
+        };
+        if identifier.len() + text.len() > MAX_IDENT_FUNCTION_LENGTH {
+            context.substitution_limit_hits += 1;
+            return TokenResolution::Invalid;
+        }
+        identifier.extend_from_slice(&text);
+    }
+    //    Return an ident whose value is the result. If the result can't be represented as an ident (for example, the
+    //    empty string), instead return the guaranteed-invalid value.
+    if identifier.is_empty() {
+        return TokenResolution::Invalid;
+    }
+    let mut sink = crate::css::serialize::TextSink::new();
+    crate::css::serialize::serialize_an_identifier(&mut sink, &crate::css::serialize::StringUnits::Utf16(&identifier));
+    TokenResolution::from_source(sink.into_utf16().as_slice())
+}
+
+/// The computed value of a function that parses as an `<integer>`, such as a math or tree-counting function.
+fn computed_integer(
+    values: &[ComponentValue],
+    registry: Option<&CustomPropertyRegistry>,
+    context: &mut ASFResolutionContext,
+) -> Option<i64> {
+    let value = computed_number(values, SyntaxType::Integer, registry, context)?;
+    // NB: As for an integer calculation, a .5 fraction rounds toward +∞. Adding 0.5 would round an integer past
+    //     2^52 to the next even one.
+    let floor = value.floor();
+    let rounded = if value - floor >= 0.5 { floor + 1.0 } else { floor };
+    Some(rounded as i64)
+}
+
+/// The computed value of values that parse as a `<number>` or an `<integer>`, as `syntax_type` says.
+fn computed_number(
+    values: &[ComponentValue],
+    syntax_type: SyntaxType,
+    registry: Option<&CustomPropertyRegistry>,
+    context: &mut ASFResolutionContext,
+) -> Option<f64> {
+    let random_function_index = RandomFunctionIndex::default();
+    let registry_parse_context;
+    let parse_context = match (context.parse_context, registry) {
+        (Some(parse_context), _) => parse_context,
+        (None, Some(registry)) => {
+            registry_parse_context = registry.parse_context(&random_function_index);
+            &registry_parse_context
+        }
+        (None, None) => return None,
+    };
+    let value = parse_with_syntax_component_values(parse_context, values, &SyntaxNode::Type(syntax_type), None)?;
+    let value = StyleRangeValue::of(&value, context)?;
+    (value.kind == CanonicalNumericType::Number).then_some(value.value)
+}
+
+// https://drafts.csswg.org/css-values-5/#typedef-random-key
+// <random-key> = auto | <random-cache-key> | fixed <number [0,1]>
+// <random-cache-key> = <dashed-ident> || element-scoped || [ property-scoped | property-index-scoped | <random-ua-ident> ]
+enum RandomKey {
+    Fixed(f64),
+    Cache {
+        name: Option<Vec<u16>>,
+        element_scoped: bool,
+        scope: Option<RandomKeyScope>,
+    },
+}
+
+enum RandomKeyScope {
+    Property,
+    PropertyIndex,
+    UserAgent(Vec<u16>),
+}
+
+fn parse_random_key(
+    tokens: &[ComponentValue],
+    registry: Option<&CustomPropertyRegistry>,
+    context: &mut ASFResolutionContext,
+) -> Option<RandomKey> {
+    let tokens = trim_whitespace(tokens);
+    let first = tokens.first()?.ident()?;
+    if first.eq_ignore_ascii_case("fixed") {
+        let value = computed_number(trim_whitespace(&tokens[1..]), SyntaxType::Number, registry, context)?;
+        return (0.0..=1.0).contains(&value).then_some(RandomKey::Fixed(value));
+    }
+    if first.eq_ignore_ascii_case("auto") {
+        return (tokens.len() == 1).then_some(RandomKey::Cache {
+            name: None,
+            element_scoped: true,
+            scope: Some(RandomKeyScope::PropertyIndex),
+        });
+    }
+    let mut name = None;
+    let mut element_scoped = false;
+    let mut scope = None;
+    for token in tokens.iter().filter(|token| !token.is_whitespace()) {
+        let ident = token.ident()?;
+        if ident.starts_with_ascii("--") {
+            if name.replace(ident.to_vec()).is_some() {
+                return None;
+            }
+        } else if ident.eq_ignore_ascii_case("element-scoped") {
+            if std::mem::replace(&mut element_scoped, true) {
+                return None;
+            }
+        } else {
+            let this_scope = if ident.eq_ignore_ascii_case("property-scoped") {
+                RandomKeyScope::Property
+            } else if ident.eq_ignore_ascii_case("property-index-scoped") {
+                RandomKeyScope::PropertyIndex
+            } else if ident.starts_with_ascii("ua-") && is_valid_custom_ident(ident, &[]) {
+                RandomKeyScope::UserAgent(ident.to_vec())
+            } else {
+                return None;
+            };
+            if scope.replace(this_scope).is_some() {
+                return None;
+            }
+        }
+    }
+    Some(RandomKey::Cache {
+        name,
+        element_scoped,
+        scope,
+    })
+}
+
+fn replace_random_item_function(
+    store: Option<&CustomPropertyStore>,
+    registry: Option<&CustomPropertyRegistry>,
+    arguments: &[ComponentValue],
+    context: &mut ASFResolutionContext,
+    recursion_depth: u32,
+) -> TokenResolution {
+    context.random_items_substituted += 1;
+    let index = context.random_items_substituted;
+
+    // https://drafts.csswg.org/css-values-5/#replace-a-random-item-function
+    // 1. Let value sharing be the first <declaration-value> in arguments, and options be a list of the remaining
+    //    <declaration-value>? options.
+    let arguments = split_function_arguments(arguments);
+    let Some((value_sharing, options)) = arguments.split_first() else {
+        return TokenResolution::Invalid;
+    };
+
+    // 2. Substitute arbitrary substitution functions in value sharing, then parse it as <random-key>. If parsing
+    //    returns failure, return the guaranteed-invalid value; otherwise set value sharing to the result.
+    let value_sharing = without_argument_braces(value_sharing);
+    let value_sharing = match substitute_tokens(store, registry, value_sharing, context, recursion_depth + 1) {
+        TokenResolution::Resolved(tokens) => tokens,
+        result => return result,
+    };
+    let Some(value_sharing) = parse_random_key(&value_sharing, registry, context) else {
+        return TokenResolution::Invalid;
+    };
+
+    // 3. Select one of the options, as specified in § 9.3 Evaluating Random Values, using value sharing as specified
+    //    in § 9.4 Sharing (Or Not) Random Values: the <random-key> value, and let chosen option be the result.
+    let base_value = match value_sharing {
+        RandomKey::Fixed(value) => value,
+        RandomKey::Cache {
+            name,
+            element_scoped,
+            scope,
+        } => {
+            let Some(random_base_value) = context.random_base_value else {
+                return TokenResolution::Invalid;
+            };
+            let property_name = || match &context.random_item_property {
+                Some(SubstitutedProperty::Longhand(property)) => {
+                    crate::css::property_metadata::property_name(*property)
+                        .encode_utf16()
+                        .collect()
+                }
+                Some(SubstitutedProperty::Custom(name)) => name.to_utf16().to_vec(),
+                None => Vec::new(),
+            };
+            // NB: The key's name joins its <dashed-ident> and its <random-ua-ident>, with a U+0000 between them that
+            //     neither can hold: an escaped space can be part of a <dashed-ident>, but input preprocessing and
+            //     escapes turn every U+0000 into U+FFFD.
+            let mut key = name.unwrap_or_default();
+            if let Some(scope) = scope {
+                if !key.is_empty() {
+                    key.push(0);
+                }
+                key.extend("ua-".encode_utf16());
+                match scope {
+                    RandomKeyScope::Property => key.extend(property_name()),
+                    RandomKeyScope::PropertyIndex => {
+                        key.extend(property_name());
+                        key.extend(format!("-{index}").encode_utf16());
+                    }
+                    RandomKeyScope::UserAgent(ident) => key.extend_from_slice(&ident[3..]),
+                }
+            }
+            // FIXME: Each custom function call is a hypothetical element of its own, whose element-scoped keys are
+            //        not the element's. Inside a custom function, they are the element's for now.
+            random_base_value(&key, !element_scoped)
+        }
+    };
+    // NB: Base values lie in [0, 1), and a fixed 1 is the largest of them.
+    let base_value = base_value.min(1.0 - f64::EPSILON);
+    // https://drafts.csswg.org/css-values-5/#random-evaluation
+    // for a random-item() function with N <declaration-value>? arguments:
+    // Let index be a random integer less than N, given R.
+    // Return the index’th argument (0-indexed).
+    // https://drafts.csswg.org/css-values-5/#generate-a-random-integer
+    // To generate a random integer less than some integer limit given a random base value R, return
+    // round(down, R * limit, 1)
+    let chosen_option = options[(base_value * options.len() as f64).floor() as usize];
+
+    // 4. Substitute arbitrary substitution functions in chosen option, then return the result.
+    substitute_tokens(
+        store,
+        registry,
+        without_argument_braces(chosen_option),
+        context,
+        recursion_depth + 1,
+    )
+}
+
+/// https://drafts.csswg.org/css-values-5/#component-function-commas
+/// An argument without the whitespace around it, and without the {} block that wraps it, if one does: braces
+/// disambiguate an argument that holds a top-level comma, and are not part of its value.
+fn without_argument_braces(argument: &[ComponentValue]) -> &[ComponentValue] {
+    let argument = trim_whitespace(argument);
+    match argument {
+        [
+            ComponentValue {
+                kind:
+                    ComponentKind::SimpleBlock {
+                        opening: ParserTokenKind::OpenCurly,
+                        values,
+                    },
+                ..
+            },
+        ] => trim_whitespace(values),
+        argument => argument,
+    }
+}
+
 fn replace_if_function(
     store: Option<&CustomPropertyStore>,
     registry: Option<&CustomPropertyRegistry>,
@@ -3320,7 +3727,10 @@ fn replace_if_function(
             return TokenResolution::Invalid;
         };
         let condition = if contains_arbitrary_substitution_function(&branch[..colon]) {
-            match substitute_tokens(store, registry, &branch[..colon], context, recursion_depth + 1) {
+            let in_condition = std::mem::replace(&mut context.in_condition, true);
+            let substituted = substitute_tokens(store, registry, &branch[..colon], context, recursion_depth + 1);
+            context.in_condition = in_condition;
+            match substituted {
                 TokenResolution::Resolved(tokens) => Cow::Owned(tokens.into_vec()),
                 TokenResolution::Invalid | TokenResolution::Cyclic => Cow::Borrowed(&branch[..colon]),
                 TokenResolution::NotHandled => return TokenResolution::NotHandled,
@@ -3330,7 +3740,14 @@ fn replace_if_function(
         };
         match evaluate_if_condition(store, registry, &condition, context, recursion_depth + 1) {
             ConditionEvaluation::Match(true) => {
-                return substitute_tokens(store, registry, &branch[colon + 1..], context, recursion_depth + 1);
+                // NB: The value starts after the whitespace that follows the colon, but keeps any it ends with, as in
+                //     other engines.
+                let value = &branch[colon + 1..];
+                let start = value
+                    .iter()
+                    .position(|value| !value.is_whitespace())
+                    .unwrap_or(value.len());
+                return substitute_tokens(store, registry, &value[start..], context, recursion_depth + 1);
             }
             ConditionEvaluation::Match(false) | ConditionEvaluation::Invalid => {}
             ConditionEvaluation::Cyclic => return TokenResolution::Cyclic,
@@ -3366,6 +3783,9 @@ fn parse_attr_type(rest: &[ComponentValue]) -> Result<AttrSyntax, AttrSyntaxPars
     if rest.is_empty() {
         return Ok(AttrSyntax::Omitted);
     }
+    // https://drafts.csswg.org/css-values-5/#replace-an-attr-function
+    // NB: A type that is written but invalid is not omitted, so with no fallback the attr() is invalid rather than an
+    //     empty string.
     if let Some(syntax) = rest[0].ident() {
         let syntax = if syntax.eq_ignore_ascii_case("raw-string") {
             AttrSyntax::RawString
@@ -3374,7 +3794,7 @@ fn parse_attr_type(rest: &[ComponentValue]) -> Result<AttrSyntax, AttrSyntaxPars
         } else if crate::css::parser::value_parser::is_dimension_unit(syntax) {
             AttrSyntax::Unit(syntax.to_vec())
         } else {
-            return Err(AttrSyntaxParseFailure::SyntaxOmitted);
+            return Err(AttrSyntaxParseFailure::SyntaxSpecified);
         };
         if rest.len() != 1 {
             return Err(AttrSyntaxParseFailure::SyntaxSpecified);
@@ -3391,14 +3811,14 @@ fn parse_attr_type(rest: &[ComponentValue]) -> Result<AttrSyntax, AttrSyntaxPars
         && function.eq_ignore_ascii_case("type")
     {
         let Some(syntax) = parse_syntax_values(values, false) else {
-            return Err(AttrSyntaxParseFailure::SyntaxOmitted);
+            return Err(AttrSyntaxParseFailure::SyntaxSpecified);
         };
         if rest.len() != 1 {
             return Err(AttrSyntaxParseFailure::SyntaxSpecified);
         }
         return Ok(AttrSyntax::Syntax(syntax));
     }
-    Err(AttrSyntaxParseFailure::SyntaxOmitted)
+    Err(AttrSyntaxParseFailure::SyntaxSpecified)
 }
 
 pub(crate) fn literal_attr_arguments_are_valid(values: &[ComponentValue]) -> bool {
@@ -3465,7 +3885,13 @@ fn attr_fallback(
         }
         return TokenResolution::Invalid;
     };
-    substitute_tokens(store, registry, &arguments[comma + 1..], context, recursion_depth + 1)
+    substitute_tokens(
+        store,
+        registry,
+        trim_whitespace(&arguments[comma + 1..]),
+        context,
+        recursion_depth + 1,
+    )
 }
 
 fn replace_attr_function(
@@ -3500,6 +3926,15 @@ fn replace_attr_function(
         }
     };
     let syntax_was_omitted = matches!(syntax, AttrSyntax::Omitted);
+    // https://drafts.csswg.org/css-values-5/#guarded
+    // NB: An attr() of an attribute whose value is being substituted is a cycle whatever its type, also where its value
+    //     would only become a string, as in other engines.
+    if context
+        .guarded_contexts
+        .mark_cycle_if_guarded(&SubstitutionContextDependency::Attribute(attribute_name.clone()))
+    {
+        return TokenResolution::Cyclic;
+    }
     let attribute_value = context.attributes.and_then(|attributes| {
         attributes.get(&attribute_name).or_else(|| {
             context.attribute_names_are_ascii_case_insensitive.then(|| {
@@ -3596,8 +4031,10 @@ fn is_substitution_function(name: &[u16]) -> bool {
         || name.eq_ignore_ascii_case("var")
         || name.eq_ignore_ascii_case("attr")
         || name.eq_ignore_ascii_case("env")
+        || name.eq_ignore_ascii_case("ident")
         || name.eq_ignore_ascii_case("if")
         || name.eq_ignore_ascii_case("inherit")
+        || name.eq_ignore_ascii_case("random-item")
 }
 
 /// Whether a function's arguments are, or are made into, a URL.
@@ -3668,8 +4105,14 @@ fn substitute_tokens<'a>(
             Some(name) if name.eq_ignore_ascii_case("env") => {
                 replace_env_function(store, registry, contents, context, recursion_depth)
             }
+            Some(name) if name.eq_ignore_ascii_case("ident") => {
+                replace_ident_function(store, registry, contents, context, recursion_depth)
+            }
             Some(name) if name.eq_ignore_ascii_case("if") => {
                 replace_if_function(store, registry, contents, context, recursion_depth)
+            }
+            Some(name) if name.eq_ignore_ascii_case("random-item") => {
+                replace_random_item_function(store, registry, contents, context, recursion_depth)
             }
             Some(name) if name.starts_with_ascii("--") => {
                 replace_a_dashed_function(store, registry, name, contents, context, recursion_depth)
@@ -3784,6 +4227,9 @@ pub(crate) struct VarResolutionInputs<'a> {
     pub(crate) media_environment: Option<&'a FfiMediaEnvironment<'a>>,
     pub(crate) attribute_names_are_ascii_case_insensitive: bool,
     pub(crate) style_query_inputs: Option<&'a crate::css::cascaded_properties::StyleQueryInputs>,
+    /// Gives the base value of a random caching key of the element substituted for, from its name and whether the
+    /// key's element is null.
+    pub(crate) random_base_value: Option<&'a DrawRandomBaseValue<'a>>,
 }
 
 /// The custom properties of the element that substituting `value`, as the custom property `name`, looks up with the
@@ -3813,6 +4259,8 @@ pub(crate) fn custom_properties_a_substitution_reads(
         style_query_tree_counting: inputs.style_query_inputs.and_then(|inputs| inputs.tree_counting),
         token_cache: Some(token_cache),
         element_property_reads: Some(&mut reads),
+        random_base_value: inputs.random_base_value,
+        random_item_property: Some(SubstitutedProperty::Custom(name.clone())),
         ..Default::default()
     };
     let tokens = value.components();
@@ -3845,22 +4293,17 @@ pub(crate) fn resolve_vars(
         media_environment,
         attribute_names_are_ascii_case_insensitive,
         style_query_inputs,
+        random_base_value,
     } = *inputs;
-    let root_custom_property_name = (!root_custom_property_name.is_empty()).then(|| root_custom_property_name.to_vec());
     assert_eq!(
-        root_custom_property_name.is_some(),
+        !root_custom_property_name.is_empty(),
         property_id == crate::css::property_metadata::property_id::CUSTOM,
         "substitution root must be either a named custom property or a non-custom property",
     );
-    let root_property_name = root_custom_property_name.unwrap_or_else(|| {
-        crate::css::property_metadata::property_name(property_id)
-            .encode_utf16()
-            .collect()
-    });
-    let substitution_context = Some(SubstitutionContextDependency::Property(
-        Utf16FlyString::from_utf16(&root_property_name),
-        None,
-    ));
+    // Only custom properties can be looked up again during substitution. An ordinary
+    // property cannot start a cycle, so it needs no context on the guard stack.
+    let substitution_context = (!root_custom_property_name.is_empty())
+        .then(|| SubstitutionContextDependency::Property(Utf16FlyString::from_utf16(root_custom_property_name), None));
     let VarResolutionEnvironment {
         attributes,
         custom_functions,
@@ -3879,6 +4322,11 @@ pub(crate) fn resolve_vars(
         style_query_tree_counting: style_query_inputs.and_then(|inputs| inputs.tree_counting),
         style_query_dependencies,
         token_cache: Some(token_cache),
+        random_base_value,
+        random_item_property: Some(match root_custom_property_name {
+            [] => SubstitutedProperty::Longhand(property_id),
+            name => SubstitutedProperty::Custom(Utf16FlyString::from_utf16(name)),
+        }),
         ..Default::default()
     };
     let StyleValueData::Unresolved(unresolved_payload) = value_data else {
@@ -3890,11 +4338,13 @@ pub(crate) fn resolve_vars(
         return NativeVarResolution::Invalid;
     }
     context.contains_attr_tainted_values = unresolved_payload.contains_attr_tainted_values;
-    let tokens = cached_value_tokens(value_data, &mut context);
+    // We read the root value once. Keep the token cache for the properties it references,
+    // which can occur more than once in the same resolution.
+    let tokens = tokens_for_unresolved_custom_property_value(unresolved_payload);
     let result = substitute_arbitrary_substitution_functions(
         store,
         registry,
-        tokens.as_ref(),
+        tokens.slice(),
         &mut context,
         0,
         substitution_context,
@@ -4088,12 +4538,36 @@ mod tests {
     }
 
     #[test]
+    fn a_literal_custom_property_name_obeys_the_same_recursion_limit_as_a_substitution() {
+        let expected = Utf16FlyString::from_utf16(&utf16("--name"));
+        for source in ["--name", r"  --n\61 me  ", "var(--missing, --name)"] {
+            let argument = parse_substitution_values(source.as_bytes()).unwrap();
+            let mut context = ASFResolutionContext::default();
+            let name = substitute_custom_property_name(None, None, &argument, &mut context, 1)
+                .unwrap()
+                .unwrap();
+            assert_eq!(name.as_ref(), &expected);
+            assert_eq!(context.substitution_limit_hits, 0);
+            let name = substitute_custom_property_name(
+                None,
+                None,
+                &argument,
+                &mut context,
+                MAX_SUBSTITUTION_RECURSION_DEPTH + 1,
+            )
+            .unwrap();
+            assert!(name.is_none());
+            assert_eq!(context.substitution_limit_hits, 1);
+        }
+    }
+
+    #[test]
     fn missing_variable_uses_fallback() {
         let TokenResolution::Resolved(tokens) = substitute_without_custom_properties("calc(var(--missing, 1px) + 2px)")
         else {
             panic!("expected fallback substitution");
         };
-        assert_eq!(serialize_tokens(&tokens), utf16("calc( 1px + 2px)"));
+        assert_eq!(serialize_tokens(&tokens), utf16("calc(1px + 2px)"));
     }
 
     #[test]
@@ -4167,7 +4641,7 @@ mod tests {
         else {
             panic!("expected environment fallback");
         };
-        assert_eq!(serialize_tokens(&tokens), utf16(" 4px"));
+        assert_eq!(serialize_tokens(&tokens), utf16("4px"));
     }
 
     #[test]
@@ -4175,7 +4649,7 @@ mod tests {
         let TokenResolution::Resolved(tokens) = substitute_without_custom_properties("if(else: 5px)") else {
             panic!("expected unconditional branch substitution");
         };
-        assert_eq!(serialize_tokens(&tokens), utf16(" 5px"));
+        assert_eq!(serialize_tokens(&tokens), utf16("5px"));
     }
 
     #[test]
@@ -4276,7 +4750,7 @@ mod tests {
         let TokenResolution::Resolved(tokens) = substitute_without_custom_properties("var(--missing, 1)px") else {
             panic!("expected fallback substitution");
         };
-        assert_eq!(serialize_tokens(&tokens), utf16(" 1/**/px"));
+        assert_eq!(serialize_tokens(&tokens), utf16("1/**/px"));
     }
 
     #[test]
@@ -4344,10 +4818,10 @@ mod tests {
         else {
             panic!("expected fallback substitution");
         };
-        assert_eq!(values.token_count, 8);
-        assert_eq!(values[0].token_count(), 8);
+        assert_eq!(values.token_count, 7);
+        assert_eq!(values[0].token_count(), 7);
         let (_, children) = values[0].function().unwrap();
-        assert_eq!(children[0].token_count(), 6);
+        assert_eq!(children[0].token_count(), 5);
     }
 
     #[test]
@@ -4362,7 +4836,8 @@ mod tests {
 
     #[test]
     fn substitution_limit_preserves_intermediate_counts() {
-        let limit = "a ".repeat(MAX_SUBSTITUTED_TOKEN_COUNT / 2);
+        // NB: A fallback loses the whitespace it starts and ends with, so the tokens that reach the limit end in none.
+        let limit = "a,".repeat(MAX_SUBSTITUTED_TOKEN_COUNT / 2);
         for (source, valid) in [
             (format!("var(--missing,{limit})"), true),
             (format!("var(--missing,{limit})b"), false),
@@ -4455,6 +4930,7 @@ mod tests {
             media_environment: None,
             attribute_names_are_ascii_case_insensitive: false,
             style_query_inputs: None,
+            random_base_value: None,
         };
 
         let functions = CustomFunctionRegistry::empty();
@@ -4797,19 +5273,6 @@ pub extern "C" fn rust_custom_property_store_declared_count(store: &CustomProper
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_custom_property_store_own_count(store: &CustomPropertyStore) -> usize {
     store.own_values.len()
-}
-
-/// Whether `store` declares `name_raw` itself with a value equal to `data`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_custom_property_store_declares_value(
-    store: &CustomPropertyStore,
-    name_raw: usize,
-    data: &StyleValueData,
-) -> bool {
-    store
-        .own_values
-        .get(&name_raw)
-        .is_some_and(|entry| entry.declared.is_some() && entry.value.data() == data)
 }
 
 /// Hands every custom property a store declares itself to `callback`, in declaration order, with

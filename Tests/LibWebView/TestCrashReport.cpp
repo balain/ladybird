@@ -4,24 +4,22 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include "CrashingChild.h"
 #include <AK/AssertionFailure.h>
+#include <AK/FFIHelpers.h>
 #include <AK/ScopeGuard.h>
-#include <LibCore/CrashHandler.h>
 #include <LibCore/CrashReportData.h>
-#include <LibCore/DirIterator.h>
 #include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibTest/TestCase.h>
-#include <LibWebView/CrashReport.h>
+#include <LibWebView/CrashReportDiagnostics.h>
 #include <LibWebView/ProcessManager.h>
 #include <LibWebView/SystemDescription.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
-#include <sys/resource.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#include <sys/ucontext.h>
 
 #if defined(TEST_CRASH_REPORT_LATE_LIBRARY)
 #    include <dlfcn.h>
@@ -43,9 +41,8 @@ TEST_CASE(crash_scratch_has_fixed_size_and_allows_report_writes)
     EXPECT_EQ(metadata.st_nlink, 0u);
     EXPECT_EQ(metadata.st_mode & 0777, 0600u);
     auto size = metadata.st_size;
-    // NB: The record holds the header, the frames, and a build description of at most 16 KiB after its length.
     auto description_offset = sizeof(Core::CrashReportData::ReportHeader) + Core::CrashReportData::maximum_frames * sizeof(Core::CrashReportData::ReportFrame);
-    EXPECT_EQ(size, static_cast<off_t>(description_offset + sizeof(u32) + 16 * KiB));
+    EXPECT_EQ(size, static_cast<off_t>(description_offset + sizeof(u32) + 16 * KiB + sizeof(Core::CrashReportData::SignalContext)));
 
     auto shrink_result = ftruncate(fd, 0);
     auto shrink_error = errno;
@@ -97,23 +94,6 @@ enum class CrashThread {
     Main,
     Worker,
 };
-
-template<typename Crash>
-static int crash_child_running(WebView::CrashReport& report, Crash crash)
-{
-    auto pid = fork();
-    VERIFY(pid >= 0);
-    if (pid == 0) {
-        struct rlimit limit { 0, 0 };
-        setrlimit(RLIMIT_CORE, &limit);
-        MUST(Core::CrashHandler::initialize(report.fd()));
-        crash();
-        _exit(0);
-    }
-    int status;
-    VERIFY(waitpid(pid, &status, 0) == pid);
-    return status;
-}
 
 static int crash_child(WebView::CrashReport& report, int signal, CrashThread thread = CrashThread::Main)
 {
@@ -203,6 +183,7 @@ TEST_CASE(capture_native_crash_without_personal_data)
         StringView text { contents };
         EXPECT(text.contains("\nCrashed at: 20"sv));
         EXPECT(text.contains("Captured signal:"sv));
+        EXPECT(text.contains("Program counter: "sv));
         EXPECT(text.contains("Executable build ID:"sv));
         EXPECT(text.contains("#0 "sv));
         EXPECT(text.contains("#1 "sv));
@@ -216,6 +197,119 @@ TEST_CASE(capture_native_crash_without_personal_data)
     EXPECT_EQ(MUST(Core::System::stat(test_directory())).st_mode & 0777u, 0700u);
 }
 
+#if ARCH(AARCH64) || ARCH(X86_64)
+static WebView::CrashReportDiagnostics report_for_fault(int signal, FlatPtr fault_address, FlatPtr pc, FlatPtr return_address, FlatPtr frame_pointer = 0)
+{
+    auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
+    auto status = crash_child_running(*report, [&] {
+        siginfo_t info {};
+        info.si_signo = signal;
+        info.si_code = signal == SIGSEGV ? static_cast<int>(SEGV_MAPERR) : static_cast<int>(BUS_ADRERR);
+        info.si_addr = reinterpret_cast<void*>(fault_address);
+        ucontext_t context {};
+#    if defined(AK_OS_MACOS)
+        _STRUCT_MCONTEXT machine_context {};
+        context.uc_mcontext = &machine_context;
+#        if ARCH(AARCH64)
+        machine_context.__ss.__pc = pc;
+        machine_context.__ss.__fp = frame_pointer;
+        machine_context.__ss.__lr = return_address;
+#        else
+        machine_context.__ss.__rip = pc;
+        machine_context.__ss.__rbp = frame_pointer;
+        machine_context.__ss.__rsp = return_address ? reinterpret_cast<FlatPtr>(&return_address) : 1;
+#        endif
+#    elif ARCH(AARCH64)
+        context.uc_mcontext.pc = pc;
+        context.uc_mcontext.regs[29] = frame_pointer;
+        context.uc_mcontext.regs[30] = return_address;
+#    else
+        context.uc_mcontext.gregs[REG_RIP] = pc;
+        context.uc_mcontext.gregs[REG_RBP] = frame_pointer;
+        context.uc_mcontext.gregs[REG_RSP] = return_address ? reinterpret_cast<FlatPtr>(&return_address) : 1;
+#    endif
+        Core::CrashHandler::handle_fatal_signal(signal, &info, &context);
+    });
+    EXPECT(WIFSIGNALED(status));
+    EXPECT_EQ(WTERMSIG(status), signal);
+    return WebView::CrashReportDiagnostics::parse(saved_report_text(*report, status).release_value());
+}
+
+static ByteString reported_return_address(WebView::CrashReportDiagnostics const& diagnostics)
+{
+#    if ARCH(X86_64)
+    EXPECT(diagnostics.header("Return address"sv).is_empty());
+    return diagnostics.header("Return address candidate"sv);
+#    else
+    EXPECT(diagnostics.header("Return address candidate"sv).is_empty());
+    return diagnostics.header("Return address"sv);
+#    endif
+}
+
+TEST_CASE(fault_location_survives_a_missing_frame_chain)
+{
+    auto diagnostics = report_for_fault(SIGSEGV, 0x1234, reinterpret_cast<FlatPtr>(&crash_child), reinterpret_cast<FlatPtr>(&test_directory));
+    EXPECT_EQ(diagnostics.header("Fault address"sv), "0x1234"sv);
+    auto binary = diagnostics.header("Executable build ID"sv);
+    EXPECT(!binary.is_empty());
+    auto pc = diagnostics.header("Program counter"sv);
+    auto caller = reported_return_address(diagnostics);
+    auto prefix = ByteString::formatted("{} 0x", binary);
+    EXPECT(pc.starts_with(prefix));
+    EXPECT(caller.starts_with(prefix));
+    EXPECT_NE(pc, caller);
+    EXPECT(diagnostics.stack.contains(ByteString::formatted("\n#0 {}", pc)));
+    EXPECT_EQ(diagnostics.signal.name, "SIGSEGV"sv);
+}
+
+TEST_CASE(fault_location_with_a_frame_chain)
+{
+    auto pc = reinterpret_cast<FlatPtr>(&crash_child);
+    auto return_address = reinterpret_cast<FlatPtr>(&cleanup);
+    auto callback = reinterpret_cast<FlatPtr>(&test_directory);
+    FlatPtr frames[4] { reinterpret_cast<FlatPtr>(&frames[2]), return_address, 0, 0 };
+    auto diagnostics = report_for_fault(SIGSEGV, 0, pc, callback, reinterpret_cast<FlatPtr>(frames));
+    EXPECT(diagnostics.stack.contains("\n#1 "sv));
+    auto caller = reported_return_address(diagnostics);
+    EXPECT(caller.starts_with(ByteString::formatted("{} 0x", diagnostics.header("Executable build ID"sv))));
+    auto reference = report_for_fault(SIGSEGV, 0, return_address, callback);
+#    if ARCH(X86_64)
+    EXPECT_EQ(caller, reference.header("Program counter"sv));
+#    else
+    EXPECT_EQ(caller, reference.header("Return address"sv));
+#    endif
+}
+
+TEST_CASE(fault_location_preserves_null_and_omits_unknown_return_addresses)
+{
+    for (FlatPtr address : { 0u, 0x12345678u }) {
+        auto diagnostics = report_for_fault(SIGBUS, 0, 0, address);
+        EXPECT_EQ(diagnostics.header("Fault address"sv), "0x0"sv);
+        EXPECT_EQ(diagnostics.header("Program counter"sv), "unavailable"sv);
+        EXPECT_EQ(diagnostics.header("Return address"sv), "unavailable"sv);
+        EXPECT(diagnostics.header("Return address candidate"sv).is_empty());
+        EXPECT(!diagnostics.signature().contains("0x12345678"sv));
+    }
+}
+#endif
+
+TEST_CASE(saved_report_labels_a_stack_word_as_a_candidate)
+{
+    auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
+    Core::CrashReportData::ReportHeader header;
+    header.signal = SIGSEGV;
+    Core::CrashReportData::SignalContext context;
+    context.return_address.binary.size = 1;
+    context.return_address.binary.bytes[0] = 0x42;
+    context.return_address.address = 0x1234;
+    context.return_address_is_candidate = 1;
+    VERIFY(pwrite(report->fd(), &header, sizeof(header), 0) == sizeof(header));
+    VERIFY(pwrite(report->fd(), &context, sizeof(context), Core::CrashReportData::signal_context_offset) == sizeof(context));
+    auto diagnostics = WebView::CrashReportDiagnostics::parse(saved_report_text(*report, SIGSEGV).release_value());
+    EXPECT_EQ(diagnostics.header("Return address candidate"sv), "42 0x1234"sv);
+    EXPECT(diagnostics.header("Return address"sv).is_empty());
+}
+
 TEST_CASE(worker_crash_preserves_signal_termination)
 {
     auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
@@ -226,40 +320,36 @@ TEST_CASE(worker_crash_preserves_signal_termination)
 
 TEST_CASE(normal_exit_does_not_create_a_report)
 {
-    cleanup();
-    ScopeGuard guard = cleanup;
     auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
-    MUST(report->save(0, test_directory()));
-    EXPECT(!FileSystem::exists(test_directory()));
+    EXPECT(!saved_report_text(*report, 0).has_value());
 }
 
 TEST_CASE(intentional_termination_does_not_create_a_report)
 {
-    cleanup();
-    ScopeGuard guard = cleanup;
     for (int signal : { SIGTERM, SIGKILL }) {
         auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
         auto status = crash_child(*report, signal);
         EXPECT(WIFSIGNALED(status));
         EXPECT_EQ(WTERMSIG(status), signal);
-        MUST(report->save(status, test_directory()));
-        EXPECT(!FileSystem::exists(test_directory()));
+        EXPECT(!saved_report_text(*report, status).has_value());
     }
+}
+
+TEST_CASE(exit_with_code_1_without_an_error_from_main_does_not_create_a_report)
+{
+    auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
+    auto status = crash_child_running(*report, [] { _exit(1); });
+    EXPECT(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 1);
+    EXPECT(!saved_report_text(*report, status).has_value());
 }
 
 TEST_CASE(missing_or_malformed_capture_produces_a_minimal_report)
 {
-    cleanup();
-    ScopeGuard guard = cleanup;
     auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
     constexpr auto private_text = "https://private.example/secret user@example.com /Users/private"sv;
     VERIFY(pwrite(report->fd(), private_text.characters_without_null_termination(), private_text.length(), 0) == static_cast<ssize_t>(private_text.length()));
-    MUST(report->save(SIGSEGV, test_directory()));
-    auto paths = report_paths();
-    EXPECT_EQ(paths.size(), 1u);
-    auto file = MUST(Core::File::open(paths[0], Core::File::OpenMode::Read));
-    auto contents = MUST(file->read_until_eof());
-    StringView text { contents };
+    auto text = saved_report_text(*report, SIGSEGV).release_value();
     EXPECT(text.contains("Termination signal: SIGSEGV\nTermination signal number: 11\n"sv));
     EXPECT(text.contains("Unavailable:"sv));
     EXPECT(!text.contains(private_text));
@@ -267,47 +357,54 @@ TEST_CASE(missing_or_malformed_capture_produces_a_minimal_report)
 
 TEST_CASE(helper_reports_carry_the_platform_features_they_were_launched_with)
 {
-    cleanup();
-    ScopeGuard guard = cleanup;
     auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::Compositor));
     constexpr auto description = "Platform features: [{\"id\":\"gpu_painting\",\"state\":\"Enabled\"}]\nGPU device: NVIDIA GeForce RTX 3090 (10de:2204)\nPlatform facts: {\"gpu\":{\"vendor_id\":4318}}\n"sv;
     report->set_platform_features_description(description);
-    MUST(report->save(SIGSEGV, test_directory()));
-    auto paths = report_paths();
-    EXPECT_EQ(paths.size(), 1u);
-    auto file = MUST(Core::File::open(paths[0], Core::File::OpenMode::Read));
-    auto contents = MUST(file->read_until_eof());
-    EXPECT(StringView { contents }.contains(description));
+    EXPECT(saved_report_text(*report, SIGSEGV).release_value().contains(description));
+}
+
+TEST_CASE(compositor_crashes_identify_the_devices_that_did_the_work)
+{
+    auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::Compositor));
+    report->set_platform_features_description("GPU device: Probed GPU (1234:5678)\n"sv);
+    auto status = crash_child_running(*report, [] {
+        Core::CrashHandler::record_vulkan_device("Painting GPU (8086:1234)"sv);
+        Core::CrashHandler::record_webgl_device("226:128"sv, "ANGLE\nRenderer"sv);
+        raise(SIGABRT);
+    });
+    auto text = saved_report_text(*report, status).release_value();
+    EXPECT(text.contains("GPU device: Probed GPU (1234:5678)\n"sv));
+    EXPECT(text.contains("Compositor Vulkan device: Painting GPU (8086:1234)\n"sv));
+    EXPECT(text.contains("WebGL EGL render node: 226:128\n"sv));
+    EXPECT(text.contains("WebGL GL_RENDERER: ANGLE?Renderer\n"sv));
+}
+
+TEST_CASE(a_compositor_without_webgl_does_not_report_a_renderer)
+{
+    auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::Compositor));
+    auto status = crash_child_running(*report, [] {
+        Core::CrashHandler::record_vulkan_device("Painting GPU"sv);
+        raise(SIGABRT);
+    });
+    auto text = saved_report_text(*report, status).release_value();
+    EXPECT(text.contains("Compositor Vulkan device: Painting GPU\n"sv));
+    EXPECT(!text.contains("WebGL"sv));
 }
 
 TEST_CASE(reports_of_processes_without_platform_features_say_so)
 {
-    cleanup();
-    ScopeGuard guard = cleanup;
     auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
-    MUST(report->save(SIGSEGV, test_directory()));
-    auto paths = report_paths();
-    EXPECT_EQ(paths.size(), 1u);
-    auto file = MUST(Core::File::open(paths[0], Core::File::OpenMode::Read));
-    auto contents = MUST(file->read_until_eof());
-    EXPECT(StringView { contents }.contains("\nPlatform features: []\n"sv));
+    EXPECT(saved_report_text(*report, SIGSEGV).release_value().contains("\nPlatform features: []\n"sv));
 }
 
 TEST_CASE(reports_say_what_kind_of_system_crashed)
 {
-    cleanup();
-    ScopeGuard guard = cleanup;
     StringBuilder system;
     WebView::append_system_for_report(system, WebView::describe_system_for_report());
     EXPECT(system.string_view().contains("Install method: "sv));
 
     auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
-    MUST(report->save(SIGSEGV, test_directory()));
-    auto paths = report_paths();
-    EXPECT_EQ(paths.size(), 1u);
-    auto file = MUST(Core::File::open(paths[0], Core::File::OpenMode::Read));
-    auto contents = MUST(file->read_until_eof());
-    EXPECT(StringView { contents }.contains(system.string_view()));
+    EXPECT(saved_report_text(*report, SIGSEGV).release_value().contains(system.string_view()));
 
     // A browser records the same before it can crash, for the launch that formats its report.
     EXPECT(WebView::CrashReport::describe_current_build(WebView::ProcessType::Browser).contains(system.string_view()));
@@ -315,31 +412,30 @@ TEST_CASE(reports_say_what_kind_of_system_crashed)
 
 TEST_CASE(invalid_frame_lengths_are_ignored)
 {
-    cleanup();
-    ScopeGuard guard = cleanup;
     auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
     Core::CrashReportData::ReportHeader header;
     header.frame_count = 1;
+    header.signal = SIGSEGV;
     header.executable.size = 0xffffffff;
-    header.assertion.kind = 1;
+    header.assertion.kind = Core::CrashReportData::FailureKind::Verification;
     header.assertion.length = 0xffffffff;
     Core::CrashReportData::ReportFrame frame;
     frame.binary.size = 0xffffffff;
+    Core::CrashReportData::SignalContext context;
+    context.program_counter.binary.size = 0xffffffff;
+    context.return_address.binary.size = 0xffffffff;
+    VERIFY(pwrite(report->fd(), &context, sizeof(context), Core::CrashReportData::signal_context_offset) == sizeof(context));
     VERIFY(pwrite(report->fd(), &header, sizeof(header), 0) == sizeof(header));
     VERIFY(pwrite(report->fd(), &frame, sizeof(frame), sizeof(header)) == sizeof(frame));
-    MUST(report->save(SIGSEGV, test_directory()));
-    auto paths = report_paths();
-    EXPECT_EQ(paths.size(), 1u);
-    auto file = MUST(Core::File::open(paths[0], Core::File::OpenMode::Read));
-    auto contents = MUST(file->read_until_eof());
-    EXPECT(StringView { contents }.contains("#0 unavailable"sv));
-    EXPECT(!StringView { contents }.contains("Verification failed:"sv));
+    auto text = saved_report_text(*report, SIGSEGV).release_value();
+    EXPECT(text.contains("#0 unavailable"sv));
+    EXPECT(text.contains("Program counter: unavailable\n"sv));
+    EXPECT(text.contains("Return address: unavailable\n"sv));
+    EXPECT(!text.contains("Verification failed:"sv));
 }
 
 TEST_CASE(frames_beyond_the_captured_count_are_ignored)
 {
-    cleanup();
-    ScopeGuard guard = cleanup;
     auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
     Core::CrashReportData::ReportHeader header;
     header.frame_count = 1;
@@ -347,11 +443,9 @@ TEST_CASE(frames_beyond_the_captured_count_are_ignored)
     VERIFY(pwrite(report->fd(), &header, sizeof(header), 0) == sizeof(header));
     VERIFY(pwrite(report->fd(), &frame, sizeof(frame), sizeof(header)) == sizeof(frame));
     VERIFY(pwrite(report->fd(), &frame, sizeof(frame), sizeof(header) + sizeof(frame)) == sizeof(frame));
-    MUST(report->save(SIGSEGV, test_directory()));
-    auto file = MUST(Core::File::open(report_paths()[0], Core::File::OpenMode::Read));
-    auto contents = MUST(file->read_until_eof());
-    EXPECT(StringView { contents }.contains("#0 unavailable"sv));
-    EXPECT(!StringView { contents }.contains("#1"sv));
+    auto text = saved_report_text(*report, SIGSEGV).release_value();
+    EXPECT(text.contains("#0 unavailable"sv));
+    EXPECT(!text.contains("#1"sv));
 }
 
 [[gnu::noinline]] static int exhaust_stack(size_t depth)
@@ -366,28 +460,47 @@ TEST_CASE(frames_beyond_the_captured_count_are_ignored)
 
 TEST_CASE(main_thread_stack_overflow)
 {
-    cleanup();
-    ScopeGuard guard = cleanup;
     auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
-    auto pid = fork();
-    VERIFY(pid >= 0);
-    if (pid == 0) {
-        struct rlimit limit { 0, 0 };
-        setrlimit(RLIMIT_CORE, &limit);
-        MUST(Core::CrashHandler::initialize(report->fd()));
-        _exit(exhaust_stack(0));
-    }
-    int status;
-    VERIFY(waitpid(pid, &status, 0) == pid);
+    auto status = crash_child_running(*report, [] { _exit(exhaust_stack(0)); });
     EXPECT(WIFSIGNALED(status));
-    MUST(report->save(status, test_directory()));
-    auto paths = report_paths();
-    EXPECT_EQ(paths.size(), 1u);
-    auto file = MUST(Core::File::open(paths[0], Core::File::OpenMode::Read));
-    auto contents = MUST(file->read_until_eof());
-    EXPECT(StringView { contents }.contains("Captured signal:"sv));
-    EXPECT(StringView { contents }.contains("#0 "sv));
+    auto text = saved_report_text(*report, status).release_value();
+    EXPECT(text.contains("Captured signal:"sv));
+    EXPECT(text.contains("#0 "sv));
 }
+
+// Where the platform's code keeps its frame record at the frame pointer.
+#if ARCH(AARCH64) || ARCH(X86_64)
+static void* volatile s_frame_of_crash;
+
+[[gnu::noinline]] static size_t crash()
+{
+    // Taking the address of its frame gives the function a frame record.
+    s_frame_of_crash = __builtin_frame_address(0);
+    __builtin_trap();
+}
+
+// Crashes in a callee after making its own frame record lead to the outermost caller, which has no frame pointer. It
+// adds to what its callee returns, so that the call is no tail call.
+[[gnu::noinline]] static size_t crash_below_the_outermost_caller()
+{
+    auto* frame_record = static_cast<FlatPtr volatile*>(__builtin_frame_address(0));
+    frame_record[0] = 0;
+    frame_record[1] = reinterpret_cast<FlatPtr>(&crash) + 4;
+    return crash() + 1;
+}
+
+TEST_CASE(reports_leave_out_the_outermost_caller)
+{
+    auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
+    auto status = crash_child_running(*report, [] { crash_below_the_outermost_caller(); });
+    EXPECT(WIFSIGNALED(status));
+
+    // With two frames, the handler of Linux does not search the stack for more.
+    Core::CrashReportData::ReportHeader header;
+    EXPECT_EQ(pread(report->fd(), &header, sizeof(header), 0), static_cast<ssize_t>(sizeof(header)));
+    EXPECT_EQ(header.frame_count, 2u);
+}
+#endif
 
 TEST_CASE(helper_process_names)
 {
@@ -439,22 +552,18 @@ static ByteString assertion_report(AK::AssertionFailureKind kind, char const* me
     int status;
     VERIFY(waitpid(pid, &status, 0) == pid);
     EXPECT(WIFSIGNALED(status));
-    MUST(report->save(status, test_directory()));
-    auto paths = report_paths();
-    VERIFY(paths.size() == 1);
-    auto file = MUST(Core::File::open(paths[0], Core::File::OpenMode::Read));
-    auto contents = MUST(file->read_until_eof());
-    return ByteString { StringView { contents } };
+    return saved_report_text(*report, status).release_value();
 }
 
 TEST_CASE(assertion_text_and_source_location)
 {
-    cleanup();
-    ScopeGuard guard = cleanup;
     ByteString terminal;
     auto text = assertion_report(AK::AssertionFailureKind::Verification, "value != 0 at " __FILE__ ":123", &terminal);
     EXPECT(text.contains("Verification failed: value != 0 at Tests/LibWebView/TestCrashReport.cpp:123\n"sv));
     EXPECT(text.contains("Captured signal:"sv));
+    EXPECT(!text.contains("Fault address:"sv));
+    EXPECT(text.contains("Program counter: "sv));
+    EXPECT(text.contains("Return address: "sv) || text.contains("Return address candidate: "sv));
     EXPECT(text.contains("#0 "sv));
     EXPECT(!text.contains(Core::StandardPaths::home_directory()));
 #if defined(TEST_HAS_CPPTRACE)
@@ -469,27 +578,89 @@ TEST_CASE(assertion_text_and_source_location)
 
 TEST_CASE(error_returned_from_main)
 {
-    cleanup();
-    ScopeGuard guard = cleanup;
     auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
-    auto pid = fork();
-    VERIFY(pid >= 0);
-    if (pid == 0) {
-        MUST(Core::CrashHandler::initialize(report->fd()));
+    auto status = crash_child_running(*report, [] {
         AK::report_main_returned_error("landlock_restrict_self: Operation not permitted at startup (errno=1)");
         _exit(1);
-    }
-    int status;
-    VERIFY(waitpid(pid, &status, 0) == pid);
+    });
     EXPECT(WIFEXITED(status));
-    MUST(report->save(status, test_directory()));
-    auto paths = report_paths();
-    VERIFY(paths.size() == 1);
-    auto file = MUST(Core::File::open(paths[0], Core::File::OpenMode::Read));
-    auto contents = MUST(file->read_until_eof());
-    auto text = ByteString { StringView { contents } };
+    auto text = saved_report_text(*report, status).release_value();
     EXPECT(text.contains("Exit code: 1\n"sv));
     EXPECT(text.contains("Main returned error: landlock_restrict_self: Operation not permitted at startup (errno=1)\n"sv));
+}
+
+TEST_CASE(error_reported_from_rust_as_returned_from_main)
+{
+    auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::VideoDecoderServer));
+    auto status = crash_child_running(*report, [] {
+        // Rust passes text that is not null-terminated.
+        auto message = "The client misbehaved: a note the server refuses, and more"sv;
+        ladybird_report_main_returned_error(reinterpret_cast<u8 const*>(message.characters_without_null_termination()), message.find(',').value());
+        _exit(1);
+    });
+    EXPECT(WIFEXITED(status));
+    auto text = saved_report_text(*report, status).release_value();
+    EXPECT(text.contains("Exit code: 1\n"sv));
+    EXPECT(text.contains("Main returned error: The client misbehaved: a note the server refuses\n"sv));
+}
+
+TEST_CASE(error_a_must_got)
+{
+    auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
+    auto status = crash_child_running(*report, [] {
+        MUST(ErrorOr<void> { Error::from_syscall("pthread_create"sv, EAGAIN) });
+    });
+    EXPECT(WIFSIGNALED(status));
+    auto text = saved_report_text(*report, status).release_value();
+    auto expected = ByteString::formatted("Unexpected error: pthread_create: {} (errno={}) at Tests/LibWebView/TestCrashReport.cpp:", strerror(EAGAIN), EAGAIN);
+    EXPECT(text.contains(expected));
+}
+
+TEST_CASE(error_a_must_got_leaves_out_text_that_can_hold_user_data)
+{
+    auto check = [](auto crash) {
+        auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
+        auto status = crash_child_running(*report, move(crash));
+        EXPECT(WIFSIGNALED(status));
+        auto text = saved_report_text(*report, status).release_value();
+        EXPECT(text.contains("Unexpected error: (error not shown) at Tests/LibWebView/TestCrashReport.cpp:"sv));
+        EXPECT(!text.contains("typed this"sv));
+    };
+    check([] {
+        static ByteString const path { "/Users/someone/typed this"sv };
+        MUST(ErrorOr<void> { Error::from_string_view(path.view()) });
+    });
+    check([] {
+        MUST((ErrorOr<void, ByteString> { ByteString { "/Users/someone/typed this"sv } }));
+    });
+}
+
+TEST_CASE(error_returned_from_main_with_detail)
+{
+    auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
+    auto status = crash_child_running(*report, [] {
+        Core::CrashHandler::set_main_error_detail("other threads: data-loop.0"sv);
+        AK::report_main_returned_error("The file system must be restricted before the process starts a second thread");
+        _exit(1);
+    });
+    EXPECT(WIFEXITED(status));
+    auto text = saved_report_text(*report, status).release_value();
+    EXPECT(text.contains("Main returned error: The file system must be restricted before the process starts a second thread (other threads: data-loop.0)\n"sv));
+}
+
+TEST_CASE(error_returned_from_main_with_detail_too_long_to_report_whole)
+{
+    auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
+    auto status = crash_child_running(*report, [] {
+        static char message[2100];
+        memset(message, 'x', sizeof(message) - 1);
+        Core::CrashHandler::set_main_error_detail("other threads: data-loop.0"sv);
+        AK::report_main_returned_error(message);
+        _exit(1);
+    });
+    EXPECT(WIFEXITED(status));
+    auto text = saved_report_text(*report, status).release_value();
+    EXPECT(text.contains(" [truncated]\n"sv));
 }
 
 static void report_sandbox_violation(int, siginfo_t* info, void* context)
@@ -499,40 +670,24 @@ static void report_sandbox_violation(int, siginfo_t* info, void* context)
 
 TEST_CASE(sandbox_violations_name_the_refused_call)
 {
-    cleanup();
-    ScopeGuard guard = cleanup;
     auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
-    auto pid = fork();
-    VERIFY(pid >= 0);
-    if (pid == 0) {
-        struct rlimit limit { 0, 0 };
-        setrlimit(RLIMIT_CORE, &limit);
-        MUST(Core::CrashHandler::initialize(report->fd()));
+    auto status = crash_child_running(*report, [] {
         struct sigaction action {};
         action.sa_sigaction = report_sandbox_violation;
         action.sa_flags = SA_SIGINFO;
         sigemptyset(&action.sa_mask);
         sigaction(SIGSYS, &action, nullptr);
         raise(SIGSYS);
-        _exit(0);
-    }
-    int status;
-    VERIFY(waitpid(pid, &status, 0) == pid);
+    });
     EXPECT(WIFSIGNALED(status));
     EXPECT_EQ(WTERMSIG(status), SIGSYS);
-    MUST(report->save(status, test_directory()));
-    auto paths = report_paths();
-    VERIFY(paths.size() == 1);
-    auto file = MUST(Core::File::open(paths[0], Core::File::OpenMode::Read));
-    auto contents = MUST(file->read_until_eof());
-    EXPECT(StringView { contents }.contains("Sandbox violation: disallowed syscall fcntl (72), args [0x5, 0x406]\n"sv));
-    EXPECT(StringView { contents }.contains("Captured signal: SIGSYS"sv));
+    auto text = saved_report_text(*report, status).release_value();
+    EXPECT(text.contains("Sandbox violation: disallowed syscall fcntl (72), args [0x5, 0x406]\n"sv));
+    EXPECT(text.contains("Captured signal: SIGSYS"sv));
 }
 
 TEST_CASE(assertion_locations_outside_the_checkout)
 {
-    cleanup();
-    ScopeGuard guard = cleanup;
     auto text = assertion_report(AK::AssertionFailureKind::Assertion, "value != 0 at /Users/private/build/Assertion.cpp:42");
     EXPECT(text.contains("Assertion failed: value != 0 at Assertion.cpp:42\n"sv));
     EXPECT(!text.contains("/Users/private"sv));
@@ -568,23 +723,26 @@ TEST_CASE(resolved_backtrace_descriptions_are_private_and_bounded)
     EXPECT_EQ(frame.description_length, frame.description.size());
 }
 
+static ByteString truncated_verification_report(ByteString const& message)
+{
+    auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
+    Core::CrashReportData::ReportHeader header;
+    header.assertion = Core::CrashReportData::sanitize_assertion(AK::AssertionFailureKind::Verification, message.characters());
+    VERIFY(pwrite(report->fd(), &header, sizeof(header), 0) == sizeof(header));
+    return saved_report_text(*report, SIGILL).release_value();
+}
+
 TEST_CASE(long_assertion_text_is_bounded)
 {
-    cleanup();
-    ScopeGuard guard = cleanup;
-    auto message = ByteString::repeated('x', 4096);
-    auto text = assertion_report(AK::AssertionFailureKind::Verification, message.characters());
-    EXPECT(text.contains(" [truncated]\n"sv));
-    EXPECT(!text.contains(message));
-    EXPECT(text.contains("#0 "sv));
+    auto limit = Core::CrashReportData::Assertion {}.message.size();
+    auto text = truncated_verification_report(ByteString::repeated('x', limit + 1));
+    EXPECT(text.contains(ByteString::formatted("Verification failed: {} [truncated]\n", ByteString::repeated('x', limit))));
 }
 
 TEST_CASE(oversized_assertion_location_is_omitted)
 {
-    cleanup();
-    ScopeGuard guard = cleanup;
     auto message = ByteString::formatted("value != 0 at /Users/private/{}:42", ByteString::repeated('x', 8192));
-    auto text = assertion_report(AK::AssertionFailureKind::Verification, message.characters());
+    auto text = truncated_verification_report(message);
     EXPECT(text.contains("Verification failed: value != 0 at [location unavailable] [truncated]\n"sv));
     EXPECT(!text.contains("/Users/private"sv));
 }

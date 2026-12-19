@@ -1,0 +1,4 @@
+subtitles: mode=disabled, started loading=false
+metadata: mode=disabled, started loading=false
+metadata: mode=hidden, loaded=true, cues=1
+subtitles: started loading=false

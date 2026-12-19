@@ -2,28 +2,16 @@
 #include <LibAudio/PlaybackGroupId.h>
 #include <LibCore/AnonymousBuffer.h>
 #include <LibGfx/Size.h>
-#include <LibIPC/TransportHandle.h>
 #include <LibMediaCodecs/CodecID.h>
-#include <LibMediaCodecs/DecoderCapabilities.h>
-#include <LibMedia/MediaSourceExtensions/SourceBufferProcessor.h>
-#include <LibMedia/MediaSupport.h>
-#include <LibMedia/PlaybackMode.h>
-#include <LibMedia/SeekMode.h>
-#include <LibMedia/TimeRanges.h>
-#include <LibMedia/Track.h>
-#include <LibMedia/VideoSinkHandle.h>
 
 endpoint MediaServer
 {
-
-    connect_new_client() => (Optional<IPC::TransportHandle> handle, int client_id)
-    video_decoder_server_connection_ready(u64 request_id, Optional<IPC::TransportHandle> handle) =|
-    connect_video_presentation_channel(int client_id, IPC::TransportHandle handle) =|
-
     request_file_media_support(u64 request_id, String type, String subtype, Optional<String> codecs_parameter) =|
     request_decoder_capabilities(u64 request_id, String codecs_parameter) =|
 
     decode_audio_data(u64 request_id, Core::AnonymousBuffer data, u32 output_sample_rate) =|
+    // The coded frames that start the first video track of a whole media file, for a renderer's tests.
+    demux_video_frames(u64 request_id, Core::AnonymousBuffer media) =|
 
     create_media_stream(u64 stream_id) =|
     destroy_media_stream(u64 stream_id) =|
@@ -46,8 +34,8 @@ endpoint MediaServer
     set_audio_group(u64 session_id, Audio::PlaybackGroupId audio_group) =|
     set_duration(u64 session_id, AK::Duration duration) =|
     set_live_seekable_range(u64 session_id, Optional<Media::TimeRanges::Range> range) =|
-    set_audio_track_enabled(u64 session_id, u64 seek_request_id, Media::Track track, bool enabled, bool resume_ended_playback) =|
-    reserve_video_sink(u64 session_id, u64 seek_request_id, Media::Track track, Media::VideoSinkHandle handle, bool resume_ended_playback) =|
+    set_audio_track_enabled(u64 session_id, u64 seek_request_id, u64 track_identifier, bool enabled, bool resume_ended_playback) =|
+    reserve_video_sink(u64 session_id, u64 seek_request_id, u64 track_identifier, Media::VideoSinkHandle handle, bool resume_ended_playback) =|
     disable_video_sink(u64 session_id, u64 seek_request_id, Media::VideoSinkHandle handle) =|
     set_video_sink_ticking(u64 session_id, Media::VideoSinkHandle handle, bool ticking) =|
 

@@ -69,7 +69,7 @@ static void store_permission_decision(Web::Permissions::PermissionName name, HTM
     PermissionStore::the().set_permission_store_entry(name, key, current_state);
 
     // 7. Queue a task on the current settings object's responsible event loop to set a permission store entry with descriptor, key, and current state.
-    HTML::queue_global_task(HTML::Task::Source::Permissions, settings.global_object(), GC::create_function(GC::Heap::the(), GC::captures(name, key, current_state), [](auto& name, auto& key, auto& current_state) {
+    HTML::queue_global_task(HTML::Task::Source::Permissions, settings, GC::create_function(GC::Heap::the(), GC::captures(name, key, current_state), [](auto& name, auto& key, auto& current_state) {
         PermissionStore::the().set_permission_store_entry(name, key, current_state);
     }));
 }
@@ -88,7 +88,7 @@ void request_permission_with_user_prompt(Web::Permissions::PermissionName name, 
 
     // 3. Ask the user for express permission for the calling algorithm to use the powerful feature described by descriptor.
     // NB: Only windows have a page to ask through; a worker's request is denied.
-    auto* window = HTML::window_from_global_object(settings.global_object());
+    auto* window = as_if<HTML::Window>(settings.global_object_impl());
     if (!window) {
         on_decided->function()(PermissionState::Denied);
         return;
@@ -133,7 +133,7 @@ PermissionState permission_state(Web::Permissions::PermissionName name, Optional
 
     // 4. If there exists a policy-controlled feature for feature and settings' relevant global object has an associated Document run the following step:
     auto policy_controlled_feature = policy_controlled_feature_for(feature);
-    if (auto* window = HTML::window_from_global_object(settings_object.global_object()); policy_controlled_feature.has_value() && window) {
+    if (auto* window = as_if<HTML::Window>(settings_object.global_object_impl()); policy_controlled_feature.has_value() && window) {
         // 1. Let document be settings' relevant global object's associated Document.
         auto& document = window->associated_document();
 
@@ -154,12 +154,11 @@ PermissionState permission_state(Web::Permissions::PermissionName name, Optional
         return entry.release_value().state;
 
     // 8. Return the PermissionState enum value that represents the permission state of feature, taking into account any permission state constraints for descriptor's name.
-    auto& page = Bindings::principal_host_defined_page(settings_object.realm());
+    auto& page = settings_object.page();
     return permission_state_from(PermissionStore::the().state_for(feature, key, page));
 }
 
 extern "C" {
-Permissions* web_rust_permissions_api_create_permissions();
 u8 web_permissions_api_permission_state(HTML::EnvironmentSettingsObject*, u8 name);
 void web_permissions_api_request_permission_to_use(HTML::EnvironmentSettingsObject*, u8 name, GC::Cell* cell, void (*steps)(void*, u8));
 }
@@ -171,11 +170,6 @@ static_assert(to_underlying(Web::Permissions::PermissionName::Notifications) == 
 static_assert(to_underlying(PermissionState::Granted) == 0);
 static_assert(to_underlying(PermissionState::Denied) == 1);
 static_assert(to_underlying(PermissionState::Prompt) == 2);
-
-GC::Ref<Permissions> Permissions::create()
-{
-    return *web_rust_permissions_api_create_permissions();
-}
 
 u8 web_permissions_api_permission_state(HTML::EnvironmentSettingsObject* settings, u8 name)
 {

@@ -10,14 +10,24 @@
 #include <AK/LexicalPath.h>
 #include <LibCore/ArgsParser.h>
 #include <LibCore/Environment.h>
+#include <LibCore/EventLoop.h>
 #include <LibCore/File.h>
 #include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
+#include <LibCore/Timer.h>
+#include <LibDatabase/Database.h>
+#include <LibFileSystem/FileSystem.h>
 #include <LibGamepad/SDLGamepadSource.h>
 #include <LibWebCommon/Loader/DownloadFilename.h>
+#include <LibWebView/Extension.h>
+#include <LibWebView/ExtensionBackgroundPage.h>
+#include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/GamepadManager.h>
 #include <LibWebView/NotificationManager.h>
 #include <LibWebView/RecordingNotificationBackend.h>
+#include <LibWebView/ServiceWorkerCacheStore.h>
+#include <LibWebView/ServiceWorkerRegistry.h>
+#include <LibWebView/ServiceWorkerStore.h>
 #include <LibWebView/TestSpellChecker.h>
 #include <LibWebView/TestTranslator.h>
 #include <LibWebView/WebContentPage.h>
@@ -155,6 +165,97 @@ void Application::open_url_in_new_tab_from_notification(URL::URL const& url, Web
 {
     if (auto* recording_backend = WebView::NotificationManager::the().backend().as_recording_backend())
         recording_backend->record_open(url, originating_page);
+}
+
+ErrorOr<void> Application::create_service_worker_store()
+{
+    auto database = TRY(Database::Database::create_memory_backed());
+    if (TRY(WebView::ServiceWorkerStore::migrate_schema(*database)) != Database::MigrationOutcome::Success)
+        return Error::from_string_literal("Unable to create the tables of the service worker store");
+    default_session().service_worker_store = TRY(WebView::ServiceWorkerStore::create(*database));
+    default_session().service_worker_cache_store = TRY(WebView::ServiceWorkerCacheStore::create(*database));
+    default_session().service_worker_registry->load_stored_caches();
+    return {};
+}
+
+ErrorOr<void> Application::load_test_extensions()
+{
+    struct TestExtension {
+        StringView path;
+        StringView id;
+        StringView uuid;
+    };
+    static constexpr Array test_extensions {
+        TestExtension { "basic"sv, "basic@extensions.tests.ladybird.org"sv, "c0ffee00-0000-4000-8000-000000000001"sv },
+        TestExtension { "packed.xpi"sv, "packed@extensions.tests.ladybird.org"sv, "c0ffee00-0000-4000-8000-000000000002"sv },
+        TestExtension { "outside-popup"sv, "outside-popup@extensions.tests.ladybird.org"sv, "c0ffee00-0000-4000-8000-000000000003"sv },
+        TestExtension { "manifest-v3"sv, "manifest-v3@extensions.tests.ladybird.org"sv, "c0ffee00-0000-4000-8000-000000000004"sv },
+        TestExtension { "native-messaging"sv, "native-messaging@extensions.tests.ladybird.org"sv, "c0ffee00-0000-4000-8000-000000000005"sv },
+    };
+
+    for (auto const& test_extension : test_extensions) {
+        // NB: A test root without the extension, such as one that only lists its tests or that has tests of its own,
+        //     runs without it. The tests that need it then fail on their own.
+        auto path = LexicalPath::join(test_root_path, "Extensions"sv, test_extension.path).string();
+        if (!FileSystem::exists(path))
+            continue;
+        if (auto result = extension_registry().pin_uuid_for_testing(test_extension.id, test_extension.uuid); result.is_error()) {
+            warnln("Unable to pin the UUID of the test extension {}: {}", test_extension.id, result.error());
+            return Error::from_string_literal("Unable to pin the UUID of a test extension");
+        }
+        auto extension = load_extension_with_new_id_for_testing(path);
+        if (extension.is_error()) {
+            warnln("Unable to load the test extension in {}: {}", path, extension.error());
+            return Error::from_string_literal("Unable to load a test extension");
+        }
+        m_test_extensions.append(extension.release_value());
+    }
+
+    return {};
+}
+
+Optional<ByteString> Application::test_extension_directory(StringView name) const
+{
+    // NB: A test names the extension, so only a plain name is taken, which names a directory in Extensions.
+    if (name.is_empty() || !all_of(name, [](char c) { return is_ascii_lower_alpha(c) || is_ascii_digit(c) || c == '-'; }))
+        return {};
+    auto path = LexicalPath::join(test_root_path, "Extensions"sv, name).string();
+    if (!FileSystem::is_directory(path))
+        return {};
+    return path;
+}
+
+Vector<ByteString> Application::native_messaging_host_directories() const
+{
+    if (!native_messaging_host_directory.has_value())
+        return {};
+    return {
+        LexicalPath::join(*native_messaging_host_directory, "first"sv).string(),
+        LexicalPath::join(*native_messaging_host_directory, "second"sv).string(),
+    };
+}
+
+ErrorOr<void> Application::wait_for_test_extensions(Function<bool()> const& should_stop)
+{
+    // NB: The tests start once the background pages of the test extensions have loaded and added their listeners, so
+    //     that no test sends them a message before they can answer it. Nothing else bounds this wait, so it gets the
+    //     per-test timeout.
+    auto background_pages_loaded = [&] {
+        return all_of(m_test_extensions, [](auto const& extension) {
+            auto const* background_page = extension->background_page();
+            return !background_page || background_page->has_finished_loading();
+        });
+    };
+    bool timed_out = false;
+    auto timer = Core::Timer::create_single_shot(AK::Duration::from_seconds(per_test_timeout_in_seconds), [&] {
+        timed_out = true;
+    });
+    timer->start();
+    Core::EventLoop::current().spin_until([&] { return background_pages_loaded() || timed_out || should_stop(); });
+    timer->stop();
+    if (!background_pages_loaded() && !should_stop())
+        return Error::from_string_literal("Timed out waiting for the background pages of the test extensions to load");
+    return {};
 }
 
 ErrorOr<void> Application::launch_test_fixtures()

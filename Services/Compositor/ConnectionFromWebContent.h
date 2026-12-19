@@ -14,7 +14,8 @@
 #include <Compositor/CompositorWebContentServerEndpoint.h>
 #include <Compositor/RenderClockConnection.h>
 #include <Compositor/VideoFrameHolds.h>
-#include <LibCompositing/DisplayList/DisplayListCommand.h>
+#include <Compositor/VideoPresentationClient.h>
+#include <LibCompositing/DisplayList/DisplayListCommandsGenerated.h>
 #include <LibCompositing/DisplayList/DisplayListResources.h>
 #include <LibCompositing/DisplayList/RegisteredImageFrames.h>
 #include <LibCompositing/DisplayList/RegisteredTypefaces.h>
@@ -22,7 +23,6 @@
 #include <LibGfx/Size.h>
 #include <LibIPC/ConnectionFromClient.h>
 #include <LibImageDecoderClient/Client.h>
-#include <LibMedia/VideoPresentation/VideoPresentationClientConnection.h>
 
 namespace Compositor {
 
@@ -40,12 +40,13 @@ public:
     void install_render_clock_channel(IPC::TransportHandle);
 
     WebContentClientId web_content_client_id() const { return m_web_content_client_id; }
+    void resume_after_preparing_message() { resume_handling_messages(); }
     void post_message_to_render_clock(IPC::MessageBuffer&);
     void create_video_edge(Media::VideoSinkHandle);
     void release_video_edge(Media::VideoSinkHandle);
     void request_animated_image_frames(AnimatedImage::FrameRequest const&);
-    void video_sink_presented_frame(Media::VideoSinkHandle, RefPtr<Media::VideoFrame>, Media::DisplayingVideoSinkFrameCounts);
-    void video_sink_counted_frames(Media::VideoSinkHandle, Media::DisplayingVideoSinkFrameCounts);
+    void video_sink_presented_frame(Media::VideoSinkHandle, Optional<RetainedVideoFrame>, VideoSinkFrameCounts);
+    void video_sink_counted_frames(Media::VideoSinkHandle, VideoSinkFrameCounts);
     void video_sink_frame_freshness_changed(Media::VideoSinkHandle, bool frame_is_up_to_date);
     // The owner of this client's canvases, which are the only ones its contexts may draw.
     Compositing::CanvasSurfaceOwnerId canvas_surface_owner_id() const { return m_canvas_host.canvas_surface_owner_id(); }
@@ -56,6 +57,7 @@ private:
     explicit ConnectionFromWebContent(NonnullOwnPtr<IPC::Transport>, NonnullRefPtr<CompositorState>, int client_id);
 
     virtual void die() override;
+    virtual void did_parse_raw_message(IPC::RawMessage&) override;
 
     virtual void connect_to_image_decoder(IPC::TransportHandle) override;
     virtual void add_animated_image(u64 frame_id, i64 session_id, Gfx::IntSize, Gfx::ColorSpace, Vector<u32> frame_durations_in_milliseconds, u32 loop_count) override;
@@ -78,12 +80,13 @@ private:
     virtual void release_placeholder_canvas(Compositing::CanvasId) override;
     virtual void commit_placeholder_canvas(Compositing::CanvasId, u64 secret, Optional<Compositing::CanvasId> source_canvas_id, Gfx::IntSize, bool origin_clean) override;
     virtual Messages::CompositorWebContentServer::GetPlaceholderCanvasPixelsResponse get_placeholder_canvas_pixels(Compositing::CanvasId, Gfx::IntRect) override;
-    virtual void stage_rasterization(u64 token, Vector<Compositing::DisplayListFontDescription>, Vector<Compositing::ImageFrameResourceId>, Gfx::ShareableBitmap target_bitmap) override;
+    virtual void stage_rasterization(u64 token, Vector<Compositing::DisplayListFontDescription>, Vector<Compositing::ImageFrameResourceId>, Optional<Gfx::ShareableBitmap> target_bitmap) override;
+    virtual Messages::CompositorWebContentServer::DragImageForTestingResponse drag_image_for_testing(Web::CompositorContextId, Gfx::IntPoint pixel) override;
 
     virtual void synchronize_for_testing() override { }
     virtual ErrorOr<OwnPtr<IPC::MessageBuffer>> handle_raw(IPC::RawMessage&) override;
-    virtual void request_screenshot(Web::CompositorContextId, Compositing::ScreenshotRequestId request_id, Gfx::ShareableBitmap target_bitmap, Gfx::IntPoint origin) override;
-    virtual void prepare_remote_descendants_for_screenshot(Web::CompositorContextId, u64 request_id) override;
+    virtual void prepare_remote_descendants_for_screenshot(Compositing::ScreenshotRequestId, Web::CompositorContextId) override;
+    virtual void screenshot_frame_ready(Compositing::ScreenshotRequestId, Web::CompositorContextId, Gfx::IntSize, Gfx::IntPoint origin) override;
     virtual void did_paint_contexts_for_screenshot(u64 preparation_id) override;
 
     bool context_is_owned_by_this_connection(Web::CompositorContextId);
@@ -98,7 +101,7 @@ private:
     Function<void(ConnectionFromWebContent&)> m_on_death;
 
     // The presentation client end of this WebContent's video presentation channel (connect-only for now).
-    RefPtr<Media::VideoPresentationClientConnection> m_video_presentation_connection;
+    OwnPtr<VideoPresentationClient> m_video_presentation_connection;
     void drop_image_decoder();
 
     RefPtr<ImageDecoderClient::Client> m_image_decoder;

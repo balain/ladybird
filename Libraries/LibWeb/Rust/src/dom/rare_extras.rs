@@ -6,14 +6,20 @@
 
 //! The state of a node that Rust keeps in its node rare data: one allocation, which Rust makes as the node first keeps
 //! something in it, and which Node::RareData points at from its RareExtrasField. It holds the collections the node
-//! keeps (see collection.rs), the state of forms and form-associated elements (see html/form_owner.rs), and behind one
-//! more pointer, the state that even fewer nodes keep: the url of the SVG and MathML a elements (see html/hyperlink.rs),
-//! the explicitly set attr-elements of elements (see html/attr_associated.rs), the state of popovers and the popover
-//! lists of documents (see html/popover.rs), the open dialogs lists of documents (see html/dialog.rs), the top
-//! layers of documents (see top_layer.rs), the lists of pending fullscreen events of documents (see fullscreen.rs), and
-//! the constraint validation state of submittable elements (see html/constraint_validation.rs), and the DOMTokenLists
-//! of the reflected IDL attributes of elements (see html/reflected_token_lists.rs). Most nodes have none of
-//! these, so a node spends no more than the one pointer of its rare data on them.
+//! keeps (see collection.rs), the state of forms and form-associated elements (see html/form_owner.rs), the custom
+//! element registry, definition and is value of elements (see html/custom_element_registry.rs) and their custom element
+//! reaction queues (see html/custom_element_reactions.rs), and behind one more pointer, the state
+//! that even fewer nodes keep: the url of the SVG and MathML a elements (see html/hyperlink.rs), the explicitly set
+//! attr-elements of elements (see html/attr_associated.rs), the state of popovers and the popover lists of documents
+//! (see html/popover.rs), the open dialogs lists of documents (see html/dialog.rs), the top layers of documents (see
+//! top_layer.rs), the lists of pending fullscreen events of documents (see fullscreen.rs), and the constraint
+//! validation state of submittable elements (see html/constraint_validation.rs), the submission value and the state of
+//! form-associated custom elements (see html/form_associated_custom_element.rs), the attached internals of custom
+//! elements, the DOMTokenLists of the reflected IDL attributes of elements (see html/reflected_token_lists.rs) and the
+//! objects that nodes keep once they made them, such as those of [SameObject] attributes (see
+//! svg/reflected_objects.rs), the state of SVG script elements and the scripts that documents are going to execute (see
+//! html/script.rs), and the lists of speculative fetch URLs of documents (see html/speculative_html_parser.rs). Most
+//! nodes have none of these, so a node spends no more than the one pointer of its rare data on them.
 //!
 //! Only Rust reads and writes the extras, and frees them as C++ destroys the rare data, which happens as the node is
 //! destroyed, never in a finalizer.
@@ -25,21 +31,39 @@ use core::ffi::c_void;
 use libgc_api::Trace;
 
 use super::collection::CachedCollections;
+use super::collection::CollectionsByTagName;
+use super::cssom_view::ElementScrollState;
 use super::fullscreen::PendingFullscreenEventsField;
 use super::hooks;
 use super::node_ref::NodeRef;
 use super::top_layer::TopLayerField;
+use super::trace::WrappableMember;
+use crate::css::scroll_state::DocumentScrollStateField;
+use crate::css::style::element_parts::PartNamesField;
 use crate::html::attr_associated::ExplicitlySetAttrElements;
 use crate::html::constraint_validation::ConstraintValidationState;
+use crate::html::custom_element_reactions::CustomElementReactionQueueField;
+use crate::html::custom_element_registry::CustomElementFields;
+use crate::html::custom_states::CustomStatesField;
+use crate::html::date_time_fields::DateTimeFieldsField;
 use crate::html::dialog::DialogListsField;
+use crate::html::focus::DocumentFocusField;
+use crate::html::form_associated_custom_element::FormValuesField;
 use crate::html::form_owner::FormAssociation;
 use crate::html::form_owner::FormListsField;
 use crate::html::hyperlink::HyperlinkUrlField;
+use crate::html::input_extras::InputExtrasField;
 use crate::html::popover::PopoverField;
 use crate::html::popover::PopoverListsField;
 use crate::html::radio_button_group::RadioButtonGroupsField;
-use crate::html::reflected_token_lists::ReflectedTokenListsField;
+use crate::html::script::DocumentScriptsField;
+use crate::html::script::SvgScriptCoreField;
+use crate::html::speculative_html_parser::SpeculativeFetchUrlsField;
 use crate::stage::MainThread;
+use crate::svg::animation::SmilField;
+use crate::svg::reflected_objects::ReflectedObjectsField;
+use crate::svg::use_element::SvgUseField;
+use crate::translation::DocumentTranslatorField;
 
 /// Where Node::RareData keeps its RareExtrasField, in bytes from its start, right after the registered observer list,
 /// which Node.cpp asserts.
@@ -58,10 +82,18 @@ const _: () = assert!(size_of::<RareExtrasField>() == 8 && align_of::<RareExtras
 pub(crate) struct RareExtras {
     /// The collections the node keeps.
     pub(super) collections: CachedCollections,
+    /// The collections getElementsByTagName() returned.
+    pub(super) collections_by_tag_name: OnceCell<Box<CollectionsByTagName>>,
     /// The form owner of a form-associated element, and its flags.
     pub(crate) form_association: FormAssociation,
     /// The lists of a form element, or of a document.
     pub(crate) form_lists: FormListsField,
+    /// The custom element registry, the custom element definition and the is value of an element.
+    pub(crate) custom_element: CustomElementFields,
+    /// The custom element reaction queue of an element.
+    // NB: Pages can have many custom elements that keep nothing else in their extras, so these are not among the rarer
+    //     extras, whose allocation is much larger.
+    pub(crate) custom_element_reaction_queue: CustomElementReactionQueueField,
     /// The state that even fewer nodes keep, from the first time the node keeps some.
     rarer: OnceCell<Box<RarerExtras>>,
 }
@@ -83,13 +115,46 @@ pub(crate) struct RarerExtras {
     pub(crate) top_layer: TopLayerField,
     /// The list of pending fullscreen events of a document.
     pub(crate) pending_fullscreen_events: PendingFullscreenEventsField,
-    /// The custom validity error message of a submittable element, and the validity flags and the validation message
-    /// of a form-associated custom element.
+    /// The custom validity error message of a submittable element, and the validity flags, the validation message and
+    /// the validation anchor of a form-associated custom element.
     pub(crate) constraint_validation: ConstraintValidationState,
+    /// The submission value and the state of a form-associated custom element.
+    pub(crate) form_values: FormValuesField,
+    /// https://html.spec.whatwg.org/multipage/custom-elements.html#attached-internals
+    pub(crate) attached_internals: WrappableMember,
     /// The radio button groups of a form, document or shadow root.
     pub(crate) radio_button_groups: RadioButtonGroupsField,
-    /// The DOMTokenLists of the reflected IDL attributes of an element.
-    pub(crate) reflected_token_lists: ReflectedTokenListsField,
+    /// The DOMTokenLists of the reflected IDL attributes of an element, the objects of the reflecting IDL attributes
+    /// of an SVG element, and the objects a node keeps once it made them, see svg/reflected_objects.rs.
+    pub(crate) reflected_objects: ReflectedObjectsField,
+    /// The fields of a date and time input.
+    pub(crate) date_time_fields: DateTimeFieldsField,
+    /// The state of an input element that only inputs of some types keep.
+    pub(crate) input_extras: InputExtrasField,
+    /// The state of an SVG animation element, the timeline of an outermost svg element, or what a document does for
+    /// them.
+    pub(crate) smil: SmilField,
+    /// The state of an SVG script element.
+    pub(crate) svg_script_core: SvgScriptCoreField,
+    /// The element instances of an SVG element and its corresponding element, the state of a use element, or the use
+    /// elements of a document.
+    pub(crate) svg_use: SvgUseField,
+    /// The part names of an element.
+    pub(crate) part_names: PartNamesField,
+    /// The set entries of the CustomStateSet of an element.
+    pub(crate) custom_states: CustomStatesField,
+    /// The scripts that a document is going to execute, and its ignore-destructive-writes counter.
+    pub(crate) document_scripts: DocumentScriptsField,
+    /// The autofocus candidates of a document, and whether its focused container was focused itself.
+    pub(crate) document_focus: DocumentFocusField,
+    /// The list of speculative fetch URLs of a document.
+    pub(crate) speculative_fetch_urls: SpeculativeFetchUrlsField,
+    /// What an element has scrolled to.
+    pub(crate) element_scroll: OnceCell<Box<ElementScrollState>>,
+    /// The pending scroll events, the snapped areas and the scroll-state() query containers of a document.
+    pub(crate) document_scroll_state: DocumentScrollStateField,
+    /// The translator of a document.
+    pub(crate) document_translator: DocumentTranslatorField,
 }
 
 impl RareExtras {
@@ -114,14 +179,26 @@ unsafe impl Trace for RareExtrasField {
         if let Some(extras) = self.get() {
             extras.collections.trace(visitor);
             extras.form_lists.trace(visitor);
+            extras.custom_element.trace(visitor);
+            extras.custom_element_reaction_queue.trace(visitor);
             if let Some(rarer) = extras.rarer() {
                 rarer.popover.trace(visitor);
                 rarer.popover_lists.trace(visitor);
                 rarer.dialog_lists.trace(visitor);
                 rarer.top_layer.trace(visitor);
                 rarer.pending_fullscreen_events.trace(visitor);
+                rarer.form_values.trace(visitor);
+                rarer.attached_internals.trace(visitor);
                 rarer.radio_button_groups.trace(visitor);
-                rarer.reflected_token_lists.trace(visitor);
+                rarer.reflected_objects.trace(visitor);
+                rarer.date_time_fields.trace(visitor);
+                rarer.smil.trace(visitor);
+                rarer.svg_script_core.trace(visitor);
+                rarer.svg_use.trace(visitor);
+                rarer.document_scripts.trace(visitor);
+                rarer.document_focus.trace(visitor);
+                rarer.document_scroll_state.trace(visitor);
+                rarer.document_translator.trace(visitor);
             }
         }
     }

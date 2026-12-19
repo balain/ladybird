@@ -14,11 +14,10 @@ use libjs_rust::api::{Gc, GcRefCell, MarkedVec, Realm, Trace, Value, Vm};
 use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
 use crate::bindings::interface::{Ref, Wrappable, allocate, with_temporary_execution_context, wrap};
-use crate::bindings::promise::{
-    TaskSource, WebIdlPromise, create_promise, deferred_invoke, promise_realm, queue_a_global_task, react_to_promise,
-    reject_promise_with_exception, resolve_promise,
-};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::promise::{TaskSource, deferred_invoke, queue_a_global_task};
+use crate::bindings::world::with_call_context;
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::clipboard::clipboard::{
     SystemClipboardItem, clipboard_item_data_blob, os_specific_well_known_format, string_to_code_points,
 };
@@ -62,7 +61,7 @@ pub(crate) enum DOMStringOrBlob {
 pub(crate) struct Representation {
     pub(crate) mime_type: Utf16String,
     pub(crate) is_custom: bool,
-    pub(crate) data: WebIdlPromise,
+    pub(crate) data: StoredPromise,
 }
 
 impl Representation {
@@ -102,7 +101,7 @@ pub(crate) struct ClipboardItem {
     unsanitized_mime_types: RefCell<Vec<Utf16String>>,
 
     // https://w3c.github.io/clipboard-apis/#clipboarditem-representations-with-resolvers
-    representations_with_resolvers: GcRefCell<Vec<(Utf16String, WebIdlPromise)>>,
+    representations_with_resolvers: GcRefCell<Vec<(Utf16String, StoredPromise)>>,
 }
 
 impl Wrappable for ClipboardItem {}
@@ -111,7 +110,7 @@ impl Wrappable for ClipboardItem {}
 struct GetTypeInParallel {
     item: Ref<ClipboardItem>,
     realm: Gc<Realm>,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
     #[gc(untraced)]
     mime_type: MimeType,
     is_custom: bool,
@@ -136,9 +135,9 @@ fn without_web_custom_format_prefix(r#type: &Utf16String) -> (Vec<char>, bool) {
     }
 }
 
-fn resolve_with_blob(vm: &Vm, realm: Gc<Realm>, promise: WebIdlPromise, blob: Ref<Blob>) {
-    let wrapper = wrap(&CallContext::new(vm, realm), blob);
-    resolve_promise(vm, promise, Value::from_object(wrapper));
+fn resolve_with_blob(vm: &Vm, realm: Gc<Realm>, promise: StoredPromise, blob: Ref<Blob>) {
+    let wrapper = with_call_context(vm, realm, |cx| wrap(cx, blob));
+    promise.resolve(vm, Value::from_object(wrapper));
 }
 
 impl ClipboardItem {
@@ -165,8 +164,8 @@ impl ClipboardItem {
 
     // https://w3c.github.io/clipboard-apis/#dom-clipboarditem-clipboarditem
     pub(crate) fn construct(
-        cx: &mut CallContext,
-        items: MarkedVec<'_, (Utf16String, WebIdlPromise)>,
+        cx: &mut BrandedCallContext<'_>,
+        items: MarkedVec<'_, (Utf16String, StoredPromise)>,
         options: ClipboardItemOptions,
     ) -> WebIdlResult<Ref<ClipboardItem>> {
         let vm = cx.vm();
@@ -250,11 +249,11 @@ impl ClipboardItem {
         Ok(clipboard_item)
     }
 
-    pub(crate) fn presentation_style(&self, _: &mut CallContext) -> WebIdlResult<PresentationStyle> {
+    pub(crate) fn presentation_style(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<PresentationStyle> {
         Ok(self.presentation_style.get())
     }
 
-    pub(crate) fn types(&self, _: &mut CallContext) -> WebIdlResult<Vec<Utf16String>> {
+    pub(crate) fn types(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Vec<Utf16String>> {
         Ok(self.types.borrow().clone())
     }
 
@@ -286,7 +285,15 @@ impl ClipboardItem {
     }
 
     // https://w3c.github.io/clipboard-apis/#dom-clipboarditem-gettype
-    pub(crate) fn get_type(&self, cx: &mut CallContext, r#type: Utf16String) -> WebIdlResult<WebIdlPromise> {
+    pub(crate) fn get_type<'w>(
+        &self,
+        cx: &mut BrandedCallContext<'w>,
+        r#type: Utf16String,
+    ) -> WebIdlResult<world::Promise<'w>> {
+        Ok(self.get_type_steps(cx, r#type)?.load(cx))
+    }
+
+    fn get_type_steps(&self, cx: &BrandedCallContext<'_>, r#type: Utf16String) -> WebIdlResult<StoredPromise> {
         let vm = cx.vm();
         let realm = cx.realm();
 
@@ -311,7 +318,7 @@ impl ClipboardItem {
         let item_type_list = self.representations(vm);
 
         // 7.  Let p be a new promise in realm.
-        let promise = create_promise(vm, realm);
+        let promise = StoredPromise::create(vm, realm);
 
         // 8. For each representation in itemTypeList:
         for (index, representation) in item_type_list.values().iter().enumerate() {
@@ -363,42 +370,42 @@ impl ClipboardItem {
                 let representation_data_promise = representation.data;
 
                 // 4. React to representationDataPromise:
-                react_to_promise(
+                representation_data_promise.react(
                     vm,
-                    representation_data_promise,
                     (promise, self.this(), index),
                     // 1. If representationDataPromise was fulfilled with value v, then:
                     Some(|cx, (promise, item, index), value| {
                         let vm = cx.vm();
 
                         // 1. If v is a DOMString, then follow the below steps:
-                        if value.is_string() {
+                        if value.raw().is_string() {
                             // 1. Let dataAsBytes be the result of UTF-8 encoding v.
                             let data_as_bytes =
-                                String::from_utf16_lossy(&value.as_string().utf16_string().to_utf16()).into_bytes();
+                                String::from_utf16_lossy(&value.raw().as_string().utf16_string().to_utf16())
+                                    .into_bytes();
 
                             // 2. Let blobData be a Blob created using dataAsBytes with its type set to mimeType, serialized.
                             let mime_type_serialized = item.representations.borrow()[index].mime_type.clone();
                             let blob_data = allocate(vm, |_| Blob::new(data_as_bytes, mime_type_serialized));
 
                             // 3. Resolve p with blobData.
-                            resolve_with_blob(vm, promise_realm(promise), promise, blob_data);
+                            resolve_with_blob(vm, promise.realm(), promise, blob_data);
                         }
                         // 2. If v is a Blob, then follow the below steps:
-                        if clipboard_item_data_blob(value).is_some() {
+                        if clipboard_item_data_blob(value.raw()).is_some() {
                             // 1. Resolve p with v.
-                            resolve_promise(vm, promise, value);
+                            promise.resolve(vm, value);
                         }
 
-                        Ok(Value::UNDEFINED)
+                        Ok(world::Value::UNDEFINED)
                     }),
                     // 2. If representationDataPromise was rejected, then:
                     Some(|cx, (promise, item, index), _| {
                         // 1. Reject p with "NotFoundError" DOMException in realm.
                         let r#type = item.representations.borrow()[index].type_string();
-                        reject_promise_with_exception(cx.vm(), promise, not_found_error(&r#type));
+                        promise.reject_with_exception(cx.vm(), not_found_error(&r#type));
 
-                        Ok(Value::UNDEFINED)
+                        Ok(world::Value::UNDEFINED)
                     }),
                 );
 
@@ -408,13 +415,13 @@ impl ClipboardItem {
         }
 
         // 9. Reject p with "NotFoundError" DOMException in realm.
-        reject_promise_with_exception(vm, promise, not_found_error(&r#type));
+        promise.reject_with_exception(vm, not_found_error(&r#type));
 
         // 10. Return p.
         Ok(promise)
     }
 
-    pub(crate) fn supports(_: &mut CallContext, r#type: Utf16String) -> WebIdlResult<bool> {
+    pub(crate) fn supports(_: &BrandedCallContext<'_>, r#type: Utf16String) -> WebIdlResult<bool> {
         Ok(Self::supports_type(&r#type))
     }
 
@@ -453,10 +460,9 @@ fn get_type_in_parallel(vm: &Vm, steps: GetTypeInParallel) {
             TaskSource::Clipboard,
             promise,
             |vm, promise| {
-                with_temporary_execution_context(promise_realm(promise), || {
-                    reject_promise_with_exception(
+                with_temporary_execution_context(promise.realm(), || {
+                    promise.reject_with_exception(
                         vm,
-                        promise,
                         Exception::Dom(
                             "InvalidStateError",
                             Utf16String::from_utf8(
@@ -508,8 +514,8 @@ fn get_type_in_parallel(vm: &Vm, steps: GetTypeInParallel) {
             TaskSource::Clipboard,
             (promise, message),
             |vm, (promise, message)| {
-                with_temporary_execution_context(promise_realm(promise), || {
-                    reject_promise_with_exception(vm, promise, Exception::Dom("NotFoundError", message));
+                with_temporary_execution_context(promise.realm(), || {
+                    promise.reject_with_exception(vm, Exception::Dom("NotFoundError", message));
                 });
             },
         );

@@ -9,6 +9,7 @@
 
 #include <AK/BufferedStream.h>
 #include <AK/Function.h>
+#include <AK/Optional.h>
 #include <AK/Stream.h>
 #include <AK/Time.h>
 #include <LibCore/Export.h>
@@ -69,7 +70,10 @@ public:
 
     // FIXME: This will need to be updated when IPv6 socket arrives. Perhaps a
     //        base class for all address types is appropriate.
-    static ErrorOr<Vector<Variant<IPv4Address, IPv6Address>>> resolve_host(ByteString const&, SocketType, AddressFamily = AddressFamily::Unspecified);
+    // If canonical_name is given, it is set to the name that the aliases of the host lead to, if the system tells it.
+    static ErrorOr<Vector<Variant<IPv4Address, IPv6Address>>> resolve_host(ByteString const&, SocketType, AddressFamily = AddressFamily::Unspecified, Optional<ByteString>* canonical_name = nullptr);
+    // Unlike resolve_host(), returns an empty list if the name has no addresses in the requested family.
+    static ErrorOr<Vector<Variant<IPv4Address, IPv6Address>>> look_up_host(ByteString const&, SocketType, AddressFamily = AddressFamily::Unspecified, Optional<ByteString>* canonical_name = nullptr);
 
     // Whether this host has a route to the IPv6 internet, from an address that can reach it.
     static bool is_ipv6_globally_reachable();
@@ -103,20 +107,6 @@ protected:
 
 private:
     bool m_prevent_sigpipe { true };
-};
-
-/// A reusable socket maintains state about being connected in addition to
-/// normal Socket capabilities, and can be reconnected once disconnected.
-class ReusableSocket : public Socket {
-public:
-    /// Returns whether the socket is currently connected.
-    virtual bool is_connected() = 0;
-    /// Reconnects the socket to the given host and port. Returns EALREADY if
-    /// is_connected() is true.
-    virtual ErrorOr<void> reconnect(ByteString const& host, u16 port) = 0;
-    /// Connects the socket to the given socket address (IP address + port).
-    /// Returns EALREADY is_connected() is true.
-    virtual ErrorOr<void> reconnect(SocketAddress const&) = 0;
 };
 
 class CORE_API PosixSocketHelper {
@@ -467,66 +457,5 @@ private:
 using BufferedTCPSocket = BufferedSocket<TCPSocket>;
 using BufferedUDPSocket = BufferedSocket<UDPSocket>;
 using BufferedLocalSocket = BufferedSocket<LocalSocket>;
-
-/// A BasicReusableSocket allows one to use one of the base Core::Stream classes
-/// as a ReusableSocket. It does not preserve any connection state or options,
-/// and instead just recreates the stream when reconnecting.
-template<SocketLike T>
-class BasicReusableSocket final : public ReusableSocket {
-public:
-    static ErrorOr<NonnullOwnPtr<BasicReusableSocket<T>>> connect(ByteString const& host, u16 port)
-    {
-        return make<BasicReusableSocket<T>>(TRY(T::connect(host, port)));
-    }
-
-    static ErrorOr<NonnullOwnPtr<BasicReusableSocket<T>>> connect(SocketAddress const& address)
-    {
-        return make<BasicReusableSocket<T>>(TRY(T::connect(address)));
-    }
-
-    virtual bool is_connected() override
-    {
-        return m_socket.is_open();
-    }
-
-    virtual ErrorOr<void> reconnect(ByteString const& host, u16 port) override
-    {
-        if (is_connected())
-            return Error::from_errno(EALREADY);
-
-        m_socket = TRY(T::connect(host, port));
-        return {};
-    }
-
-    virtual ErrorOr<void> reconnect(SocketAddress const& address) override
-    {
-        if (is_connected())
-            return Error::from_errno(EALREADY);
-
-        m_socket = TRY(T::connect(address));
-        return {};
-    }
-
-    virtual ErrorOr<Bytes> read_some(Bytes buffer) override { return m_socket.read(move(buffer)); }
-    virtual ErrorOr<size_t> write_some(ReadonlyBytes buffer) override { return m_socket.write(buffer); }
-    virtual bool is_eof() const override { return m_socket.is_eof(); }
-    virtual bool is_open() const override { return m_socket.is_open(); }
-    virtual void close() override { m_socket.close(); }
-    virtual ErrorOr<size_t> pending_bytes() const override { return m_socket.pending_bytes(); }
-    virtual ErrorOr<bool> can_read_without_blocking(int timeout = 0) const override { return m_socket.can_read_without_blocking(timeout); }
-    virtual ErrorOr<void> set_blocking(bool enabled) override { return m_socket.set_blocking(enabled); }
-    virtual ErrorOr<void> set_close_on_exec(bool enabled) override { return m_socket.set_close_on_exec(enabled); }
-
-private:
-    BasicReusableSocket(NonnullOwnPtr<T> socket)
-        : m_socket(move(socket))
-    {
-    }
-
-    NonnullOwnPtr<T> m_socket;
-};
-
-using ReusableTCPSocket = BasicReusableSocket<TCPSocket>;
-using ReusableUDPSocket = BasicReusableSocket<UDPSocket>;
 
 }

@@ -15,7 +15,7 @@
 
 #if defined(AK_OS_MACOS)
 #    include <UI/Qt/MacWindow.h>
-#else
+#elif !defined(AK_OS_WINDOWS)
 #    include <AK/HashMap.h>
 #endif
 
@@ -26,14 +26,25 @@ static bool should_use_screen_signal_for_dpi_changes()
     return QGuiApplication::platformName() != "wayland";
 }
 
-#if !defined(AK_OS_MACOS)
+#if defined(AK_OS_WINDOWS)
 static Optional<u64> display_id_for_screen(QScreen* screen)
 {
     if (!screen)
         return {};
 
-    // Qt does not expose a portable physical display identifier. Away from macOS the compositor only needs a
-    // stable per-process grouping key for Qt-backed windows.
+    auto* windows_screen = screen->nativeInterface<QNativeInterface::QWindowsScreen>();
+    if (!windows_screen || !windows_screen->handle())
+        return {};
+    return reinterpret_cast<FlatPtr>(windows_screen->handle());
+}
+#elif !defined(AK_OS_MACOS)
+static Optional<u64> display_id_for_screen(QScreen* screen)
+{
+    if (!screen)
+        return {};
+
+    // Qt does not expose a portable physical display identifier. Away from macOS and Windows the compositor only
+    // needs a stable per-process grouping key for Qt-backed windows.
     static u64 next_display_id = 1;
     static HashMap<QScreen*, u64> display_ids;
     return display_ids.ensure(screen, [] {
@@ -80,9 +91,9 @@ WindowScreenObserver::WindowScreenObserver(QWidget& window)
     connect_window_screen_changed_signal();
     window.installEventFilter(this);
 #if defined(AK_OS_MACOS)
-    m_remove_screen_parameters_observer = observe_appkit_screen_parameters_changes(*this, [](QObject& object) {
-        auto& observer = static_cast<WindowScreenObserver&>(object);
-        observer.screen_changed(observer.m_window.screen());
+    m_remove_screen_parameters_observer = observe_appkit_screen_parameters_changes(m_screen_change_timer);
+    connect(&m_screen_change_timer, &QTimer::timeout, this, [this] {
+        screen_changed(m_window.screen());
     });
 #endif
 }
@@ -117,6 +128,12 @@ bool WindowScreenObserver::eventFilter(QObject* object, QEvent* event)
         }
         break;
     case QEvent::ScreenChangeInternal:
+#if defined(AK_OS_MACOS)
+        m_screen_change_timer.start(0);
+        break;
+#else
+        [[fallthrough]];
+#endif
     // The native window exists by the time the window is shown, and knows the screen it settled on.
     case QEvent::Show:
         screen_changed(m_window.screen());
@@ -138,9 +155,12 @@ bool WindowScreenObserver::connect_window_screen_changed_signal()
     disconnect_window_screen_changed_signal();
 
     m_window_screen_changed_signal_window = window;
-    QObject::connect(window, &QWindow::screenChanged, this, [this](QScreen* screen) {
-        screen_changed(screen);
-    });
+#if defined(AK_OS_MACOS)
+    // Qt can deliver this signal from inside the same AppKit callout as the screen-parameters notification.
+    connect(window, &QWindow::screenChanged, this, [this] { m_screen_change_timer.start(0); });
+#else
+    connect(window, &QWindow::screenChanged, this, &WindowScreenObserver::screen_changed);
+#endif
     screen_changed(window->screen());
     return true;
 }
@@ -167,6 +187,11 @@ void WindowScreenObserver::connect_screen_signals(QScreen* screen)
     QObject::connect(screen, &QScreen::refreshRateChanged, this, [this](qreal refresh_rate) {
         update_display_metadata(m_display_id, refresh_rate, m_high_dynamic_range_headroom);
     });
+#if defined(AK_OS_WINDOWS)
+    QObject::connect(screen, &QScreen::virtualGeometryChanged, this, [this] {
+        screen_changed(m_current_screen);
+    });
+#endif
 }
 
 void WindowScreenObserver::disconnect_screen_signals(QScreen* screen)

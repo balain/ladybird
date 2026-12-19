@@ -19,7 +19,6 @@
 #include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
-#include <LibWeb/HTML/Canvas/CanvasSettings.h>
 #include <LibWebCommon/Bindings/PredefinedColorSpace.h>
 
 namespace Web::HTML {
@@ -42,7 +41,6 @@ public:
     void discard_backing_storage();
 
     // https://html.spec.whatwg.org/multipage/canvas.html#concept-canvas-context-lost
-    void notify_backing_storage_lost();
 
     Optional<Compositing::CanvasId> canvas_id() const;
 
@@ -54,9 +52,6 @@ public:
 
     // Draws the ImageBitmap at the point as drawImage() does, and returns whether that threw nothing.
     bool draw_image(ImageBitmap&, float x, float y);
-
-protected:
-    static Canvas2DContextBase& create(CanvasHost&, GC::Cell& canvas, bool canvas_is_offscreen, CanvasRenderingContext2DSettings const&);
 };
 
 }

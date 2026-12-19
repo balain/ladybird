@@ -16,7 +16,8 @@ use libtextcodec_rust::{DecodingFailed, StreamingDecoder, encoding_for_label};
 use crate::bindings::conversions::{BufferSourceRules, UsvString, to_buffer_source};
 use crate::bindings::interface::Ref;
 use crate::bindings::interface::Wrappable;
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
 use crate::encoding::text_decoder::TextDecoderOptions;
 use crate::streams::generic_transform_stream::{TransformSteps, create_and_set_up};
 use crate::streams::readable_stream::ReadableStream;
@@ -45,7 +46,7 @@ impl Wrappable for TextDecoderStream {}
 impl TextDecoderStream {
     // https://encoding.spec.whatwg.org/#dom-textdecoderstream
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         label: Utf16String,
         options: TextDecoderOptions,
     ) -> WebIdlResult<Self> {
@@ -61,7 +62,12 @@ impl TextDecoderStream {
     }
 
     // https://encoding.spec.whatwg.org/#set-up-a-text-decoder-stream
-    pub(crate) fn set_up(cx: &CallContext, encoding: &'static Encoding, fatal: bool, ignore_bom: bool) -> Self {
+    pub(crate) fn set_up(
+        cx: &BrandedCallContext<'_>,
+        encoding: &'static Encoding,
+        fatal: bool,
+        ignore_bom: bool,
+    ) -> Self {
         // 1. Assert: encoding is not replacement.
         assert!(
             encoding != encoding_rs::REPLACEMENT,
@@ -99,32 +105,32 @@ impl TextDecoderStream {
     }
 
     // https://encoding.spec.whatwg.org/#dom-textdecoder-encoding
-    pub(crate) fn encoding(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn encoding(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         // The encoding getter steps are to return this's encoding's name, ASCII lowercased.
         let name = self.encoding.name().to_ascii_lowercase();
         Ok(Utf16String::from_ascii(name.as_bytes()))
     }
 
     // https://encoding.spec.whatwg.org/#dom-textdecoder-fatal
-    pub(crate) fn fatal(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn fatal(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         // The fatal getter steps are to return true if this's error mode is "fatal", otherwise false.
         Ok(self.fatal)
     }
 
     // https://encoding.spec.whatwg.org/#dom-textdecoder-ignorebom
-    pub(crate) fn ignore_bom(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn ignore_bom(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         // The ignoreBOM getter steps are to return this's ignore BOM.
         Ok(self.ignore_bom)
     }
 
     // https://streams.spec.whatwg.org/#dom-generictransformstream-readable
-    pub(crate) fn readable(&self, _: &mut CallContext) -> WebIdlResult<Ref<ReadableStream>> {
+    pub(crate) fn readable(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<ReadableStream>> {
         // The readable getter steps are to return this's transform.[[readable]].
         Ok(self.transform.readable_stream())
     }
 
     // https://streams.spec.whatwg.org/#dom-generictransformstream-writable
-    pub(crate) fn writable(&self, _: &mut CallContext) -> WebIdlResult<Ref<WritableStream>> {
+    pub(crate) fn writable(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<WritableStream>> {
         // The writable getter steps are to return this's transform.[[writable]].
         Ok(self.transform.writable_stream())
     }
@@ -144,7 +150,11 @@ impl EmbedderValue for Decoder {
 }
 
 /// Enqueues the output of the decoder in the transform as a string, unless it is the empty string.
-fn enqueue_output_chunk(cx: &CallContext, transform: Ref<TransformStream>, output: &[u16]) -> WebIdlResult<()> {
+fn enqueue_output_chunk(
+    cx: &BrandedCallContext<'_>,
+    transform: Ref<TransformStream>,
+    output: &[u16],
+) -> WebIdlResult<()> {
     let output_chunk = UsvString::from_utf16_replacing_lone_surrogates(output).into_utf16_string();
     if !output_chunk.is_empty() {
         TransformStream::enqueue(
@@ -162,7 +172,12 @@ fn decoding_failed(_: DecodingFailed) -> Exception {
 
 impl TransformSteps for Decoder {
     // https://encoding.spec.whatwg.org/#decode-and-enqueue-a-chunk
-    fn transform(&self, cx: &CallContext, transform: Ref<TransformStream>, chunk: Value) -> WebIdlResult<()> {
+    fn transform(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        transform: Ref<TransformStream>,
+        chunk: Value,
+    ) -> WebIdlResult<()> {
         // 1. Let bufferSource be the result of converting chunk to an AllowSharedBufferSource.
         let rules = BufferSourceRules {
             allow_shared: true,
@@ -191,7 +206,7 @@ impl TransformSteps for Decoder {
     }
 
     // https://encoding.spec.whatwg.org/#flush-and-enqueue
-    fn flush(&self, cx: &CallContext, transform: Ref<TransformStream>) -> WebIdlResult<()> {
+    fn flush(&self, cx: &BrandedCallContext<'_>, transform: Ref<TransformStream>) -> WebIdlResult<()> {
         // 1. Let output be the I/O queue of scalar values « end-of-queue ».
         // 2. While true:
         //     1. Let item be the result of reading from decoder's I/O queue.

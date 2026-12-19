@@ -31,6 +31,7 @@ use super::column::RemovablePagedColumnPage;
 use super::index::StyleAtomID;
 use super::pipeline::projection::Projection;
 use crate::cow_column::CowColumn;
+use ak::character_types::is_ascii_space;
 
 /// What a record says of its element as a query container, read from the record's box group and
 /// the element's box kind: nothing of it is kept beside the record. Fly strings are interned, so
@@ -131,7 +132,7 @@ impl StyleNodeID {
 
 define_id! {
     /// Identity of a tree scope: the document tree, or a shadow root's tree.
-    pub struct TreeScopeID(pub);
+    default pub struct TreeScopeID(pub);
 }
 
 impl TreeScopeID {
@@ -312,6 +313,14 @@ impl Default for TableSpans {
             row_span: 1,
         }
     }
+}
+
+/// A text node of an arriving subtree, with what it holds.
+pub(crate) struct TextArrival {
+    pub(super) node: StyleNodeID,
+    pub(super) data: ak::Utf16String,
+    pub(super) is_in_user_agent_shadow_tree: bool,
+    pub(super) is_password_input: bool,
 }
 
 /// What the host publishes of its nodes beside the element links the projection holds: which
@@ -534,9 +543,19 @@ impl HostTree {
 
     #[must_use]
     pub fn is_live(&self, node: StyleNodeID) -> bool {
+        Self::is_live_in(node, &self.live, &self.text.flags)
+    }
+
+    fn is_live_in(
+        node: StyleNodeID,
+        live: &BitColumn,
+        text_flags: &CowColumn<TextFlags, TEXT_FLAGS_PER_CHUNK>,
+    ) -> bool {
         match node.text_index() {
-            Some(index) => self.text.flag(index, TextFlags::LIVE),
-            None => self.live.contains(node.element_slot()),
+            Some(index) => text_flags
+                .get(index as usize)
+                .is_some_and(|flags| flags.0 & TextFlags::LIVE != 0),
+            None => live.contains(node.element_slot()),
         }
     }
 
@@ -659,6 +678,27 @@ impl HostTree {
     /// Make the text identity `node`, which the host minted, live. Like an element's, it is new or
     /// one this tree released.
     pub fn mint_text(&mut self, node: StyleNodeID) {
+        let index = self.open_text_slot(node);
+        self.text.set_flag(index, TextFlags::LIVE, true);
+    }
+
+    /// The host gives an arriving text its identity and initial contents at once. Set the
+    /// flags together, including liveness, before anything can observe the new identity.
+    pub(super) fn mint_arriving_text(&mut self, text: TextArrival) {
+        let index = self.open_text_slot(text.node) as usize;
+        let mut flags = TextFlags::LIVE | TextFlags::of_data(&text.data);
+        if text.is_password_input {
+            flags |= TextFlags::IS_PASSWORD_INPUT;
+        }
+        if text.is_in_user_agent_shadow_tree {
+            flags |= TextFlags::IS_IN_USER_AGENT_SHADOW_TREE;
+        }
+        self.text.flags.grow_to(index + 1);
+        self.text.flags.set(index, TextFlags(flags));
+        self.text.data.set(index, text.data);
+    }
+
+    fn open_text_slot(&mut self, node: StyleNodeID) -> u32 {
         self.dom_order_version += 1;
         let index = node.text_index().expect("mint_text requires a text identity");
 
@@ -676,7 +716,7 @@ impl HostTree {
             self.text.links.grow_to(index as usize + 1);
             self.text.data.grow_to(index as usize + 1);
         }
-        self.text.set_flag(index, TextFlags::LIVE, true);
+        index
     }
 
     /// Mint a text identity from the tree's own space, for a test.
@@ -740,6 +780,7 @@ impl HostTree {
     }
 
     /// Record which kind of tree the text node arrived in.
+    #[cfg(test)]
     pub fn set_text_is_in_user_agent_shadow_tree(&mut self, node: StyleNodeID, value: bool) {
         let Some(index) = node.text_index() else {
             return;
@@ -758,6 +799,7 @@ impl HostTree {
     }
 
     /// Record whether the text node holds the value of a password input.
+    #[cfg(test)]
     pub fn set_text_is_password_input(&mut self, node: StyleNodeID, value: bool) {
         let Some(index) = node.text_index() else {
             return;
@@ -769,13 +811,16 @@ impl HostTree {
     /// Record the unique node id the document names the element by. Only an element identity, the
     /// document's included, holds one.
     pub fn set_unique_node_id(&mut self, node: StyleNodeID, unique_node_id: i64) {
-        let Some(index) = node.element_index() else {
-            return;
-        };
-        let index = index as usize;
+        self.set_unique_node_ids(&[(node, unique_node_id)]);
+    }
 
-        self.elements.grow_to(index + 1);
-        self.update_element_row(index, |row| row.unique_node_id = unique_node_id.into());
+    pub(super) fn set_unique_node_ids(&mut self, ids: &[(StyleNodeID, i64)]) {
+        let mut elements = self.elements.writer();
+        for &(node, unique_node_id) in ids {
+            if let Some(index) = node.element_index() {
+                elements.row_mut(index as usize).unique_node_id = unique_node_id.into();
+            }
+        }
     }
 
     /// The unique node id the document names the element by, or zero for anything else.
@@ -870,30 +915,10 @@ impl HostTree {
         if let Some(index) = node.text_index() {
             // NB: White space is a space, tab, line feed, line tabulation, form feed or carriage return, as AK's
             //     is_ascii_space() has it, which no data at all is nothing but.
-            let is_white_space = |unit: u16| matches!(unit, 0x09..=0x0d | 0x20);
-            let (last_code_unit, is_ascii_whitespace) = match data.as_units() {
-                ak::Utf16StringUnits::Ascii(units) | ak::Utf16StringUnits::Latin1(units) => (
-                    units.last().map(|&unit| unit.into()),
-                    units.iter().all(|&unit| is_white_space(unit.into())),
-                ),
-                ak::Utf16StringUnits::Utf16(units) => {
-                    (units.last().copied(), units.iter().all(|&unit| is_white_space(unit)))
-                }
-            };
-            let mut flags = 0;
-            if last_code_unit.is_some() {
-                flags |= TextFlags::HOLDS_DATA;
-            }
-            if last_code_unit.is_some_and(is_white_space) {
-                flags |= TextFlags::ENDS_IN_WHITE_SPACE;
-            }
-            if is_ascii_whitespace {
-                flags |= TextFlags::IS_ASCII_WHITESPACE;
-            }
             self.text.set_flags(
                 index,
                 TextFlags::HOLDS_DATA | TextFlags::ENDS_IN_WHITE_SPACE | TextFlags::IS_ASCII_WHITESPACE,
-                flags,
+                TextFlags::of_data(&data),
             );
             self.text.data.grow_to(index as usize + 1);
             self.text.data.set(index as usize, data);
@@ -902,43 +927,72 @@ impl HostTree {
 
     // -- DOM child sequence ------------------------------------------------------------------
 
-    /// Splice `node` into `parent`'s child sequence right after `previous`, or first when there is
-    /// none. A node with no parent is left unlinked: the document's own children are not a
-    /// sequence anything reads.
-    pub fn link_in_dom_order(&mut self, node: StyleNodeID, parent: Option<StyleNodeID>, previous: Option<StyleNodeID>) {
-        self.dom_order_version += 1;
-        if !self.is_live(node) {
-            return;
-        }
-        let previous = previous.filter(|&previous| self.is_live(previous));
-        let Some(parent_index) = parent
-            .filter(|&parent| self.is_live(parent))
-            .and_then(StyleNodeID::element_index)
-        else {
-            self.set_next_sibling(node, None);
-            self.set_previous_sibling(node, None);
-            if let Some(index) = node.text_index() {
-                self.text.edit_links(index, |links| links.parent = None);
+    /// Splice the nodes into their parents' child sequences, in tree order, each after its previous sibling or
+    /// first where it has none. Keep a writer on each column as a subtree usually writes adjacent rows.
+    pub(super) fn link_nodes_in_dom_order(&mut self, links: &[[u32; 3]]) {
+        let is_live = |&node: &StyleNodeID| Self::is_live_in(node, &self.live, &self.text.flags);
+        let mut elements = self.elements.writer();
+        let mut texts = self.text.links.writer();
+        for &[node, parent, previous] in links {
+            let Some(node) = StyleNodeID::from_raw(node) else {
+                continue;
+            };
+            self.dom_order_version += 1;
+            if !is_live(&node) {
+                continue;
             }
-            return;
-        };
-        let parent_index = parent_index as usize;
-        let next = match previous {
-            Some(previous) => self.next_sibling_in_dom_order(previous),
-            None => self.element_row(parent_index).first_child,
-        };
-        self.set_previous_sibling(node, previous);
-        self.set_next_sibling(node, next);
-        match previous {
-            Some(previous) => self.set_next_sibling(previous, Some(node)),
-            None => self.update_element_row(parent_index, |row| row.first_child = Some(node)),
+            // A node with no live parent stays unlinked.
+            let parent =
+                StyleNodeID::from_raw(parent).filter(|parent| parent.element_index().is_some() && is_live(parent));
+            let previous = parent.and_then(|_| StyleNodeID::from_raw(previous).filter(is_live));
+
+            // The link that used to point to our next sibling now points to us.
+            let next = parent.and_then(|parent| {
+                let link = match previous {
+                    Some(previous) => match previous.text_index() {
+                        Some(index) => &mut texts.row_mut(index as usize).next_sibling,
+                        None => &mut elements.row_mut(previous.element_slot()).next_sibling,
+                    },
+                    None => &mut elements.row_mut(parent.element_slot()).first_child,
+                };
+                link.replace(node)
+            });
+            match node.text_index() {
+                Some(index) => texts.set(
+                    index as usize,
+                    TextLinks {
+                        parent,
+                        next_sibling: next,
+                        previous_sibling: previous,
+                    },
+                ),
+                None => {
+                    let row = elements.row_mut(node.element_slot());
+                    row.previous_sibling = previous;
+                    row.next_sibling = next;
+                }
+            }
+            if let Some(next) = next {
+                match next.text_index() {
+                    Some(index) => texts.row_mut(index as usize).previous_sibling = Some(node),
+                    None => elements.row_mut(next.element_slot()).previous_sibling = Some(node),
+                }
+            }
         }
-        if let Some(next) = next {
-            self.set_previous_sibling(next, Some(node));
-        }
-        if let Some(index) = node.text_index() {
-            self.text.edit_links(index, |links| links.parent = parent);
-        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn link_in_dom_order(
+        &mut self,
+        node: StyleNodeID,
+        parent: Option<StyleNodeID>,
+        previous: Option<StyleNodeID>,
+    ) {
+        self.link_nodes_in_dom_order(&[[
+            node.raw(),
+            parent.map_or(0, StyleNodeID::raw),
+            previous.map_or(0, StyleNodeID::raw),
+        ]]);
     }
 
     /// Take `node` out of the child sequence of `parent`, the parent it was linked under.
@@ -1270,6 +1324,29 @@ impl TextFlags {
     /// Whether the node's data ends in white space: a tab, a line feed, a line tabulation, a form feed, a carriage
     /// return or a space.
     const ENDS_IN_WHITE_SPACE: u8 = 1 << 5;
+
+    fn of_data(data: &ak::Utf16String) -> u8 {
+        let (last_code_unit, is_ascii_whitespace) = match data.as_units() {
+            ak::Utf16StringUnits::Ascii(units) | ak::Utf16StringUnits::Latin1(units) => (
+                units.last().map(|&unit| unit.into()),
+                units.iter().all(|&unit| is_ascii_space(unit)),
+            ),
+            ak::Utf16StringUnits::Utf16(units) => {
+                (units.last().copied(), units.iter().all(|&unit| is_ascii_space(unit)))
+            }
+        };
+        let mut flags = 0;
+        if last_code_unit.is_some() {
+            flags |= TextFlags::HOLDS_DATA;
+        }
+        if last_code_unit.is_some_and(is_ascii_space) {
+            flags |= TextFlags::ENDS_IN_WHITE_SPACE;
+        }
+        if is_ascii_whitespace {
+            flags |= TextFlags::IS_ASCII_WHITESPACE;
+        }
+        flags
+    }
 }
 
 impl TextRows {
@@ -1558,6 +1635,36 @@ mod tests {
     }
 
     #[test]
+    fn arriving_text_takes_its_data_and_flags_with_its_identity() {
+        let mut tree = HostTree::new();
+        let node = tree.mint_test_identity(true);
+        tree.mint_arriving_text(TextArrival {
+            node,
+            data: ak::Utf16String::from_utf16(&[u16::from(b'x'), u16::from(b' ')]),
+            is_in_user_agent_shadow_tree: true,
+            is_password_input: true,
+        });
+        let old = tree.clone();
+        tree.retire_texts([node]);
+        tree.release_retired_identities();
+        assert_eq!(tree.mint_test_identity(true), node);
+        tree.mint_arriving_text(TextArrival {
+            node,
+            data: ak::Utf16String::default(),
+            is_in_user_agent_shadow_tree: false,
+            is_password_input: false,
+        });
+        assert!(old.is_live(node) && tree.is_live(node));
+        assert!(old.text_is_in_user_agent_shadow_tree(node) && old.text_is_password_input(node));
+        assert!(!tree.text_is_in_user_agent_shadow_tree(node) && !tree.text_is_password_input(node));
+        assert!(!old.text_is_ascii_whitespace(node) && tree.text_is_ascii_whitespace(node));
+        assert_eq!(old.text_data_ends(node), (false, true));
+        assert_eq!(tree.text_data_ends(node), (true, false));
+        assert!(old.text_data(node).is_some_and(|data| *data == "x "));
+        assert!(tree.text_data(node).unwrap().is_empty());
+    }
+
+    #[test]
     fn a_fork_shares_text_data_and_flags_until_one_side_writes() {
         let mut tree = HostTree::new();
         let text = tree.allocate_text();
@@ -1675,6 +1782,39 @@ mod tests {
         assert_eq!(fixture.tree.allocate_text(), text);
         assert_eq!(fixture.tree.dom_paint_facts(element), 0);
         assert_eq!(fixture.tree.dom_paint_facts(text), 0);
+    }
+
+    #[test]
+    fn linking_a_subtree_preserves_the_child_sequence_of_a_fork() {
+        let mut fixture = TreeFixture::new();
+        let parent = fixture.element();
+        let last = fixture.tree.allocate_text();
+        fixture.tree.link_in_dom_order(last, Some(parent), None);
+        let mut children = Vec::new();
+        // Exercise both kinds of rows and step into a new chunk of each.
+        for _ in 0..=TEXT_LINKS_PER_CHUNK.max(ELEMENT_ROWS_PER_CHUNK) {
+            children.push(fixture.element());
+            children.push(fixture.tree.allocate_text());
+        }
+        let fork = fixture.tree.clone();
+        let mut previous = 0;
+        let mut links = Vec::new();
+        for &child in &children {
+            links.push([child.raw(), parent.raw(), previous]);
+            previous = child.raw();
+        }
+        fixture.tree.link_nodes_in_dom_order(&links);
+        children.push(last);
+        assert!(fixture.tree.dom_children(parent).eq(children.iter().copied()));
+        for pair in children.windows(2) {
+            assert_eq!(fixture.tree.previous_sibling_in_dom_order(pair[1]), Some(pair[0]));
+            if pair[0].text_index().is_some() {
+                assert_eq!(fixture.tree.text_parent(pair[0]), Some(parent));
+                assert_eq!(fork.text_parent(pair[0]), None);
+            }
+        }
+        assert!(fork.dom_children(parent).eq([last]));
+        assert_eq!(fork.previous_sibling_in_dom_order(last), None);
     }
 
     #[test]

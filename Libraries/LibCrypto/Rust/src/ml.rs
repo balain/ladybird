@@ -58,10 +58,18 @@ impl MlDsaSize {
 impl MlKemSize {
     const ALL: [Self; 3] = [Self::MlKem512, Self::MlKem768, Self::MlKem1024];
 
-    fn public_key_size(self) -> usize {
+    pub fn public_key_size(self) -> usize {
         match self {
             Self::MlKem512 => 800,
             Self::MlKem768 => 1184,
+            Self::MlKem1024 => 1568,
+        }
+    }
+
+    pub(crate) fn ciphertext_size(self) -> usize {
+        match self {
+            Self::MlKem512 => 768,
+            Self::MlKem768 => 1088,
             Self::MlKem1024 => 1568,
         }
     }
@@ -229,7 +237,8 @@ pub fn mldsa_public_bytes(key: &KeyHandle) -> &[u8] {
 pub fn mlkem_public_bytes(key: &KeyHandle) -> Vec<u8> {
     match &key.0 {
         Key::MlKemPublic(public_key) => public_key.bytes.clone(),
-        _ => panic!("The key is not an ML-KEM public key"),
+        Key::MlPrivate(private_key) => private_key.public_key.clone(),
+        _ => panic!("The key is not an ML-KEM key"),
     }
 }
 

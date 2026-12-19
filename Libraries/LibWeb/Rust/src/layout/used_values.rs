@@ -105,7 +105,7 @@ impl LineDataState {
         let (building, finished) = match self {
             Self::Empty => (&[][..], &[][..]),
             Self::Building(data) => (data.line_boxes.as_slice(), &[][..]),
-            Self::Finished(data) => (&[][..], data.lines.as_slice()),
+            Self::Finished(data) => (&[][..], &data.lines[..]),
         };
         building
             .iter()
@@ -128,6 +128,9 @@ pub(crate) struct CommittedSvgFacts {
     /// The masking area of a mask box, in the user space of the element it masks. An empty area disables rendering of
     /// that element.
     pub(crate) mask_area_in_target_user_space: Option<libgfx_rust::FloatRect>,
+    /// The mask layers of the CSS box a mask box was laid out for that paint the mask, one bit per layer, where that box
+    /// has more than one mask layer.
+    pub(crate) css_mask_layers: u32,
     pub(crate) resource_content_units_are_object_bounding_box: bool,
     /// The `pathLength` of a geometry element, where its element has one.
     pub(crate) author_path_length: Option<f32>,
@@ -567,8 +570,7 @@ pub(crate) fn cells_before_sizing(
 ) -> RootInputCells {
     assert!(!node.is_invalid());
     let facts = NodeFacts::new(pass, node);
-
-    let style = StyleValues::for_node(pass, node);
+    let style = facts.style();
     let percentage_basis_inline_size = constraints.percentage_basis_inline_size;
     let percentage_basis_block_size = constraints.percentage_basis_block_size;
 
@@ -644,7 +646,7 @@ pub(crate) fn cells_before_sizing(
                 && facts.display().is_block_outside()
                 && facts.parent_is_unfloated_flow_container()
                 && containing_block_has_definite_size(Axis::Inline)
-                && !formatting_context::frame_established_by(pass, node).is_orthogonal_to(pass.frame)
+                && !geometry::Frame::of(style.writing_mode()).is_orthogonal_to(pass.frame)
             {
                 let available = containing_block_size_for_axis(Axis::Inline);
                 return Some(clamp_to_max_dimension_value(
@@ -705,36 +707,32 @@ pub(crate) fn cells_before_sizing(
         )))
     };
 
-    // NB: An automatic minimum size places no limit here, where an automatic inline size would stretch the box.
-    let min_inline_size = (!crate::layout::sizing_context::is_plain_auto(style.min_width()))
-        .then(|| is_definite_size(style.min_width(), Axis::Inline))
-        .flatten();
-    let max_inline_size = is_definite_size(style.max_width(), Axis::Inline);
-    let min_block_size = is_definite_size(style.min_height(), Axis::Block);
-    let max_block_size = is_definite_size(style.max_height(), Axis::Block);
     let mut content_inline_size = is_definite_size(style.width(), Axis::Inline);
     let mut content_block_size = is_definite_size(style.height(), Axis::Block);
 
-    cells.has_definite_inline_size = content_inline_size.is_some();
-    cells.has_definite_block_size = content_block_size.is_some();
+    // A limit only matters on an axis with a definite size. Apply the maximum first so the
+    // minimum wins. Both the size and its limits are already clamped by is_definite_size().
     if let Some(size) = content_inline_size.as_mut() {
-        // NB: The maximum is applied first, so the minimum wins where it is larger.
-        if let Some(maximum) = max_inline_size {
-            *size = clamp_to_max_dimension_value((*size).min(maximum));
+        if let Some(maximum) = is_definite_size(style.max_width(), Axis::Inline) {
+            *size = (*size).min(maximum);
         }
-        if let Some(minimum) = min_inline_size {
-            *size = clamp_to_max_dimension_value((*size).max(minimum));
+        // An automatic minimum places no limit here, where an automatic inline size would stretch the box.
+        if !crate::layout::sizing_context::is_plain_auto(style.min_width())
+            && let Some(minimum) = is_definite_size(style.min_width(), Axis::Inline)
+        {
+            *size = (*size).max(minimum);
         }
     }
     if let Some(size) = content_block_size.as_mut() {
-        // NB: The maximum is applied first, so the minimum wins where it is larger.
-        if let Some(maximum) = max_block_size {
-            *size = clamp_to_max_dimension_value((*size).min(maximum));
+        if let Some(maximum) = is_definite_size(style.max_height(), Axis::Block) {
+            *size = (*size).min(maximum);
         }
-        if let Some(minimum) = min_block_size {
-            *size = clamp_to_max_dimension_value((*size).max(minimum));
+        if let Some(minimum) = is_definite_size(style.min_height(), Axis::Block) {
+            *size = (*size).max(minimum);
         }
     }
+    cells.has_definite_inline_size = content_inline_size.is_some();
+    cells.has_definite_block_size = content_block_size.is_some();
     cells.content_inline_size = content_inline_size.unwrap_or_default();
     cells.content_block_size = content_block_size.unwrap_or_default();
 

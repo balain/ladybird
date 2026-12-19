@@ -1,11 +1,14 @@
 include(cmake/ResourceFiles.cmake)
 
 if (APPLE)
-    if (CMAKE_BUILD_TYPE MATCHES "Debug|RelWithDebInfo")
-        set(LADYBIRD_ENTITLEMENTS_FILE "${LADYBIRD_SOURCE_DIR}/Meta/DebugEntitlements.plist")
-    else()
-        set(LADYBIRD_ENTITLEMENTS_FILE "${LADYBIRD_SOURCE_DIR}/Meta/Entitlements.plist")
-    endif()
+    ladybird_generate_entitlements(ladybird LADYBIRD_ENTITLEMENTS_FILE
+        ENTITLEMENTS
+            com.apple.security.device.camera
+            com.apple.security.device.audio-input
+            com.apple.security.device.bluetooth
+            com.apple.security.personal-information.location
+        RELEASE_ENTITLEMENTS
+            com.apple.developer.web-browser.public-key-credential)
 
     # Icon Composer icons need the asset catalog compiler from Xcode 26 or later.
     execute_process(COMMAND xcrun actool --version OUTPUT_VARIABLE actool_version ERROR_QUIET)
@@ -160,7 +163,6 @@ function(create_ladybird_bundle target_name)
         endforeach()
 
         set(LADYBIRD_WINDOWS_ICON "${CMAKE_CURRENT_BINARY_DIR}/${target_name}.ico")
-        set_property(GLOBAL PROPERTY LADYBIRD_WINDOWS_ICON "${LADYBIRD_WINDOWS_ICON}")
         add_custom_command(
             OUTPUT "${LADYBIRD_WINDOWS_ICON}"
             COMMAND "${Python3_EXECUTABLE}" "${icon_generator}" -o "${LADYBIRD_WINDOWS_ICON}" ${icon_images}
@@ -180,7 +182,6 @@ function(create_ladybird_bundle target_name)
         target_sources(${target_name} PRIVATE "${resource_script}")
 
         set(mutex_held_while_running "org.ladybird.Ladybird.Running")
-        set_property(GLOBAL PROPERTY LADYBIRD_MUTEX_HELD_WHILE_RUNNING "${mutex_held_while_running}")
         target_compile_definitions(${target_name} PRIVATE LADYBIRD_MUTEX_HELD_WHILE_RUNNING="${mutex_held_while_running}")
     endif()
 
@@ -206,14 +207,19 @@ else()
 endif()
 
 set(LADYBIRD_LIBS AK LibCore LibGfx LibIPC LibMain LibThreading LibWebView LibURL LibWakeLock LibGamepad hubipc)
-# NB: Where the Hub is a process of its own, the UI must not be able to reach into it.
-if (LINUX OR APPLE)
-    target_compile_definitions(${LADYBIRD_TARGET} LADYBIRD_HUB_IN_OWN_PROCESS)
-else()
-    list(APPEND LADYBIRD_LIBS hubservice)
-endif()
 target_link_libraries(${LADYBIRD_TARGET} ${LADYBIRD_LIBS})
 target_link_libraries(${LADYBIRD_TARGET} OpenSSL::Crypto OpenSSL::SSL)
+
+if (WIN32)
+    set(windows_application_name "Ladybird")
+    set(windows_application_description "A truly independent web browser")
+    set(windows_prog_id "LadybirdHTML")
+    target_compile_definitions(${LADYBIRD_TARGET}
+        LADYBIRD_WINDOWS_APPLICATION_NAME="${windows_application_name}"
+        LADYBIRD_WINDOWS_APPLICATION_DESCRIPTION="${windows_application_description}"
+        LADYBIRD_WINDOWS_PROG_ID="${windows_prog_id}"
+    )
+endif()
 
 target_include_directories(${LADYBIRD_TARGET} ${CMAKE_CURRENT_BINARY_DIR})
 target_include_directories(${LADYBIRD_TARGET} ${LADYBIRD_SOURCE_DIR})

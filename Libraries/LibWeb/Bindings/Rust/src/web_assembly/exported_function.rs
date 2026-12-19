@@ -13,15 +13,16 @@ use core::ffi::c_void;
 use std::rc::Rc;
 
 use ak::{Utf16FlyString, Utf16String};
+use libjs_rust::api::NAMES;
 use libjs_rust::api::{
-    Attribute, DeferGc, EmbedderCell, ErrorKind, ErrorType, FunctionObject, Gc, MarkedVec, Must, NativeFunction,
-    Object, PrimitiveString, PropertyAttributes, PropertyKey, Realm, Throw, ThrowCompletionOr, Trace, Value, Visitor,
-    Vm, call, get_iterator_from_method_impl, iterator_to_list,
+    Attribute, DeferGc, ErrorKind, ErrorType, FunctionObject, Gc, MarkedVec, Must, NativeFunction, Object,
+    PrimitiveString, PropertyAttributes, PropertyKey, Realm, Throw, ThrowCompletionOr, Trace, Value, Visitor, Vm, call,
+    get_iterator_from_method_impl, iterator_to_list,
 };
 use libwasm_engine::runtime::heap::Visitor as StoreVisitor;
 use libwasm_engine::runtime::{
-    FunctionAddress, FunctionInstance, FunctionKind, HostCallback, HostFunction, HostOutcome, Store, Trap,
-    Value as WasmValue,
+    FunctionAddress, FunctionInstance, FunctionKind, HostCallback, HostFunction, HostOutcome, MarkedValues, Store,
+    Trap, Value as WasmValue,
 };
 use libwasm_engine::types::{FuncType, ValType};
 
@@ -29,9 +30,7 @@ use crate::web_assembly::exception::Exception;
 use crate::web_assembly::values::{
     EXTERNREF, matches_v128_or_exnref, results_to_js_value, to_js_value, to_webassembly_value,
 };
-use crate::web_assembly::{
-    Agent, EntityRef, WasmValues, gc_visitor_visit_cell, host_object, set_host_object, throw_of_trap,
-};
+use crate::web_assembly::{Agent, EntityRef, host_object, set_host_object, throw_of_trap};
 
 /// The internal slots of an Exported Function: its [[FunctionAddress]], and the type of its function.
 struct ExportedFunction {
@@ -109,9 +108,9 @@ pub(crate) fn create_exported_function(vm: &Vm, realm: Gc<Realm>, function: Func
         |vm: &Vm, function: &ExportedFunction| call_an_exported_function(vm, function),
     );
     let configurable = PropertyAttributes::new(Attribute::CONFIGURABLE);
-    object.define_direct_property(vm, &vm.names.length, Value::from_i32(arity), configurable);
+    object.define_direct_property(vm, &NAMES.length, Value::from_i32(arity), configurable);
     let name_value = Value::from_string(PrimitiveString::create(vm, Utf16String::from(&name)));
-    object.define_direct_property(vm, &vm.names.name, name_value, configurable);
+    object.define_direct_property(vm, &NAMES.name, name_value, configurable);
     object.set_initial_name(name);
 
     set_host_object(function.cell(), object);
@@ -121,7 +120,7 @@ pub(crate) fn create_exported_function(vm: &Vm, realm: Gc<Realm>, function: Func
 
 /// Steps 4 to 7 of https://webassembly.github.io/spec/js-api/#call-an-exported-function: the arguments of the running
 /// native function as WebAssembly values of the parameter types.
-pub(crate) fn coerce_javascript_arguments(vm: &Vm, ty: &FuncType) -> ThrowCompletionOr<Gc<EmbedderCell<WasmValues>>> {
+pub(crate) fn coerce_javascript_arguments(vm: &Vm, ty: &FuncType) -> ThrowCompletionOr<MarkedValues> {
     let FuncType {
         params: parameters,
         results,
@@ -137,9 +136,7 @@ pub(crate) fn coerce_javascript_arguments(vm: &Vm, ty: &FuncType) -> ThrowComple
     }
 
     // 5. Let args be « ».
-    // NB: The converted arguments may refer to new cells, which the cell of the arguments keeps alive during the call.
-    let args = WasmValues::allocate(vm);
-    let arg_traces = WasmValues::traces_of(vm, parameters);
+    let mut args = MarkedValues::new(Agent::the(vm).store());
 
     // 6. Let i be 0.
     // 7. For each t of parameters,
@@ -150,7 +147,7 @@ pub(crate) fn coerce_javascript_arguments(vm: &Vm, ty: &FuncType) -> ThrowComple
 
         // 3. Append ? ToWebAssemblyValue(arg, t) to args.
         let arg = to_webassembly_value(vm, arg, t)?;
-        args.push(arg, arg_traces[i]);
+        args.push(arg, Agent::the(vm).store().trace_of(t));
 
         // 4. Set i to i + 1.
     }
@@ -196,23 +193,15 @@ fn call_an_exported_function(vm: &Vm, function: &ExportedFunction) -> ThrowCompl
 
     let args = coerce_javascript_arguments(vm, &function.ty)?;
 
-    // NB: The results may refer to new cells, which the cell of the results keeps alive from when the call returns them.
-    let ret = WasmValues::allocate(vm);
-
     // 8. Let (store, ret) be the result of func_invoke(store, funcaddr, args).
     // 9. Set the surrounding agent's associated store to store.
-    let result = Agent::the(vm).store().invoke(function.function.0, &args.values());
-    // NB: Using the Gc after the call keeps the arguments where the conservative scan finds them until it has returned.
-    core::hint::black_box(args);
+    let result = Agent::the(vm).store().invoke(function.function.0, &args);
 
     // 10. If ret is error, throw an exception. This exception should be a WebAssembly RuntimeError exception, unless
     //     otherwise indicated by the WebAssembly error mapping.
     // 11. If ret is of the form exception exnaddr, then
     // NB: throw_of_trap() throws what an error or an exception throws.
-    match result {
-        Ok(values) => ret.set(vm, values, results),
-        Err(trap) => return Err(throw_of_trap(vm, trap)),
-    }
+    let ret = result.map_err(|trap| throw_of_trap(vm, trap))?;
 
     // 12. Let outArity be the size of ret.
     // 13. If outArity is 0, return undefined.
@@ -222,10 +211,7 @@ fn call_an_exported_function(vm: &Vm, function: &ExportedFunction) -> ThrowCompl
     //     2. For each r of ret,
     //         1. Append ToJSValue(r) to values.
     //     3. Return CreateArrayFromList(values).
-    let result = results_to_js_value(vm, &ret.values(), results);
-    // NB: Using the Gc after the conversion keeps the results where the conservative scan finds them until it is done.
-    core::hint::black_box(ret);
-    result
+    results_to_js_value(vm, &ret, results)
 }
 
 /// The steps of a host function that a JavaScript function becomes, and the index of the host function.
@@ -234,6 +220,9 @@ struct HostFunctionSteps {
     ty: FuncType,
     index: u32,
     use_stack_arguments: bool,
+    /// Whether calls come with their slots (see `HostFunction::call_with_slots()`): the parameters are as
+    /// `use_stack_arguments` wants them, and the function has no result or one that is a number.
+    use_slots: bool,
 }
 
 impl HostFunction for HostFunctionSteps {
@@ -252,9 +241,68 @@ impl HostFunction for HostFunctionSteps {
         }
     }
 
+    fn takes_slots(&self) -> bool {
+        self.use_slots
+    }
+
+    // https://webassembly.github.io/spec/js-api/#run-a-host-function
+    // OPTIMIZATION: The values of these types are numbers on both sides, so they need no list that keeps them alive.
+    unsafe fn call_with_slots(&self, _: &mut Store, arguments: *const u64, results: *mut u64) -> Result<(), Trap> {
+        let vm = Agent::current().vm();
+
+        // 1. Let func parameters → results be the expansion of functype.
+        let FuncType {
+            params: parameters,
+            results: result_types,
+        } = &self.ty;
+
+        // 2. If any type in parameters or results matches v128 or exnref, throw a TypeError.
+        // NB: None of them does.
+
+        // 3. Let jsArguments be « ».
+        let mut js_arguments = [Value::UNDEFINED; STACK_SLOT_CAPACITY];
+
+        // 4. For each arg of arguments,
+        for (i, &parameter) in parameters.iter().enumerate() {
+            // SAFETY: The caller gives a slot for each parameter, and each of these types has one slot.
+            let slot = unsafe { arguments.add(parameters.len() - i - 1).read() };
+            // 1. Append ToJSValue(arg) to jsArguments.
+            // NB: The slot of an i32 or f32 value has the value in its low 32 bits.
+            js_arguments[i] = match parameter {
+                ValType::I32 => Value::from_i32(slot as i32),
+                ValType::F32 => Value::from_f64(f64::from(f32::from_bits(slot as u32))),
+                ValType::F64 => Value::from_f64(f64::from_bits(slot)),
+                _ => unreachable!("only functions whose values are all numbers use slots"),
+            };
+        }
+
+        // 5. Let ret be ? Call(func, undefined, jsArguments).
+        let callee = Value::from_object(self.function.upcast::<Object>());
+        let ret = match call(vm, callee, Value::UNDEFINED, &js_arguments[..parameters.len()]) {
+            Ok(ret) => ret,
+            Err(throw) => return Err(trap_of_throw(vm, throw)),
+        };
+
+        // 6. Let resultsSize be results's size.
+        // 7. If resultsSize is 0, return « ».
+        let Some(&result_type) = result_types.first() else {
+            return Ok(());
+        };
+
+        // 8. Otherwise, if resultsSize is 1, return « ? ToWebAssemblyValue(ret, results[0]) ».
+        match to_webassembly_value(vm, ret, result_type) {
+            Ok(value) => {
+                // SAFETY: The caller gives room for the one slot of the result.
+                unsafe { results.write(value.to_slots().0[0]) };
+                Ok(())
+            }
+            Err(throw) => Err(trap_of_throw(vm, throw)),
+        }
+    }
+
     fn visit_edges(&self, visitor: &StoreVisitor) {
-        // SAFETY: The visitor is live while it visits, and the function is a cell of its heap.
-        unsafe { gc_visitor_visit_cell(visitor.raw(), self.function.as_ptr().cast()) };
+        // SAFETY: The function is a live cell of the heap.
+        unsafe { visitor.visit_foreign_cell(self.function.as_non_null().cast()) };
     }
 
     fn user_data(&self) -> *mut c_void {
@@ -295,7 +343,7 @@ fn run_a_host_function(
     functype: &FuncType,
     arguments: &[WasmValue],
     use_stack_arguments: bool,
-) -> ThrowCompletionOr<Vec<WasmValue>> {
+) -> ThrowCompletionOr<MarkedValues> {
     let ret = call_with_webassembly_arguments(vm, function, functype, arguments, use_stack_arguments)?;
     coerce_a_javascript_return(vm, ret, &functype.results)
 }
@@ -354,27 +402,19 @@ pub(crate) fn call_with_webassembly_arguments(
 }
 
 /// Steps 6 to 9 of https://webassembly.github.io/spec/js-api/#run-a-host-function: the values of the result types
-/// that what a function returned stands for. Nothing keeps their cells alive, so the engine has to get them before
-/// anything allocates a cell.
-pub(crate) fn coerce_a_javascript_return(
-    vm: &Vm,
-    ret: Value,
-    results: &[ValType],
-) -> ThrowCompletionOr<Vec<WasmValue>> {
+/// that what a function returned stands for.
+pub(crate) fn coerce_a_javascript_return(vm: &Vm, ret: Value, results: &[ValType]) -> ThrowCompletionOr<MarkedValues> {
     // 6. Let resultsSize be results's size.
     // 7. If resultsSize is 0, return « ».
     if results.is_empty() {
-        return Ok(Vec::new());
+        return Ok(MarkedValues::default());
     }
 
     // 8. Otherwise, if resultsSize is 1, return « ? ToWebAssemblyValue(ret, results[0]) ».
     if results.len() == 1 {
-        return Ok(vec![to_webassembly_value(vm, ret, results[0])?]);
+        let value = to_webassembly_value(vm, ret, results[0])?;
+        return Ok(MarkedValues::of_types(Agent::the(vm).store(), &[value], results));
     }
-
-    // NB: Converting subsequent results can collect garbage, so keep earlier reference results in a traced cell.
-    let converted = WasmValues::allocate(vm);
-    let result_traces = WasmValues::traces_of(vm, results);
 
     // 9. Otherwise,
     {
@@ -395,6 +435,8 @@ pub(crate) fn coerce_a_javascript_return(
         let values = iterator_to_list(vm, &iterator)?;
 
         // 4. Let wasmValues be a new, empty list.
+        let mut wasm_values = MarkedValues::new(Agent::the(vm).store());
+
         // 5. If values's size is not resultsSize, throw a TypeError exception.
         if values.len() != results.len() {
             return vm.throw_completion_with_message(
@@ -414,12 +456,12 @@ pub(crate) fn coerce_a_javascript_return(
                 values.get(index).expect("the list has a value per result"),
                 result_type,
             )?;
-            converted.push(value, result_traces[index]);
+            wasm_values.push(value, Agent::the(vm).store().trace_of(result_type));
         }
 
         // 7. Return wasmValues.
+        Ok(wasm_values)
     }
-    Ok(converted.take())
 }
 
 /// https://webassembly.github.io/spec/js-api/#create-a-host-function
@@ -427,13 +469,12 @@ pub(crate) fn create_host_function(vm: &Vm, function: Gc<FunctionObject>, ty: Fu
     // 1. Assert: IsCallable(func).
     // 2. Let stored settings be the incumbent settings object.
     // 3. Let hostfunc be a host function which performs the following steps when called with arguments arguments:
+    let is_number = |ty: &ValType| matches!(ty, ValType::I32 | ValType::F32 | ValType::F64);
+    let use_stack_arguments = ty.params.len() <= STACK_SLOT_CAPACITY && ty.params.iter().all(is_number);
     let steps = HostFunctionSteps {
         function,
-        use_stack_arguments: ty.params.len() <= STACK_SLOT_CAPACITY
-            && ty
-                .params
-                .iter()
-                .all(|ty| matches!(ty, ValType::I32 | ValType::F32 | ValType::F64)),
+        use_stack_arguments,
+        use_slots: use_stack_arguments && ty.results.len() <= 1 && ty.results.iter().all(is_number),
         ty: ty.clone(),
         index,
     };

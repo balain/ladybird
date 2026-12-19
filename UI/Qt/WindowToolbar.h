@@ -7,15 +7,20 @@
 #pragma once
 
 #include <AK/Optional.h>
+#include <AK/String.h>
+#include <AK/Vector.h>
 #include <AK/kmalloc.h>
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/Settings.h>
 #include <UI/Qt/Menu.h>
+#include <UI/Qt/Popover.h>
 #include <UI/Qt/RemoteDownloads.h>
 
+#include <QMargins>
 #include <QPointer>
 #include <QRect>
+#include <QString>
 #include <QWidget>
 
 class QAction;
@@ -27,13 +32,14 @@ namespace Ladybird {
 class BrowserWindow;
 class DownloadsButton;
 class DownloadsPopover;
+class ExtensionPopover;
 class FeedbackButton;
 class FeedbackPopover;
 class LocationEdit;
 class PerformanceMonitorWidget;
-class Popover;
 class ReloadButton;
 class FieldPanel;
+class RemoteView;
 class Tab;
 
 enum class ToolbarArrangement : u8 {
@@ -72,8 +78,9 @@ public:
     int trailing_sidebar_slot_right_inset(bool window_controls_visible) const;
     QWidget& window_controls() { return *m_window_controls; }
     void set_window_controls_visible(bool);
-    int lead_beside_collapsed_sidebar(QWidget const& ladybird_buttons, QSize sidebar_toggle_size) const;
+    int lead_beside_collapsed_sidebar(QWidget const& ladybird_buttons, QSize sidebar_toggle_size, bool window_controls_visible) const;
     void set_leading_room(int);
+    void activate_layout();
     void update_window_control_icons();
     void set_vertical_tabs_enabled(bool);
     void set_bookmarks_bar_below(bool);
@@ -98,11 +105,30 @@ public:
     // sidebar slide under it.
     void set_field_clip(Optional<QRect>);
 
-    void show_downloads_popover();
+    enum class TakesKeyboard : u8 {
+        No,
+        Yes,
+    };
+    void show_downloads_popover(TakesKeyboard = TakesKeyboard::No);
     void update_downloads_button();
     void update_feedback_button();
+    void update_home_button();
+    void update_extensions_button();
+    void open_extension_popup(RemoteView const& owner_view, u64 view_id, String const& extension_id, QString const& extension_name, Gfx::IntSize page_size);
+
+    void set_update_button_label(Optional<QString> const&);
+    void show_update_popover(QString const& title, QString const& text, Optional<MessagePopover::Action> link, Optional<MessagePopover::Action> dismiss, MessagePopover::Action accept);
+    void show_update_check_result_popover(QString const& title, QString const& text, Optional<MessagePopover::Action> dismiss);
 
 private:
+    void click_extension_action(String const& extension_id, bool sidebar = false);
+    void show_extension_button_menu(String const& extension_id);
+    void show_extensions_menu();
+    void update_extensions_menu_rows(Optional<u64> tab_id);
+    QToolButton& extension_popup_anchor() const;
+
+    void update_update_button_corner();
+    void open_update_popover(QWidget& anchor, QString const& title, QString const& text, Optional<MessagePopover::Action> link, Optional<MessagePopover::Action> dismiss, MessagePopover::Action accept);
     virtual bool event(QEvent*) override;
     virtual bool eventFilter(QObject*, QEvent*) override;
 
@@ -123,7 +149,8 @@ private:
     void position_downloads_popover();
     void show_feedback_popover();
     void fit_feedback_popover();
-    void move_popover_to_button(Popover&, QWidget& button);
+    void move_popover_to_button(Popover&, QWidget& button, Optional<QRect> button_rect = {});
+    int room_for_popover_at_button(Popover const&, QWidget const& button) const;
     void size_navigation_buttons(QSize, int spacing);
     void lay_out_as_row();
     void lay_out_in_sidebar();
@@ -177,6 +204,8 @@ private:
     QAction* m_reload_bypassing_cache_action { nullptr };
     QAction* m_stop_action { nullptr };
     ReloadButton* m_reload_button { nullptr };
+    QAction* m_home_action { nullptr };
+    QToolButton* m_home_button { nullptr };
 
     DownloadsButton* m_downloads_button { nullptr };
     QPointer<DownloadsPopover> m_downloads_popover;
@@ -184,6 +213,20 @@ private:
 
     FeedbackButton* m_feedback_button { nullptr };
     QPointer<FeedbackPopover> m_feedback_popover;
+
+    // The toolbar buttons of the extensions that are in the toolbar, next to the extensions button, which has the menu
+    // of the others.
+    QWidget* m_extension_buttons_bar { nullptr };
+    Vector<QToolButton*> m_extension_buttons;
+    QToolButton* m_extensions_button { nullptr };
+    QMenu* m_extensions_menu { nullptr };
+    QPointer<ExtensionPopover> m_extension_popover;
+    // The extension whose popup is open, which hangs from its button, or from the extensions button if it has none.
+    Optional<String> m_extension_popover_extension_id;
+
+    QPushButton* m_update_button { nullptr };
+    QMargins m_update_button_margins;
+    QPointer<MessagePopover> m_update_popover;
 
     bool m_is_updating_chrome_style { false };
 };

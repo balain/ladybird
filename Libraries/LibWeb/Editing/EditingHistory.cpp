@@ -4,16 +4,28 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/TemporaryChange.h>
-#include <LibWeb/DOM/CharacterData.h>
+#include <AK/ScopeGuard.h>
+#include <LibGfx/Color.h>
+#include <LibWeb/CSS/CSSGroupingRule.h>
+#include <LibWeb/CSS/CSSRuleList.h>
+#include <LibWeb/CSS/CSSStyleProperties.h>
+#include <LibWeb/CSS/CSSStyleRule.h>
+#include <LibWeb/CSS/CSSStyleSheet.h>
+#include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/DOM/Node.h>
-#include <LibWeb/Editing/EditCommand.h>
+#include <LibWeb/DOM/Text.h>
 #include <LibWeb/Editing/EditingHistory.h>
-#include <LibWeb/Editing/VisiblePosition.h>
+#include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventNames.h>
-#include <LibWeb/HTML/FormAssociatedElement.h>
-#include <LibWeb/HTML/HTMLElement.h>
+#include <LibWeb/HTML/LocalNavigable.h>
+#include <LibWeb/HTML/Parser/HTMLParser.h>
+#include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Window.h>
+#include <LibWeb/HighResolutionTime/TimeOrigin.h>
+#include <LibWeb/Namespace.h>
+#include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Selection/Selection.h>
 #include <LibWeb/UIEvents/EventNames.h>
@@ -22,503 +34,268 @@
 
 namespace Web::Editing {
 
-GC_DEFINE_ALLOCATOR(UndoStep);
-GC_DEFINE_ALLOCATOR(EditingHistory);
-
-// INTEROP: Blink caps its undo stack at 1000 steps; the oldest step is dropped beyond that.
-static constexpr size_t maximum_undo_stack_depth = 1000;
-
-UndoStep::UndoStep(GC::Ref<DOM::Node> editing_host, Category category)
-    : m_editing_host(editing_host)
-    , m_category(category)
-    , m_last_merged_category(category)
+// INTEROP: Chromium fires a non-cancelable input event with inputType "historyUndo" or "historyRedo" at the undo step's
+//          editing host after applying it, for both execCommand() and the keyboard shortcuts. Its keyboard undo/redo
+//          dispatches a cancelable beforeinput event with the same inputType before touching anything.
+bool RustEditingHooks::dispatch_history_input_event(DOM::Node* editing_host, DOM::RustFFI::HistoryAction action, bool before_input)
 {
+    UIEvents::InputEventOptions event_init;
+    event_init.cancelable = before_input;
+    event_init.input_type = action == DOM::RustFFI::HistoryAction::Undo ? UIEvents::InputTypes::historyUndo : UIEvents::InputTypes::historyRedo;
+    auto event = UIEvents::create_input_event_from_platform_event(before_input ? UIEvents::EventNames::beforeinput : HTML::EventNames::input, event_init);
+    return editing_host->dispatch_event(event);
 }
 
-static bool is_collapsed(SelectionSnapshot const& snapshot)
+void RustEditingHooks::editing_history_state_changed(DOM::Node* document, bool can_undo, bool can_redo)
 {
-    if (snapshot.text_control)
-        return snapshot.text_control_start == snapshot.text_control_end;
-    return snapshot.anchor_node == snapshot.focus_node && snapshot.anchor_offset == snapshot.focus_offset;
+    document->document().page().client().page_did_update_editing_history_state(can_undo, can_redo);
 }
 
-// INTEROP: Chromium's typing coalescence: an insertion (typing, line breaks, paragraph breaks)
-//          joins any open unit, while a deletion only joins an open unit whose most recent
-//          action was the same kind of deletion. Switching from typing to Backspace starts a new
-//          unit, but typing right after a run of deletions extends that run's unit.
-bool UndoStep::accepts_merge_of(Category category)
+void RustEditingHooks::set_inline_style_property(DOM::Node* element, u16 property, size_t value)
 {
-    switch (category) {
-    case Category::Insertion:
+    auto& target = as<DOM::Element>(*element);
+    auto property_id = static_cast<CSS::PropertyID>(property);
+    if (!value) {
+        if (auto inline_style = target.inline_style())
+            (void)MUST(inline_style->remove_property(property_id));
+        return;
+    }
+    MUST(target.style()->set_property(property_id, Utf16String::from_raw(value)));
+}
+
+// https://drafts.csswg.org/css-color/#parse-a-css-color-value
+// NB: A system color or currentColor resolves to its value at context, if given.
+bool RustEditingHooks::parse_a_css_color(size_t value, DOM::Node* context, u32* rgba, u8* flags)
+{
+    auto color = parse_css_value(CSS::Parser::ParsingParams {}, Utf16String::from_raw(value), CSS::PropertyID::Color);
+    *flags = 0;
+    if (!color)
+        return false;
+    if (color->to_keyword() == CSS::Keyword::Currentcolor)
+        *flags |= DOM::RustFFI::CSS_COLOR_IS_CURRENT_COLOR;
+    if (color->color_depends_on_context())
+        *flags |= DOM::RustFFI::CSS_COLOR_DEPENDS_ON_CONTEXT;
+    // NB: A parsed color property value that is no color is a CSS-wide keyword, or holds var().
+    if (!color->is_color() && (!color->is_keyword() || color->is_css_wide_keyword()))
+        return false;
+    CSS::ColorResolutionStyle resolution_style;
+    if (context) {
+        GC::Ptr<DOM::Element const> element = is<DOM::Element>(*context) ? static_cast<DOM::Element const*>(context) : context->parent_element().ptr();
+        if (element)
+            resolution_style = CSS::ColorResolutionStyle::for_element(DOM::AbstractElement { *element });
+    }
+    Optional<Color> resolved_color = color->to_color(resolution_style);
+    if (!resolved_color.has_value())
+        return false;
+    *rgba = resolved_color->value();
+    return true;
+}
+
+// NB: This looks at the rules that match element, and not at the cascade, so it also finds rules that are overridden.
+bool RustEditingHooks::author_style_sheet_sets_white_space(DOM::Node* node)
+{
+    auto& element = as<DOM::Element>(*node);
+    auto rule_list_sets_white_space = [&](auto& self, CSS::CSSRuleList& rules) -> bool {
+        for (size_t index = 0; index < rules.length(); ++index) {
+            auto* rule = rules.item(index);
+            if (auto* style_rule = as_if<CSS::CSSStyleRule>(rule); style_rule
+                && style_rule->style()->has_property(CSS::PropertyID::WhiteSpaceCollapse)) {
+                auto matches = element.matches(style_rule->selector_text());
+                if (!matches.is_error() && matches.value())
+                    return true;
+            }
+            if (auto* grouping_rule = as_if<CSS::CSSGroupingRule>(rule); grouping_rule && self(self, grouping_rule->css_rules()))
+                return true;
+        }
+        return false;
+    };
+
+    bool sets_white_space = false;
+    element.document().style_scope().for_each_css_style_sheet([&](CSS::StyleSheetState& style_sheet) {
+        if (!sets_white_space && !style_sheet.disabled() && style_sheet.is_origin_clean())
+            sets_white_space = rule_list_sets_white_space(rule_list_sets_white_space, style_sheet.rules());
+    });
+    return sets_white_space;
+}
+
+DOM::Node* RustEditingHooks::create_contextual_fragment(DOM::AbstractRange* range, size_t html, bool inert)
+{
+    auto& live_range = static_cast<DOM::Range&>(*range);
+
+    // Editing code mutates the DOM through the proxy functions while a command is being recorded. Parsing the fragment
+    // builds detached staging content, whose mutations are not unrecorded edits.
+    auto& document = live_range.start_container()->document();
+    auto in_proxy_scope = !inert && document.has_editing_history();
+    if (in_proxy_scope)
+        DOM::RustFFI::rust_editing_history_proxy_mutation_scope(&document, true);
+    ScopeGuard leave_proxy_scope = [&] {
+        if (in_proxy_scope)
+            DOM::RustFFI::rust_editing_history_proxy_mutation_scope(&document, false);
+    };
+    return live_range.create_contextual_fragment(Utf16String::from_raw(html), inert ? HTML::ParserScriptingMode::Inert : HTML::ParserScriptingMode::Fragment).ptr();
+}
+
+// NB: A page may edit for the user, such as with execCommand("insertText") from a keydown handler, or from the click
+//     handler of a toolbar button, which gives the window transient activation. That edit is the user's, unlike one a
+//     script makes on its own.
+bool RustEditingHooks::script_edits_for_the_user(DOM::Node* document)
+{
+    if (Web::EventHandler::is_handling_user_key_press_or_paste())
         return true;
-    case Category::BackwardDeletion:
-        return m_last_merged_category == Category::BackwardDeletion;
-    case Category::ForwardDeletion:
-        return m_last_merged_category == Category::ForwardDeletion;
-    case Category::Other:
+    auto window = as<DOM::Document>(*document).window();
+    return window && window->has_transient_activation();
+}
+
+void RustEditingHooks::did_make_user_edit(DOM::Node* document)
+{
+    as<DOM::Document>(*document).did_make_user_edit();
+}
+
+bool RustEditingHooks::perform_clipboard_action(DOM::Node* node, bool cut)
+{
+    auto& document = as<DOM::Document>(*node);
+    // NB: See the note about edits for the user in exec_command() in Rust/src/editing/exec_command.rs.
+    auto was_inside_script_edit_on_its_own = document.is_inside_script_edit_on_its_own();
+    document.set_inside_script_edit_on_its_own(!script_edits_for_the_user(node));
+    ScopeGuard restore_script_edit_state = [&] { document.set_inside_script_edit_on_its_own(was_inside_script_edit_on_its_own); };
+    auto navigable = document.navigable();
+    if (!navigable || navigable->active_document().ptr() != &document)
         return false;
-    }
-    VERIFY_NOT_REACHED();
+    auto trigger = Web::EventHandler::ClipboardActionTrigger::Script;
+    if (!cut)
+        return navigable->event_handler().perform_copy_action(trigger);
+    return navigable->event_handler().perform_cut_action(trigger);
 }
 
-void UndoStep::merge(UndoStep& other)
+size_t RustEditingHooks::text_content_of_html_fragment(DOM::Node* document, size_t html)
 {
-    VERIFY(&other != this);
-    m_commands.extend(other.m_commands);
-    m_ending_selection = other.m_ending_selection;
-    m_last_merged_category = other.m_category;
-    m_closes_after_next_merge = other.m_closes_after_next_merge;
-
-    // INTEROP: Chromium makes undoing a run of backspaces select everything that was deleted:
-    //          the starting selection keeps its anchor at the caret before the first backspace
-    //          and moves its focus to the caret after the most recent one.
-    if (other.m_category == Category::BackwardDeletion && is_collapsed(other.m_ending_selection)) {
-        if (m_starting_selection.text_control) {
-            m_starting_selection.text_control_start = m_ending_selection.text_control_start;
-        } else {
-            // INTEROP: If backspacing exhausted the original text node, undo anchors the restored selection in the
-            //          following deletion's text run, rather than in the detached whitespace node.
-            if (m_starting_selection.anchor_node && !m_starting_selection.anchor_node->parent()) {
-                m_starting_selection.anchor_node = other.m_starting_selection.anchor_node;
-                m_starting_selection.anchor_offset = other.m_starting_selection.anchor_offset;
-            }
-            m_starting_selection.focus_node = m_ending_selection.focus_node;
-            m_starting_selection.focus_offset = m_ending_selection.focus_offset;
-        }
-    }
+    auto context = MUST(DOM::create_element(as<DOM::Document>(*document), HTML::TagNames::div, Namespace::HTML));
+    auto fragment = HTML::HTMLParser::parse_html_fragment(context, Utf16String::from_raw(html));
+    auto text = fragment.is_error() ? Utf16String {} : fragment.value()->text_content().value_or({});
+    return move(text).into_raw();
 }
 
-void UndoStep::finalize_starting_selection()
+void RustEditingHooks::queue_user_edit_tasks(DOM::Node* document, u8 tasks)
 {
-    if (!is_collapsed(m_starting_selection))
-        return;
+    Editing::queue_editing_tasks(as<DOM::Document>(*document), tasks);
+}
 
-    // INTEROP: Chromium expands a collapsed selection to the content a deletion is about to
-    //          remove before deleting it, and undo restores that expanded selection. Reproduce
-    //          the effect from the recorded commands: a backward deletion keeps its anchor at
-    //          the original caret with the focus at the caret after deleting, and a forward
-    //          deletion selects the first removed run of text.
-    if (m_category == Category::BackwardDeletion) {
-        if (!is_collapsed(m_ending_selection))
+void RustEditingHooks::finish_editing_command(DOM::Node* node, u8 tasks)
+{
+    auto& document = as<DOM::Document>(*node);
+    Editing::queue_editing_tasks(document, tasks);
+    if (auto selection = document.get_selection())
+        selection->scroll_focus_into_view();
+}
+
+void RustEditingHooks::request_spell_check(DOM::Node* node, u64 request_id, size_t text)
+{
+    auto& document = as<DOM::Document>(*node);
+    document.page().request_spell_check(Utf16String::from_raw(text), GC::create_function(document.heap(), GC::captures(GC::Weak<DOM::Document> { document }, request_id), [](auto& document, auto& request_id, Vector<SpellingError> errors) {
+        auto strong_document = document.ptr();
+        if (!strong_document)
             return;
-        if (m_starting_selection.text_control) {
-            m_starting_selection.text_control_start = m_ending_selection.text_control_start;
-        } else if (m_ending_selection.focus_node) {
-            m_starting_selection.focus_node = m_ending_selection.focus_node;
-            m_starting_selection.focus_offset = m_ending_selection.focus_offset;
-        }
-        return;
-    }
-    if (m_category == Category::ForwardDeletion && !m_commands.is_empty()) {
-        auto* replace_data_command = as_if<ReplaceDataCommand>(*m_commands.first());
-        if (!replace_data_command || replace_data_command->removed_data().is_empty())
+        Vector<DOM::RustFFI::SpellingError> ranges;
+        ranges.ensure_capacity(errors.size());
+        for (auto const& error : errors)
+            ranges.unchecked_append({ .offset = error.offset, .length = error.length });
+        queue_editing_tasks(*strong_document, DOM::RustFFI::rust_editing_did_check_spelling(strong_document.ptr(), request_id, ranges.span()));
+        strong_document->page().notify_spell_check_progress();
+    }));
+}
+
+bool RustEditingHooks::is_accepted_spelling_word(DOM::Node* document, size_t word)
+{
+    auto word_string = Utf16String::from_raw(word);
+    return document->document().page().is_accepted_spelling_word(word_string.utf16_view());
+}
+
+void RustEditingHooks::spelling_markers_changed(DOM::Node* document)
+{
+    as<DOM::Document>(*document).note_spelling_markers_changed();
+}
+
+void RustEditingHooks::request_writing_suggestion(DOM::Node* node, u64 request_id, size_t text, u32 caret_offset)
+{
+    auto& document = as<DOM::Document>(*node);
+    document.page().request_writing_suggestion(Utf16String::from_raw(text), caret_offset, GC::create_function(document.heap(), GC::captures(GC::Weak<DOM::Document> { document }, request_id), [](auto& document, auto& request_id, Optional<WritingSuggestion> suggestion) {
+        auto strong_document = document.ptr();
+        if (!strong_document)
             return;
-        if (m_starting_selection.text_control) {
-            m_starting_selection.text_control_start = replace_data_command->offset();
-            m_starting_selection.text_control_end = replace_data_command->offset() + replace_data_command->removed_data().length_in_code_units();
-            return;
-        }
-        GC::Ptr<DOM::Node> node = replace_data_command->node();
-        m_starting_selection.anchor_node = node;
-        m_starting_selection.anchor_offset = replace_data_command->offset();
-        m_starting_selection.focus_node = node;
-        m_starting_selection.focus_offset = replace_data_command->offset() + replace_data_command->removed_data().length_in_code_units();
-    }
+        if (suggestion.has_value())
+            DOM::RustFFI::rust_editing_did_receive_writing_suggestion(strong_document.ptr(), request_id, true, suggestion->replacement_start, suggestion->replacement_length, suggestion->text.raw_identity());
+        else
+            DOM::RustFFI::rust_editing_did_receive_writing_suggestion(strong_document.ptr(), request_id, false, 0, 0, 0);
+        strong_document->page().notify_writing_suggestion_progress();
+    }));
 }
 
-// INTEROP: Chromium ends an open typing unit when a node near the selection is removed, e.g.
-//          when typing into a fresh paragraph removes its placeholder br. A node removal that
-//          was part of moving the node elsewhere does not count; only removals whose node is
-//          still detached when the command finishes do.
-bool UndoStep::performed_lasting_node_removal() const
+void RustEditingHooks::writing_suggestion_changed(DOM::Node* text)
 {
-    for (auto command : m_commands) {
-        if (command->is_lasting_node_removal())
-            return true;
-    }
-    return false;
+    if (text->parent())
+        text->parent()->set_needs_layout_tree_update(true, DOM::SetNeedsLayoutTreeUpdateReason::WritingSuggestionChange);
 }
 
-// A step replays all of its commands or none of them. Script mutations since the step was recorded
-// can invalidate individual commands, and replaying only the surviving subset would garble whatever
-// content the script produced. When a command refuses to replay, the commands already replayed are
-// rolled back (they are reversible, and their preconditions were just reestablished), and the step
-// reports that it performed nothing so the caller drops it.
-bool UndoStep::unapply()
+// Whether layout draws a suggestion in the text. Text that a ::first-letter may split gets none, so a suggestion there
+// would be one the user can't see.
+bool RustEditingHooks::can_draw_writing_suggestion_at(DOM::Node* text)
 {
-    for (size_t i = m_commands.size(); i > 0; --i) {
-        if (m_commands[i - 1]->unapply())
-            continue;
-        for (size_t j = i; j < m_commands.size(); ++j)
-            (void)m_commands[j]->reapply();
+    if (text->style_node_id().value() == 0)
         return false;
+    for (auto const* ancestor = text->parent_or_shadow_host_node(); ancestor; ancestor = ancestor->parent_or_shadow_host_node()) {
+        if (auto const* element = as_if<DOM::Element>(*ancestor); element && element->has_style(CSS::PseudoElement::FirstLetter))
+            return false;
     }
-    return !m_commands.is_empty();
-}
-
-bool UndoStep::reapply()
-{
-    for (size_t i = 0; i < m_commands.size(); ++i) {
-        if (m_commands[i]->reapply())
-            continue;
-        for (size_t j = i; j > 0; --j)
-            (void)m_commands[j - 1]->unapply();
-        return false;
-    }
-    return !m_commands.is_empty();
-}
-
-void UndoStep::visit_edges(Cell::Visitor& visitor)
-{
-    Base::visit_edges(visitor);
-    visitor.visit(m_editing_host);
-    visitor.visit(m_commands);
-    visitor.visit(m_starting_selection.anchor_node);
-    visitor.visit(m_starting_selection.focus_node);
-    visitor.visit(m_starting_selection.text_control);
-    visitor.visit(m_ending_selection.anchor_node);
-    visitor.visit(m_ending_selection.focus_node);
-    visitor.visit(m_ending_selection.text_control);
-}
-
-GC::Ref<EditingHistory> EditingHistory::create()
-{
-    return GC::Heap::the().allocate<EditingHistory>();
-}
-
-static SelectionSnapshot capture_selection(DOM::Node& editing_host)
-{
-    SelectionSnapshot snapshot;
-
-    // Text controls have their own selection instead of a document selection.
-    if (auto* control = dynamic_cast<HTML::FormAssociatedTextControlElement*>(&editing_host)) {
-        snapshot.text_control = &as<HTML::HTMLElement>(editing_host);
-        snapshot.text_control_start = control->selection_start();
-        snapshot.text_control_end = control->selection_end();
-        snapshot.text_control_direction = control->selection_direction_state();
-        return snapshot;
-    }
-
-    auto selection = editing_host.document().get_selection();
-    if (!selection || !selection->range())
-        return snapshot;
-
-    auto anchor_node = selection->anchor_node();
-    auto focus_node = selection->focus_node();
-    auto anchor_offset = selection->anchor_offset();
-    auto focus_offset = selection->focus_offset();
-    if (selection->is_collapsed() && focus_node) {
-        // A collapsed selection can have multiple DOM representations for one rendered caret. Store the canonical
-        // visible position in history without moving the live selection: replacement still acts at the exact DOM
-        // boundary chosen by script, while undo restores the position Chromium exposes after the edit.
-        auto visible_position = VisiblePosition::create(editing_host.document(), { *focus_node, static_cast<WebIDL::UnsignedLong>(focus_offset) }, selection->focus_affinity());
-        auto deep_equivalent = visible_position.deep_equivalent();
-        anchor_node = deep_equivalent.node;
-        focus_node = deep_equivalent.node;
-        anchor_offset = deep_equivalent.offset;
-        focus_offset = deep_equivalent.offset;
-    }
-    snapshot.anchor_node = anchor_node;
-    snapshot.anchor_offset = anchor_offset;
-    snapshot.focus_node = focus_node;
-    snapshot.focus_offset = focus_offset;
-    snapshot.focus_affinity = selection->focus_affinity();
-    return snapshot;
-}
-
-// INTEROP: Chromium fires a non-cancelable input event with inputType "historyUndo" or
-//          "historyRedo" at the undo step's editing host after applying it, for both
-//          execCommand() and the keyboard shortcuts.
-static void dispatch_history_input_event(DOM::Document& document, GC::Ref<DOM::Node> editing_host, Utf16FlyString const& input_type)
-{
-    (void)document;
-    UIEvents::InputEventOptions event_init;
-    event_init.input_type = input_type;
-
-    auto event = UIEvents::create_input_event_from_platform_event(HTML::EventNames::input, event_init);
-    editing_host->dispatch_event(event);
-}
-
-void EditingHistory::begin_recording(DOM::Node& editing_host, UndoStep::Category category)
-{
-    // NB: Editing commands cannot nest: execCommand() refuses to run recursively, and history
-    //     application never records. A nested recording would mean an editing command invoked
-    //     another one through some new path without thinking about history bookkeeping.
-    VERIFY(!m_undo_step_being_recorded);
-    VERIFY(!m_applying_history_step);
-
-    m_undo_step_being_recorded = editing_host.heap().allocate<UndoStep>(editing_host, category);
-    m_undo_step_being_recorded->set_starting_selection(capture_selection(editing_host));
-}
-
-void EditingHistory::end_recording()
-{
-    auto step = m_undo_step_being_recorded;
-    if (!step)
-        return;
-    m_undo_step_being_recorded = nullptr;
-
-    // A command that did not modify the DOM leaves no trace in the history.
-    if (!step->has_commands())
-        return;
-
-    step->set_ending_selection(capture_selection(step->editing_host()));
-
-    // NB: Decide this before merging, since merging moves the commands into the open step.
-    bool closes_coalescing = step->performed_lasting_node_removal();
-
-    if (m_open_step && !m_undo_stack.is_empty() && m_open_step == m_undo_stack.last()
-        && m_open_step->editing_host() == step->editing_host()
-        && m_open_step->accepts_merge_of(step->category())) {
-        // NB: The redo stack is necessarily empty here: it only fills up through undo, which
-        //     ends coalescing, so a merge can never bypass the redo invalidation below.
-        bool deferred_close = m_open_step->closes_after_next_merge();
-        m_open_step->merge(*step);
-        if (deferred_close)
-            m_open_step = nullptr;
-    } else {
-        step->finalize_starting_selection();
-
-        // A new editing action discards everything that was undone.
-        m_redo_stack.clear();
-
-        if (m_undo_stack.size() >= maximum_undo_stack_depth)
-            m_undo_stack.take_first();
-        m_undo_stack.append(*step);
-        m_open_step = step->category() != UndoStep::Category::Other ? step.ptr() : nullptr;
-    }
-
-    if (closes_coalescing)
-        m_open_step = nullptr;
-
-    notify_state_if_changed(step->editing_host()->document());
-}
-
-EditingHistory::ProxyMutationScope::ProxyMutationScope(DOM::Node& node)
-    : m_history(node.document().editing_history_if_exists())
-{
-    if (m_history)
-        m_history->m_proxy_mutation_depth++;
-}
-
-EditingHistory::ProxyMutationScope::~ProxyMutationScope()
-{
-    if (m_history)
-        m_history->m_proxy_mutation_depth--;
-}
-
-void EditingHistory::notify_dom_mutation()
-{
-    if (!m_undo_step_being_recorded || m_proxy_mutation_depth > 0 || m_applying_history_step)
-        return;
-    dbgln("Editing: DOM mutated during a recorded editing command without going through the Editing proxy; this mutation will not be undoable!");
-}
-
-void EditingHistory::selection_changed()
-{
-    // Selection changes performed by the recorded command itself or by history application do
-    // not end coalescence; everything else (caret movement, clicks, script) does.
-    if (auto step = m_undo_step_being_recorded; step && !m_proxy_mutation_depth
-        && (step->category() == UndoStep::Category::BackwardDeletion || step->category() == UndoStep::Category::ForwardDeletion)
-        && is_collapsed(step->starting_selection())) {
-        // INTEROP: Record the range selected by a delete command before it removes content. Reconstructing this
-        //          from the ending caret loses the image boundary when deletion also removes an inline wrapper.
-        auto selected_content = capture_selection(step->editing_host());
-        if (!is_collapsed(selected_content)) {
-            if (step->category() == UndoStep::Category::BackwardDeletion && selected_content.anchor_node && selected_content.focus_node
-                && DOM::position_of_boundary_point_relative_to_other_boundary_point(
-                       { *selected_content.anchor_node, static_cast<WebIDL::UnsignedLong>(selected_content.anchor_offset) },
-                       { *selected_content.focus_node, static_cast<WebIDL::UnsignedLong>(selected_content.focus_offset) })
-                    == DOM::RelativeBoundaryPointPosition::Before) {
-                swap(selected_content.anchor_node, selected_content.focus_node);
-                swap(selected_content.anchor_offset, selected_content.focus_offset);
-            }
-            step->set_starting_selection(selected_content);
-        }
-    }
-    if (m_undo_step_being_recorded || m_applying_history_step)
-        return;
-    m_open_step = nullptr;
-}
-
-bool EditingHistory::can_undo()
-{
-    prune_steps_for_disconnected_hosts();
-    return !m_undo_stack.is_empty();
-}
-
-bool EditingHistory::can_redo()
-{
-    prune_steps_for_disconnected_hosts();
-    return !m_redo_stack.is_empty();
-}
-
-GC::Ptr<UndoStep> EditingHistory::next_undo_step()
-{
-    prune_steps_for_disconnected_hosts();
-    return m_undo_stack.is_empty() ? nullptr : m_undo_stack.last().ptr();
-}
-
-GC::Ptr<UndoStep> EditingHistory::next_redo_step()
-{
-    prune_steps_for_disconnected_hosts();
-    return m_redo_stack.is_empty() ? nullptr : m_redo_stack.last().ptr();
-}
-
-bool EditingHistory::undo(DOM::Document& document)
-{
-    if (m_applying_history_step || m_undo_step_being_recorded)
-        return false;
-    if (!can_undo())
-        return false;
-
-    m_open_step = nullptr;
-    auto step = m_undo_stack.take_last();
-    bool performed_any_mutation;
-    {
-        TemporaryChange applying { m_applying_history_step, true };
-        performed_any_mutation = step->unapply();
-    }
-    restore_selection(document, step->starting_selection());
-
-    // NB: A step that could not perform anything was invalidated by script mutation after it was
-    //     recorded; replaying it in the other direction would garble content, so drop it.
-    if (performed_any_mutation)
-        m_redo_stack.append(step);
-
-    notify_state_if_changed(document);
-    dispatch_history_input_event(document, step->editing_host(), UIEvents::InputTypes::historyUndo);
     return true;
 }
 
-bool EditingHistory::redo(DOM::Document& document)
+void dismiss_writing_suggestion(DOM::Document& document)
 {
-    if (m_applying_history_step || m_undo_step_being_recorded)
-        return false;
-    if (!can_redo())
-        return false;
+    // NB: Only a document whose writing suggestion follows the caret has one showing or on its way.
+    if (document.editing_follows_caret())
+        DOM::RustFFI::rust_editing_dismiss_writing_suggestion(&document);
+}
 
-    m_open_step = nullptr;
-    auto step = m_redo_stack.take_last();
-    bool performed_any_mutation;
-    {
-        TemporaryChange applying { m_applying_history_step, true };
-        performed_any_mutation = step->reapply();
+u8 editing_services(DOM::Node* node)
+{
+    auto& document = as<DOM::Document>(*node);
+    u8 services = 0;
+    if (document.page().spell_checking_available())
+        services |= DOM::RustFFI::EDITING_SERVICE_SPELL_CHECKING;
+    if (document.page().writing_suggestions_available())
+        services |= DOM::RustFFI::EDITING_SERVICE_WRITING_SUGGESTIONS;
+    if (auto window = document.window(); window && window->has_transient_activation())
+        services |= DOM::RustFFI::EDITING_SERVICE_TRANSIENT_ACTIVATION;
+    if (document.is_input_method_composing())
+        services |= DOM::RustFFI::EDITING_SERVICE_INPUT_METHOD_COMPOSING;
+    return services;
+}
+
+void did_user_edit_text_control(DOM::Node& control)
+{
+    auto& document = control.document();
+    // OPTIMIZATION: Neither does anything while the page can neither check spelling nor suggest text.
+    if (!document.page().spell_checking_available() && !document.page().writing_suggestions_available())
+        return;
+    queue_editing_tasks(document, DOM::RustFFI::rust_editing_did_user_edit(&control, editing_services(&document)));
+}
+
+void queue_editing_tasks(DOM::Document& document, u8 tasks)
+{
+    for (u8 task = 1; task && task <= tasks; task <<= 1) {
+        if (!(tasks & task))
+            continue;
+        HTML::queue_global_task(HTML::Task::Source::UserInteraction, HTML::relevant_settings_object(document), GC::create_function(document.heap(), GC::captures(GC::Weak<DOM::Document> { document }, task), [](auto& document, auto& task) {
+            auto strong_document = document.ptr();
+            if (!strong_document)
+                return;
+            queue_editing_tasks(*strong_document, DOM::RustFFI::rust_editing_run_task(strong_document.ptr(), task, editing_services(strong_document.ptr())));
+            if (task & (DOM::RustFFI::EDITING_TASK_SPELL_TYPING_CHECK | DOM::RustFFI::EDITING_TASK_SPELL_EXEMPT_WORD_CHECK))
+                strong_document->page().notify_spell_check_progress();
+            else
+                strong_document->page().notify_writing_suggestion_progress();
+        }));
     }
-    restore_selection(document, step->ending_selection());
-
-    // NB: A step that could not perform anything was invalidated by script mutation after it was
-    //     recorded; replaying it in the other direction would garble content, so drop it.
-    if (performed_any_mutation)
-        m_undo_stack.append(step);
-
-    notify_state_if_changed(document);
-    dispatch_history_input_event(document, step->editing_host(), UIEvents::InputTypes::historyRedo);
-    return true;
-}
-
-// Tells the UI whether undo and redo are available, e.g. for enabling menu items.
-void EditingHistory::notify_state_if_changed(DOM::Document& document)
-{
-    bool new_can_undo = can_undo();
-    bool new_can_redo = can_redo();
-    if (new_can_undo == m_last_notified_can_undo && new_can_redo == m_last_notified_can_redo)
-        return;
-    m_last_notified_can_undo = new_can_undo;
-    m_last_notified_can_redo = new_can_redo;
-    document.page().client().page_did_update_editing_history_state(new_can_undo, new_can_redo);
-}
-
-void EditingHistory::forget_steps_for(DOM::Node& editing_host)
-{
-    if (m_open_step && m_open_step->editing_host().ptr() == &editing_host)
-        m_open_step = nullptr;
-    m_undo_stack.remove_all_matching([&](GC::Ref<UndoStep> const& step) { return step->editing_host().ptr() == &editing_host; });
-    m_redo_stack.remove_all_matching([&](GC::Ref<UndoStep> const& step) { return step->editing_host().ptr() == &editing_host; });
-    notify_state_if_changed(editing_host.document());
-}
-
-void EditingHistory::prune_steps_for_disconnected_hosts()
-{
-    // INTEROP: Blink erases the undo steps owned by a root editable element when it is removed
-    //          from the document (except in designMode documents, where the host may well be
-    //          reinserted). We prune lazily whenever the stacks are consulted instead, which is
-    //          observably equivalent for command state queries and for undo/redo themselves, and
-    //          preserves the history when a host is briefly detached and reinserted.
-    m_undo_stack.remove_all_matching([](GC::Ref<UndoStep> const& step) { return !step->editing_host()->is_connected(); });
-    m_redo_stack.remove_all_matching([](GC::Ref<UndoStep> const& step) { return !step->editing_host()->is_connected(); });
-}
-
-void EditingHistory::restore_selection(DOM::Document& document, SelectionSnapshot const& snapshot)
-{
-    // Text controls have their own selection instead of a document selection.
-    if (snapshot.text_control) {
-        if (!snapshot.text_control->is_connected() || &snapshot.text_control->document() != &document)
-            return;
-        if (auto* control = dynamic_cast<HTML::FormAssociatedTextControlElement*>(snapshot.text_control.ptr()))
-            control->set_the_selection_range(snapshot.text_control_start, snapshot.text_control_end, snapshot.text_control_direction);
-        return;
-    }
-
-    auto selection = document.get_selection();
-    if (!selection)
-        return;
-
-    // NB: Scripts may have removed or moved the captured endpoints since the step was recorded;
-    //     leave the selection alone if they are no longer valid, like Blink does.
-    auto anchor = snapshot.anchor_node;
-    auto focus = snapshot.focus_node;
-    if (!anchor || !focus)
-        return;
-    if (!anchor->is_connected() || !focus->is_connected())
-        return;
-    if (&anchor->document() != &document || &focus->document() != &document)
-        return;
-    if (snapshot.anchor_offset > anchor->length() || snapshot.focus_offset > focus->length())
-        return;
-
-    MUST(selection->set_base_and_extent(*anchor, snapshot.anchor_offset, *focus, snapshot.focus_offset));
-    selection->set_focus_affinity(snapshot.focus_affinity);
-}
-
-// INTEROP: Chromium's keyboard undo/redo dispatches a cancelable beforeinput event with
-//          inputType "historyUndo" or "historyRedo" at the step's editing host before touching
-//          anything; a canceled event means no mutation happens and no history entry is
-//          consumed. With nothing to undo or redo, no events fire at all. execCommand("undo")
-//          takes the command path instead, which never fires beforeinput.
-EventResult perform_history_action(DOM::Document& document, HistoryAction action)
-{
-    auto history = document.editing_history_if_exists();
-    if (!history)
-        return EventResult::Handled;
-
-    auto step = action == HistoryAction::Undo ? history->next_undo_step() : history->next_redo_step();
-    if (!step)
-        return EventResult::Handled;
-
-    auto const& input_type = action == HistoryAction::Undo ? UIEvents::InputTypes::historyUndo : UIEvents::InputTypes::historyRedo;
-
-    UIEvents::InputEventOptions event_init;
-    event_init.cancelable = true;
-    event_init.input_type = input_type;
-    auto event = UIEvents::create_input_event_from_platform_event(UIEvents::EventNames::beforeinput, event_init);
-    if (!step->editing_host()->dispatch_event(event))
-        return EventResult::Handled;
-
-    if (action == HistoryAction::Undo)
-        history->undo(document);
-    else
-        history->redo(document);
-    return EventResult::Handled;
-}
-
-void EditingHistory::visit_edges(Cell::Visitor& visitor)
-{
-    Base::visit_edges(visitor);
-    visitor.visit(m_undo_step_being_recorded);
-    visitor.visit(m_open_step);
-    visitor.visit(m_undo_stack);
-    visitor.visit(m_redo_stack);
 }
 
 }

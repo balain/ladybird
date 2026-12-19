@@ -12,8 +12,9 @@ use core::ffi::c_void;
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::trusted_types::trusted_type_policy::{TrustedType, TrustedTypeOrString};
 
 /// (TrustedHTML or DOMString), which the IDL of several interfaces names without a typedef.
@@ -28,16 +29,6 @@ impl From<TrustedHTMLOrDOMString> for TrustedTypeOrString {
         match value {
             TrustedHTMLOrDOMString::TrustedHTML(value) => Self::TrustedType(TrustedType::TrustedHTML(value)),
             TrustedHTMLOrDOMString::DOMString(value) => Self::String(value),
-        }
-    }
-}
-
-impl TrustedHTMLOrDOMString {
-    /// The TrustedHTML cell, or else the string, as the engine functions of LibWeb take a TrustedHTMLOrString.
-    pub(crate) fn to_abi(&self) -> (*mut c_void, usize) {
-        match self {
-            Self::TrustedHTML(trusted_html) => (cell_into_abi(*trusted_html), 0),
-            Self::DOMString(string) => (core::ptr::null_mut(), string.raw_identity()),
         }
     }
 }
@@ -60,13 +51,13 @@ impl TrustedHTML {
     }
 
     // https://w3c.github.io/trusted-types/dist/spec/#trustedhtml-stringification-behavior
-    pub(crate) fn to_string(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn to_string(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         // 1. return the associated data value.
         Ok(self.data.clone())
     }
 
     // https://w3c.github.io/trusted-types/dist/spec/#dom-trustedhtml-tojson
-    pub(crate) fn to_json(&self, cx: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn to_json(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         // 1. return the associated data value.
         self.to_string(cx)
     }

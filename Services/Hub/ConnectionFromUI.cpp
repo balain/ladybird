@@ -18,7 +18,14 @@
 #include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/CrashReportStore.h>
 #include <LibWebView/DefaultBrowser.h>
+#include <LibWebView/ExtensionActions.h>
+#include <LibWebView/ExtensionMenus.h>
+#include <LibWebView/ExtensionPlaces.h>
+#include <LibWebView/ExtensionPopup.h>
+#include <LibWebView/ExtensionRegistry.h>
+#include <LibWebView/ExtensionTabs.h>
 #include <LibWebView/GamepadManager.h>
+#include <LibWebView/PageHost.h>
 #include <LibWebView/PageTranslation.h>
 #include <LibWebView/ProcessSnapshot.h>
 #include <LibWebView/ReportSubmission.h>
@@ -27,6 +34,7 @@
 #include <LibWebView/TabPerformanceMonitor.h>
 #include <LibWebView/UpdateCheck.h>
 #include <LibWebView/WebCompatReport.h>
+#include <LibWebView/WebContentPage.h>
 #include <LibWebView/WebUI/ApplicationWebUI.h>
 
 namespace Hub {
@@ -38,10 +46,26 @@ ConnectionFromUI::ConnectionFromUI(NonnullOwnPtr<IPC::Transport> transport)
 {
     s_the = this;
 
+    WebView::ExtensionTabs::set_ui_window_request_handler([this](WebView::WindowRequest const& request) {
+        async_window_request(request);
+    });
+    WebView::ExtensionPlaces::set_ui_history_search_handler([this](WebView::ExtensionHistorySearch const& search) {
+        async_extension_history_search(search);
+    });
+    WebView::ExtensionPlaces::set_ui_bookmarks_handler([this](u64 request_id) {
+        async_extension_bookmarks_read(request_id);
+    });
+    WebView::ExtensionPlaces::set_ui_sessions_handler([this](u64 request_id, bool restore, Optional<u64> closed_tab_id) {
+        async_extension_sessions_request(request_id, restore, closed_tab_id);
+    });
+
     // NB: The UI reads the gamepads.
     WebView::GamepadManager::the().set_source(make<GamepadSourceInUI>());
     Application::settings().on_persist = [this](JsonValue const& settings) {
         async_settings_changed(settings.serialized().to_byte_string(), m_last_applied_settings_change_id);
+    };
+    Application::settings().on_private_host_settings_forgotten = [this] {
+        async_private_host_settings_forgotten();
     };
     WebView::ApplicationWebUI::set_callbacks({
         .on_open = [this](u64 id, String const& host, WebView::IsPrivate is_private) { async_web_ui_opened(id, host, is_private); },
@@ -59,9 +83,14 @@ ConnectionFromUI::~ConnectionFromUI()
 {
     WebView::ApplicationWebUI::set_callbacks({});
     Application::settings().on_persist = nullptr;
+    Application::settings().on_private_host_settings_forgotten = nullptr;
     auto& browser_process = Application::the().browser_process();
     browser_process.on_new_tab = nullptr;
     browser_process.on_new_window = nullptr;
+    WebView::ExtensionTabs::set_ui_window_request_handler({});
+    WebView::ExtensionPlaces::set_ui_history_search_handler({});
+    WebView::ExtensionPlaces::set_ui_bookmarks_handler({});
+    WebView::ExtensionPlaces::set_ui_sessions_handler({});
     s_the = nullptr;
 }
 
@@ -112,25 +141,25 @@ static void enqueue_input_from_ui(View& view, u64 input_id, EventType event)
 
 void ConnectionFromUI::view_enqueue_key_event(u64 view_id, u64 input_id, Web::KeyEvent event)
 {
-    if (auto* view = find_view(view_id))
+    if (auto* view = find_view_accepting_input(view_id))
         enqueue_input_from_ui(*view, input_id, move(event));
 }
 
 void ConnectionFromUI::view_enqueue_mouse_event(u64 view_id, u64 input_id, Web::MouseEvent event)
 {
-    if (auto* view = find_view(view_id))
+    if (auto* view = find_view_accepting_input(view_id))
         enqueue_input_from_ui(*view, input_id, move(event));
 }
 
 void ConnectionFromUI::view_enqueue_drag_event(u64 view_id, u64 input_id, Web::DragEvent event)
 {
-    if (auto* view = find_view(view_id))
+    if (auto* view = find_view_accepting_input(view_id))
         enqueue_input_from_ui(*view, input_id, move(event));
 }
 
 void ConnectionFromUI::view_enqueue_pinch_event(u64 view_id, Web::PinchEvent event)
 {
-    if (auto* view = find_view(view_id)) {
+    if (auto* view = find_view_accepting_input(view_id)) {
         view->enqueue_input_event(move(event));
         view->push_state_to_ui();
     }
@@ -145,6 +174,11 @@ void ConnectionFromUI::release_backing_store(u64 page_id, i32 bitmap_id)
         return;
     if (auto* page = client->page(id))
         page->release_presented_bitmap(bitmap_id);
+}
+
+void ConnectionFromUI::did_refresh_display(u64 display_id, MonotonicTime refresh_time, AK::Duration refresh_interval)
+{
+    WebView::Application::the().notify_compositor_display_refreshed(display_id, refresh_time, refresh_interval);
 }
 
 void ConnectionFromUI::view_answer(u64 view_id, u64 answer_id, bool answer)
@@ -180,6 +214,51 @@ void ConnectionFromUI::active_view_changed(Optional<u64> view_id)
     Application::the().set_active_view(view_id);
 }
 
+void ConnectionFromUI::window_did_report(WebView::WindowReport report)
+{
+    (void)WebView::ExtensionTabs::window_did_report(report);
+}
+
+void ConnectionFromUI::window_request_done(u64 request_id, Optional<String> error, Optional<u64> window_key)
+{
+    WebView::ExtensionTabs::window_request_done(request_id, move(error), window_key);
+}
+
+void ConnectionFromUI::extension_history_search_done(u64 search_id, Vector<WebView::ExtensionHistoryPage> pages)
+{
+    WebView::ExtensionPlaces::history_search_done(search_id, pages);
+}
+
+void ConnectionFromUI::extension_closed_tabs_read(u64 request_id, String closed_tabs_json)
+{
+    WebView::ExtensionPlaces::closed_tabs_read(request_id, closed_tabs_json);
+}
+
+void ConnectionFromUI::extension_closed_tab_restored(u64 request_id, Optional<String> error, u64 tab_id)
+{
+    WebView::ExtensionPlaces::closed_tab_restored(request_id, error, tab_id);
+}
+
+void ConnectionFromUI::closed_tabs_changed()
+{
+    WebView::ExtensionPlaces::closed_tabs_changed();
+}
+
+void ConnectionFromUI::history_page_visited(WebView::ExtensionHistoryPage page)
+{
+    WebView::ExtensionPlaces::history_page_visited(page);
+}
+
+void ConnectionFromUI::history_pages_removed(bool all_history, Vector<String> urls)
+{
+    WebView::ExtensionPlaces::history_pages_removed(all_history, urls);
+}
+
+void ConnectionFromUI::extension_bookmarks_read(u64 request_id, String items_json)
+{
+    WebView::ExtensionPlaces::bookmarks_read(request_id, items_json);
+}
+
 void ConnectionFromUI::answer_clipboard_text(u64 request_id, Utf16String text)
 {
     Application::the().did_read_clipboard_text(request_id, move(text));
@@ -207,7 +286,7 @@ static DownloadState state_of_download(WebView::FileDownloader::Download const& 
     state.total_size = download.total_size;
     state.error = download.error;
     state.can_resume = download.can_resume;
-    state.connection_count = download.connection_count;
+    state.can_retry = download.can_retry;
     state.bytes_per_second = download.bytes_per_second;
     state.is_waiting_to_retry = download.is_waiting_to_retry;
     state.created_time = download.created_time;
@@ -253,9 +332,19 @@ void ConnectionFromUI::resume_download(u64 id)
     Application::the().file_downloader().resume_download(id);
 }
 
+void ConnectionFromUI::retry_download(u64 id)
+{
+    Application::the().file_downloader().retry_download(id);
+}
+
+void ConnectionFromUI::remove_inactive_download(u64 id)
+{
+    Application::the().file_downloader().remove_inactive_download(id);
+}
+
 void ConnectionFromUI::prune_inactive_downloads(WebView::IsPrivate is_private)
 {
-    (void)Application::the().file_downloader().prune_inactive_downloads(is_private);
+    Application::the().file_downloader().prune_inactive_downloads(is_private);
 }
 
 void ConnectionFromUI::pause_active_downloads()
@@ -266,6 +355,76 @@ void ConnectionFromUI::pause_active_downloads()
 void ConnectionFromUI::cancel_unresumable_downloads()
 {
     Application::the().file_downloader().cancel_unresumable_downloads();
+}
+
+void ConnectionFromUI::set_extension_pinned(String extension_id, bool pinned)
+{
+    Application::the().set_extension_pinned(extension_id, pinned);
+}
+
+void ConnectionFromUI::extension_sidebar_opened(u64 view_id)
+{
+    Application::the().extension_sidebar_opened(view_id);
+}
+
+void ConnectionFromUI::extension_action_clicked(u64 owner_view_id, String extension_id, bool sidebar)
+{
+    // NB: The UI shows the toolbar buttons of extensions in the windows of tabs.
+    auto* view = find_view(owner_view_id);
+    if (!view || !view->is_tab()) {
+        dbgln("Hub: The popup of an extension can only open for a tab, which the view {} is not", owner_view_id);
+        return;
+    }
+    if (auto result = sidebar ? WebView::ExtensionActions::toggle_sidebar(*view, extension_id) : WebView::ExtensionActions::click(*view, extension_id); result.is_error())
+        dbgln("Hub: Unable to run the toolbar button of the extension {}: {}", extension_id, result.error());
+}
+
+Messages::HubServer::ExtensionButtonMenuItemsResponse ConnectionFromUI::extension_button_menu_items(u64 owner_view_id, String extension_id)
+{
+    auto* view = find_view(owner_view_id);
+    if (!view || !view->is_tab())
+        return Vector<WebView::ExtensionMenu> {};
+    return WebView::ExtensionMenus::button_menu_for(*view, extension_id);
+}
+
+void ConnectionFromUI::open_extension_options_page(u64 owner_view_id, String extension_id)
+{
+    auto* view = find_view(owner_view_id);
+    if (!view || !view->is_tab())
+        return;
+    if (auto result = WebView::ExtensionActions::open_options_page(*view, extension_id); result.is_error())
+        dbgln("Hub: Unable to open the options page of the extension {}: {}", extension_id, result.error());
+}
+
+// The popup takes input once the user sees it, so that no input meant for what was there before lands on it as it
+// appears. As it resizes, it is the extension's page that changes, which the user already sees.
+void ConnectionFromUI::extension_popup_did_show(u64 view_id)
+{
+    if (auto* popup = Application::the().extension_popup_with_view(view_id))
+        popup->view().set_accepts_input(true);
+}
+
+void ConnectionFromUI::extension_popup_dismissed(u64 view_id)
+{
+    if (auto* popup = Application::the().extension_popup_with_view(view_id))
+        Application::the().close_extension_popup(popup->owner_view_id());
+}
+
+// NB: The path is one that the user picked in the UI's file dialog. The Hub copies the package into the profile and
+//     judges that copy, so nothing is installed that the user did not see the prompt of.
+void ConnectionFromUI::install_extension_from_file(ByteString path)
+{
+    Application::the().begin_extension_install(path);
+}
+
+void ConnectionFromUI::answer_extension_install(u64 request_id, bool accepted)
+{
+    Application::the().answer_extension_install(request_id, accepted);
+}
+
+void ConnectionFromUI::answer_extension_permission_prompt(u64 request_id, bool accepted)
+{
+    Application::the().answer_extension_permission_prompt(request_id, accepted);
 }
 
 void ConnectionFromUI::pip_did_resize(u64 view_id, Gfx::IntSize size)
@@ -454,6 +613,8 @@ void ConnectionFromUI::view_load_navigation(u64 view_id, Web::HTML::PreparedNavi
 {
     if (auto* view = find_view(view_id))
         view->load(move(navigation));
+    else
+        WebView::WebContentPage::release_held_source_of_navigation(navigation.navigation_id);
 }
 
 void ConnectionFromUI::view_open_navigation_in_new_tab(u64 view_id, Web::HTML::PreparedNavigationDescriptor navigation, Web::HTML::ActivateTab activate_tab)
@@ -663,6 +824,7 @@ Messages::HubServer::CreateViewResponse ConnectionFromUI::create_view(Hub::NewVi
         .system_theme = move(request.system_theme),
         .screen_rects = move(request.screen_rects),
         .owner_view_id = request.owner_view_id,
+        .page_host_id = request.page_host_id,
         .websites_prefer_dark = request.websites_prefer_dark,
         .is_tab = request.is_tab,
     });
@@ -937,11 +1099,6 @@ void ConnectionFromUI::reset_private_browsing_session()
     Application::the().reset_private_browsing_session();
 }
 
-void ConnectionFromUI::notify_compositor_gpu_presentation_unavailable()
-{
-    Application::the().notify_compositor_gpu_presentation_unavailable();
-}
-
 void ConnectionFromUI::ui_info_changed(Hub::UIInfo info)
 {
     Application::the().set_ui_info(move(info));
@@ -1032,6 +1189,11 @@ void ConnectionFromUI::forget_state_of_discarded_tab(u64 discarded_tab_state_id)
     WebView::ViewImplementation::forget_state_of_discarded_tab(discarded_tab_state_id);
 }
 
+void ConnectionFromUI::release_held_source_of_navigation(Utf16String navigation_id)
+{
+    WebView::WebContentPage::release_held_source_of_navigation(navigation_id);
+}
+
 Messages::HubServer::ViewHistoryStepAtDeltaResponse ConnectionFromUI::view_history_step_at_delta(u64 view_id, i32 delta)
 {
     auto* view = find_view(view_id);
@@ -1047,7 +1209,7 @@ Messages::HubServer::ViewHistoryStepAtDeltaResponse ConnectionFromUI::view_histo
 
 Messages::HubServer::ViewLookUpSelectedTextAtResponse ConnectionFromUI::view_look_up_selected_text_at(u64 view_id, Gfx::IntPoint position)
 {
-    auto* view = find_view(view_id);
+    auto* view = find_view_accepting_input(view_id);
     return view && view->look_up_selected_text_at(position);
 }
 
@@ -1058,6 +1220,14 @@ Messages::HubServer::ViewPageDescriptionResponse ConnectionFromUI::view_page_des
         return { URL::URL {}, String {}, Gfx::IntSize {}, 1.0, 1.0 };
     auto page = WebView::WebCompatReport::describe_page(*view);
     return { move(page.url), move(page.user_agent), page.viewport_size, page.device_pixel_ratio, page.zoom_level };
+}
+
+void ConnectionFromUI::set_private_force_dark_for_host(String host, Optional<bool> enabled)
+{
+    if (enabled.has_value())
+        Application::settings().set_force_dark_for_host(host, *enabled, WebView::IsPrivate::Yes);
+    else
+        Application::settings().reset_private_force_dark_for_host(host);
 }
 
 void ConnectionFromUI::update_settings(u64 change_id, ByteString changes_json)
@@ -1112,10 +1282,20 @@ View* ConnectionFromUI::find_view(u64 view_id)
     return static_cast<View*>(&view.value());
 }
 
-void ConnectionFromUI::view_load(u64 view_id, URL::URL url, Web::Bindings::NavigationHistoryBehavior history_behavior)
+View* ConnectionFromUI::find_view_accepting_input(u64 view_id)
+{
+    auto* view = find_view(view_id);
+    if (!view || !view->accepts_input())
+        return nullptr;
+    return view;
+}
+
+void ConnectionFromUI::view_load(u64 view_id, Optional<URL::URL> url, Web::Bindings::NavigationHistoryBehavior history_behavior)
 {
     if (auto* view = find_view(view_id)) {
-        view->load_from_browser_ui(url, history_behavior);
+        if (!url.has_value())
+            url = Application::extension_registry().new_tab_page_url(view->is_private(), Application::settings().new_tab_page_url());
+        view->load_from_browser_ui(*url, history_behavior);
         view->push_state_to_ui();
     }
 }
@@ -1160,10 +1340,68 @@ void ConnectionFromUI::view_set_system_visibility_state(u64 view_id, Web::HTML::
     }
 }
 
-void ConnectionFromUI::view_set_hosts_remote_layer(u64 view_id, bool hosts_remote_layer)
+void ConnectionFromUI::page_host_create(u64 page_host_id)
 {
-    if (auto* view = find_view(view_id))
-        view->set_hosts_remote_layer(hosts_remote_layer);
+    WebView::PageHost::create(page_host_id,
+        {
+            .on_remote_layer_change = [page_host_id](Compositing::RemoteLayerHostHandle host_handle) {
+                if (auto* ui = ConnectionFromUI::the())
+                    ui->async_page_host_set_remote_layer(page_host_id, host_handle); },
+            .on_synchronized_resize_frame_held = [page_host_id](u64 token) {
+                if (auto* ui = ConnectionFromUI::the())
+                    ui->async_page_host_did_hold_synchronized_resize_frame(page_host_id, token); },
+            .on_synchronized_resize_committed = [page_host_id](u64 token) {
+                if (auto* ui = ConnectionFromUI::the())
+                    ui->async_page_host_did_commit_synchronized_resize(page_host_id, token); },
+        });
+}
+
+void ConnectionFromUI::page_host_destroy(u64 page_host_id)
+{
+    WebView::PageHost::destroy(page_host_id);
+}
+
+void ConnectionFromUI::page_host_show_view(u64 page_host_id, Optional<u64> view_id)
+{
+    auto* page_host = WebView::PageHost::find(page_host_id);
+    if (!page_host)
+        return;
+    page_host->show_view(view_id.has_value() ? find_view(*view_id) : nullptr);
+}
+
+void ConnectionFromUI::page_host_begin_synchronized_resize(u64 page_host_id, u64 token)
+{
+    if (auto* page_host = WebView::PageHost::find(page_host_id))
+        page_host->begin_synchronized_resize(token);
+}
+
+// The UI waits for the answer on its main thread, so a page host that is gone answers as well.
+void ConnectionFromUI::page_host_await_synchronized_resize_frame(u64 page_host_id, u64 token, Gfx::IntSize size)
+{
+    if (auto* page_host = WebView::PageHost::find(page_host_id))
+        page_host->await_synchronized_resize_frame(token, size);
+    else
+        async_page_host_did_hold_synchronized_resize_frame(page_host_id, token);
+}
+
+void ConnectionFromUI::page_host_commit_synchronized_resize(u64 page_host_id, u64 token)
+{
+    if (auto* page_host = WebView::PageHost::find(page_host_id))
+        page_host->commit_synchronized_resize(token);
+    else
+        async_page_host_did_commit_synchronized_resize(page_host_id, token);
+}
+
+void ConnectionFromUI::view_set_page_host(u64 view_id, Optional<u64> page_host_id)
+{
+    auto* view = find_view(view_id);
+    if (!view)
+        return;
+    auto* page_host = page_host_id.has_value() ? WebView::PageHost::find(*page_host_id) : nullptr;
+    if (page_host)
+        page_host->add_view(*view);
+    else if (auto* current_page_host = view->page_host())
+        current_page_host->remove_view(*view);
 }
 
 void ConnectionFromUI::view_set_wants_frame_notifications(u64 view_id, bool wants_frame_notifications)
@@ -1183,29 +1421,6 @@ void ConnectionFromUI::view_take_frame_snapshot(u64 view_id, u64 request_id)
         if (auto* ui = ConnectionFromUI::the())
             ui->async_view_did_take_frame_snapshot(view_id, request_id, move(snapshot));
     });
-}
-
-void ConnectionFromUI::view_begin_synchronized_resize(u64 view_id, u64 token)
-{
-    if (auto* view = find_view(view_id))
-        view->begin_synchronized_resize(token);
-}
-
-// The UI waits for the answer on its main thread, so a view that is gone answers as well.
-void ConnectionFromUI::view_await_synchronized_resize_frame(u64 view_id, u64 token, Gfx::IntSize size)
-{
-    if (auto* view = find_view(view_id))
-        view->await_synchronized_resize_frame(token, size);
-    else
-        async_view_did_hold_synchronized_resize_frame(view_id, token);
-}
-
-void ConnectionFromUI::view_commit_synchronized_resize(u64 view_id, u64 token)
-{
-    if (auto* view = find_view(view_id))
-        view->commit_synchronized_resize(token);
-    else
-        async_view_did_commit_synchronized_resize(view_id, token);
 }
 
 void ConnectionFromUI::view_set_pinned(u64 view_id, bool pinned)
@@ -1270,35 +1485,37 @@ void ConnectionFromUI::view_reload(u64 view_id, WebView::BypassCache bypass_cach
 
 void ConnectionFromUI::view_undo(u64 view_id)
 {
-    if (auto* view = find_view(view_id))
+    if (auto* view = find_view_accepting_input(view_id))
         view->undo();
 }
 
 void ConnectionFromUI::view_redo(u64 view_id)
 {
-    if (auto* view = find_view(view_id))
+    if (auto* view = find_view_accepting_input(view_id))
         view->redo();
+}
+
+void ConnectionFromUI::view_copy_selection(u64 view_id)
+{
+    if (auto* view = find_view_accepting_input(view_id))
+        view->copy_selection();
 }
 
 void ConnectionFromUI::view_cut_selection(u64 view_id)
 {
-    if (auto* view = find_view(view_id)) {
-        view->cut_selected_text()->when_resolved([](auto& text) {
-            if (!text.is_empty())
-                Application::the().insert_clipboard_entry({ "text/plain"_string, text });
-        });
-    }
+    if (auto* view = find_view_accepting_input(view_id))
+        view->cut_selection();
 }
 
 void ConnectionFromUI::view_paste(u64 view_id, Web::Clipboard::PasteMode paste_mode)
 {
-    if (auto* view = find_view(view_id))
+    if (auto* view = find_view_accepting_input(view_id))
         view->paste_from_clipboard(paste_mode);
 }
 
 void ConnectionFromUI::view_select_all(u64 view_id)
 {
-    if (auto* view = find_view(view_id))
+    if (auto* view = find_view_accepting_input(view_id))
         view->select_all();
 }
 
@@ -1352,7 +1569,7 @@ void ConnectionFromUI::view_inspect_context_menu_element(u64 view_id)
 
 void ConnectionFromUI::view_replace_context_menu_misspelling(u64 view_id, Utf16String replacement)
 {
-    if (auto* view = find_view(view_id))
+    if (auto* view = find_view_accepting_input(view_id))
         view->replace_context_menu_misspelling(replacement);
 }
 
@@ -1370,13 +1587,25 @@ void ConnectionFromUI::view_learn_misspelling(u64 view_id, Utf16String word)
 
 void ConnectionFromUI::view_do_context_menu_media_action(u64 view_id, WebView::ContextMenuMediaAction action)
 {
-    if (auto* view = find_view(view_id))
+    if (auto* view = find_view_accepting_input(view_id))
         view->do_context_menu_media_action(action);
+}
+
+void ConnectionFromUI::view_copy_context_menu_image(u64 view_id)
+{
+    if (auto* view = find_view_accepting_input(view_id))
+        view->copy_context_menu_image();
+}
+
+void ConnectionFromUI::view_click_extension_menu_item(u64 view_id, u64 item_id, u32 modifiers)
+{
+    if (auto* view = find_view_accepting_input(view_id))
+        WebView::ExtensionMenus::click(*view, item_id, modifiers);
 }
 
 void ConnectionFromUI::view_set_context_menu_media_playback_rate(u64 view_id, double playback_rate)
 {
-    if (auto* view = find_view(view_id))
+    if (auto* view = find_view_accepting_input(view_id))
         view->set_context_menu_media_playback_rate(playback_rate);
 }
 
@@ -1506,10 +1735,10 @@ void ConnectionFromUI::view_request_accessibility_tree(u64 view_id)
     }
 }
 
-void ConnectionFromUI::view_perform_accessibility_action(u64 view_id, i64 node_id, String action, Optional<double> value)
+void ConnectionFromUI::view_perform_accessibility_action(u64 view_id, i64 node_id, String action, WebView::AccessibilityActionValue value)
 {
-    if (auto* view = find_view(view_id)) {
-        view->perform_accessibility_action(node_id, action, value);
+    if (auto* view = find_view_accepting_input(view_id)) {
+        view->perform_accessibility_action(node_id, move(action), move(value));
         view->push_state_to_ui();
     }
 }
@@ -1594,17 +1823,17 @@ void ConnectionFromUI::view_date_picker_closed(u64 view_id, Optional<Utf16String
     }
 }
 
-void ConnectionFromUI::view_select_dropdown_closed(u64 view_id, Optional<u32> selected_item_id)
+void ConnectionFromUI::view_select_dropdown_closed(u64 view_id, u64 request_id, Optional<u32> selected_item_id)
 {
     if (auto* view = find_view(view_id)) {
-        view->select_dropdown_closed(selected_item_id);
+        view->select_dropdown_closed(request_id, selected_item_id);
         view->push_state_to_ui();
     }
 }
 
 void ConnectionFromUI::view_set_marked_text_from_input_method(u64 view_id, Utf16String text)
 {
-    if (auto* view = find_view(view_id)) {
+    if (auto* view = find_view_accepting_input(view_id)) {
         view->set_marked_text_from_input_method(text);
         view->push_state_to_ui();
     }
@@ -1612,7 +1841,7 @@ void ConnectionFromUI::view_set_marked_text_from_input_method(u64 view_id, Utf16
 
 void ConnectionFromUI::view_commit_text_from_input_method(u64 view_id, Utf16String text, i32 replacement_start, i32 replacement_length)
 {
-    if (auto* view = find_view(view_id)) {
+    if (auto* view = find_view_accepting_input(view_id)) {
         view->commit_text_from_input_method(text, replacement_start, replacement_length);
         view->push_state_to_ui();
     }
@@ -1646,6 +1875,18 @@ void ConnectionFromUI::view_deny_fullscreen_window(u64 view_id)
 {
     if (auto* view = find_view(view_id))
         view->deny_fullscreen_window();
+}
+
+void ConnectionFromUI::view_exit_pointer_lock(u64 view_id)
+{
+    if (auto* view = find_view(view_id))
+        view->exit_pointer_lock();
+}
+
+void ConnectionFromUI::view_did_capture_pointer(u64 view_id)
+{
+    if (auto* view = find_view(view_id))
+        view->did_capture_pointer();
 }
 
 void ConnectionFromUI::view_exit_fullscreen(u64 view_id)

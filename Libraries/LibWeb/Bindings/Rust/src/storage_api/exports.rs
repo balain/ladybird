@@ -13,14 +13,12 @@ use core::ptr::NonNull;
 use std::rc::Rc;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Realm, Vm};
+use libjs_rust::api::Vm;
 
 use super::storage_area_mirror::{
     RemoteChanges, Requester, StorageAreaConnection, StorageAreaMirror, StorageAreaMirrorClient, StorageEndpointType,
     set_storage_area_mirror_client,
 };
-use super::storage_manager::StorageManager;
-use crate::bindings::interface::cell_into_abi;
 use crate::html::storage::{StorageType, dispatch_storage_events};
 
 unsafe extern "C" {
@@ -47,14 +45,6 @@ unsafe extern "C" {
         document_url: ak::Span<'_, u8>,
     );
     fn web_storage_api_storage_area_mirror_client_clear(client: *mut c_void, id: u64, document_url: ak::Span<'_, u8>);
-}
-
-/// A new StorageManager in the realm, the StorageManager object of the realm's settings object.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_storage_api_create_storage_manager(realm: Gc<Realm>) -> *mut c_void {
-    // SAFETY: The caller passes a live realm.
-    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
-    cell_into_abi(StorageManager::create(vm, realm))
 }
 
 /// The StorageAPI::StorageAreaMirrorClient that LibWeb's C++ code connects the mirrors to.
@@ -242,6 +232,13 @@ pub unsafe extern "C" fn web_rust_storage_api_storage_area_did_refuse_write(
     // SAFETY: The caller hands over the strings.
     let (keys, values) = unsafe { (adopt_strings(keys, count), adopt_strings(values, count)) };
     dispatch(vm, StorageAreaMirror::did_refuse_write(id, keys, values));
+}
+
+/// The owner could neither apply the oldest write it hasn't answered nor read its map.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_storage_api_storage_area_did_fail_write(id: u64) {
+    let vm = Vm::of_this_thread();
+    dispatch(vm, StorageAreaMirror::did_fail_write(id));
 }
 
 /// The owner's map is now the keys and the values, raw AK::Utf16Strings that C++ hands over.

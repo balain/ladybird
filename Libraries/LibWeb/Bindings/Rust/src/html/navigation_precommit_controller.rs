@@ -9,11 +9,12 @@
 
 use libjs_rust::api::{Trace, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::callback::PromiseCallbackFunction;
 use crate::bindings::conversions::UsvString;
 use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::html::navigate_event::{InterceptionState, NavigateEvent, dom_exception};
 use crate::html::navigation::{
     NavigationHistoryBehavior, NavigationNavigateOptions, can_have_its_url_rewritten, navigation_of_window,
@@ -38,7 +39,7 @@ impl NavigationPrecommitController {
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-navigationprecommitcontroller-redirect
     pub(crate) fn redirect(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         url: UsvString,
         options: NavigationNavigateOptions,
     ) -> WebIdlResult<()> {
@@ -102,7 +103,7 @@ impl NavigationPrecommitController {
         if let Some(state) = options.state {
             // 1. Let serializedState be the result of calling StructuredSerializeForStorage(options["state"]). This may
             //    throw an exception.
-            let serialized_state = structured_serialize_session_history_state(cx, state)?;
+            let serialized_state = structured_serialize_session_history_state(cx, state.raw())?;
 
             // 2. Set this's event's destination's state to serializedState.
             event.destination_object().set_state(serialized_state.clone());
@@ -126,7 +127,11 @@ impl NavigationPrecommitController {
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-navigationprecommitcontroller-addhandler
-    pub(crate) fn add_handler(&self, cx: &mut CallContext, handler: PromiseCallbackFunction) -> WebIdlResult<()> {
+    pub(crate) fn add_handler(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        handler: PromiseCallbackFunction,
+    ) -> WebIdlResult<()> {
         let event = self.event;
 
         // 1. Assert: this's event's interception state is not "none".

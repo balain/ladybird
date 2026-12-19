@@ -1,0 +1,10 @@
+main world first, then a function of the extension: different namespaces: true
+  namespace of the extension: true
+  main world again: true
+  object of the main realm: false
+a function of the extension first, then the main world: different namespaces: true
+  namespace of the extension: true
+  the function of the extension again: true
+the extension calls a function of the main world: namespace of the main world: true
+  not that of the extension: true
+  object of the main realm: true

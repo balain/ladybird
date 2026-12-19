@@ -22,8 +22,6 @@ pub(crate) mod instance;
 pub(crate) mod memory;
 pub(crate) mod module;
 pub(crate) mod module_record;
-// idl_files.cmake leaves Suspending.idl out for Windows, see WebAssembly::initialize().
-#[cfg(not(windows))]
 pub(crate) mod suspending;
 pub(crate) mod table;
 pub(crate) mod tag;
@@ -41,93 +39,37 @@ mod promise_integration;
 mod values;
 
 use core::cell::{Cell, OnceCell, RefCell, UnsafeCell};
-use core::ffi::{c_char, c_void};
+use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use libgc_api::ForeignCellRoot;
 use libjs_rust::api::{
-    CellRoot, EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ErrorType, Gc, GcWeak, Realm, Throw,
-    ThrowCompletionOr, Trace, Value, Visitor, Vm,
+    CellRoot, EmbedderCell, ErrorKind, ErrorType, Gc, GcWeak, Object, Realm, Throw, ThrowCompletionOr, Trace, Value,
+    Visitor, Vm,
 };
 use libwasm_engine::Module as CoreModule;
 use libwasm_engine::runtime::entity::{Entity, Handle};
-use libwasm_engine::runtime::heap::{CellTypeInfo, GcInterface, GcLayout, PrimitiveStorageLayout};
-use libwasm_engine::runtime::{InstantiationError, Store, TagAddress, Trap, Value as WasmValue};
-use libwasm_engine::types::{FuncType, ValType};
-use smallvec::SmallVec;
+use libwasm_engine::runtime::{InstantiationError, Store, TagAddress, Trap};
+use libwasm_engine::types::FuncType;
 
 use crate::bindings::conversions::BufferSource;
 use crate::bindings::interface::{Interface, Ref, Wrapped, implementation_if_wrapper};
-use crate::content_security_policy::blocking_algorithms::ensure_csp_does_not_block_wasm_byte_compilation;
+use crate::content_security_policy::blocking_algorithms::{
+    ensure_csp_does_not_block_wasm_byte_compilation, policies_of_global_govern_compilation_in,
+};
 use crate::web_assembly::errors::{WebAssemblyError, throw_webassembly_error};
 use crate::web_assembly::exception::Exception;
+use crate::web_assembly::exported_function::exported_function_address;
+use crate::web_assembly::gc_object::exported_gc_object_address;
 use crate::web_assembly::memory::{Memory, refresh_the_memory_buffer};
 use crate::web_assembly::promise_integration::PromisingCall;
 use crate::web_assembly::values::{EXTERNREF, ExternValueBox, to_js_value};
 
 // https://webassembly.github.io/spec/js-api/#page-size
 pub(crate) const PAGE_SIZE: u64 = 65536;
-
-unsafe extern "C" {
-    // The functions of Libraries/LibGC/CAPI.h that the engine uses, with the types of its GcInterface.
-    fn gc_get_layout(layout: *mut GcLayout, layout_size: usize);
-    fn gc_allocator_create(
-        type_info: *const CellTypeInfo,
-        name: *const c_char,
-        name_length: usize,
-        foreign_type: *const c_void,
-    ) -> *mut c_void;
-    fn gc_allocator_set_traced_on_owner_thread_only(allocator: *mut c_void);
-    fn gc_heap_allocate_cell(heap: *mut c_void, allocator: *mut c_void) -> *mut c_void;
-    fn gc_heap_defer_gc(heap: *mut c_void);
-    fn gc_heap_undefer_gc(heap: *mut c_void);
-    fn gc_heap_collect_garbage(heap: *mut c_void, collection_type: i32, print_report: bool);
-    fn gc_heap_did_allocate_external_memory(heap: *mut c_void, size: usize);
-    fn gc_root_create(cell: *mut c_void) -> *mut c_void;
-    fn gc_root_destroy(root: *mut c_void);
-    pub(crate) fn gc_visitor_visit_cell(visitor: *mut c_void, cell: *mut c_void);
-    fn gc_visitor_visit_conservatively(visitor: *mut c_void, heap: *const c_void, words: *const usize, count: usize);
-    fn gc_primitive_storage_reserve(
-        size: usize,
-        capacity: usize,
-        zero_fill: bool,
-        guard_size: usize,
-        out_handle: *mut u64,
-        out_layout: *mut PrimitiveStorageLayout,
-    ) -> bool;
-    fn gc_primitive_storage_resize(
-        handle: u64,
-        new_size: usize,
-        zero_fill: bool,
-        out_layout: *mut PrimitiveStorageLayout,
-    ) -> bool;
-    fn gc_primitive_storage_free(handle: u64);
-    fn gc_primitive_storage_data(handle: u64) -> *mut u8;
-}
-
-fn gc_interface(heap: *mut c_void) -> GcInterface {
-    GcInterface {
-        heap,
-        gc_get_layout,
-        gc_allocator_create,
-        gc_allocator_set_traced_on_owner_thread_only,
-        gc_heap_allocate_cell,
-        gc_heap_defer_gc,
-        gc_heap_undefer_gc,
-        gc_heap_collect_garbage,
-        gc_heap_did_allocate_external_memory,
-        gc_root_create,
-        gc_root_destroy,
-        gc_visitor_visit_cell,
-        gc_visitor_visit_conservatively,
-        gc_primitive_storage_reserve,
-        gc_primitive_storage_resize,
-        gc_primitive_storage_free,
-        gc_primitive_storage_data,
-    }
-}
 
 /// An entity of the store, which keeps its cell alive where it is traced.
 pub(crate) struct EntityRef<T>(pub(crate) Handle<T>);
@@ -150,11 +92,9 @@ unsafe impl<T: Entity + 'static> Trace for EntityRef<T> {
 impl<T: Entity + 'static> EntityRef<T> {
     /// Visits the cell by value: the handle is not a slot the collector could rewrite.
     pub(crate) fn visit(&self, visitor: &mut Visitor<'_>) {
-        let Some(raw) = visitor.as_raw() else {
-            return;
-        };
-        // SAFETY: The visitor is live while it traces, and the cell is a cell of its heap.
-        unsafe { gc_visitor_visit_cell(raw.as_ptr().cast(), self.0.cell().cast()) };
+        let cell = NonNull::new(self.0.cell().cast()).expect("an entity has a cell");
+        // SAFETY: The entity lives, so its cell is a live cell of the heap.
+        unsafe { visitor.visit_foreign_cell(cell) };
     }
 }
 
@@ -166,88 +106,9 @@ pub(crate) struct CellReference(pub(crate) u64);
 // SAFETY: The reference is the address of its cell, which this visits.
 unsafe impl Trace for CellReference {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        let Some(raw) = visitor.as_raw() else {
-            return;
-        };
-        // SAFETY: The visitor is live while it traces, and the reference is the address of a cell of its heap.
-        unsafe { gc_visitor_visit_cell(raw.as_ptr().cast(), self.0 as *mut c_void) };
-    }
-}
-
-/// How many values a WasmValues holds in its cell before it moves them to memory of their own.
-const INLINE_WASM_VALUES: usize = 4;
-
-/// How the collector follows each of some values, as the store's trace_of() says.
-pub(crate) type WasmValueTraces = SmallVec<[u8; INLINE_WASM_VALUES]>;
-
-/// Values of the store, which may be references that keep cells alive where they are traced. Each is traced as the type
-/// it was made for says, which a function reference needs, as it points into its function's cell. They live in a cell of
-/// their own, which a Gc in a local keeps alive. As allocating the cell can collect garbage, it is allocated empty,
-/// before there are values for it to keep alive.
-/// NB: Calls between JavaScript and WebAssembly that pass references make such cells, and the collector counts only the
-///     bytes of cells towards the next collection. Keeping the few values of a call in the cell makes the collector see
-///     what the call allocated, which it would not if they were in memory of their own.
-pub(crate) struct WasmValues {
-    values: RefCell<SmallVec<[WasmValue; INLINE_WASM_VALUES]>>,
-    traces: RefCell<WasmValueTraces>,
-}
-
-static WASM_VALUES_CLASS: EmbedderClass<WasmValues> = EmbedderClass::new("WasmValues");
-
-impl EmbedderValue for WasmValues {
-    const CLASS: &'static EmbedderClass<Self> = &WASM_VALUES_CLASS;
-}
-
-impl WasmValues {
-    pub(crate) fn allocate(vm: &Vm) -> Gc<EmbedderCell<WasmValues>> {
-        WASM_VALUES_CLASS.allocate(vm, |_| WasmValues {
-            values: RefCell::default(),
-            traces: RefCell::default(),
-        })
-    }
-
-    /// How the collector follows values of `types`, for push().
-    pub(crate) fn traces_of(vm: &Vm, types: &[ValType]) -> WasmValueTraces {
-        let store = Agent::the(vm).store();
-        types.iter().map(|&ty| store.trace_of(ty)).collect()
-    }
-
-    /// Appends a value, which the collector follows as `trace` says.
-    pub(crate) fn push(&self, value: WasmValue, trace: u8) {
-        self.values.borrow_mut().push(value);
-        self.traces.borrow_mut().push(trace);
-    }
-
-    /// Replaces the values with ones of the types `types`.
-    pub(crate) fn set(&self, vm: &Vm, values: Vec<WasmValue>, types: &[ValType]) {
-        *self.traces.borrow_mut() = Self::traces_of(vm, types);
-        *self.values.borrow_mut() = SmallVec::from_vec(values);
-    }
-
-    pub(crate) fn values(&self) -> core::cell::Ref<'_, [WasmValue]> {
-        core::cell::Ref::map(self.values.borrow(), |values| values.as_slice())
-    }
-
-    pub(crate) fn take(&self) -> Vec<WasmValue> {
-        self.traces.take();
-        self.values.take().into_vec()
-    }
-}
-
-// SAFETY: Every reference among the values is traced as the type it was made for says.
-unsafe impl Trace for WasmValues {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        let Some(raw) = visitor.as_raw() else {
-            return;
-        };
-        let wasm_visitor = libwasm_engine::runtime::heap::Visitor::new(raw.as_ptr().cast());
-        let (values, traces) = (self.values.borrow(), self.traces.borrow());
-        debug_assert_eq!(values.len(), traces.len());
-        for (value, &trace) in values.iter().zip(traces.iter()) {
-            if let WasmValue::Ref(bits) = *value {
-                wasm_visitor.visit_value(bits, trace);
-            }
-        }
+        let cell = NonNull::new(self.0 as *mut c_void).expect("a reference is the address of a cell");
+        // SAFETY: The reference is the address of a live cell of the heap.
+        unsafe { visitor.visit_foreign_cell(cell) };
     }
 }
 
@@ -255,12 +116,10 @@ unsafe impl Trace for WasmValues {
 /// cells: the boxes of the host value cache, https://webassembly.github.io/spec/js-api/#host-value-cache
 pub(crate) struct Agent {
     vm: NonNull<Vm>,
-    // NB: The store must not move once it is attached to the heap.
-    store: Box<UnsafeCell<Store>>,
+    store: UnsafeCell<Store>,
     // https://webassembly.github.io/spec/js-api/#javascript-exception-tag
     js_tag: TagAddress,
-    // NB: The root of the tag's cell, which lives as long as the agent.
-    _js_tag_root: NonNull<c_void>,
+    _js_tag_root: ForeignCellRoot,
     // NB: The module whose types are the funcTypes of the builtins, https://webassembly.github.io/spec/js-api/#builtins
     builtin_types_module: OnceCell<CompiledModule>,
     // NB: An entry whose box is gone is stale. Stale entries go once there are as many of them as live ones.
@@ -281,15 +140,11 @@ impl Agent {
         if let Some(agent) = AGENT.get() {
             return agent;
         }
-        let store_cell = Box::new(UnsafeCell::new(Store::with_heap(Some(gc_interface(
-            vm.heap().raw().cast(),
-        )))));
-        // SAFETY: Nothing else has the store yet.
-        let store = unsafe { &mut *store_cell.get() };
-        store.attach_to_heap();
+        // SAFETY: The agent drops its store before its VM and heap go away.
+        let mut store = unsafe { Store::with_heap(vm.heap().raw()) };
 
         // NB: An interrupt of the agent's VM has to stop the store's code too.
-        // SAFETY: The word is in the boxed store, which does not move, and shut_down() clears it before the store goes.
+        // SAFETY: The word is in the store's boxed execution context. shut_down() clears it before the store goes.
         unsafe { vm.set_wasm_stack_limit_word(store.stack_limit_word()) };
         store.agent_waiter = Some(vm.agent_waiter().clone());
 
@@ -300,9 +155,9 @@ impl Agent {
             params: vec![EXTERNREF],
             results: Vec::new(),
         });
-        // NB: The tag lives as long as the agent, which roots its cell.
-        // SAFETY: The cell is a live cell of the heap.
-        let js_tag_root = NonNull::new(unsafe { gc_root_create(js_tag.cell().cast()) }).expect("a root is allocated");
+        let js_tag_cell = NonNull::new(js_tag.cell().cast()).expect("a tag has a cell");
+        // SAFETY: The tag was just allocated, so its cell is live.
+        let js_tag_root = unsafe { ForeignCellRoot::new(js_tag_cell) };
 
         // https://webassembly.github.io/spec/js-api/#memory-objects
         // Whenever memory.grow is executed, refresh the memory buffer of the memory's Memory object, if it has one.
@@ -315,7 +170,7 @@ impl Agent {
 
         let agent: &'static Agent = Box::leak(Box::new(Agent {
             vm: NonNull::from(vm),
-            store: store_cell,
+            store: UnsafeCell::new(store),
             js_tag,
             _js_tag_root: js_tag_root,
             builtin_types_module: OnceCell::new(),
@@ -335,8 +190,6 @@ impl Agent {
         };
         // SAFETY: Null is always allowed.
         unsafe { agent.vm().set_wasm_stack_limit_word(std::ptr::null()) };
-        // SAFETY: The root belongs to the agent, which is going away, and the heap it is in is alive.
-        unsafe { gc_root_destroy(agent._js_tag_root.as_ptr()) };
         // SAFETY: the() leaked this box, and AGENT held the only way to reach the agent.
         drop(unsafe { Box::from_raw(std::ptr::from_ref(agent).cast_mut()) });
     }
@@ -422,6 +275,17 @@ pub(crate) fn set_host_object<T>(cell: *mut u8, object: Gc<T>) {
     unsafe { libwasm_engine::runtime::heap::set_host_object(cell, object.as_ptr().cast()) };
 }
 
+/// Whether the object is an object of WebAssembly that script of another wrapper world must not get: an object of an
+/// interface of it, which is [NotSharedAcrossWorlds], an Exported Function or an Exported GC Object. Script of another
+/// world gets a clone of such an object, which only a WebAssembly.Module and a shared memory have, or null.
+pub(crate) fn is_object_of_webassembly(object: Gc<Object>) -> bool {
+    #[cfg(web_idl_bindings)]
+    if crate::bindings::generated::is_wrapper_of_interface_not_shared_across_worlds(object) {
+        return true;
+    }
+    exported_function_address(object).is_some() || exported_gc_object_address(object).is_some()
+}
+
 /// The object of the interface that the value is the wrapper of, if it is one.
 pub(crate) fn implementation_of_value<T: Interface>(value: Value) -> Option<Ref<T>> {
     if !value.is_object() {
@@ -461,6 +325,11 @@ pub(crate) fn compile_a_webassembly_module(
 
 // https://webassembly.github.io/content-security-policy/js-api/#abstract-opdef-hostensurecancompilewasmbytes
 pub(crate) fn host_ensure_can_compile_wasm_bytes(vm: &Vm, realm: Gc<Realm>) -> ThrowCompletionOr<()> {
+    // NB: See policies_of_global_govern_compilation_in().
+    if !policies_of_global_govern_compilation_in(vm, realm) {
+        return Ok(());
+    }
+
     // 2. Perform EnsureCSPDoesNotBlockWasmByteCompilation(realm)
     // This algorithm does not return a value, but raises a CompileError exception if the operation cannot complete
     // successfully.

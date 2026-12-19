@@ -47,7 +47,9 @@ impl BoxDirtyBits {
     }
 
     pub fn moves_descendants(&self) -> bool {
-        self.contains(VisualContextBoxDirtyKind::MovedWithDescendants)
+        // Descendants of a newly populated box can already have paintable rows.
+        self.contains(VisualContextBoxDirtyKind::NewRow)
+            || self.contains(VisualContextBoxDirtyKind::MovedWithDescendants)
             || self.contains(VisualContextBoxDirtyKind::ContainingBlockChanged)
     }
 
@@ -72,7 +74,8 @@ impl BoxDirtyBits {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemovedBoxBlocks {
     pub slot: NodeSlotId,
-    pub node_handles: BoxVisualContextNodeHandles,
+    /// The nodes the box appended, as its row held them; `None` for a box that appended no node.
+    pub node_handles: Option<std::sync::Arc<BoxVisualContextNodeHandles>>,
     pub former_paint_parent: NodeSlotId,
 }
 
@@ -157,6 +160,7 @@ mod tests {
         assert!(bits.moves_descendants());
         assert!(!bits.is_value_only());
         assert!(dirty.boxes[&slot(3, 2)].contains(VisualContextBoxDirtyKind::NewRow));
+        assert!(dirty.boxes[&slot(3, 2)].moves_descendants());
         assert!(!dirty.is_value_only());
     }
 
@@ -168,7 +172,7 @@ mod tests {
         assert!(dirty.is_value_only());
         dirty.note_removed(RemovedBoxBlocks {
             slot: slot(1, 1),
-            node_handles: BoxVisualContextNodeHandles::default(),
+            node_handles: None,
             former_paint_parent: NodeSlotId::INVALID,
         });
         assert!(!dirty.boxes.contains_key(&slot(1, 1)));
@@ -202,7 +206,7 @@ mod tests {
         assert_eq!(dirty.scope, VisualContextUpdateScope::DirtyPath);
         dirty.note_removed(RemovedBoxBlocks {
             slot: slot(9, 1),
-            node_handles: BoxVisualContextNodeHandles::default(),
+            node_handles: None,
             former_paint_parent: NodeSlotId::INVALID,
         });
         dirty.note_box(slot(2, 1), VisualContextBoxDirtyKind::StyleValueChange, 2);
@@ -219,7 +223,7 @@ mod tests {
         dirty.note_box(slot(1, 1), VisualContextBoxDirtyKind::NewRow, usize::MAX);
         dirty.note_removed(RemovedBoxBlocks {
             slot: slot(2, 1),
-            node_handles: BoxVisualContextNodeHandles::default(),
+            node_handles: None,
             former_paint_parent: NodeSlotId::INVALID,
         });
         assert!(dirty.boxes.is_empty());
@@ -232,13 +236,13 @@ mod tests {
         let mut dirty = VisualContextDirtySet::default();
         dirty.note_removed(RemovedBoxBlocks {
             slot: slot(1, 1),
-            node_handles: BoxVisualContextNodeHandles::default(),
+            node_handles: None,
             former_paint_parent: NodeSlotId::INVALID,
         });
         dirty.request_full_rebuild(VisualContextUpdateScope::EveryBox);
         dirty.note_removed(RemovedBoxBlocks {
             slot: slot(2, 1),
-            node_handles: BoxVisualContextNodeHandles::default(),
+            node_handles: None,
             former_paint_parent: NodeSlotId::INVALID,
         });
         assert_eq!(dirty.removed.len(), 2);

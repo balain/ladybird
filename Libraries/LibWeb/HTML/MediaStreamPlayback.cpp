@@ -7,11 +7,12 @@
 #include <AK/Atomic.h>
 #include <AK/Mutex.h>
 #include <LibCore/EventLoop.h>
-#include <LibMedia/FFmpeg/FFmpegAudioConverter.h>
-#include <LibMediaClient/RemoteLiveSource.h>
-#include <LibMediaClient/RemotePlaybackManager.h>
+#include <LibGC/WeakInlines.h>
 #include <LibMediaCodecs/AudioBlock.h>
+#include <LibMediaCodecs/FFmpeg/FFmpegAudioConverter.h>
 #include <LibWeb/HTML/MediaStreamPlayback.h>
+#include <LibWeb/MediaClient/RemoteLiveSource.h>
+#include <LibWeb/MediaClient/RemotePlaybackManager.h>
 
 namespace Web::HTML {
 
@@ -90,7 +91,7 @@ static void receive_audio(NonnullRefPtr<MediaStreamPlayback::AudioInput> const& 
     });
 }
 
-NonnullOwnPtr<MediaStreamPlayback> MediaStreamPlayback::create(MediaClient::RemotePlaybackManager& playback_manager, MediaCapture::MediaStream& stream, ActivityOf activity_of)
+NonnullOwnPtr<MediaStreamPlayback> MediaStreamPlayback::create(MediaClient::RemotePlaybackManager playback_manager, MediaCapture::MediaStream& stream, ActivityOf activity_of)
 {
     auto playback = adopt_own(*new MediaStreamPlayback(playback_manager, stream, activity_of));
     stream.add_observer(*playback);
@@ -99,7 +100,7 @@ NonnullOwnPtr<MediaStreamPlayback> MediaStreamPlayback::create(MediaClient::Remo
     return playback;
 }
 
-MediaStreamPlayback::MediaStreamPlayback(MediaClient::RemotePlaybackManager& playback_manager, MediaCapture::MediaStream& stream, ActivityOf activity_of)
+MediaStreamPlayback::MediaStreamPlayback(MediaClient::RemotePlaybackManager playback_manager, MediaCapture::MediaStream& stream, ActivityOf activity_of)
     : m_playback_manager(playback_manager)
     , m_stream(stream)
     , m_activity_of(activity_of)
@@ -226,7 +227,7 @@ NonnullRefPtr<MediaClient::RemoteLiveSource> MediaStreamPlayback::create_live_so
     auto live_source = maybe_live_source.release_nonnull();
     live_source->on_keyframe_needed = [track = GC::Weak { track }] {
         if (track)
-            track->request_video_key_frame();
+            track->media().request_video_key_frame();
     };
     return live_source;
 }
@@ -234,7 +235,7 @@ NonnullRefPtr<MediaClient::RemoteLiveSource> MediaStreamPlayback::create_live_so
 // The addition may have settled already, so this is only called once the subscription is stored.
 void MediaStreamPlayback::watch_addition_of_live_source(MediaClient::RemoteLiveSource& live_source, Utf16String media_stream_track_id)
 {
-    live_source.added().when_resolved([weak_self = make_weak_ptr<MediaStreamPlayback>(), live_source = &live_source, media_stream_track_id = move(media_stream_track_id)](Media::Track const& playback_track) {
+    live_source.added().when_resolved([weak_self = make_weak_ptr<MediaStreamPlayback>(), live_source = &live_source, media_stream_track_id = move(media_stream_track_id)](MediaClient::Track const& playback_track) {
         // The track may have left the stream in the meantime, which removed its source.
         auto* subscription = weak_self ? weak_self->find_subscription_for_live_source(*live_source) : nullptr;
         if (!subscription)
@@ -243,9 +244,9 @@ void MediaStreamPlayback::watch_addition_of_live_source(MediaClient::RemoteLiveS
         if (weak_self->on_track_added)
             weak_self->on_track_added(playback_track, media_stream_track_id);
     });
-    live_source.added().when_rejected([weak_self = make_weak_ptr<MediaStreamPlayback>(), live_source = &live_source](Media::DecoderError const& error) {
+    live_source.added().when_rejected([weak_self = make_weak_ptr<MediaStreamPlayback>(), live_source = &live_source](MediaClient::DecoderError const& error) {
         // A source that is removed while being added goes with its subscription.
-        if (error.category() == Media::DecoderErrorCategory::Aborted)
+        if (error.category() == MediaClient::DecoderErrorCategory::Aborted)
             return;
         dbgln("MediaStreamPlayback: Unable to play a track: {}", error.description());
         auto* subscription = weak_self ? weak_self->find_subscription_for_live_source(*live_source) : nullptr;
@@ -262,7 +263,7 @@ void MediaStreamPlayback::subscribe(MediaCapture::MediaStreamTrack& track)
     Subscription subscription { .track = track, .live_source = create_live_source(track) };
     auto live_source = subscription.live_source;
     // An ended track stays in its stream, which is inactive once all of its tracks have ended.
-    subscription.ended_callback_id = track.add_ended_callback([weak_self = make_weak_ptr<MediaStreamPlayback>()] {
+    subscription.ended_callback_id = track.media().add_ended_callback([weak_self = make_weak_ptr<MediaStreamPlayback>()] {
         if (weak_self)
             weak_self->update_active_state();
     });
@@ -281,7 +282,7 @@ void MediaStreamPlayback::subscribe(MediaCapture::MediaStreamTrack& track)
         subscription.audio_sink = sink;
         m_subscriptions.append(move(subscription));
         watch_addition_of_live_source(live_source, track.id());
-        track.add_audio_sink(sink);
+        track.media().add_audio_sink(sink);
         return;
     }
 
@@ -292,21 +293,21 @@ void MediaStreamPlayback::subscribe(MediaCapture::MediaStreamTrack& track)
     // A disabled track is shown as black by its source in playback, from the frames that its track still gives.
     sink->on_output_change = [live_source, track = GC::Weak { track }] {
         if (track)
-            live_source->set_enabled(track->enabled(), track->video_picture_size());
+            live_source->set_enabled(track->enabled(), track->media().video_picture_size());
     };
     if (!track.enabled())
-        live_source->set_enabled(false, track.video_picture_size());
+        live_source->set_enabled(false, track.media().video_picture_size());
     subscription.video_sink = sink;
     m_subscriptions.append(move(subscription));
     watch_addition_of_live_source(live_source, track.id());
-    track.add_video_sink(sink);
+    track.media().add_video_sink(sink);
 }
 
 void MediaStreamPlayback::unsubscribe(Subscription& subscription)
 {
     auto track = subscription.track.ptr();
     if (track && subscription.ended_callback_id.has_value())
-        track->remove_ended_callback(subscription.ended_callback_id.value());
+        track->media().remove_ended_callback(subscription.ended_callback_id.value());
     detach_sinks_from_track(subscription);
     m_playback_manager.remove_media_source(subscription.live_source);
 }
@@ -316,7 +317,7 @@ void MediaStreamPlayback::detach_sinks_from_track(Subscription& subscription)
     auto track = subscription.track.ptr();
     if (auto sink = move(subscription.audio_sink)) {
         if (track)
-            track->remove_audio_sink(*sink);
+            track->media().remove_audio_sink(*sink);
         else
             sink->deactivate();
     }
@@ -326,7 +327,7 @@ void MediaStreamPlayback::detach_sinks_from_track(Subscription& subscription)
         sink->on_frame = nullptr;
         sink->on_output_change = nullptr;
         if (track)
-            track->remove_video_sink(*sink);
+            track->media().remove_video_sink(*sink);
     }
 }
 

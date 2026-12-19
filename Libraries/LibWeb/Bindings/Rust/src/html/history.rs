@@ -14,12 +14,16 @@ use core::ffi::c_void;
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Value, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
-use crate::bindings::environment_settings_object::relevant_settings_object;
+use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
 use crate::bindings::global_object::CppWindow;
-use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::interface::{
+    InterfaceCell, Ref, Wrappable, allocate, cell_into_abi, with_temporary_execution_context,
+};
+use crate::bindings::world::with_call_context;
+use crate::bindings::world::{self, BrandedCallContext, StoredValue};
 use crate::dom::document::CppDocument;
 use crate::html::navigate_event::dom_exception;
 use crate::html::navigation::{
@@ -27,6 +31,7 @@ use crate::html::navigation::{
     structured_serialize_session_history_state,
 };
 use crate::html::navigation_type::NavigationType;
+use crate::html::structured_serialize::exports::structured_deserialize_storage_bytes;
 
 unsafe extern "C" {
     fn web_html_history_document_window(document: *mut c_void) -> *mut c_void;
@@ -65,7 +70,7 @@ pub(crate) struct History {
     length: Cell<u64>,
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-history-state
-    state: Cell<Value>,
+    state: Cell<StoredValue>,
 }
 
 impl Wrappable for History {}
@@ -76,7 +81,7 @@ impl History {
             document,
             index: Cell::new(0),
             length: Cell::new(0),
-            state: Cell::new(Value::NULL),
+            state: Cell::new(StoredValue::NULL),
         })
     }
 
@@ -86,7 +91,7 @@ impl History {
     }
 
     // https://html.spec.whatwg.org/multipage/history.html#dom-history-length
-    pub(crate) fn length(&self, _: &mut CallContext) -> WebIdlResult<u32> {
+    pub(crate) fn length(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
         // 1. If this's relevant global object's associated Document is not fully active, then throw a "SecurityError" DOMException.
         if !self.document.is_fully_active() {
             return Err(dom_exception(
@@ -100,7 +105,7 @@ impl History {
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-state
-    pub(crate) fn state(&self, _: &mut CallContext) -> WebIdlResult<Value> {
+    pub(crate) fn state<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Value<'w>> {
         // 1. If this's relevant global object's associated Document is not fully active, then throw a "SecurityError" DOMException.
         if !self.document.is_fully_active() {
             return Err(dom_exception(
@@ -110,7 +115,8 @@ impl History {
         }
 
         // 2. Return this's state.
-        Ok(self.state.get())
+        // NB: Script of another world than the main one sees the state in its own realm.
+        Ok(self.state.get().load(cx))
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#delta-traverse
@@ -149,53 +155,53 @@ impl History {
     }
 
     // https://html.spec.whatwg.org/multipage/history.html#dom-history-go
-    pub(crate) fn go(&self, _: &mut CallContext, delta: i32) -> WebIdlResult<()> {
+    pub(crate) fn go(&self, _: &BrandedCallContext<'_>, delta: i32) -> WebIdlResult<()> {
         // The go(delta) method steps are to delta traverse this given delta.
         self.delta_traverse(delta)
     }
 
     // https://html.spec.whatwg.org/multipage/history.html#dom-history-back
-    pub(crate) fn back(&self, _: &mut CallContext) -> WebIdlResult<()> {
+    pub(crate) fn back(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // The back() method steps are to delta traverse this given −1.
         self.delta_traverse(-1)
     }
 
     // https://html.spec.whatwg.org/multipage/history.html#dom-history-forward
-    pub(crate) fn forward(&self, _: &mut CallContext) -> WebIdlResult<()> {
+    pub(crate) fn forward(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // The forward() method steps are to delta traverse this given +1.
         self.delta_traverse(1)
     }
 
     // https://html.spec.whatwg.org/multipage/history.html#dom-history-pushstate
-    pub(crate) fn push_state(
+    pub(crate) fn push_state<'w>(
         &self,
-        cx: &mut CallContext,
-        data: Value,
+        cx: &mut BrandedCallContext<'w>,
+        data: world::Value<'w>,
         _unused: Utf16String,
         url: Option<UsvString>,
     ) -> WebIdlResult<()> {
         // The pushState(data, unused, url) method steps are to run the shared history push/replace state steps given
         // this, data, url, and "push".
-        self.shared_history_push_replace_state(cx, data, url, HistoryHandlingBehavior::Push)
+        self.shared_history_push_replace_state(cx, data.raw(), url, HistoryHandlingBehavior::Push)
     }
 
     // https://html.spec.whatwg.org/multipage/history.html#dom-history-replacestate
-    pub(crate) fn replace_state(
+    pub(crate) fn replace_state<'w>(
         &self,
-        cx: &mut CallContext,
-        data: Value,
+        cx: &mut BrandedCallContext<'w>,
+        data: world::Value<'w>,
         _unused: Utf16String,
         url: Option<UsvString>,
     ) -> WebIdlResult<()> {
         // The replaceState(data, unused, url) method steps are to run the shared history push/replace state steps
         // given this, data, url, and "replace".
-        self.shared_history_push_replace_state(cx, data, url, HistoryHandlingBehavior::Replace)
+        self.shared_history_push_replace_state(cx, data.raw(), url, HistoryHandlingBehavior::Replace)
     }
 
     // https://html.spec.whatwg.org/multipage/history.html#shared-history-push/replace-state-steps
     fn shared_history_push_replace_state(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         data: Value,
         url: Option<UsvString>,
         history_handling: HistoryHandlingBehavior,
@@ -293,7 +299,7 @@ impl History {
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-scroll-restoration
-    pub(crate) fn scroll_restoration(&self, _: &mut CallContext) -> WebIdlResult<ScrollRestoration> {
+    pub(crate) fn scroll_restoration(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<ScrollRestoration> {
         // 1. If this's relevant global object's associated Document is not fully active, then throw a "SecurityError" DOMException.
         if !self.document.is_fully_active() {
             return Err(dom_exception(
@@ -314,7 +320,7 @@ impl History {
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-scroll-restoration
     pub(crate) fn set_scroll_restoration(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         scroll_restoration: ScrollRestoration,
     ) -> WebIdlResult<()> {
         // 1. If this's relevant global object's associated Document is not fully active, then throw a "SecurityError" DOMException.
@@ -367,14 +373,38 @@ pub extern "C" fn web_rust_history_set_length(history: &InterfaceCell, length: u
     history.implementation::<History>().length.set(length);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_history_state(history: &InterfaceCell) -> u64 {
-    history.implementation::<History>().state.get().to_raw()
+/// The history object's state, https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-history-state
+pub(crate) fn history_state(history: &InterfaceCell) -> StoredValue {
+    history.implementation::<History>().state.get()
 }
 
+/// Sets the history object's state to null.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_history_set_state(history: &InterfaceCell, state: u64) {
-    // SAFETY: LibWeb passes a live value.
-    let state = unsafe { Value::from_raw(state) };
-    history.implementation::<History>().state.set(state);
+pub extern "C" fn web_rust_history_set_state_to_null(history: &InterfaceCell) {
+    history.implementation::<History>().state.set(StoredValue::NULL);
+}
+
+/// Steps 2 and 3 of restore the history object state, given the bytes of entry's classic history API state and
+/// targetRealm.
+/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#restore-the-history-object-state
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_history_restore_state(
+    history: &InterfaceCell,
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
+    classic_history_api_state: ak::Span<'_, u8>,
+) {
+    let vm = settings.vm();
+    // NB: The target realm is the realm of the relevant settings object of the document.
+    let target_realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
+    with_call_context(vm, target_realm, |cx| {
+        // 2. Let state be StructuredDeserialize(entry's classic history API state, targetRealm). If this throws an
+        //    exception, catch it and let state be null.
+        let state = with_temporary_execution_context(target_realm, || {
+            structured_deserialize_storage_bytes(cx, classic_history_api_state.as_slice())
+        })
+        .unwrap_or(Value::NULL);
+
+        // 3. Set document's history object's state to state.
+        history.implementation::<History>().state.set(state.into());
+    });
 }

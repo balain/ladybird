@@ -10,8 +10,9 @@ use super::css_rule::CSSRule;
 use super::css_rule::RuleText;
 use super::css_rule::impl_rule_wrappable;
 use super::css_style_properties::CSSStyleProperties;
+use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Inherits, Ref, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
 use libweb_rust::NativeRule;
@@ -42,22 +43,22 @@ impl CSSMarginRule {
     }
 
     // https://drafts.csswg.org/cssom/#dom-cssmarginrule-name
-    pub(crate) fn name(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn name(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.rule.native_rule().at_rule_name())
     }
 
     // https://drafts.csswg.org/cssom/#dom-cssmarginrule-style
-    pub(crate) fn style(&self, cx: &mut CallContext) -> WebIdlResult<Ref<CSSStyleProperties>> {
+    pub(crate) fn style(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<CSSStyleProperties>> {
         Ok(self.rule.declarations_object(cx))
     }
 
-    pub(crate) fn serialized(&self, vm: &Vm) -> Utf16String {
+    pub(crate) fn serialized(&self, _: &Vm) -> Utf16String {
         // AD-HOC: There is currently no spec for serializing CSSMarginRule.
         let mut text = RuleText::new("@");
         text.push(&self.rule.native_rule().at_rule_name());
         text.push_str(" { ");
         if !self.rule.native_rule().has_no_declarations() {
-            text.push(&self.rule.serialized_declarations(vm));
+            text.push(&self.rule.serialized_declarations());
             text.push_str(" ");
         }
         text.push_str("}");

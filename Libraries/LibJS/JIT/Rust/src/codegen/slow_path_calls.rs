@@ -13,6 +13,7 @@ use super::RegisterList;
 use super::lowering_info::lowering_info;
 use crate::CompileFailure;
 use crate::asm::Address;
+use crate::asm::Architecture;
 use crate::asm::Gpr;
 use crate::asm::GprSet;
 use crate::asm::PortableMacroAssembler;
@@ -62,12 +63,23 @@ pub(super) fn slow_path_saved_registers_of<M: PortableMacroAssembler>(allocation
 }
 
 impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
+    /// Registers to preserve around a helper that returns the node's result. The helper takes
+    /// its arguments before the call and does not need to recover inputs or publish frames.
+    pub(super) fn registers_live_across_call(&self, node: NodeId) -> RegisterList<Gpr> {
+        slow_path_saved_registers::<M>()
+            .intersection(self.allocation.node(node).live_gprs)
+            .iter()
+            .collect()
+    }
+
     /// The out of line code of nodes, after the last block.
     pub(super) fn emit_deferred_code(&mut self) -> Result<(), CompileFailure> {
         self.emit_deferred_vm_cache_probes()?;
         self.emit_deferred_cache_probes()?;
+        self.emit_deferred_direct_calls()?;
         self.emit_deferred_allocations();
         self.emit_deferred_storage_growths();
+        self.emit_deferred_equality_calls();
         Ok(())
     }
 
@@ -138,7 +150,13 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// The address of word `index` of the saves area.
     pub(super) fn save_address(&self, index: usize) -> Address {
         self.note_saves_area_use();
-        self.local_address(self.locals.saves + 8 * index as u32)
+        let offset = self.locals.saves + 8 * index as u32;
+        // The storage growth subroutine uses these slots too. Its return address changes
+        // the stack pointer on x86-64, but leaves the frame pointer in place.
+        match M::ARCHITECTURE {
+            Architecture::X86_64 => Address::new(M::FRAME_POINTER, self.local_frame_pointer_offset(offset)),
+            Architecture::AArch64 => self.local_address(offset),
+        }
     }
 
     /// Stores `registers` into the saves area, in order.
@@ -325,6 +343,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                     //     on.
                     crate::bytecode::Instruction::SuperCallWithForwardedArguments { .. } if new_target.is_some() => {
                         (0, true)
+                    }
+                    crate::bytecode::Instruction::CallFieldInitializer { .. } => {
+                        new_target = None;
+                        (0, false)
                     }
                     // NB: Property gets and sets call inlined getters and
                     //     setters.

@@ -16,6 +16,7 @@ use super::emitter::{
     SimpleInstruction, SimpleOperand, emit_file_header, emit_handlers, emit_label, emit_program,
     emit_simple_instruction, integer, native, pair, quad, simple, single, vector, w, word,
 };
+use super::frame_links::FrameLinks;
 use super::ir::{
     MachineCondition as Condition, MachineFunction as Handler, MachineInstruction, MachineMemoryAddress,
     MachineOperand as Operand, MachineProgram as Program, RuntimeConstants,
@@ -763,6 +764,7 @@ fn runtime(program: &Program) -> &RuntimeConstants {
 
 const AARCH64_FRAME_SIZE: u32 = 112;
 const AARCH64_COFF_FRAME_SIZE: u32 = 128;
+const DWARF_X29: u8 = 29;
 pub(crate) const COFF_RAW_NATIVE_RETURN_SLOT: i64 = 112;
 pub(crate) const COFF_RAW_NATIVE_VARIANT_SLOT: i64 = 120;
 
@@ -820,7 +822,7 @@ fn emit_saved_register_pairs(out: &mut String, fmt: ObjectFormat, action: FrameA
         } else if saving {
             w!(out, "    .cfi_offset {first}, {}", cfi_offset(fmt, offset));
             w!(out, "    .cfi_offset {second}, {}", cfi_offset(fmt, offset + 8));
-        } else if fmt == ObjectFormat::Elf {
+        } else {
             w!(out, "    .cfi_restore {first}");
             w!(out, "    .cfi_restore {second}");
         }
@@ -844,8 +846,11 @@ pub(crate) fn generate(program: &Program, options: &CompileOptions) -> String {
     emit_file_header(&mut out, "//", false);
 
     if program.profile == crate::Profile::WebAssembly {
-        // The atomic operations use the large system extensions, which the runtime checks for.
-        w!(out, ".arch_extension lse");
+        // With LSE, the atomic operations use the large system extensions, which the runtime checks for. Without it,
+        // the assembler rejects any that would.
+        if options.has_lse {
+            w!(out, ".arch_extension lse");
+        }
         return emit_program(
             out,
             program,
@@ -862,7 +867,7 @@ pub(crate) fn generate(program: &Program, options: &CompileOptions) -> String {
                     |_| {},
                 )
             },
-            |out| generate_wasm_exit_point(out, object_format),
+            |out| generate_wasm_exit_point(out, program, object_format),
         );
     }
 
@@ -887,10 +892,8 @@ pub(crate) fn generate(program: &Program, options: &CompileOptions) -> String {
 }
 
 fn generate_exit_point(out: &mut String, fmt: ObjectFormat) {
-    // Shared exit path: restore callee-saved registers and return.
-    // Keep this at the end of the proc so its CFI state does not affect
-    // later handler PCs. Mach-O's assembler rejects epilogue CFI directives,
-    // so only emit those for ELF.
+    // Shared exit path: restore callee-saved registers and return. Keep this at the end of the proc so its CFI state
+    // does not affect later handler PCs.
     let frame_size = frame_size_for_format(fmt);
     w!(out, ".Lexit:");
     if matches!(fmt, ObjectFormat::Coff) {
@@ -898,19 +901,19 @@ fn generate_exit_point(out: &mut String, fmt: ObjectFormat) {
     }
     emit_saved_register_pairs(out, fmt, FrameAction::Restore);
     w!(out, "    ldr d8, [sp, #96]");
-    if matches!(fmt, ObjectFormat::Elf) {
-        w!(out, "    .cfi_restore d8");
-    } else if matches!(fmt, ObjectFormat::Coff) {
+    if matches!(fmt, ObjectFormat::Coff) {
         w!(out, "    .seh_save_freg d8, 96");
+    } else {
+        w!(out, "    .cfi_restore d8");
     }
     w!(out, "    ldp x29, x30, [sp], #{frame_size}");
-    if matches!(fmt, ObjectFormat::Elf) {
+    if matches!(fmt, ObjectFormat::Coff) {
+        w!(out, "    .seh_save_fplr_x {frame_size}");
+        w!(out, "    .seh_endepilogue");
+    } else {
         w!(out, "    .cfi_restore x29");
         w!(out, "    .cfi_restore x30");
         w!(out, "    .cfi_def_cfa sp, 0");
-    } else if matches!(fmt, ObjectFormat::Coff) {
-        w!(out, "    .seh_save_fplr_x {frame_size}");
-        w!(out, "    .seh_endepilogue");
     }
     w!(out, "    ret");
     w!(out);
@@ -923,7 +926,10 @@ fn generate_exit_point(out: &mut String, fmt: ObjectFormat) {
 /// table (x19), hands `argument` to the first handler in `vsp` (x27), and dispatches. Handlers build the frames of
 /// WebAssembly functions below it and must restore `fp` to this frame before they `exit`. If the runtime has a spill
 /// area, the frame keeps it free above the stack pointer, for the first handler to spill to before it moves the
-/// stack pointer.
+/// stack pointer. If the runtime's frames have links, this frame has them below its frame record, and the unwind
+/// information follows them from `fp` (see frame_links.rs).
+///
+/// The interpreter's body, which runs with this frame set up, links included, starts where the entry point ends.
 fn generate_wasm_entry_point(out: &mut String, program: &Program, fmt: ObjectFormat) {
     let frame_size = frame_size_for_format(fmt);
     w!(out, "    stp x29, x30, [sp, #-{frame_size}]!");
@@ -955,9 +961,15 @@ fn generate_wasm_entry_point(out: &mut String, program: &Program, fmt: ObjectFor
         (Some(offset), Some(slots)) => (offset + slots * 8 + 15) & !15,
         _ => 0,
     };
-    if spill_area != 0 {
-        emit_add_imm(out, "sp", "sp", -spill_area);
+    let frame_links = FrameLinks::of(runtime(program), fmt);
+    let frame_links_size = frame_links.map_or(0, FrameLinks::size);
+    emit_add_imm(out, "sp", "sp", -(spill_area + frame_links_size));
+    if let Some(links) = frame_links {
+        emit_str64(out, "x29", "x29", links.saved_frame_pointer);
+        emit_str64(out, "xzr", "x29", links.return_address);
+        w!(out, "{}", links.canonical_frame_address(DWARF_X29, frame_size));
     }
+    w!(out, ".Lbody:");
     w!(out, "    mov x21, x0              // ip");
     w!(out, "    mov x27, x1              // vsp = argument");
     emit_symbol_addr(out, "x19", "asm_dispatch_table", fmt);
@@ -966,28 +978,32 @@ fn generate_wasm_entry_point(out: &mut String, program: &Program, fmt: ObjectFor
     w!(out);
 }
 
-fn generate_wasm_exit_point(out: &mut String, fmt: ObjectFormat) {
+fn generate_wasm_exit_point(out: &mut String, program: &Program, fmt: ObjectFormat) {
     let frame_size = frame_size_for_format(fmt);
     w!(out, ".Lexit:");
     if matches!(fmt, ObjectFormat::Coff) {
         w!(out, "    .seh_startepilogue");
     }
+    if FrameLinks::of(runtime(program), fmt).is_some() {
+        // The frame gives up its links here, so its address comes from `fp`, which handlers have restored to it.
+        w!(out, "    .cfi_def_cfa x29, {frame_size}");
+    }
     w!(out, "    mov sp, x29");
     emit_saved_register_pairs(out, fmt, FrameAction::Restore);
     w!(out, "    ldr d8, [sp, #96]");
-    if matches!(fmt, ObjectFormat::Elf) {
-        w!(out, "    .cfi_restore d8");
-    } else if matches!(fmt, ObjectFormat::Coff) {
+    if matches!(fmt, ObjectFormat::Coff) {
         w!(out, "    .seh_save_freg d8, 96");
+    } else {
+        w!(out, "    .cfi_restore d8");
     }
     w!(out, "    ldp x29, x30, [sp], #{frame_size}");
-    if matches!(fmt, ObjectFormat::Elf) {
+    if matches!(fmt, ObjectFormat::Coff) {
+        w!(out, "    .seh_save_fplr_x {frame_size}");
+        w!(out, "    .seh_endepilogue");
+    } else {
         w!(out, "    .cfi_restore x29");
         w!(out, "    .cfi_restore x30");
         w!(out, "    .cfi_def_cfa sp, 0");
-    } else if matches!(fmt, ObjectFormat::Coff) {
-        w!(out, "    .seh_save_fplr_x {frame_size}");
-        w!(out, "    .seh_endepilogue");
     }
     w!(out, "    ret");
     w!(out);
@@ -1234,6 +1250,20 @@ fn emit_str32(out: &mut String, src: &str, base: &str, offset: i64) {
     }
 }
 
+/// Emit a str (64-bit) to [base + offset].
+fn emit_str64(out: &mut String, src: &str, base: &str, offset: i64) {
+    if offset == 0 {
+        w!(out, "    str {src}, [{base}]");
+    } else if unsigned_memory_offset_fits(MemoryWidth::DoubleWord, offset) {
+        w!(out, "    str {src}, [{base}, #{offset}]");
+    } else if (-256..=255).contains(&offset) {
+        w!(out, "    stur {src}, [{base}, #{offset}]");
+    } else {
+        emit_mov_imm(out, registers::X9, offset);
+        w!(out, "    str {src}, [{base}, x9]");
+    }
+}
+
 fn emit_mov_imm(out: &mut String, destination: PhysicalRegister, value: i64) {
     let width = if value as u64 <= u32::MAX as u64 {
         IntegerWidth::U32
@@ -1434,6 +1464,7 @@ mod tests {
             has_jscvt: false,
             has_lzcnt: false,
             has_bmi1: false,
+            has_lse: false,
             enable_assertions: false,
             profiling: false,
             profile: crate::Profile::JavaScript,

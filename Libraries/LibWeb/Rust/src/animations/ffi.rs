@@ -10,7 +10,7 @@
 use super::animation::{
     AnimationCell, AnimationHandle, AnimationKind, AttachmentRangeEdge, AttachmentRangeEdgeOffset,
     CSS_ANIMATION_PLAY_STATE_PAUSED, CSS_ANIMATION_PLAY_STATE_RUNNING, CssAnimationFlag, CssAnimationState,
-    CssTransitionState, HostCellKind, HostTaskId, OwningElement, SmilHolder, TransitionPhase, WeakAnimationSet,
+    CssTransitionState, HostCellKind, HostTaskId, OwningElement, TransitionPhase, WeakAnimationSet,
 };
 use super::clock_plan::ClockPlanAnimation;
 use super::composite_order::composite_order;
@@ -20,7 +20,7 @@ use super::effect::{AnimationEffectCell, AnimationEffectId, EffectFlag, EffectHa
 use super::element_animations::{AnimationOwnerSlot, ElementAnimations, StyleEngineTarget, TransitionProperty};
 use super::host_effects::{HostEffectKind, HostEffects, PlaybackEventType};
 use super::host_timing::FfiAnimationKind;
-use super::keyframes::{CompositeOperationOrAuto, KeyframeProperty, KeyframeSet, ProcessedKeyframe, key_of_offset};
+use super::keyframes::{KeyframeProperty, KeyframeSet};
 use super::pending_animation_events::{
     FfiPendingAnimationEvent, PendingAnimationEvent, PendingAnimationEventKind, TimeEventType,
 };
@@ -32,17 +32,17 @@ use super::timeline::{
     ViewTimelineInsetEdge, ViewTimelineState,
 };
 use super::timeline_host::{create_timeline, default_document_timeline};
-use super::timing::{AnimationPlayState, OptionalTimeValue, SpecifiedEffectTiming, TimeValue};
+use super::timing::{AnimationPlayState, OptionalTimeValue, TimeValue};
 use super::transitions::{self, LaneAdoption, ProvisionalTransitionTiming, TransitionOrigin};
 use crate::css::animation::FfiCompositeOperation;
-use crate::css::ffi_support::{ArcRef, RcRef};
+use crate::css::ffi_support::RcRef;
 use crate::css::retained_fly_string::RetainedUtf16FlyString;
 use crate::css::style::animations::AppliedAnimationDefinition;
 use crate::css::style::tree::StyleNodeID;
 use crate::css::style_value::{RetainedStyleValueData, StyleValueData, retain_style_value};
 use crate::css::transition::{FfiExistingTransition, FfiLaneTransition, FfiTransitionAction, FfiTransitionActionKind};
+use crate::dom::element_tree_positions::compare_elements_in_tree_order_for_composite_order;
 use crate::render_state::DocumentHost;
-use libcompositing_rust::easing::{Easing, FfiEasingDescriptor};
 use smallvec::SmallVec;
 use std::cmp::Ordering;
 use std::ffi::c_void;
@@ -174,6 +174,12 @@ impl FfiHostEffect {
 /// The host's function that performs what a procedure asks of it.
 pub type HostEffectPerformer = extern "C" fn(effect: &FfiHostEffect);
 
+unsafe extern "C" {
+    /// Has the host perform `effect`, which it does in Animations/RecordHandles.cpp.
+    #[expect(improper_ctypes, reason = "C++ holds the cells of the records opaque, by pointer")]
+    pub(crate) safe fn web_animation_perform_host_effect(effect: &FfiHostEffect);
+}
+
 /// Runs `procedure`, which does not throw, on `animation` and then has the host perform what it asked for through
 /// `perform`, in order, holding no borrow of any record.
 pub(crate) fn run_procedure(
@@ -203,7 +209,7 @@ pub(crate) fn run_procedure_on(
 }
 
 /// Has the host perform `effects` through `perform`, in order, holding no borrow of any record.
-fn perform_host_effects(effects: HostEffects, perform: HostEffectPerformer) {
+pub(crate) fn perform_host_effects(effects: HostEffects, perform: HostEffectPerformer) {
     for (animation, kind) in effects {
         // NB: A procedure may name an animation that is no longer alive to the host, whose record the host only lets go
         //     of as it sweeps.
@@ -246,55 +252,6 @@ pub extern "C" fn animations_animation_run_finish_notification_steps(
     run_procedure(animation, perform, |procedures| procedures.finish_notification_steps());
 }
 
-/// https://www.w3.org/TR/web-animations-1/#dom-animation-cancel
-#[unsafe(no_mangle)]
-pub extern "C" fn animations_animation_cancel(
-    animation: &AnimationCell,
-    should_invalidate: bool,
-    perform: HostEffectPerformer,
-) {
-    run_procedure(animation, perform, |procedures| {
-        procedures.cancel(invalidate(should_invalidate));
-    });
-}
-
-/// Hands the host the one reference to a new keyframe set.
-fn into_host(set: KeyframeSet) -> *const KeyframeSet {
-    Arc::into_raw(Arc::new(set))
-}
-
-/// Gives up one of the references the host holds to a keyframe set.
-///
-/// # Safety
-/// `set` must be a keyframe set the host holds a reference to, which it gives up.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn animations_keyframe_set_release(set: *const KeyframeSet) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { Arc::decrement_strong_count(set) };
-}
-
-/// One keyframe script gave a `KeyframeEffect`, as processing the keyframes argument made it: its computed offset, its
-/// composite operation, its easing where it has one, and the range of the properties it
-/// declares.
-#[repr(C)]
-pub struct FfiProcessedKeyframe {
-    pub offset: f64,
-    pub composite: CompositeOperationOrAuto,
-    pub has_easing: bool,
-    pub easing: FfiEasingDescriptor,
-    pub first_property: u32,
-    pub property_count: u32,
-}
-
-/// One property a processed keyframe declares: a longhand or shorthand by its id, or, where `custom_name` is not
-/// zero, the custom property of that raw fly string, with its value.
-#[repr(C)]
-pub struct FfiProcessedKeyframeProperty {
-    pub property_id: u16,
-    pub custom_name: usize,
-    pub value: *const c_void,
-}
-
 /// The property a host names by its id, or by the raw fly string of a custom property's name where that is not zero.
 ///
 /// # Safety
@@ -324,45 +281,6 @@ unsafe fn retained_value(value: *const c_void) -> RetainedStyleValueData {
     unsafe { RetainedStyleValueData::from_retained_pointer(retain_style_value(value.cast::<StyleValueData>())) }
 }
 
-/// The keyframe set of the keyframes script gave a `KeyframeEffect`, in the order it gave them, with the reference to
-/// it the host takes over.
-///
-/// # Safety
-/// Every value, custom-property name and linear easing point the keyframes name must be live for the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn animations_keyframe_set_from_processed_keyframes(
-    keyframes: ak::Span<'_, FfiProcessedKeyframe>,
-    properties: ak::Span<'_, FfiProcessedKeyframeProperty>,
-) -> *const KeyframeSet {
-    let properties = properties.as_slice();
-    let keyframes = keyframes
-        .as_slice()
-        .iter()
-        .map(|keyframe| {
-            let first = keyframe.first_property as usize;
-            ProcessedKeyframe {
-                key: key_of_offset(keyframe.offset),
-                composite: keyframe.composite,
-                // SAFETY: Guaranteed by the caller.
-                easing: keyframe
-                    .has_easing
-                    .then(|| unsafe { Easing::from_descriptor(&keyframe.easing) }),
-                declarations: properties[first..first + keyframe.property_count as usize]
-                    .iter()
-                    // SAFETY: Guaranteed by the caller.
-                    .map(|property| unsafe {
-                        (
-                            keyframe_property(property.property_id, property.custom_name),
-                            retained_value(property.value),
-                        )
-                    })
-                    .collect(),
-            }
-        })
-        .collect();
-    into_host(KeyframeSet::from_processed_keyframes(keyframes, None))
-}
-
 /// What follows from a set's keyframes alone, borrowed from the set: the longhands they animate, sorted, the raw fly
 /// strings of the names of the custom properties they animate, and what the set answers of them.
 #[repr(C)]
@@ -386,15 +304,6 @@ pub extern "C" fn animations_keyframe_set_facts(set: &KeyframeSet) -> FfiKeyfram
         animates_what_a_tick_cannot: set.animates_what_a_tick_cannot(),
         animates_an_inherited_property: set.animates_an_inherited_property(),
     }
-}
-
-/// Notes what the `attr()`s of the values a keyframe set declares can read, answering whether they can read a name
-/// none could before.
-#[unsafe(no_mangle)]
-pub extern "C" fn animations_note_attr_names_read_by_keyframe_set(host: &DocumentHost, set: &KeyframeSet) -> bool {
-    let before = crate::css::style::host_atoms::attr_names_read_generation(host);
-    crate::css::style::host_atoms::note_attr_names_read_by(host, set.declared_values());
-    crate::css::style::host_atoms::attr_names_read_generation(host) != before
 }
 
 /// Takes a reference of its own to `effect`, which the host gives up with `animations_effect_release`.
@@ -432,26 +341,6 @@ pub extern "C" fn animations_effect_id(effect: &AnimationEffectCell) -> Animatio
 #[unsafe(no_mangle)]
 pub extern "C" fn animations_effect_keyframe_set(effect: &AnimationEffectCell) -> *const KeyframeSet {
     effect.borrow().keyframes().map_or(std::ptr::null(), Arc::as_ptr)
-}
-
-/// Sets the keyframe set `effect` runs to `set`, which it takes a reference of its own to.
-#[unsafe(no_mangle)]
-pub extern "C" fn animations_effect_set_keyframe_set(effect: &AnimationEffectCell, set: ArcRef<'_, KeyframeSet>) {
-    effect.borrow_mut().set_keyframes(Some(set.to_arc()));
-}
-
-/// Sets the host's `DOM::Element` that `effect` targets, which the host keeps alive while the effect targets it, or
-/// none where `element` is null, and has the host associate the associated animation of `effect`, if any, with it
-/// through `perform`.
-#[unsafe(no_mangle)]
-pub extern "C" fn animations_effect_set_target_element(
-    effect: &AnimationEffectCell,
-    element: *mut c_void,
-    perform: HostEffectPerformer,
-) {
-    // SAFETY: The host holds a reference to the effect it passes.
-    let effect = unsafe { EffectHandle::retained_from_host(effect) };
-    perform_host_effects(procedures::set_effect_target(&effect, NonNull::new(element)), perform);
 }
 
 /// The animation whose associated effect `effect` is, which it borrows for as long as it is, or null where it is the
@@ -550,80 +439,6 @@ pub struct TransitionDescription {
     pub property_id: u16,
 }
 
-/// What the host describes of the animation of an SVG animation element as it creates it.
-#[repr(C)]
-pub struct FfiSmilAnimation {
-    /// The host's `SVGAnimationElement` whose animation it is, which holds the animation until it lets go of it.
-    pub animation_element: NonNull<c_void>,
-    /// The host's `DOM::Element` the effect of the animation targets.
-    pub target: NonNull<c_void>,
-    /// The keyframes the effect runs, which the host holds a reference to.
-    pub keyframes: *const KeyframeSet,
-    pub timing: SpecifiedEffectTiming,
-    /// The timing function of the effect and the serialization of the value it was made from, or null for linear.
-    pub timing_function: *const FfiEasingDescriptor,
-    pub timing_function_serialization: usize,
-    /// The time the animation begins at, which orders it among the animations of its time container.
-    pub begin_time: f64,
-}
-
-/// A new animation of an SVG animation element on the default document timeline of its document, whose associated effect is a new keyframe effect as
-/// `description` describes, with the one reference to it the host takes over. The host makes no `Animation` of it, and
-/// its animation element holds it until it lets go of it.
-///
-/// # Safety
-/// `description` must name live host objects and keyframes, and a timing function, if any, must be live.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn animations_smil_animation_create(
-    description: &FfiSmilAnimation,
-    perform: HostEffectPerformer,
-) -> *const AnimationCell {
-    let effect = EffectHandle::new();
-    {
-        let mut record = effect.borrow_mut();
-        record.set_specified_timing(description.timing);
-        // SAFETY: Guaranteed by the caller.
-        if let Some(timing_function) = unsafe { description.timing_function.as_ref() } {
-            // SAFETY: Guaranteed by the caller.
-            let (timing_function, serialization) = unsafe {
-                (
-                    CompactEasing::of(Easing::from_descriptor(timing_function)),
-                    RetainedUtf16FlyString::from_borrowed_raw(description.timing_function_serialization),
-                )
-            };
-            record.set_timing_function(timing_function, serialization);
-        }
-        record.normalize_specified_timing(None);
-        // SAFETY: Guaranteed by the caller.
-        record.set_keyframes(Some(unsafe { KeyframeSet::retained_from_host(description.keyframes) }));
-    }
-    perform_host_effects(
-        procedures::set_effect_target(&effect, Some(description.target)),
-        perform,
-    );
-
-    let animation = AnimationHandle::new(AnimationKind::Smil {
-        begin_time: description.begin_time,
-        animation_element: description.animation_element,
-        holders: SmilHolder::AnimationElement as u8,
-    });
-    let timeline = default_document_timeline(element_node_document(description.animation_element));
-    run_procedure(&animation, perform, |procedures| {
-        procedures.set_timeline(Some(timeline));
-    });
-    run_procedure(&animation, perform, |procedures| {
-        procedures.set_the_associated_effect(Some(&effect), Invalidate::Yes);
-    });
-    animation.into_raw()
-}
-
-/// Notes that the SVG animation element of `animation` lets go of it, as it is done with it or as the host finalizes the
-/// element.
-#[unsafe(no_mangle)]
-pub extern "C" fn animations_smil_animation_let_go(animation: &AnimationCell) {
-    animation.note_smil_holder(SmilHolder::AnimationElement, false);
-}
-
 /// Calls `visit` with `context` and each GC cell of the host that keeps alive the elements the record of `animation`
 /// names, which a holder of the record the GC traces visits.
 #[unsafe(no_mangle)]
@@ -688,14 +503,12 @@ fn keep_alive_for_host_effects(effects: &HostEffects, keep_alive: FfiKeepAlive, 
 }
 
 /// https://www.w3.org/TR/web-animations-1/#remove-replaced-animations
-/// For the host's `DOM::Document` `document`, whose animations are `animations`, comparing elements in tree order with
-/// `tree_order`, and has the host keep each animation it removes alive through `keep_alive` with `context` and perform
-/// what that asks of it through `perform`.
+/// For the host's `DOM::Document` `document`, whose animations are `animations`, and has the host keep each animation
+/// it removes alive through `keep_alive` with `context` and perform what that asks of it through `perform`.
 #[unsafe(no_mangle)]
 pub extern "C" fn animations_remove_replaced_animations(
     animations: &DocumentAnimations,
     document: NonNull<c_void>,
-    tree_order: FfiTreeOrder,
     keep_alive: FfiKeepAlive,
     context: *mut c_void,
     perform: HostEffectPerformer,
@@ -704,26 +517,10 @@ pub extern "C" fn animations_remove_replaced_animations(
     let effects = procedures::remove_replaced_animations(
         timelines.iter().map(|timeline| &**timeline),
         |element| element_node_document(element) == document,
-        &mut host_tree_order(tree_order),
+        &mut element_tree_order(),
     );
     keep_alive_for_host_effects(&effects, keep_alive, context);
     perform_host_effects(effects, perform);
-}
-
-/// Keeps the animation of an SVG animation element, on its timeline, if it has one, at the time of its time container,
-/// which began at `zero_time` of the document timeline and, where `is_paused`, is paused at `paused_time`, in
-/// milliseconds.
-#[unsafe(no_mangle)]
-pub extern "C" fn animations_smil_animation_synchronize(
-    animation: &AnimationCell,
-    zero_time: f64,
-    is_paused: bool,
-    paused_time: f64,
-    perform: HostEffectPerformer,
-) {
-    run_procedure(animation, perform, |procedures| {
-        procedures.synchronize_with_smil_time_container(zero_time, is_paused.then_some(paused_time));
-    });
 }
 
 /// What the render clock's plan makes of `animation`: its play is pending and a tick holds its element still, a tick
@@ -952,10 +749,8 @@ unsafe fn apply_css_animation_properties(
 #[repr(C)]
 pub struct FfiCssAnimationHost {
     pub context: *mut c_void,
-    /// https://drafts.csswg.org/scroll-animations-1/#target-timeline
-    /// The target timeline of the owner of the animations for the timeline name `name`, a raw fly string, which the
-    /// host holds a reference to until the call returns, or null for none.
-    pub named_timeline: unsafe extern "C" fn(context: *mut c_void, name: usize) -> Option<&'static TimelineCell>,
+    /// The generation of the timeline declarations of the document of the owner of the animations.
+    pub timeline_declarations_generation: u64,
     /// Invalidates the composite order of the animations associated with the host's `DOM::Element` `element`.
     pub invalidate_composite_order: unsafe extern "C" fn(context: *mut c_void, element: NonNull<c_void>),
     pub keep_alive: FfiKeepAlive,
@@ -998,21 +793,27 @@ unsafe fn set_effect_keyframes(effect: &EffectHandle, keyframes: *const c_void) 
     true
 }
 
-/// The timeline the host finds of the name `definition` names for `owner`, through `host`.
+/// The timeline of the name `definition` names for `owner`.
 ///
 /// # Safety
-/// The definition must name a live CSS string.
+/// The definition must name a live CSS string, and the call must be made on the main thread.
 unsafe fn named_timeline_of(
     definition: &crate::css::style_compute::FfiComputedAnimation,
+    owner: OwningElement,
     host: &FfiCssAnimationHost,
 ) -> Option<TimelineHandle> {
     // SAFETY: Guaranteed by the caller.
     let name = unsafe { definition.timeline_name.as_ref() }
         .map_or_else(RetainedUtf16FlyString::none, |name| name.to_fly_string());
-    // NB: The timeline is retained before anything can run the GC, and the animation then keeps it alive.
-    // SAFETY: The host hands out a timeline it holds a reference to, or null.
-    unsafe { (host.named_timeline)(host.context, name.raw()) }
-        .map(|timeline| unsafe { TimelineHandle::retained_from_host(timeline) })
+    let keep_alive = super::timeline_host::keep_alive_with(host.keep_alive, host.context);
+    let update_host = super::timeline_host::TimelineUpdateHost {
+        keep_alive: &keep_alive,
+        perform: host.perform,
+    };
+    // SAFETY: Guaranteed by the caller.
+    unsafe {
+        super::named_timelines::target_timeline(owner, &name, host.timeline_declarations_generation, &update_host)
+    }
 }
 
 /// The anonymous scroll timeline source `definition` describes for `owner`.
@@ -1083,7 +884,7 @@ unsafe fn should_update_timeline(
             return !same(Some(default_document_timeline(element_node_document(owner.element))));
         }
         // SAFETY: Guaranteed by the caller.
-        FfiAnimationTimelineKind::Named => return !same(unsafe { named_timeline_of(definition, host) }),
+        FfiAnimationTimelineKind::Named => return !same(unsafe { named_timeline_of(definition, owner, host) }),
         FfiAnimationTimelineKind::View | FfiAnimationTimelineKind::Scroll => {}
     }
     let Some(old_timeline) = old_timeline else {
@@ -1178,7 +979,7 @@ unsafe fn materialize_timeline(
             ),
         )),
         // SAFETY: Guaranteed by the caller.
-        FfiAnimationTimelineKind::Named => unsafe { named_timeline_of(definition, host) },
+        FfiAnimationTimelineKind::Named => unsafe { named_timeline_of(definition, owner, host) },
     }
 }
 
@@ -1465,30 +1266,32 @@ pub unsafe extern "C" fn animations_document_animations_prepare_to_observe_css_a
 #[repr(C)]
 pub struct FfiNamedTimelinesHost {
     pub context: *mut c_void,
-    /// The timeline the host finds of the name `name`, a raw fly string, for the element `owner`, or null.
-    pub target_timeline: unsafe extern "C" fn(
-        context: *mut c_void,
-        owner: FfiOwningElement,
-        name: usize,
-    ) -> Option<&'static TimelineCell>,
+    /// The generation of the timeline declarations of the document.
+    pub timeline_declarations_generation: u64,
     pub keep_alive: FfiKeepAlive,
     pub in_execution_context: FfiInExecutionContext,
     pub perform: HostEffectPerformer,
 }
 
-/// Looks the named timeline each CSS animation of a document whose animations are `animations` follows up again from
-/// its owning element, through `host`, and sets it as the animation's timeline where it changed, answering whether that
-/// changed the timeline of any.
+/// Looks the named timeline each CSS animation of the host's `DOM::Document` `document` follows up again from its
+/// owning element, where the timelines its elements declare changed since they last did, and sets it as the
+/// animation's timeline where it changed, answering whether that changed the timeline of any.
 ///
 /// # Safety
-/// `animations` must be what a live document knows of animations, which the host may reach as it performs.
+/// Must be called on the main thread, with a live document, which the host may reach as it performs.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn animations_document_animations_update_named_timelines(
-    animations: *mut DocumentAnimations,
+pub unsafe extern "C" fn animations_document_update_named_timelines(
+    document: NonNull<c_void>,
     host: &FfiNamedTimelinesHost,
 ) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    if !unsafe {
+        super::named_timelines::tracked_animations_need_update(document, host.timeline_declarations_generation)
+    } {
+        return false;
+    }
     // SAFETY: Guaranteed by the caller, and the borrow ends before the host performs anything.
-    let following = unsafe { &mut *animations }
+    let following = unsafe { super::timeline_host::document_animations(document) }
         .set_mut(DocumentAnimationSetKind::FollowingNamedTimelines)
         .alive();
     for animation in &following {
@@ -1520,22 +1323,29 @@ fn update_named_timeline(animation: &AnimationCell, host: &FfiNamedTimelinesHost
             .expect("a CSS animation that follows a named timeline has an owning element");
         (state.named_timeline.clone(), owner)
     };
-    let owner = FfiOwningElement {
-        element: owner.element.as_ptr(),
-        pseudo_element: owner.pseudo_element.unwrap_or(0),
-        has_pseudo_element: owner.pseudo_element.is_some(),
+    let keep_alive = super::timeline_host::keep_alive_with(host.keep_alive, host.context);
+    let update_host = super::timeline_host::TimelineUpdateHost {
+        keep_alive: &keep_alive,
+        perform: host.perform,
     };
-    // SAFETY: The host finds the timeline for a live element and a live raw fly string, which it holds a reference to.
-    let timeline = unsafe { (host.target_timeline)(host.context, owner, named_timeline.raw()) };
-    let current = animation
-        .borrow()
-        .timeline()
-        .map(|timeline| std::ptr::from_ref::<TimelineCell>(timeline));
-    if current == timeline.map(std::ptr::from_ref) {
+    // SAFETY: The caller runs on the main thread, and the animation keeps its owning element alive.
+    let timeline = unsafe {
+        super::named_timelines::target_timeline(
+            owner,
+            &named_timeline,
+            host.timeline_declarations_generation,
+            &update_host,
+        )
+    };
+    let current = animation.borrow().timeline().cloned();
+    let unchanged = match (&current, &timeline) {
+        (Some(current), Some(timeline)) => current.ptr_eq(timeline),
+        (None, None) => true,
+        _ => false,
+    };
+    if unchanged {
         return false;
     }
-    // SAFETY: As above.
-    let timeline = timeline.map(|timeline| unsafe { TimelineHandle::retained_from_host(timeline) });
     in_host_execution_context(host.in_execution_context, host.context, animation, || {
         run_procedure(animation, host.perform, |procedures| procedures.set_timeline(timeline));
     });
@@ -1741,8 +1551,9 @@ fn transition_target(owner: FfiOwningElement) -> TransitionTarget {
 /// transitions, whether the document has a last animation frame timestamp, the time of the style change event on the
 /// document timeline, in milliseconds, the generation of the transitions it starts, the store of the animation overlay
 /// of the target's custom properties, or null where it has none, the style engine of `host`, which `read` reads, the
-/// records `before` and `after` the target's style changes between, the target's style node, its pseudo-element kind,
-/// or `u8::MAX`, the slot of the row of the box of its element, and the tree order of the host's elements.
+/// records `before` and `after` the target's style changes between, or a null `before` where the target has no
+/// before-change style to start transitions from, the target's style node, its pseudo-element kind, or `u8::MAX`, the
+/// slot of the row of the box of its element, and the tree order of the host's elements.
 #[repr(C)]
 pub struct FfiTransitionStep {
     pub animations: *mut ElementAnimations,
@@ -1761,7 +1572,6 @@ pub struct FfiTransitionStep {
     pub target_node: u32,
     pub target_pseudo_kind: u8,
     pub element_box_slot: u32,
-    pub tree_order: FfiTreeOrder,
 }
 
 /// What a transition step did: whether it changed the effects that compose over the target's style, and whether it
@@ -1774,7 +1584,7 @@ pub struct FfiTransitionStepOutcome {
 }
 
 /// Records the decision `action` for the provisional state at `index` of `document`, which supersedes any an earlier
-/// pass of the epoch made, discarding the transition that one started, if any.
+/// pass of the epoch made, discarding the transition that one started, if any. Returns whether it discarded one.
 ///
 /// # Safety
 /// `document` must be live, and no reference to it may be held across the call.
@@ -1783,7 +1593,7 @@ unsafe fn decide_provisional_transition(
     index: usize,
     action: FfiTransitionActionKind,
     perform: HostEffectPerformer,
-) {
+) -> bool {
     let discarded = {
         // SAFETY: Guaranteed by the caller.
         let state = unsafe { &mut *document }.provisional_transitions.state_mut(index);
@@ -1795,9 +1605,11 @@ unsafe fn decide_provisional_transition(
         state.action = action;
         state.proposed.take()
     };
-    if let Some(discarded) = discarded {
-        discard_provisional_transition(&discarded, perform);
-    }
+    let Some(discarded) = discarded else {
+        return false;
+    };
+    discard_provisional_transition(&discarded, perform);
+    true
 }
 
 /// https://drafts.csswg.org/css-transitions/#starting
@@ -1860,12 +1672,13 @@ pub unsafe extern "C" fn animations_document_animations_run_transition_step(
     let mut timeline = None;
     let mut started: SmallVec<[AnimationHandle; 2]> = SmallVec::new();
     let mut replaced: SmallVec<[AnimationEffectId; 2]> = SmallVec::new();
+    let mut discarded_proposals = false;
     let input = crate::css::transition::FfiTransitionInput {
         target_node: step.target_node,
         target_pseudo_kind: step.target_pseudo_kind,
         element_box_slot: step.element_box_slot,
     };
-    let on_actions = |actions: &[FfiTransitionAction]| {
+    let mut on_actions = |actions: &[FfiTransitionAction]| {
         let mut decided: SmallVec<[usize; 4]> = SmallVec::new();
         for action in actions {
             let property = TransitionProperty {
@@ -1880,7 +1693,7 @@ pub unsafe extern "C" fn animations_document_animations_run_transition_step(
             };
             decided.push(index);
             // SAFETY: Guaranteed by the caller.
-            unsafe { decide_provisional_transition(document, index, action.kind, perform) };
+            discarded_proposals |= unsafe { decide_provisional_transition(document, index, action.kind, perform) };
             if action.kind != FfiTransitionActionKind::None && action.kind != FfiTransitionActionKind::Start {
                 // SAFETY: Guaranteed by the caller.
                 let state = unsafe { &*document }.provisional_transitions.state(index);
@@ -1933,29 +1746,34 @@ pub unsafe extern "C" fn animations_document_animations_run_transition_step(
         for index in indices {
             if !decided.contains(&index) {
                 // SAFETY: Guaranteed by the caller.
-                unsafe {
-                    decide_provisional_transition(document, index, FfiTransitionActionKind::None, perform);
-                };
+                discarded_proposals |=
+                    unsafe { decide_provisional_transition(document, index, FfiTransitionActionKind::None, perform) };
             }
         }
     };
-    // SAFETY: Guaranteed by the caller.
-    unsafe {
-        crate::css::style::engine_calls::decide_transitions(
-            &*step.host,
-            &*step.read,
-            step.before,
-            step.after,
-            &input,
-            &existing,
-            on_actions,
-        );
+    // NB: A step without a before-change style starts nothing, and withdraws any transitions proposed by earlier
+    //     passes of the epoch.
+    if step.before.is_null() {
+        on_actions(&[]);
+    } else {
+        // SAFETY: Guaranteed by the caller.
+        unsafe {
+            crate::css::style::engine_calls::decide_transitions(
+                &*step.host,
+                &*step.read,
+                step.before,
+                step.after,
+                &input,
+                &existing,
+                &mut on_actions,
+            );
+        }
     }
 
     // NB: A transition action is provisional until the stabilization epoch commits, but the style published by this
     //     pass must already reflect that decision. The effect stack is rebuilt without the transitions being removed,
-    //     and with any proposed replacements on top.
-    if replaced.is_empty() && started.is_empty() {
+    //     and with any proposed replacements on top, but without the discarded proposals of earlier passes.
+    if replaced.is_empty() && started.is_empty() && !discarded_proposals {
         return outcome;
     }
     outcome.changes_effects = true;
@@ -1982,7 +1800,7 @@ pub unsafe extern "C" fn animations_document_animations_run_transition_step(
         .cloned()
         .collect();
     remaining.extend(started);
-    let mut tree_order = host_tree_order(step.tree_order);
+    let mut tree_order = element_tree_order();
     remaining.sort_by(|a, b| composite_order(&a.borrow(), &b.borrow(), &mut tree_order));
     for animation in &remaining {
         // SAFETY: The host keeps alive an animation it is handed.
@@ -1992,9 +1810,9 @@ pub unsafe extern "C" fn animations_document_animations_run_transition_step(
 }
 
 /// Commits the transition actions the outermost style stabilization epoch of `document` decided, as the epoch commits:
-/// each removes the transition its property had, cancels it in an execution context the host opens through
-/// `in_execution_context` with `context` where it is not idle, or commits the transition the epoch started, which
-/// associates it with its target. The host performs what that asks of it through `perform`.
+/// each removes the transition its property had, after cancelling it in an execution context the host opens through
+/// `in_execution_context` with `context` where the action cancels it and it is not idle, or commits the transition the
+/// epoch started, which associates it with its target. The host performs what that asks of it through `perform`.
 ///
 /// # Safety
 /// `document` must be live for the call, which the host may change as it performs.
@@ -2056,7 +1874,10 @@ pub unsafe extern "C" fn animations_document_animations_commit_provisional_trans
         match action {
             FfiTransitionActionKind::None => continue,
             FfiTransitionActionKind::Remove => remove_committed_transition(),
-            FfiTransitionActionKind::Cancel => cancel_committed_transition(),
+            FfiTransitionActionKind::Cancel => {
+                cancel_committed_transition();
+                remove_committed_transition();
+            }
             FfiTransitionActionKind::Start => commit_proposed_transition(),
             FfiTransitionActionKind::RemoveAndStart => {
                 remove_committed_transition();
@@ -2263,6 +2084,11 @@ pub unsafe extern "C" fn animations_element_animations_adopt_lane_transitions(
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn animations_animation_is_smil(animation: &AnimationCell) -> bool {
+    matches!(animation.borrow().kind(), AnimationKind::Smil { .. })
+}
+
 /// The host's `SVGAnimationElement` whose animation the SMIL animation `animation` is.
 #[unsafe(no_mangle)]
 pub extern "C" fn animations_smil_animation_element(animation: &AnimationCell) -> *mut c_void {
@@ -2277,32 +2103,23 @@ pub(crate) fn smil_animation_element(animation: &AnimationCell) -> NonNull<c_voi
     }
 }
 
-/// Compares two of the host's `DOM::Element`s in tree order, answering a negative number where the first comes first,
-/// a positive one where it comes last, and zero where neither does.
-pub type FfiTreeOrder = unsafe extern "C" fn(first: *mut c_void, second: *mut c_void) -> i32;
-
-/// The tree order `compare` gives.
-pub(crate) fn host_tree_order(compare: FfiTreeOrder) -> impl FnMut(NonNull<c_void>, NonNull<c_void>) -> Ordering {
-    move |first, second| {
-        // SAFETY: The host compares live elements of its own.
-        unsafe { compare(first.as_ptr(), second.as_ptr()) }.cmp(&0)
+/// The tree order of the host's `DOM::Element`s as composite order compares them.
+pub(crate) fn element_tree_order() -> impl FnMut(NonNull<c_void>, NonNull<c_void>) -> Ordering {
+    |first, second| {
+        // SAFETY: Animations compare live elements of the host on the main thread.
+        unsafe { compare_elements_in_tree_order_for_composite_order(first, second) }
     }
 }
 
 /// https://www.w3.org/TR/web-animations-1/#animation-composite-order
 /// The relative composite order of the animations `first` and `second`: less than zero where `first` comes first, zero
-/// for the same animation, and greater than zero otherwise, with the host's elements in the tree order `tree_order`
-/// gives.
+/// for the same animation, and greater than zero otherwise.
 #[unsafe(no_mangle)]
-pub extern "C" fn animations_animation_composite_order(
-    first: &AnimationCell,
-    second: &AnimationCell,
-    tree_order: FfiTreeOrder,
-) -> i32 {
+pub extern "C" fn animations_animation_composite_order(first: &AnimationCell, second: &AnimationCell) -> i32 {
     if std::ptr::eq(first, second) {
         return 0;
     }
-    match super::composite_order::composite_order(&first.borrow(), &second.borrow(), &mut host_tree_order(tree_order)) {
+    match super::composite_order::composite_order(&first.borrow(), &second.borrow(), &mut element_tree_order()) {
         Ordering::Less => -1,
         Ordering::Equal => 0,
         Ordering::Greater => 1,
@@ -2371,18 +2188,13 @@ pub extern "C" fn animations_document_animations_append_event(
     provisional: bool,
 ) {
     let animation = AnimationHandle::retained_from_lent(animation);
-    let mut event = *event;
-    // NB: A time event is scheduled at the origin-relative time of the current time of a document timeline.
-    if event.kind == PendingAnimationEventKind::Time {
-        let timeline = animation.borrow().timeline().cloned();
-        event.scheduled_event_time = timeline
-            .filter(|timeline| matches!(timeline.borrow().kind, TimelineKind::Document { .. }))
-            .and_then(|timeline| timeline.convert_a_timeline_time_to_an_origin_relative_time(timeline.current_time()))
-            .into();
-    }
-    animations
-        .pending_events
-        .append(PendingAnimationEvent { animation, event }, provisional);
+    animations.pending_events.append(
+        PendingAnimationEvent {
+            animation,
+            event: *event,
+        },
+        provisional,
+    );
 }
 
 /// What queueing the events of the animations of a document an animation frame established asks of the host, which
@@ -2393,8 +2205,6 @@ pub struct FfiQueueAnimationEventsHost {
     pub keep_alive: FfiKeepAlive,
     /// The time stamp of an event queued for the host's `DOM::Element` `element` now.
     pub time_stamp: unsafe extern "C" fn(context: *mut c_void, element: NonNull<c_void>) -> f64,
-    /// Queues the time events of the host's `SVGAnimationElement` `animation_element` the animation frame established.
-    pub queue_time_events: unsafe extern "C" fn(context: *mut c_void, animation_element: NonNull<c_void>),
     pub perform: HostEffectPerformer,
 }
 
@@ -2403,9 +2213,9 @@ pub struct FfiQueueAnimationEventsHost {
 /// https://www.w3.org/TR/css-animations-2/#event-dispatch
 /// For each animation associated with a document whose animations `animations` are, whether or not it has a timeline,
 /// appends the events the animation frame established for a CSS animation or transition to the pending animation event
-/// queue of the document, or, where `provisional`, to the events it queues during its style stabilization epoch, has
-/// the host queue those of the animation of an SVG animation element, and disassociates the animation from the target
-/// of its associated effect where it is inert, as a procedure scheduled. Answers how many CSS events it queued.
+/// queue of the document, or, where `provisional`, to the events it queues during its style stabilization epoch, along
+/// with the time events of the animation of an SVG animation element, and disassociates the animation from the target
+/// of its associated effect where it is inert, as a procedure scheduled. Answers how many events it queued.
 ///
 /// # Safety
 /// `animations` must be what a live document knows of animations, which the host may reach as it performs.
@@ -2426,9 +2236,52 @@ pub unsafe extern "C" fn animations_document_animations_queue_events(
     let mut queued_count = 0;
     for animation in &associated {
         let events = animation.borrow_mut().take_css_events();
-        if let AnimationKind::Smil { animation_element, .. } = *animation.borrow().kind() {
-            // SAFETY: The animation keeps its animation element alive.
-            unsafe { (host.queue_time_events)(host.context, animation_element) };
+        let smil_animation_element = match *animation.borrow().kind() {
+            AnimationKind::Smil { animation_element, .. } => Some(animation_element),
+            _ => None,
+        };
+        if let Some(animation_element) = smil_animation_element {
+            let mut time_stamp = None;
+            let queue = |current: &AnimationHandle, time_event_type, detail| {
+                // NB: A time event is scheduled at the origin-relative time of the current time of a document timeline.
+                let timeline = current.borrow().timeline().cloned();
+                let scheduled_event_time = timeline
+                    .filter(|timeline| matches!(timeline.borrow().kind, TimelineKind::Document { .. }))
+                    .and_then(|timeline| {
+                        timeline.convert_a_timeline_time_to_an_origin_relative_time(timeline.current_time())
+                    })
+                    .into();
+                // SAFETY: The animation keeps its animation element alive.
+                let time_stamp =
+                    *time_stamp.get_or_insert_with(|| unsafe { (host.time_stamp)(host.context, animation_element) });
+                let event = FfiPendingAnimationEvent {
+                    kind: PendingAnimationEventKind::Time,
+                    css_event_type: super::css_events::FfiCssEventType::AnimationStart,
+                    playback_event_type: PlaybackEventType::Finish,
+                    time_event_type,
+                    detail,
+                    elapsed_time: 0.0,
+                    current_time: OptionalTimeValue::UNRESOLVED,
+                    timeline_time: OptionalTimeValue::UNRESOLVED,
+                    scheduled_event_time,
+                    time_stamp,
+                };
+                // NB: The events go to the queue of the animation element's node document, which it may have moved to.
+                // SAFETY: The animation element's node document is live, and the borrow ends here.
+                let queue_document =
+                    unsafe { super::timeline_host::document_animations(element_node_document(animation_element)) };
+                let provisional = queue_document.in_style_stabilization_epoch;
+                queue_document.pending_events.append(
+                    PendingAnimationEvent {
+                        animation: current.clone(),
+                        event,
+                    },
+                    provisional,
+                );
+                queued_count += 1;
+            };
+            // SAFETY: This runs on the main thread, and the animation keeps its animation element alive.
+            unsafe { crate::svg::animation::queue_time_events_if_necessary(animation_element, queue) };
         } else if !events.as_slice().is_empty() {
             let owner = animation
                 .borrow()
@@ -2494,6 +2347,12 @@ pub extern "C" fn animations_document_animations_visit_edges(
             // SAFETY: The host visits a cell of a timeline associated with the document.
             unsafe { visit(context, cell.as_ptr(), kind) }
         });
+    }
+    if let Some(named_timelines) = &animations.named_timelines {
+        // SAFETY: The host visits an element of the document that declares timelines.
+        named_timelines
+            .borrow()
+            .for_each_element(|element| unsafe { visit(context, element.as_ptr(), HostCellKind::Element) });
     }
 }
 
@@ -2625,14 +2484,10 @@ pub extern "C" fn animations_element_animations_invalidate_composite_order(anima
     animations.invalidate_composite_order();
 }
 
-/// Sorts the animations associated with the element in composite order, with `tree_order` comparing elements in tree
-/// order.
+/// Sorts the animations associated with the element in composite order.
 #[unsafe(no_mangle)]
-pub extern "C" fn animations_element_animations_sort_in_composite_order(
-    animations: &mut ElementAnimations,
-    tree_order: FfiTreeOrder,
-) {
-    animations.sort_in_composite_order(&mut host_tree_order(tree_order));
+pub extern "C" fn animations_element_animations_sort_in_composite_order(animations: &mut ElementAnimations) {
+    animations.sort_in_composite_order(&mut element_tree_order());
 }
 
 /// One of the lists of the animations of an element.
@@ -2927,6 +2782,7 @@ pub(crate) unsafe fn describe_sampled_effects(effects: &[FfiSampledEffect]) -> S
         described.sampled.push(crate::css::style_compute::HostSampledEffect {
             description,
             timing: (&timing).into(),
+            is_smil: matches!(animation.kind(), AnimationKind::Smil { .. }),
         });
     }
     described
@@ -2934,17 +2790,18 @@ pub(crate) unsafe fn describe_sampled_effects(effects: &[FfiSampledEffect]) -> S
 
 unsafe extern "C" {
     fn ladybird_animations_document_is_active(document: NonNull<c_void>) -> bool;
-    fn ladybird_animations_element_node_document(element: NonNull<c_void>) -> NonNull<c_void>;
-    /// Compares the host's `DOM::Element`s `first` and `second` in tree order, as composite order does.
-    pub fn web_animation_compare_elements_in_tree_order(first: *mut c_void, second: *mut c_void) -> i32;
 }
 
 /// The host's `DOM::Document` that is the node document of the host's `DOM::Element` `element`, which something the
 /// caller holds keeps alive.
 /// https://dom.spec.whatwg.org/#concept-node-document
 pub fn element_node_document(element: NonNull<c_void>) -> NonNull<c_void> {
-    // SAFETY: Guaranteed by the caller, and the host only reads the element.
-    unsafe { ladybird_animations_element_node_document(element) }
+    if cfg!(test) {
+        return element;
+    }
+    // SAFETY: Guaranteed by the caller.
+    let element = unsafe { crate::dom::node_ref::NodeRef::from_cell_unchecked(element.cast()) };
+    NonNull::from(element.document().cell()).cast()
 }
 
 /// Whether the host's `DOM::Document` `document`, which something the caller holds keeps alive, is an active document.
@@ -2960,13 +2817,6 @@ mod ffi_test_stubs {
     extern "C" fn ladybird_animations_document_is_active(_document: std::ptr::NonNull<std::ffi::c_void>) -> bool {
         true
     }
-
-    #[unsafe(no_mangle)]
-    extern "C" fn ladybird_animations_element_node_document(
-        element: std::ptr::NonNull<std::ffi::c_void>,
-    ) -> std::ptr::NonNull<std::ffi::c_void> {
-        element
-    }
 }
 
 /// What kind of timeline the host makes.
@@ -2977,149 +2827,6 @@ pub enum FfiTimelineKind {
     Scroll,
     View,
     Internal,
-}
-
-/// One side of the view progress visibility range of a view timeline, as `ViewTimelineInsetEdge` describes it, whose
-/// calculation, if any, is a style value or null.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct FfiViewTimelineInsetEdge {
-    pub is_auto: bool,
-    pub px: f64,
-    pub percentage: f64,
-    pub calculated: *const c_void,
-}
-
-/// https://drafts.csswg.org/scroll-animations-1/#view-timeline-inset
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct FfiViewTimelineInset {
-    pub start: FfiViewTimelineInsetEdge,
-    pub end: FfiViewTimelineInsetEdge,
-}
-
-impl FfiViewTimelineInset {
-    /// # Safety
-    /// The calculations must be null or live style values.
-    pub(crate) unsafe fn retained(&self) -> ViewTimelineInset {
-        let edge = |edge: &FfiViewTimelineInsetEdge| ViewTimelineInsetEdge {
-            is_auto: edge.is_auto,
-            px: edge.px,
-            percentage: edge.percentage,
-            // SAFETY: Guaranteed by the caller.
-            calculated: unsafe { retained_optional_value(edge.calculated) },
-        };
-        ViewTimelineInset {
-            start: edge(&self.start),
-            end: edge(&self.end),
-        }
-    }
-}
-
-/// https://drafts.csswg.org/scroll-animations-1/#dom-scrolltimeline-source
-/// The host's `DOM::Element` that is the source of a scroll timeline, or null, or, where `is_anonymous`, the host's
-/// `CSS::Scroller` that an anonymous timeline finds from `target`, the host's `DOM::Element`, or from its
-/// pseudo-element, the host's `PseudoElement`, where `has_pseudo_element`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct FfiScrollTimelineSource {
-    pub element: *mut c_void,
-    pub is_anonymous: bool,
-    pub scroller: u8,
-    pub target: *mut c_void,
-    pub pseudo_element: u8,
-    pub has_pseudo_element: bool,
-}
-
-impl FfiScrollTimelineSource {
-    pub(crate) fn get(&self) -> ScrollTimelineSource {
-        if !self.is_anonymous {
-            return ScrollTimelineSource::Element(NonNull::new(self.element));
-        }
-        ScrollTimelineSource::Anonymous {
-            scroller: self.scroller,
-            target: NonNull::new(self.target).expect("an anonymous timeline has a target"),
-            pseudo_element: self.has_pseudo_element.then_some(self.pseudo_element),
-        }
-    }
-}
-
-impl From<ScrollTimelineSource> for FfiScrollTimelineSource {
-    fn from(source: ScrollTimelineSource) -> Self {
-        let mut ffi = Self {
-            element: std::ptr::null_mut(),
-            is_anonymous: false,
-            scroller: 0,
-            target: std::ptr::null_mut(),
-            pseudo_element: 0,
-            has_pseudo_element: false,
-        };
-        match source {
-            ScrollTimelineSource::Element(element) => {
-                ffi.element = element.map_or(std::ptr::null_mut(), NonNull::as_ptr);
-            }
-            ScrollTimelineSource::Anonymous {
-                scroller,
-                target,
-                pseudo_element,
-            } => {
-                ffi.is_anonymous = true;
-                ffi.scroller = scroller;
-                ffi.target = target.as_ptr();
-                ffi.pseudo_element = pseudo_element.unwrap_or(0);
-                ffi.has_pseudo_element = pseudo_element.is_some();
-            }
-        }
-        ffi
-    }
-}
-
-/// What the host makes a timeline of: a document timeline's origin time, a scroll timeline's source and axis, and a
-/// view timeline's inset besides.
-#[repr(C)]
-pub struct FfiTimelineDescription {
-    pub kind: FfiTimelineKind,
-    pub origin_time: f64,
-    pub source: FfiScrollTimelineSource,
-    /// The host's `ScrollAxis`.
-    pub axis: u8,
-    pub inset: FfiViewTimelineInset,
-}
-
-/// A new timeline associated with the host's `DOM::Document` `document`, as `description` describes it, which has no
-/// object script sees of it yet.
-///
-/// # Safety
-/// The calculations of a view timeline's inset must be null or live style values.
-pub(crate) unsafe fn timeline_of_description(
-    document: NonNull<c_void>,
-    description: &FfiTimelineDescription,
-) -> TimelineHandle {
-    let scroll = |view| {
-        TimelineKind::Scroll(Box::new(ScrollTimelineState {
-            source: description.source.get(),
-            axis: description.axis,
-            last_max_scroll_offset: None,
-            followed_scroller: None,
-            view,
-        }))
-    };
-    let kind = match description.kind {
-        FfiTimelineKind::Document => TimelineKind::Document {
-            origin_time: description.origin_time,
-        },
-        FfiTimelineKind::Scroll => scroll(None),
-        FfiTimelineKind::View => scroll(Some(ViewTimelineState {
-            // SAFETY: Guaranteed by the caller.
-            inset: unsafe { description.inset.retained() },
-            last_metrics: None,
-            subject_style_node: None,
-        })),
-        FfiTimelineKind::Internal => TimelineKind::Internal {
-            time_for_observation: None,
-        },
-    };
-    TimelineHandle::new(document, kind)
 }
 
 /// What the host reads of a timeline: its kind and its current time, which is unresolved where the timeline is

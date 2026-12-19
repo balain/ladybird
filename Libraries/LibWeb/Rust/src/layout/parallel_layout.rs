@@ -51,6 +51,13 @@ const BOXES_COUNTED_PER_JOB: usize = 16;
 const MINIMUM_BOXES_FORKED_FROM_A_STYLE_LAYOUT_THREAD: usize = 64;
 const MINIMUM_BOXES_FORKED_ONTO_STYLE_LAYOUT_THREADS: usize = 128;
 
+/// Whether the siblings starting at `first` could supply enough jobs for a fork.
+pub(super) fn may_fork_siblings(pass: &LayoutPass<'_>, first: Node) -> bool {
+    pass.forks_runs()
+        && !matches!(FORK_SETTINGS.mode, ForkMode::Sequential)
+        && (!pass.next_sibling(first).is_invalid() || forces_forks(pass))
+}
+
 pub(crate) fn fork_candidates<T: Copy>(
     pass: &LayoutPass<'_>,
     items: impl IntoIterator<Item = T>,
@@ -67,37 +74,40 @@ pub(crate) fn fork_candidates<T: Copy>(
         return Vec::new();
     }
     let arena = pass.arena();
-    let mut candidates = Vec::new();
+    let candidates: Vec<_> = items
+        .into_iter()
+        .filter(|&item| !arena.data(root_of(item)).first_child.get().is_invalid())
+        .collect();
+    if forces_forks(pass) {
+        return candidates;
+    }
+    if candidates.len() < 2 {
+        return Vec::new();
+    }
+
+    // Only count until we have enough work for a fork. When starting
+    // outside the pool we also accept a few large jobs if each supplies
+    // its share of the threshold. Give them that budget on the first walk.
+    let (threshold, limit) = if on_style_layout_thread {
+        (MINIMUM_BOXES_FORKED_FROM_A_STYLE_LAYOUT_THREAD, BOXES_COUNTED_PER_JOB)
+    } else {
+        let threshold = MINIMUM_BOXES_FORKED_ONTO_STYLE_LAYOUT_THREADS;
+        (
+            threshold,
+            BOXES_COUNTED_PER_JOB.max(threshold.div_ceil(candidates.len())),
+        )
+    };
     let mut boxes = 0;
     let mut sizeable_jobs = 0;
-    for item in items {
-        let root = root_of(item);
-        if arena.data(root).first_child.get().is_invalid() {
-            continue;
-        }
-        let counted = boxes_in_subtree_up_to(arena, root, BOXES_COUNTED_PER_JOB);
+    for &item in &candidates {
+        let counted = boxes_in_subtree_up_to(arena, root_of(item), limit);
         boxes += counted;
         sizeable_jobs += usize::from(counted >= BOXES_COUNTED_PER_JOB);
-        candidates.push(item);
+        if boxes >= threshold || (on_style_layout_thread && sizeable_jobs >= 2) {
+            return candidates;
+        }
     }
-    if !on_style_layout_thread && sizeable_jobs >= 2 && boxes < MINIMUM_BOXES_FORKED_ONTO_STYLE_LAYOUT_THREADS {
-        let limit = MINIMUM_BOXES_FORKED_ONTO_STYLE_LAYOUT_THREADS.div_ceil(candidates.len());
-        boxes = candidates
-            .iter()
-            .map(|&item| boxes_in_subtree_up_to(arena, root_of(item), limit))
-            .sum();
-    }
-    let worth_forking = forces_forks(pass)
-        || (candidates.len() >= 2
-            && if on_style_layout_thread {
-                sizeable_jobs >= 2 || boxes >= MINIMUM_BOXES_FORKED_FROM_A_STYLE_LAYOUT_THREAD
-            } else {
-                boxes >= MINIMUM_BOXES_FORKED_ONTO_STYLE_LAYOUT_THREADS
-            });
-    if !worth_forking {
-        candidates.clear();
-    }
-    candidates
+    Vec::new()
 }
 
 pub(crate) fn lay_out_shapes_ahead(pass: &LayoutPass<'_>, shapes: Vec<formatting_context::ChildRunShape>) {
@@ -133,10 +143,14 @@ pub(crate) fn lay_out_in_parallel<J: Send, R: Send>(
     let pass = *pass;
     let run_task = |job: J| {
         let host_findings = run_state::HostFindingsSink::default();
-        let lease = SubtreeLease::of(pass.arena(), root_of(&job));
-        let result = lease.while_held(settings.verifies_subtree_leases, || {
-            run(pass.on_this_thread().noting_host_findings_in(&host_findings), job)
-        });
+        let lease = settings
+            .verifies_subtree_leases
+            .then(|| SubtreeLease::of(pass.arena(), root_of(&job)));
+        let run_job = || run(pass.on_this_thread().noting_host_findings_in(&host_findings), job);
+        let result = match lease {
+            Some(lease) => lease.while_held(run_job),
+            None => run_job(),
+        };
         ForkedTask {
             result,
             host_findings: host_findings.take(),
@@ -235,9 +249,10 @@ pub(crate) fn planned_elements_up_to_parallel_threshold<N: Copy>(
 
 /// Runs the jobs of a layout tree build, on the style layout threads where it may, and answers their results in the
 /// order of the jobs. Each job only reads the arena and the style engine.
-pub(crate) fn run_tree_build_jobs<J: Send, R: Send>(
+pub(super) fn run_tree_build_jobs<J: Send, R: Send>(
     arena: &LayoutNodeArena,
     engine: &crate::css::style::RetainedState,
+    progress: &tree_plan::planner::JobProgress,
     jobs: Vec<J>,
     run: impl Fn(J) -> R + Sync,
 ) -> Vec<R> {
@@ -256,10 +271,16 @@ pub(crate) fn run_tree_build_jobs<J: Send, R: Send>(
             if rayon::current_thread_index().is_some() {
                 return jobs.into_par_iter().map(&run).collect();
             }
-            match engine.started_style_layout_pool() {
-                Some(pool) => pool.install(|| jobs.into_par_iter().map(&run).collect()),
-                None => in_order(jobs),
-            }
+            let Some(pool) = engine.started_style_layout_pool() else {
+                return in_order(jobs);
+            };
+            // ThreadPool::install would wait without waking a worker sleeping on JobProgress.
+            // Hand the pool these jobs the same way a walk hands it a subtree.
+            let mut results = Vec::new();
+            pool.in_place_scope(|scope| {
+                progress.spawn(scope, || jobs.into_par_iter().map(&run).collect_into_vec(&mut results));
+            });
+            results
         }
     }
 }
@@ -337,10 +358,7 @@ impl SubtreeLease {
         }
     }
 
-    fn while_held<R>(self, verifies: bool, run: impl FnOnce() -> R) -> R {
-        if !verifies {
-            return run();
-        }
+    fn while_held<R>(self, run: impl FnOnce() -> R) -> R {
         let enclosing = SUBTREE_LEASE_OF_THIS_THREAD.replace(Some(self));
         let result = run();
         SUBTREE_LEASE_OF_THIS_THREAD.set(enclosing);

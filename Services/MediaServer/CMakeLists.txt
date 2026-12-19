@@ -1,9 +1,19 @@
-set(SOURCES
-    ConnectionFromClient.cpp
-    PlaybackSession.cpp
-)
+import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME mediaserver_service FEATURES allocator)
+# The crate calls into the C++ decoders, event loop and transports through their C interfaces.
+target_link_libraries(mediaserver_service INTERFACE LibCore LibIPC LibMediaCodecs)
+if (APPLE)
+    # The AudioToolbox decoder calls the framework directly.
+    target_link_libraries(mediaserver_service INTERFACE "-framework AudioToolbox")
+endif()
+test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME mediaserver_service
+    ENVIRONMENT "LADYBIRD_BUILD_DIRECTORY=${CMAKE_BINARY_DIR}" "LADYBIRD_LIBRARY_DIRECTORY=$<TARGET_LINKER_FILE_DIR:LibMediaCodecs>"
+        "LADYBIRD_LINKS_AK=1")
+# The unit tests call into the C++ decoders, and so link what the executable does.
+add_dependencies(mediaserver_service-test LibCore LibIPC LibMediaCodecs)
+if (TARGET LibAudioTestSupport)
+    add_dependencies(mediaserver_service-test LibAudioTestSupport)
+endif()
 
-add_library(mediaserverservice STATIC ${SOURCES})
 add_executable(MediaServer main.cpp)
 
 if (LINUX)
@@ -12,17 +22,9 @@ elseif (APPLE)
     target_sources(MediaServer PRIVATE SandboxMacOS.cpp)
 endif()
 
-add_dependencies(mediaserverservice
-    generate_MediaClientEndpoint.h
-    generate_MediaServerEndpoint.h
-)
+target_include_directories(MediaServer PRIVATE ${LADYBIRD_SOURCE_DIR}/Services/)
 
-target_include_directories(mediaserverservice PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/../..)
-target_include_directories(mediaserverservice PRIVATE ${LADYBIRD_SOURCE_DIR}/Services/)
-
-target_link_libraries(MediaServer PRIVATE mediaserverservice LibCore LibMain LibMedia LibSandbox)
-target_link_libraries(mediaserverservice PRIVATE LibAudio LibCore LibGfx LibIPC LibMedia LibMediaClient LibThreading)
-target_link_libraries(MediaServer PRIVATE LibThreading)
+target_link_libraries(MediaServer PRIVATE mediaserver_service LibCore LibMain LibMediaCodecs LibPlatformFeatures LibSandbox)
 
 if (WIN32)
     ladybird_windows_bin(MediaServer CONSOLE)

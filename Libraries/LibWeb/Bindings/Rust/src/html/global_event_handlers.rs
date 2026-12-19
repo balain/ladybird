@@ -6,14 +6,10 @@
 
 //! GlobalEventHandlers, https://html.spec.whatwg.org/multipage/webappapis.html#globaleventhandlers
 
-use ak::Utf16String;
-
-unsafe extern "C" {
-    fn web_html_is_event_handler_content_attribute(name: usize) -> bool;
-}
+use ak::{Utf16FlyString, Utf16String};
+use libweb_rust::dom::event_handlers;
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
 pub(crate) fn is_event_handler_content_attribute(name: &Utf16String) -> bool {
-    // SAFETY: The string is live for the call.
-    unsafe { web_html_is_event_handler_content_attribute(name.raw_identity()) }
+    event_handlers::is_event_handler_content_attribute(&Utf16FlyString::from_utf16_string(name))
 }

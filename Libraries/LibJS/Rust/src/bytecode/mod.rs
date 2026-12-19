@@ -12,7 +12,7 @@
 //! ## Submodules
 //!
 //! - `operand` -- Register, Operand, Label, and table index types
-//! - `instruction` -- Instruction enum (generated from interpreter.flap by build.rs)
+//! - `instruction` -- Typed instructions and encoders generated from interpreter.flap
 //! - `source_map` -- Where in the source code instructions come from
 //! - `codegen` -- Generates bytecode from the columns of the syntax tree
 //! - `constant` -- VM-dependent constants codegen refers to by kind
@@ -35,7 +35,7 @@ pub mod constant;
 pub mod constant_fold;
 #[cfg(not(test))]
 pub mod dump;
-pub mod encoded_value;
+pub mod dump_options;
 #[cfg(not(test))]
 pub mod encoding;
 #[cfg(not(test))]

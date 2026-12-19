@@ -21,26 +21,23 @@ use crate::surfaces::painting_surface::{PaintingSurface, PixelRange};
 use crate::surfaces::presentable_surface::{PresentableSurface, PresentableSurfacePool};
 use libcompositing_rust::display_list::effect_geometry::mask_rect_in_raster_space;
 use libcompositing_rust::display_list::layers::{
-    BandIndex, LayerPresentation, LayerStack, PlacementNodeIdentity, SpaceToFrame,
+    CompositeClipPath, CompositingIdentity, GroupIndex, LayerPresentation, LayerStack, SpaceToFrame,
 };
 use libcompositing_rust::display_list::placement::RasterSpaceGeometry;
 use libcompositing_rust::display_list::reach::Reach;
 use libcompositing_rust::visual_context::VisualContextTree;
-use libgfx_rust::{Color, IntPoint, IntRect, IntSize};
+use libgfx_rust::{Color, IntPoint, IntRect, IntSize, translation_matrix};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
-/// Names a precomposited effect from one stack to the next: the placement node of the effect, and which of the node's
-/// bands holds the layers inside the effect.
-pub(crate) type PrecompositedEffectIdentity = (PlacementNodeIdentity, u32);
-
 /// An effect a frame precomposites, and what of the frame the surface of the effect holds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PrecompositedEffect {
-    /// The band of the effect in the stack the frame draws with.
-    pub(crate) band_index: BandIndex,
-    pub(crate) identity: PrecompositedEffectIdentity,
+    /// The effect group in the stack the frame draws with.
+    pub(crate) group_index: GroupIndex,
+    /// Names the effect from one stack to the next.
+    pub(crate) identity: CompositingIdentity,
     /// What of the raster the surface holds, at its top left.
     pub(crate) rect_in_raster: IntRect,
     surface_size: IntSize,
@@ -56,25 +53,25 @@ pub(super) fn precomposited_effects_of_frame(
     rect_of_raster_shown: IntRect,
     compositing_of_layers: &[LayerCompositingInFrame],
 ) -> Vec<PrecompositedEffect> {
-    let mut bands_of_precomposited_effects: Vec<BandIndex> = Vec::new();
+    let mut precomposited_groups: Vec<GroupIndex> = Vec::new();
     for compositing in compositing_of_layers {
-        if let LayerPresentation::InPrecompositedEffect(band_index) = compositing.presentation
-            && !bands_of_precomposited_effects.contains(&band_index)
+        if let LayerPresentation::InPrecompositedEffect(group_index) = compositing.presentation
+            && !precomposited_groups.contains(&group_index)
         {
-            bands_of_precomposited_effects.push(band_index);
+            precomposited_groups.push(group_index);
         }
     }
-    bands_of_precomposited_effects
+    precomposited_groups
         .into_iter()
-        .filter_map(|band_index| {
-            let band = &stack.bands[band_index.0];
-            let node_index = band.placement_node_index;
-            let node = &stack.nodes[node_index.0];
-            let effect = node.composited_effect?;
-            let space_to_frame = spaces_to_frame[node.raster_space_index.0];
+        .filter_map(|group_index| {
+            let node = &stack.group(group_index);
+            let effect = node.effect;
+            let space_to_frame = spaces_to_frame[node.placement.raster_space_index.0];
 
-            let mut reach_in_space = node.reach_in_parent_node;
-            if let Some(mask_rect) = mask_rect_in_raster_space(tree, &geometries[node.raster_space_index.0], effect) {
+            let mut reach_in_space = node.reach;
+            if let Some(mask_rect) =
+                mask_rect_in_raster_space(tree, &geometries[node.placement.raster_space_index.0], effect)
+            {
                 reach_in_space = reach_in_space.limited_to(mask_rect);
             }
             let mut reach_in_raster = match reach_in_space {
@@ -82,7 +79,7 @@ pub(super) fn precomposited_effects_of_frame(
                 Reach::Within(rect_in_space) => Reach::Within(space_to_frame.rect_in_frame(rect_in_space)),
                 Reach::Anywhere => Reach::Anywhere,
             };
-            if let Some(composite_clip) = stack.composite_clip_of_node_in_viewport(node_index, composite_offsets) {
+            if let Some(composite_clip) = stack.composite_clip_of_node_in_viewport(node.placement, composite_offsets) {
                 reach_in_raster = reach_in_raster.limited_to(composite_clip);
             }
 
@@ -90,8 +87,8 @@ pub(super) fn precomposited_effects_of_frame(
             let (rect_in_raster, surface_size) =
                 rect_in_raster_and_surface_size(reach_in_raster, effect_moves_by_whole_pixels, rect_of_raster_shown)?;
             Some(PrecompositedEffect {
-                band_index,
-                identity: (node.identity, band.band_ordinal_in_node),
+                group_index,
+                identity: node.identity,
                 rect_in_raster,
                 surface_size,
             })
@@ -144,6 +141,12 @@ impl HasherOfSurfaceContent {
         self.write(rect.map(|rect| rect.translated(-top_left.x, -top_left.y)));
     }
 
+    fn write_path_in_raster(&mut self, path: &CompositeClipPath) {
+        let top_left = self.top_left_in_raster;
+        path.translated(-top_left.x as f32, -top_left.y as f32)
+            .hash_into(&mut self.hasher);
+    }
+
     fn write_space_to_frame(&mut self, space_to_frame: SpaceToFrame) {
         let top_left = self.top_left_in_raster;
         self.write(std::mem::discriminant(&space_to_frame));
@@ -153,6 +156,10 @@ impl HasherOfSurfaceContent {
                 let [a, b, c, d, e, f] = transform.values;
                 self.write([a, b, c, d, e - top_left.x as f32, f - top_left.y as f32].map(f32::to_bits));
             }
+            SpaceToFrame::Projective(matrix) => {
+                let from_top_left = translation_matrix(-top_left.x as f32, -top_left.y as f32, 0.0).multiplied(matrix);
+                self.write(from_top_left.elements.map(|row| row.map(f32::to_bits)));
+            }
         }
     }
 }
@@ -160,7 +167,7 @@ impl HasherOfSurfaceContent {
 /// The surfaces a context holds of the effects its frames precomposite.
 #[derive(Default)]
 pub(crate) struct SurfacesOfPrecompositedEffects {
-    by_identity: HashMap<PrecompositedEffectIdentity, SurfacesOfPrecompositedEffect>,
+    by_identity: HashMap<CompositingIdentity, SurfacesOfPrecompositedEffect>,
 }
 
 /// The surfaces one effect is precomposited into in turn, as nothing is painted into a surface the window server shows
@@ -247,20 +254,22 @@ impl ContextPresenting {
     ) {
         let raster = env.raster;
         let rect_in_raster = precomposited.rect_in_raster;
-        let save_count = raster.save(surface);
         raster.clear(surface, Color::TRANSPARENT);
-        raster.translate(surface, -rect_in_raster.x as f32, -rect_in_raster.y as f32);
-        raster.clip_rect(surface, rect_in_raster);
-        self.composite_layers_above_base_of_stack(
-            env,
-            surface,
-            frame,
-            rect_in_raster,
-            &layer_update.layers,
-            &layer_update.composited_filter_read_reach_by_layer,
-            LayersToComposite::InsidePrecompositedEffect(precomposited.band_index),
-        );
-        raster.restore_to_count(surface, save_count);
+        let state = surface
+            .target_state()
+            .translated(-rect_in_raster.x as f32, -rect_in_raster.y as f32)
+            .clipped(rect_in_raster);
+        surface.with_target_state(state, || {
+            self.composite_layers_above_base_of_stack(
+                env,
+                surface,
+                frame,
+                rect_in_raster,
+                &layer_update.layers,
+                &layer_update.composited_filter_read_reach_by_layer,
+                LayersToComposite::InsidePrecompositedEffect(precomposited.group_index),
+            );
+        });
     }
 
     /// A hash of what precompositing the effect composites into its surface: of each layer inside the effect, where it
@@ -285,23 +294,22 @@ impl ContextPresenting {
             .compositing_of_layers
             .iter()
             .filter(|compositing| {
-                LayersToComposite::InsidePrecompositedEffect(precomposited.band_index).includes(compositing)
+                LayersToComposite::InsidePrecompositedEffect(precomposited.group_index).includes(compositing)
             })
             .filter(|compositing| !self.layer_overlay.hides_layer(&compositing.identity));
         for compositing in layers_composited {
             let layer_index = compositing.layer_index;
-            let bands_entered =
-                stack.composited_bands_around_layer_innermost_first_out_to(layer_index, Some(precomposited.band_index));
-            for band_index in bands_entered {
-                let band = &stack.bands[band_index.0];
-                let node = &stack.nodes[band.placement_node_index.0];
-                hasher.write((node.identity, band.band_ordinal_in_node));
+            for group_index in stack.groups_around_layer(layer_index) {
+                let node = &stack.group(group_index);
+                hasher.write(node.identity);
                 hasher.write(painted.content_hash_by_composited_node.get(&node.identity));
-                hasher.write_space_to_frame(layer_update.spaces_to_frame[node.raster_space_index.0]);
+                hasher.write_space_to_frame(layer_update.spaces_to_frame[node.placement.raster_space_index.0]);
                 hasher.write_rect_in_raster(
-                    stack
-                        .composite_clip_of_node_in_viewport(band.placement_node_index, &layer_update.composite_offsets),
+                    stack.composite_clip_of_node_in_viewport(node.placement, &layer_update.composite_offsets),
                 );
+                if group_index == precomposited.group_index {
+                    break;
+                }
             }
             hasher.write(compositing.identity);
             hasher.write_space_to_frame(compositing.space_to_frame);
@@ -309,6 +317,9 @@ impl ContextPresenting {
             for (rounded_clip_rect, corner_radii) in &compositing.rounded_composite_clips {
                 hasher.write_rect_in_raster(Some(*rounded_clip_rect));
                 hasher.write(corner_radii);
+            }
+            for path in &compositing.paths_of_composite_clips {
+                hasher.write_path_in_raster(path);
             }
             match painted.media_replayed_by_identity.get(&compositing.identity) {
                 Some(media_replayed) => hasher.write(media_replayed.content_hash),

@@ -1,0 +1,3 @@
+import() of a module with matching integrity: loaded good
+import() of a module with mismatched integrity: rejected with a TypeError
+a static import of a module with mismatched integrity: rejected with a TypeError

@@ -79,7 +79,7 @@ static QAction* create_session_history_traversal_menu_action(QMenu& menu, Remote
 {
     static constexpr int const MENU_ICON_SIZE = 16;
 
-    auto* action = new QAction(qstring_from_ak_string(item.title), &menu);
+    auto* action = new QAction(escape_ampersands(qstring_from_ak_string(item.title)), &menu);
     action->setToolTip(qstring_from_ak_string(item.url));
     if (item.favicon_png.has_value())
         action->setIcon(favicon_from_png(item.favicon_png->bytes(), MENU_ICON_SIZE));
@@ -202,7 +202,7 @@ static void show_history_entry_in_action(QAction& action, QMenu& menu, QObject& 
     static constexpr int const MENU_ICON_SIZE = 16;
 
     auto title = entry.title.has_value() && !entry.title->is_empty() ? *entry.title : entry.url;
-    action.setText(qstring_from_ak_string(title));
+    action.setText(escape_ampersands(qstring_from_ak_string(title)));
     action.setToolTip(qstring_from_ak_string(entry.url));
     if (entry.favicon_png.has_value())
         action.setIcon(history_menu_favicon(entry.favicon_png->bytes(), MENU_ICON_SIZE));
@@ -223,11 +223,12 @@ static void show_history_entry_in_action(QAction& action, QMenu& menu, QObject& 
 }
 
 // NB: Back and Forward stay in the History menu at all times, so their shortcuts work before the menu is first shown.
-void add_history_navigation_actions(QMenu& menu, QAction& back, QAction& forward)
+void add_history_navigation_actions(QMenu& menu, QAction& back, QAction& forward, QAction& home)
 {
     auto* first = menu.actions().isEmpty() ? nullptr : menu.actions().first();
     menu.insertAction(first, &back);
     menu.insertAction(first, &forward);
+    menu.insertAction(first, &home);
     menu.insertSeparator(first)->setProperty(HISTORY_NAVIGATION_SEPARATOR_PROPERTY, true);
 }
 
@@ -306,7 +307,7 @@ void update_history_menu(QMenu& menu, QObject* context, Vector<WebView::HistoryE
         return;
     }
 
-    // NB: The recent entries go after Back, Forward and the separator below them.
+    // NB: The recent entries go after Back, Forward, Home and the separator below them.
     QAction* insertion_point = nullptr;
     auto actions = menu.actions();
     for (qsizetype i = 0; i < actions.size(); ++i) {

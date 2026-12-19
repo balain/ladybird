@@ -9,6 +9,8 @@
 
 #![no_std]
 
+pub mod direct_getter;
+
 /// The NaN-boxed encoding of a JS::Value, from LibGC/NanBoxedValue.h and LibJS/Runtime/Value.h.
 pub mod value {
     pub const CANON_NAN_BITS: u64 = 0x7FF8_0000_0000_0000;
@@ -119,24 +121,9 @@ pub enum PutKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
-pub enum EnvironmentMode {
-    Lexical,
-    Var,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
 pub enum ArgumentsKind {
     Mapped,
     Unmapped,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
-pub enum FunctionNamePrefix {
-    None,
-    Get,
-    Set,
 }
 
 /// From LibJS/Runtime/Iterator.h.
@@ -145,6 +132,25 @@ pub enum FunctionNamePrefix {
 pub enum IteratorHint {
     Sync,
     Async,
+}
+
+/// The iterator hint of a GetIterator instruction, and whether it may iterate an array in fast array mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GetIteratorMode {
+    Sync,
+    SyncAllowFastArray,
+    Async,
+}
+
+/// Which bytecode suspended a frame, and thus how to interpret the value it returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SuspendKind {
+    Yield,
+    /// A yield* forwarding the delegated iterator's result object.
+    YieldIteratorResult,
+    Await,
 }
 
 /// Completion::Type from LibJS/Runtime/Completion.h.

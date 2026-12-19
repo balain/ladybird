@@ -68,6 +68,7 @@ pub enum CalcNumericValue {
 
 pub(crate) const BASE_TYPE_COUNT: usize = 7;
 pub(crate) const BASE_TYPE_LENGTH: usize = 0;
+pub(crate) const BASE_TYPE_ANGLE: usize = 1;
 pub(crate) const BASE_TYPE_PERCENT: usize = 6;
 
 /// https://drafts.css-houdini.org/css-typed-om-1/#numeric-typing
@@ -923,9 +924,53 @@ mod tests {
     }
 }
 
+/// Static description of a compile-time `calc()` expression tree for UA style sheets.
+pub enum StaticCalcExpr {
+    Numeric(CalcNumericValue),
+    Sum(&'static [StaticCalcExpr]),
+    Product(&'static [StaticCalcExpr]),
+    Negate(&'static StaticCalcExpr),
+    Invert(&'static StaticCalcExpr),
+}
+
+impl StaticCalcExpr {
+    fn to_calc_node(&self) -> Arc<CalcNode> {
+        match self {
+            Self::Numeric(value) => Arc::new(CalcNode::Numeric(*value)),
+            Self::Sum(children) => Arc::new(CalcNode::Sum(children.iter().map(Self::to_calc_node).collect())),
+            Self::Product(children) => Arc::new(CalcNode::Product(children.iter().map(Self::to_calc_node).collect())),
+            Self::Negate(child) => Arc::new(CalcNode::Negate(child.to_calc_node())),
+            Self::Invert(child) => Arc::new(CalcNode::Invert(child.to_calc_node())),
+        }
+    }
+}
+
+/// Static backing storage for a compile-time [`CalcNodeHandle`], lazily materializing its
+/// `Arc<CalcNode>` on first read.
+#[repr(align(8))]
+pub struct StaticCalcNode {
+    expr: StaticCalcExpr,
+    materialized: std::sync::OnceLock<Arc<CalcNode>>,
+}
+
+impl StaticCalcNode {
+    pub const fn new(expr: StaticCalcExpr) -> Self {
+        Self {
+            expr,
+            materialized: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn get(&self) -> &Arc<CalcNode> {
+        self.materialized.get_or_init(|| self.expr.to_calc_node())
+    }
+}
+
 /// A Rust-owned calculation node handle: an `Arc<CalcNode>` as a raw pointer,
 /// repr(C) since it is embedded by value in the style value data. Ownership of
 /// one strong count transfers with the handle.
+///
+/// A pointer with bit 0 set points to a [`StaticCalcNode`] (1 byte past its start).
 #[repr(C)]
 pub struct CalcNodeHandle {
     node: *const CalcNode,
@@ -936,6 +981,24 @@ unsafe impl Send for CalcNodeHandle where CalcNode: Send + Sync {}
 unsafe impl Sync for CalcNodeHandle where CalcNode: Send + Sync {}
 
 impl CalcNodeHandle {
+    pub const fn from_static(static_node: &'static StaticCalcNode) -> Self {
+        const _: () = assert!(align_of::<StaticCalcNode>() >= 2);
+        const _: () = assert!(align_of::<CalcNode>() >= 2);
+        Self {
+            node: std::ptr::from_ref(static_node).cast::<u8>().wrapping_add(1).cast(),
+        }
+    }
+
+    fn static_node(&self) -> Option<&'static StaticCalcNode> {
+        if self.node.addr() & 1 != 0 {
+            let ptr = self.node.cast::<u8>().wrapping_sub(1).cast::<StaticCalcNode>();
+            // SAFETY: Tagged pointers are only created by `from_static` from a &'static StaticCalcNode.
+            Some(unsafe { &*ptr })
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn from_arc(node: Arc<CalcNode>) -> Self {
         Self {
             node: Arc::into_raw(node),
@@ -943,12 +1006,18 @@ impl CalcNodeHandle {
     }
 
     pub(crate) fn node(&self) -> &CalcNode {
+        if let Some(static_node) = self.static_node() {
+            return static_node.get();
+        }
         unsafe { &*self.node }
     }
 
     /// Borrows the handle's node as a shared reference without consuming the
     /// handle's strong count; the clone bumps and the temporary drops it.
     pub(crate) fn node_arc(&self) -> Arc<CalcNode> {
+        if let Some(static_node) = self.static_node() {
+            return Arc::clone(static_node.get());
+        }
         unsafe { Arc::increment_strong_count(self.node) };
         unsafe { Arc::from_raw(self.node) }
     }
@@ -962,6 +1031,9 @@ impl PartialEq for CalcNodeHandle {
 
 impl Clone for CalcNodeHandle {
     fn clone(&self) -> Self {
+        if self.static_node().is_some() {
+            return Self { node: self.node };
+        }
         Self::from_arc(self.node_arc())
     }
 }
@@ -1216,6 +1288,9 @@ fn drop_zero_length_terms(node: Arc<CalcNode>) -> Arc<CalcNode> {
 
 impl Drop for CalcNodeHandle {
     fn drop(&mut self) {
+        if self.static_node().is_some() {
+            return;
+        }
         drop(unsafe { Arc::from_raw(self.node) });
     }
 }
@@ -1604,8 +1679,27 @@ impl CalcNode {
             CalcNode::Log { value, base } => {
                 let number = value.try_number()?;
                 let base_number = base.try_number()?;
+                // In log(A, B), if B is 1 or negative, the result is NaN. If A is negative, the result is NaN. If A is
+                // 0⁺ or 0⁻, the result is −∞. If A is 1, the result is 0⁺. If A is +∞, the result is +∞.
+                // NB: A base of 0⁺ or 0⁻, which has no finite logarithm, is NaN as well, as WPT expects.
+                let result = if number.is_nan()
+                    || base_number.is_nan()
+                    || base_number == 1.0
+                    || base_number <= 0.0
+                    || number < 0.0
+                {
+                    f64::NAN
+                } else if number == 0.0 {
+                    f64::NEG_INFINITY
+                } else if number == 1.0 {
+                    0.0
+                } else if number == f64::INFINITY {
+                    f64::INFINITY
+                } else {
+                    math::log(number) / math::log(base_number)
+                };
                 Some(CalcResult {
-                    value: math::log(number) / math::log(base_number),
+                    value: result,
                     numeric_type: CalcNumericType::default().made_consistent_with(&value.numeric_type(leaf_type)?),
                 })
             }
@@ -2924,15 +3018,7 @@ fn with_ffi_evaluation<R>(
             value: context.basis_value,
             unit: context.basis_unit,
         }),
-        2 => Some(CalcNumericValue::Frequency {
-            value: context.basis_value,
-            unit: context.basis_unit,
-        }),
         3 => Some(CalcNumericValue::Length {
-            value: context.basis_value,
-            unit: context.basis_unit,
-        }),
-        4 => Some(CalcNumericValue::Time {
             value: context.basis_value,
             unit: context.basis_unit,
         }),
@@ -4258,6 +4344,52 @@ pub(crate) fn collapse_absolutized_calculation(
             Some(StyleValueData::Time { value, unit })
         }
     }
+}
+
+/// A calculation of the type of the Calculated style value `value` whose tree is only positive or negative infinity, so
+/// that it resolves and serializes as infinite without a context. Returns None for a type other than a number, an
+/// angle or a percentage.
+pub(crate) fn infinite_calculation_like(
+    value: &crate::css::style_value::StyleValueData,
+    positive: bool,
+) -> Option<crate::css::style_value::StyleValueData> {
+    use crate::css::style_value::StyleValueData;
+    let StyleValueData::Calculated(calculated_payload) = value else {
+        return None;
+    };
+    let payload = &**calculated_payload;
+    let infinity = if positive { f64::INFINITY } else { f64::NEG_INFINITY };
+    let resolve_as = resolve_as_from_fields(
+        payload.has_percentages_resolve_as,
+        payload.resolve_as_is_number,
+        payload.resolve_as_base,
+    );
+    let numeric_type = payload.resolved_type.to_calc();
+    let leaf = if numeric_type.matches_number(resolve_as) {
+        CalcNumericValue::Number {
+            value: infinity,
+            number_type: 0,
+        }
+    } else if numeric_type.matches_dimension(BASE_TYPE_ANGLE, resolve_as) {
+        CalcNumericValue::Angle {
+            value: infinity,
+            unit: canonical_unit_code(&ANGLE_UNIT_CANONICAL_RATIOS),
+        }
+    } else if numeric_type.matches_percentage() {
+        CalcNumericValue::Percentage(infinity)
+    } else {
+        return None;
+    };
+    Some(StyleValueData::Calculated(StyleValueBox::new(CalculatedPayload {
+        rust_calculation: CalcNodeHandle::from_arc(Arc::new(CalcNode::Numeric(leaf))),
+        resolve_as_is_number: payload.resolve_as_is_number,
+        resolve_as_base: payload.resolve_as_base,
+        resolved_type: payload.resolved_type,
+        has_percentages_resolve_as: payload.has_percentages_resolve_as,
+        percentages_resolve_as: payload.percentages_resolve_as,
+        resolve_numbers_as_integers: payload.resolve_numbers_as_integers,
+        accepted_ranges: payload.accepted_ranges.clone(),
+    })))
 }
 
 /// The outcome of a native calc absolutization.

@@ -8,9 +8,9 @@
 
 #include <AK/Utf16FlyString.h>
 #include <AK/Variant.h>
+#include <LibGC/Cell.h>
 #include <LibGC/Ptr.h>
 #include <LibGC/RootVector.h>
-#include <LibJS/Heap/Cell.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 
@@ -20,31 +20,27 @@ namespace Web::DOM {
 using Slottable = Variant<GC::Ref<Element>, GC::Ref<Text>>;
 
 // https://dom.spec.whatwg.org/#mixin-slotable
+// OPTIMIZATION: Elements and Text nodes, the slottables, do not derive from this. They reach its steps through its
+//               static functions, which take the slottable as a node, so that it adds no vtable pointer to them.
 class WEB_API SlottableMixin {
 public:
-    virtual ~SlottableMixin();
+    static GC::Ptr<HTML::HTMLSlotElement> assigned_slot(Node& slottable);
 
-    virtual Node& slottable_as_node() = 0;
+    static void set_assigned_slot(Node& slottable, GC::Ptr<HTML::HTMLSlotElement> assigned_slot);
 
-    GC::Ptr<HTML::HTMLSlotElement> assigned_slot();
+    static GC::Ptr<HTML::HTMLSlotElement> manual_slot_assignment(Node& slottable);
+    static void set_manual_slot_assignment(Node& slottable, GC::Ptr<HTML::HTMLSlotElement> manual_slot_assignment);
 
-    GC::Ptr<HTML::HTMLSlotElement> assigned_slot_internal() const;
-    void set_assigned_slot(GC::Ptr<HTML::HTMLSlotElement> assigned_slot);
-
-    GC::Ptr<HTML::HTMLSlotElement> manual_slot_assignment();
-    void set_manual_slot_assignment(GC::Ptr<HTML::HTMLSlotElement> manual_slot_assignment);
-
-protected:
     struct RareData {
-        void visit_edges(JS::Cell::Visitor&);
+        void visit_edges(GC::Cell::Visitor&);
 
         // https://dom.spec.whatwg.org/#slottable-manual-slot-assignment
         GC::Ptr<HTML::HTMLSlotElement> manual_slot_assignment;
     };
 
-    virtual RareData* slottable_rare_data() = 0;
-    virtual RareData const* slottable_rare_data() const = 0;
-    virtual RareData& ensure_slottable_rare_data() = 0;
+private:
+    static RareData* slottable_rare_data(Node& slottable);
+    static RareData& ensure_slottable_rare_data(Node& slottable);
 };
 
 // Defined in HTML/HTMLSlotElement.h.

@@ -1,0 +1,154 @@
+<!doctype html>
+<script src="../include.js"></script>
+<script>
+    // An extension sees the requests for its own files with webRequest, and cancels those that pages make to probe for
+    // its web accessible files.
+    promiseTest(async () => {
+        // NB: Other copies of this test may run at the same time, so each loads an extension of its own.
+        const { id, uuid } = JSON.parse(await internals.loadTestExtension("war-guard"));
+        // NB: An extension sees no requests of file: documents, so the probing page is served over HTTP.
+        const server = httpTestServer();
+        const probe = await server.createEcho("GET", `/own-files-${crypto.randomUUID()}`, {
+            status: 200,
+            headers: { "Cache-Control": "no-store", "Content-Type": "text/html" },
+            body: `<script>
+                const load = query => new Promise(resolve => {
+                    const script = document.createElement("script");
+                    script.src = "moz-extension://${uuid}/war/probe.js" + query;
+                    script.onload = () => resolve("loaded, runs " + (window.probeRuns ?? 0));
+                    script.onerror = () => resolve("failed, runs " + (window.probeRuns ?? 0));
+                    document.head.appendChild(script);
+                });
+                (async () => {
+                    const results = [await load(""), await load("?secret=open")];
+                    results.push(
+                        await fetch("moz-extension://${uuid}/war/probe.js?method=POST", { method: "POST", mode: "no-cors" }).then(
+                            () => "loaded",
+                            () => "failed"
+                        )
+                    );
+                    history.pushState(null, "", "pushed-state");
+                    results.push(await load(""));
+                    // NB: An about:srcdoc frame keeps its own URL, which is not the one that pushState() set.
+                    results.push(
+                        await new Promise(resolve => {
+                            addEventListener("message", event => resolve(event.data), { once: true });
+                            const frame = document.createElement("iframe");
+                            frame.srcdoc =
+                                '<script>const script = document.createElement("script");' +
+                                'script.src = "moz-extension://${uuid}/war/probe.js";' +
+                                'script.onload = () => parent.postMessage("loaded", "*");' +
+                                'script.onerror = () => parent.postMessage("failed", "*");' +
+                                "document.head.appendChild(script);<\\/script>";
+                            document.documentElement.appendChild(frame);
+                        })
+                    );
+                    parent.postMessage(results, "*");
+                })();
+            <\/script>`,
+        });
+        const results = new Promise(resolve =>
+            addEventListener("message", event => resolve(event.data), { once: true })
+        );
+        const frame = document.createElement("iframe");
+        frame.src = probe;
+        document.body.appendChild(frame);
+        const [without, withSecret, posted, afterPushState, srcdocAfterPushState] = await results;
+        println(`without the secret: ${without}`);
+        println(`with the secret: ${withSecret}`);
+        println(`with POST: ${posted}`);
+        println(`from the URL that pushState() set: ${afterPushState}`);
+        println(`from about:srcdoc in that document: ${srcdocAfterPushState}`);
+
+        // NB: A probe from a document that the extension may not see, such as an about:srcdoc or a blob: frame, is still
+        //     the extension's to see.
+        const probeFrom = async setUp => {
+            const result = new Promise(resolve =>
+                addEventListener("message", event => resolve(event.data), { once: true })
+            );
+            const frame = document.createElement("iframe");
+            setUp(
+                frame,
+                `<script>
+                    const script = document.createElement("script");
+                    script.src = "moz-extension://${uuid}/war/probe.js";
+                    script.onload = () => parent.postMessage("loaded", "*");
+                    script.onerror = () => parent.postMessage("failed", "*");
+                    document.head.appendChild(script);
+                <\/script>`
+            );
+            document.body.appendChild(frame);
+            return result;
+        };
+        println(`from about:srcdoc: ${await probeFrom((frame, html) => (frame.srcdoc = html))}`);
+        println(
+            `from blob: ${await probeFrom(
+                (frame, html) => (frame.src = URL.createObjectURL(new Blob([html], { type: "text/html" })))
+            )}`
+        );
+
+        // NB: A navigation to a web accessible file is a probe too, in a frame or at the top level. The extension sends
+        //     the canceled top-level navigation on to the page with the secret, which loads itself in a frame as the
+        //     extension's own page, without the secret.
+        const messages = [];
+        const navigated = new Promise(resolve =>
+            addEventListener("message", event => {
+                messages.push(event.data);
+                if (event.data === "loaded ?nested" || event.data === "loaded ?top") resolve();
+            })
+        );
+        const navigator = await server.createEcho("GET", `/own-files-navigation-${crypto.randomUUID()}`, {
+            status: 200,
+            headers: { "Cache-Control": "no-store", "Content-Type": "text/html" },
+            body: `<script>
+                let popup;
+                addEventListener("message", event => {
+                    parent.postMessage(event.data, "*");
+                    if (event.data === "loaded ?nested" || event.data === "loaded ?top") popup.close();
+                });
+                const frame = document.createElement("iframe");
+                frame.onload = () => {
+                    parent.postMessage("frame navigation done", "*");
+                    popup = window.open("moz-extension://${uuid}/war/page.html?top");
+                };
+                frame.src = "moz-extension://${uuid}/war/page.html?frame";
+                document.documentElement.appendChild(frame);
+            <\/script>`,
+        });
+        const navigatorFrame = document.createElement("iframe");
+        navigatorFrame.src = navigator;
+        document.body.appendChild(navigatorFrame);
+        await navigated;
+        for (const message of messages) println(`navigation: ${message}`);
+
+        // NB: A request that a listener holds for ever waits for nothing once the tab that made it closed, whether it
+        //     loads a file into the page or navigates the tab to one.
+        for (const [kind, url, body] of [
+            [
+                "load",
+                `moz-extension://${uuid}/war/probe.js?hold-and-close`,
+                url => `<script>
+                    const script = document.createElement("script");
+                    script.src = "${url}";
+                    document.head.appendChild(script);
+                <\/script>`,
+            ],
+            [
+                "navigation",
+                `moz-extension://${uuid}/war/page.html?hold-and-close`,
+                url => `<script>location.href = "${url}";<\/script>`,
+            ],
+        ]) {
+            const opener = await server.createEcho("GET", `/own-files-hold-${crypto.randomUUID()}`, {
+                status: 200,
+                headers: { "Cache-Control": "no-store", "Content-Type": "text/html" },
+                body: body(url),
+            });
+            const popup = window.open(opener);
+            while (!popup.closed) await new Promise(resolve => requestAnimationFrame(resolve));
+            await internals.noExtensionEventWaitsForRequest(url);
+            println(`${kind} held for ever: no event waits once its tab closed`);
+        }
+        println(`unload: "${await internals.unloadExtension(id)}"`);
+    });
+</script>

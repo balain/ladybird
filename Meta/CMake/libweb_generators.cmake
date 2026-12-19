@@ -93,38 +93,6 @@ function (generate_css_implementation)
         arguments -j "${LIBWEB_INPUT_FOLDER}/CSS/Units.json"
     )
 
-    embed_as_string(
-        "DefaultStyleSheetSource.cpp"
-        "${LIBWEB_INPUT_FOLDER}/CSS/Default.css"
-        "CSS/DefaultStyleSheetSource.cpp"
-        "default_stylesheet_source"
-        NAMESPACE "Web::CSS"
-    )
-
-    embed_as_string(
-        "QuirksModeStyleSheetSource.cpp"
-        "${LIBWEB_INPUT_FOLDER}/CSS/QuirksMode.css"
-        "CSS/QuirksModeStyleSheetSource.cpp"
-        "quirks_mode_stylesheet_source"
-        NAMESPACE "Web::CSS"
-    )
-
-    embed_as_string(
-        "MathMLStyleSheetSource.cpp"
-        "${LIBWEB_INPUT_FOLDER}/MathML/Default.css"
-        "MathML/MathMLStyleSheetSource.cpp"
-        "mathml_stylesheet_source"
-        NAMESPACE "Web::CSS"
-    )
-
-    embed_as_string(
-        "SVGStyleSheetSource.cpp"
-        "${LIBWEB_INPUT_FOLDER}/SVG/Default.css"
-        "SVG/SVGStyleSheetSource.cpp"
-        "svg_stylesheet_source"
-        NAMESPACE "Web::CSS"
-    )
-
     set(CSS_GENERATED_HEADERS
        "CSS/Enums.h"
        "CSS/Keyword.h"
@@ -152,15 +120,6 @@ function (generate_html_implementation)
     set(LIBWEB_INPUT_FOLDER "${CMAKE_CURRENT_SOURCE_DIR}")
 
     invoke_py_generator(
-        "NamedCharacterReferences.cpp"
-        "generate_libweb_html_named_character_references.py"
-        "${LIBWEB_INPUT_FOLDER}/HTML/Parser/Entities.json"
-        "HTML/Parser/NamedCharacterReferences.h"
-        "HTML/Parser/NamedCharacterReferences.cpp"
-        arguments -j "${LIBWEB_INPUT_FOLDER}/HTML/Parser/Entities.json"
-    )
-
-    invoke_py_generator(
         "MediaControlsDOM.cpp"
         "generate_dom_tree.py"
         "${LIBWEB_INPUT_FOLDER}/HTML/MediaControls.html"
@@ -181,7 +140,6 @@ function (generate_html_implementation)
     )
 
     set(HTML_GENERATED_HEADERS
-       "HTML/Parser/NamedCharacterReferences.h"
        "HTML/MediaControlsDOM.h"
     )
     list(TRANSFORM HTML_GENERATED_HEADERS PREPEND "${CMAKE_CURRENT_BINARY_DIR}/")
@@ -190,6 +148,18 @@ function (generate_html_implementation)
     endif()
     list(APPEND LIBWEB_ALL_GENERATED_HEADERS ${HTML_GENERATED_HEADERS})
     set(LIBWEB_ALL_GENERATED_HEADERS ${LIBWEB_ALL_GENERATED_HEADERS} PARENT_SCOPE)
+endfunction()
+
+function (generate_web_extensions_implementation)
+    set(LIBWEB_INPUT_FOLDER "${CMAKE_CURRENT_SOURCE_DIR}")
+
+    embed_as_string(
+        "ExtensionAPISurfaceScriptSource.cpp"
+        "${LIBWEB_INPUT_FOLDER}/WebExtensions/ExtensionAPI.js"
+        "WebExtensions/ExtensionAPISurfaceScriptSource.cpp"
+        "extension_api_surface_script_source"
+        NAMESPACE "Web::WebExtensions"
+    )
 endfunction()
 
 function (generate_picture_in_picture_implementation)
@@ -279,14 +249,11 @@ function (generate_js_bindings target)
         "${bindings_generator}"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/__init__.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/attributes.py"
-        "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/callback_interfaces.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/constants.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/constructors.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/context.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/cpp_types.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/default_values.py"
-        "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/extended_attributes.py"
-        "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/global_mixins.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/glue_headers.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/includes.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/interface_declaration.py"
@@ -296,10 +263,12 @@ function (generate_js_bindings target)
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/named_and_indexed_properties.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/operations.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/overload_resolution.py"
+        "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/property_keys.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/realms.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_bindings.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_cpp_steps.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_event_handlers.py"
+        "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_interface_objects.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_members.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_names.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_overloads.py"
@@ -320,10 +289,6 @@ function (generate_js_bindings target)
     set(exposed_interface_sources
         Forward.h
         IntrinsicDefinitions.cpp IntrinsicDefinitions.h
-        AudioWorkletExposedInterfaces.cpp AudioWorkletExposedInterfaces.h
-        DedicatedWorkerExposedInterfaces.cpp DedicatedWorkerExposedInterfaces.h
-        SharedWorkerExposedInterfaces.cpp SharedWorkerExposedInterfaces.h
-        WindowExposedInterfaces.cpp WindowExposedInterfaces.h
         WrapperFactory.cpp)
     list(TRANSFORM exposed_interface_sources PREPEND "Bindings/")
     target_sources(${target} PRIVATE ${exposed_interface_sources})
@@ -341,16 +306,6 @@ function (generate_js_bindings target)
 
     include("idl_files.cmake")
     list(REMOVE_DUPLICATES LIBWEB_ALL_PARSED_IDL_FILES)
-
-    set(GLOBAL_MIXIN_HEADERS
-        "${CMAKE_CURRENT_BINARY_DIR}/Bindings/DedicatedWorkerGlobalScopeGlobalMixin.h"
-        "${CMAKE_CURRENT_BINARY_DIR}/Bindings/SharedWorkerGlobalScopeGlobalMixin.h"
-        "${CMAKE_CURRENT_BINARY_DIR}/Bindings/WindowGlobalMixin.h")
-    if (ENABLE_INSTALL_HEADERS)
-        install(FILES ${GLOBAL_MIXIN_HEADERS} DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/LibWeb/Bindings")
-    endif()
-    list(APPEND LIBWEB_ALL_GENERATED_HEADERS ${GLOBAL_MIXIN_HEADERS})
-    list(APPEND LIBWEB_ALL_BINDINGS_SOURCES ${GLOBAL_MIXIN_HEADERS})
 
     set(LIBWEB_ALL_IDL_FILES_ARGUMENT ${LIBWEB_ALL_IDL_FILES})
     set(LIBWEB_ALL_PARSED_IDL_FILES_ARGUMENT ${LIBWEB_ALL_PARSED_IDL_FILES})

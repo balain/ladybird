@@ -43,7 +43,7 @@ void schedule_a_selectionchange_event(T& target, Document& document)
 
     // 2. Queue a task on the user interaction task source to fire a selectionchange event on
     //    target.
-    queue_global_task(HTML::Task::Source::UserInteraction, relevant_global_object(document), GC::create_function(GC::Heap::the(), GC::captures(target, document), [](auto& target, auto& document) {
+    queue_global_task(HTML::Task::Source::UserInteraction, HTML::relevant_settings_object(document), GC::create_function(GC::Heap::the(), GC::captures(target, document), [](auto& target, auto& document) {
         fire_a_selectionchange_event(target, document);
     }));
 }
@@ -66,7 +66,7 @@ void fire_a_selectionchange_event(T& target, Document& document)
     auto event = DOM::Event::create(
         HTML::EventNames::selectionchange,
         event_init,
-        HighResolutionTime::current_high_resolution_time(relevant_global_object(document)));
+        HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(document)));
     target.dispatch_event(event);
 
     // AD-HOC: When the selection changes, inform the UI to update the primary pasteboard.

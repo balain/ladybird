@@ -344,6 +344,7 @@ impl<'a, const INDEX_SIZE: usize> Shared<'a, INDEX_SIZE> {
 
     /// Where the run that starts at `start` and ends where the words end now is from now on: at an equal run from
     /// before if one is known, in place of which this run goes away.
+    #[inline]
     fn share(&mut self, start: usize) -> u32 {
         let run = &self.words[start..];
         if run.is_empty() {
@@ -520,6 +521,7 @@ impl<'a> ArtifactWriter<'a> {
     }
 
     /// The word for `location`.
+    #[inline]
     pub fn location(&mut self, location: ValueLocation) -> Result<u32, CompileFailure> {
         let (kind, repr, payload) = match location {
             ValueLocation::Register(register, repr) => (LOCATION_REGISTER, repr, u32::from(register)),
@@ -801,6 +803,7 @@ impl<'a, W: Word> Artifact<'a, W> {
     }
 
     /// The offset within the code of the on-stack replacement entry point at `pc`, if there is one.
+    #[inline]
     pub fn osr_entry(self, pc: u32) -> Option<u32> {
         let index = self
             .section(Section::OsrPcs)
@@ -1025,10 +1028,6 @@ impl<'a, W: Word> SiteView<'a, W> {
             record,
             properties,
         }
-    }
-
-    pub fn objects(self) -> impl ExactSizeIterator<Item = ObjectView<'a, W>> {
-        (0..self.object_count()).map(move |index| self.object(index))
     }
 }
 

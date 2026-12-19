@@ -5,15 +5,15 @@
  */
 
 use crate::css::declaration_block::{DeclarationBlock, SharedDeclarationBlock};
-use std::sync::Arc;
+use crate::css::static_data::{StaticArc, StaticSlice};
 
 pub struct KeyframeData {
-    pub(crate) keys: Box<[f64]>,
-    pub(crate) declarations: SharedDeclarationBlock,
+    pub keys: StaticSlice<f64>,
+    pub declarations: SharedDeclarationBlock,
 }
 
 pub struct FfiKeyframe {
-    data: Arc<KeyframeData>,
+    data: StaticArc<KeyframeData>,
     declarations: DeclarationBlock,
 }
 
@@ -30,15 +30,10 @@ impl FfiKeyframe {
         self.declarations.data()
     }
 
-    pub(crate) fn new(data: Arc<KeyframeData>) -> Self {
+    pub(crate) fn new(data: StaticArc<KeyframeData>) -> Self {
         Self {
             declarations: DeclarationBlock::new(data.declarations.clone()),
             data,
         }
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_keyframe_declarations(frame: &FfiKeyframe) -> *mut DeclarationBlock {
-    Box::into_raw(Box::new(frame.declaration_block().clone()))
 }

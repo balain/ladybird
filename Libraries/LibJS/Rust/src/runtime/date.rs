@@ -7,11 +7,12 @@
 //! Date objects and the time value math of the spec.
 
 use core::cell::{Cell, RefCell};
-use core::ops::Deref;
+use core::ops::{Deref, Range};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ak::Utf16String;
+use ak::time::days_since_epoch;
 use libgc_api::Trace;
 use num_integer::Integer;
 use num_traits::{FromPrimitive, ToPrimitive};
@@ -36,7 +37,8 @@ use crate::runtime::temporal::iso8601::{SubMinutePrecision, TimeZoneOffset, pars
 use crate::runtime::temporal::time_zone::parse_time_zone_identifier;
 use crate::runtime::value_conversions::to_integer_or_infinity;
 use crate::unicode::time_zone::{
-    self as unicode_time_zone, TimeZoneOffset as UnicodeTimeZoneOffset, TimeZoneTime, UnixDateTime,
+    self as unicode_time_zone, TimeZoneOffset as UnicodeTimeZoneOffset, TimeZoneOffsetPeriod, TimeZoneTime,
+    UnixDateTime,
 };
 use crate::utf16::Utf16View;
 
@@ -527,7 +529,7 @@ pub fn get_named_time_zone_offset_milliseconds(
     time_zone_identifier: Utf16View<'_>,
     epoch_milliseconds: f64,
 ) -> UnicodeTimeZoneOffset {
-    let seconds = epoch_milliseconds / 1000.0;
+    let seconds = (epoch_milliseconds / 1000.0).floor();
     let time = UnixDateTime::from_seconds_since_epoch(clip_double_to_sane_time(seconds));
 
     unicode_time_zone::time_zone_offset(time_zone_identifier, time, TimeZoneTime::Utc).expect("offset.has_value()")
@@ -578,14 +580,122 @@ pub fn clear_system_time_zone_cache() {
     SYSTEM_TIME_ZONE_GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
+/// A time in which a named time zone keeps one UTC offset, as the UTC times in it and as the local times that are in it
+/// and in no other period. All times are in milliseconds since the epoch.
+struct OffsetPeriod {
+    utc_times: Range<i64>,
+    local_times: Range<i64>,
+    offset_nanoseconds: i64,
+}
+
+impl From<TimeZoneOffsetPeriod> for OffsetPeriod {
+    fn from(period: TimeZoneOffsetPeriod) -> Self {
+        let offset = period.offset_nanoseconds / 1_000_000;
+        let previous_offset = period.previous_offset_nanoseconds / 1_000_000;
+
+        // Where the offset changes, some local times are in both periods (the clocks went back) or in neither (the
+        // clocks went forward). UTC ( t ) gives all of them the offset before the change, so they are not in the
+        // period that the change starts. The local times that a change skips are in no period.
+        let local_start = period.start_milliseconds.saturating_add(offset.max(previous_offset));
+        let local_end = period.end_milliseconds.saturating_add(offset);
+
+        Self {
+            utc_times: period.start_milliseconds..period.end_milliseconds,
+            local_times: local_start..local_end,
+            offset_nanoseconds: period.offset_nanoseconds,
+        }
+    }
+}
+
+/// The offset periods of the system time zone that LocalTime and UTC have asked for.
+///
+/// OPTIMIZATION: A named time zone keeps one UTC offset for months at a time, so most offset lookups find their answer
+///               here instead of in the time zone database.
+#[derive(Default)]
+struct OffsetPeriods {
+    /// In time order.
+    periods: Vec<OffsetPeriod>,
+    /// Where the last lookup found its period, which is where most lookups find theirs.
+    latest: usize,
+}
+
+impl OffsetPeriods {
+    /// More than the periods that a time zone has had until now, so that only code that goes through the years of the
+    /// far future can fill the cache.
+    const CAPACITY: usize = 512;
+
+    /// The UTC offset in nanoseconds of the period whose `times` contain `time`.
+    fn find(&mut self, time: i64, times: impl Fn(&OffsetPeriod) -> &Range<i64>) -> Option<i64> {
+        let period_at = |index: usize| self.periods.get(index).filter(|period| times(period).contains(&time));
+        if let Some(period) = period_at(self.latest) {
+            return Some(period.offset_nanoseconds);
+        }
+        self.latest = self
+            .periods
+            .partition_point(|period| times(period).start <= time)
+            .checked_sub(1)?;
+        Some(period_at(self.latest)?.offset_nanoseconds)
+    }
+
+    fn insert(&mut self, period: OffsetPeriod) {
+        if self.periods.len() == Self::CAPACITY {
+            self.periods.clear();
+        }
+        self.latest = self
+            .periods
+            .partition_point(|other| other.utc_times.start < period.utc_times.start);
+        self.periods.insert(self.latest, period);
+    }
+}
+
 /// What LocalTime and UTC need to know about the system time zone, kept per thread so that they take neither the lock
 /// of the shared identifier cache nor parse the identifier again on every call.
 struct SystemTimeZone {
     generation: u64,
     identifier: Utf16String,
     offset_minutes: Option<i64>,
-    /// The epoch seconds and offset in nanoseconds of the most recent named time zone offset lookup.
-    last_offset: Option<(i64, i64)>,
+    offset_periods: OffsetPeriods,
+}
+
+impl SystemTimeZone {
+    /// The UTC offset in nanoseconds of a named system time zone at a UTC time in milliseconds since the epoch.
+    fn offset_nanoseconds_at_utc_time(&mut self, time: i64) -> i64 {
+        self.offset_periods
+            .find(time, |period| &period.utc_times)
+            .unwrap_or_else(|| self.look_up_offset_period(time))
+    }
+
+    /// The UTC offset in nanoseconds of a named system time zone at a local time in milliseconds since the epoch. A
+    /// local time that the time zone skips or repeats has the offset before the transition.
+    fn offset_nanoseconds_at_local_time(&mut self, time: i64) -> Option<i64> {
+        if let Some(offset_nanoseconds) = self.offset_periods.find(time, |period| &period.local_times) {
+            return Some(offset_nanoseconds);
+        }
+
+        let offset_nanoseconds = unicode_time_zone::time_zone_offset(
+            Utf16View::of_string(&self.identifier),
+            UnixDateTime::from_milliseconds_since_epoch(time),
+            TimeZoneTime::Local,
+        )?
+        .offset_nanoseconds;
+
+        // Remember the period of the UTC time that this local time is.
+        self.offset_nanoseconds_at_utc_time(time - offset_nanoseconds / 1_000_000);
+        Some(offset_nanoseconds)
+    }
+
+    /// Asks the time zone database for the offset period of a UTC time, remembers it, and returns its UTC offset in
+    /// nanoseconds.
+    #[cold]
+    fn look_up_offset_period(&mut self, time: i64) -> i64 {
+        let period = unicode_time_zone::time_zone_offset_period(
+            Utf16View::of_string(&self.identifier),
+            UnixDateTime::from_milliseconds_since_epoch(time),
+        )
+        .expect("offset.has_value()");
+        self.offset_periods.insert(period.into());
+        period.offset_nanoseconds
+    }
 }
 
 /// Bumped whenever the system time zone cache is cleared, which makes every thread's SystemTimeZone stale.
@@ -608,7 +718,7 @@ fn with_system_time_zone<R>(callback: impl FnOnce(&mut SystemTimeZone) -> R) -> 
                 generation,
                 identifier,
                 offset_minutes,
-                last_offset: None,
+                offset_periods: OffsetPeriods::default(),
             });
         }
         callback(system_time_zone.as_mut().expect("the system time zone was just cached"))
@@ -631,17 +741,7 @@ pub fn local_time(time: f64) -> f64 {
 
         // 4. Else,
         //     a. Let offsetNs be GetNamedTimeZoneOffsetNanoseconds(systemTimeZoneIdentifier, ℤ(ℝ(t) × 10^6)).
-        // OPTIMIZATION: Code tends to call several getters on the same Date in a row, so remember the offset of the
-        //               last second we looked up instead of asking the time zone database again.
-        let seconds = clip_double_to_sane_time(time / 1000.0);
-        if let Some((cached_seconds, cached_offset_nanoseconds)) = system_time_zone.last_offset
-            && cached_seconds == seconds
-        {
-            return cached_offset_nanoseconds as f64;
-        }
-        let offset = get_named_time_zone_offset_milliseconds(Utf16View::of_string(&system_time_zone.identifier), time);
-        system_time_zone.last_offset = Some((seconds, offset.offset_nanoseconds));
-        offset.offset_nanoseconds as f64
+        system_time_zone.offset_nanoseconds_at_utc_time(time as i64) as f64
     });
 
     // 5. Let offsetMs be truncate(offsetNs / 10^6).
@@ -666,26 +766,20 @@ pub fn utc_time(time: f64) -> f64 {
     // 2. Let systemTimeZoneIdentifier be SystemTimeZoneIdentifier().
     // 3. Let parseResult be ! ParseTimeZoneIdentifier(systemTimeZoneIdentifier).
     // NB: Both come from the per-thread system time zone cache.
-    let (system_time_zone_identifier, offset_minutes) = with_system_time_zone(|system_time_zone| {
-        (system_time_zone.identifier.clone(), system_time_zone.offset_minutes)
-    });
-    let system_time_zone_identifier = Utf16View::of_string(&system_time_zone_identifier);
+    let offset_nanoseconds = with_system_time_zone(|system_time_zone| {
+        // 4. If parseResult.[[OffsetMinutes]] is not EMPTY, then
+        if let Some(offset_minutes) = system_time_zone.offset_minutes {
+            // a. Let offsetNs be parseResult.[[OffsetMinutes]] × (60 × 10**9).
+            return Some(offset_minutes as f64 * 60_000_000_000.0);
+        }
 
-    // 4. If parseResult.[[OffsetMinutes]] is not EMPTY, then
-    let offset_nanoseconds = if let Some(offset_minutes) = offset_minutes {
-        // a. Let offsetNs be parseResult.[[OffsetMinutes]] × (60 × 10**9).
-        offset_minutes as f64 * 60_000_000_000.0
-    }
-    // 5. Else,
-    else {
+        // 5. Else,
         // Steps 5.a-f use the offset before the transition for both skipped and repeated local times.
-        let local_time = UnixDateTime::from_milliseconds_since_epoch(time as i64);
-        let Some(offset) =
-            unicode_time_zone::time_zone_offset(system_time_zone_identifier, local_time, TimeZoneTime::Local)
-        else {
-            return f64::NAN;
-        };
-        offset.offset_nanoseconds as f64
+        let offset_nanoseconds = system_time_zone.offset_nanoseconds_at_local_time(time as i64)?;
+        Some(offset_nanoseconds as f64)
+    });
+    let Some(offset_nanoseconds) = offset_nanoseconds else {
+        return f64::NAN;
     };
 
     // 6. Let offsetMs be truncate(offsetNs / 10^6).
@@ -727,58 +821,6 @@ pub fn is_within_u8_range(value: f64) -> bool {
     (0.0..256.0).contains(&value) && f64::from(value as u8) == value
 }
 
-// Integer division rounding towards negative infinity, as AK::Detail::floor_div_by does.
-fn floor_div_by(dividend: i64, divisor: i64) -> i64 {
-    let is_negative = i64::from(dividend < 0);
-    (dividend + is_negative) / divisor - is_negative
-}
-
-// Counts how many integers n are in the interval [begin, end) with n % positive_mod == 0, as
-// AK::Detail::mod_zeros_in_range does.
-fn mod_zeros_in_range(begin: i64, end: i64, positive_mod: i64) -> i64 {
-    floor_div_by(end - 1, positive_mod) - floor_div_by(begin - 1, positive_mod)
-}
-
-/// AK::is_leap_year.
-fn is_leap_year(year: i32) -> bool {
-    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
-}
-
-/// AK::years_to_days_since_epoch.
-fn years_to_days_since_epoch(year: i32) -> i64 {
-    let (begin_year, end_year, leap_sign) = if year < 1970 {
-        (i64::from(year), 1970, -1)
-    } else {
-        (1970, i64::from(year), 1)
-    };
-    let days = 365 * (i64::from(year) - 1970);
-    let mut extra_leap_days = 0;
-    extra_leap_days += mod_zeros_in_range(begin_year, end_year, 4);
-    extra_leap_days -= mod_zeros_in_range(begin_year, end_year, 100);
-    extra_leap_days += mod_zeros_in_range(begin_year, end_year, 400);
-    days + extra_leap_days * leap_sign
-}
-
-/// AK::day_of_year, with a month in [1, 12].
-fn day_of_year(year: i32, month: i32, day: i32) -> i64 {
-    const SEEK_TABLE: [i64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
-
-    if !(1..=12).contains(&month) {
-        return 0;
-    }
-
-    let mut day_of_year = SEEK_TABLE[(month - 1) as usize] + i64::from(day) - 1;
-    if is_leap_year(year) && month >= 3 {
-        day_of_year += 1;
-    }
-    day_of_year
-}
-
-/// AK::days_since_epoch.
-pub(crate) fn days_since_epoch(year: i32, month: i32, day: i32) -> i64 {
-    years_to_days_since_epoch(year) + day_of_year(year, month, day)
-}
-
 // 21.4.1.28 MakeDay ( year, month, date ), https://tc39.es/ecma262/#sec-makeday
 pub fn make_day(year: f64, month: f64, date: f64) -> f64 {
     // 1. If year is not finite or month is not finite or date is not finite, return NaN.
@@ -805,7 +847,7 @@ pub fn make_day(year: f64, month: f64, date: f64) -> f64 {
     if !is_within_i32_range(ym) || !is_within_i32_range(mn + 1.0) {
         return f64::NAN;
     }
-    let t = days_since_epoch(ym as i32, mn as i32 + 1, 1) as f64 * MS_PER_DAY;
+    let t = days_since_epoch(ym as i64, mn as u32 + 1, 1) as f64 * MS_PER_DAY;
 
     // 9. Return Day(t) + dt - 1𝔽.
     day(t) + dt - 1.0

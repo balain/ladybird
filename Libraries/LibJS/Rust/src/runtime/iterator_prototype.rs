@@ -19,6 +19,7 @@ use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::call_function_object;
 use crate::runtime::array::Array;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Completion, Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -57,13 +58,6 @@ fn current_realm(vm: &Vm) -> Gc<Realm> {
         .expect("a built-in function runs in an execution context with a realm")
 }
 
-/// « iterated », the [[UnderlyingIterators]] of the helpers that read one iterator.
-fn underlying_iterators_of_one(vm: &Vm, iterated: Gc<IteratorRecord>) -> MarkedVec<'_, Gc<IteratorRecord>> {
-    let underlying_iterators = MarkedVec::new(vm);
-    underlying_iterators.push(iterated);
-    underlying_iterators
-}
-
 /// Iterator::IterationResult { value, false }: what an iterator helper yields.
 fn yield_value(value: Value) -> HelperIterationResult {
     HelperIterationResult::new(value, false)
@@ -77,7 +71,7 @@ fn return_undefined() -> HelperIterationResult {
 impl IteratorPrototype {
     // 27.1.3.3 Properties of the Iterator Prototype Object, https://tc39.es/ecma262/#sec-%iteratorprototype%-object
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<IteratorPrototype> {
-        realm.create_object(vm, |_| IteratorPrototype {
+        realm.create_prototype_object(vm, |_| IteratorPrototype {
             base: Object::new_with_prototype(
                 vm,
                 Self::CLASS,
@@ -89,7 +83,7 @@ impl IteratorPrototype {
     }
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
         let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
         let define = |property_key: &PropertyKey, function, length| {
             object.define_native_function(vm, realm, property_key, function, length, attr, None);
@@ -191,7 +185,7 @@ impl IteratorPrototype {
 
         // 8. Let result be CreateIteratorFromClosure(closure, "Iterator Helper", %IteratorHelperPrototype%, « [[UnderlyingIterators]] »).
         // 9. Set result.[[UnderlyingIterators]] to « iterated ».
-        let result = IteratorHelper::create(vm, realm, &underlying_iterators_of_one(vm, iterated), closure);
+        let result = IteratorHelper::create(vm, realm, closure);
 
         // 10. Return result.
         Ok(Value::from_object(result))
@@ -215,7 +209,7 @@ impl IteratorPrototype {
             vm,
             vm.this_value(),
             realm.intrinsics().iterator_prototype(vm),
-            &vm.names.constructor,
+            &NAMES.constructor,
             vm.argument(0),
         )?;
 
@@ -286,7 +280,7 @@ impl IteratorPrototype {
 
         // 12. Let result be CreateIteratorFromClosure(closure, "Iterator Helper", %IteratorHelperPrototype%, « [[UnderlyingIterators]] »).
         // 13. Set result.[[UnderlyingIterators]] to « iterated ».
-        let result = IteratorHelper::create(vm, realm, &underlying_iterators_of_one(vm, iterated), closure);
+        let result = IteratorHelper::create(vm, realm, closure);
 
         // 14. Return result.
         Ok(Value::from_object(result))
@@ -385,7 +379,7 @@ impl IteratorPrototype {
 
         // 7. Let result be CreateIteratorFromClosure(closure, "Iterator Helper", %IteratorHelperPrototype%, « [[UnderlyingIterators]] »).
         // 8. Set result.[[UnderlyingIterators]] to « iterated ».
-        let result = IteratorHelper::create(vm, realm, &underlying_iterators_of_one(vm, iterated), closure);
+        let result = IteratorHelper::create(vm, realm, closure);
 
         // 9. Return result.
         Ok(Value::from_object(result))
@@ -487,7 +481,7 @@ impl IteratorPrototype {
 
         // 7. Let result be CreateIteratorFromClosure(closure, "Iterator Helper", %IteratorHelperPrototype%, « [[UnderlyingIterators]] »).
         // 8. Set result.[[UnderlyingIterators]] to « iterated ».
-        let result = IteratorHelper::create(vm, realm, &underlying_iterators_of_one(vm, iterated), closure);
+        let result = IteratorHelper::create(vm, realm, closure);
 
         // 9. Return result.
         Ok(Value::from_object(result))
@@ -742,7 +736,7 @@ impl IteratorPrototype {
 
         // 7. Let result be CreateIteratorFromClosure(closure, "Iterator Helper", %IteratorHelperPrototype%, « [[UnderlyingIterators]] »).
         // 8. Set result.[[UnderlyingIterators]] to « iterated ».
-        let result = IteratorHelper::create(vm, realm, &underlying_iterators_of_one(vm, iterated), closure);
+        let result = IteratorHelper::create(vm, realm, closure);
 
         // 9. Return result.
         Ok(Value::from_object(result))
@@ -951,7 +945,7 @@ impl IteratorPrototype {
 
         // 12. Let result be CreateIteratorFromClosure(closure, "Iterator Helper", %IteratorHelperPrototype%, « [[UnderlyingIterators]] »).
         // 13. Set result.[[UnderlyingIterators]] to « iterated ».
-        let result = IteratorHelper::create(vm, realm, &underlying_iterators_of_one(vm, iterated), closure);
+        let result = IteratorHelper::create(vm, realm, closure);
 
         // 14. Return result.
         Ok(Value::from_object(result))
@@ -1059,7 +1053,7 @@ impl IteratorPrototype {
 
         // 10. Let result be CreateIteratorFromClosure(closure, "Iterator Helper", %IteratorHelperPrototype%, « [[UnderlyingIterators]] »).
         // 11. Set result.[[UnderlyingIterators]] to « iterated ».
-        let result = IteratorHelper::create(vm, realm, &underlying_iterators_of_one(vm, iterated), closure);
+        let result = IteratorHelper::create(vm, realm, closure);
 
         // 12. Return result.
         Ok(Value::from_object(result))
@@ -1071,7 +1065,7 @@ impl IteratorPrototype {
         let object = vm.this_value();
 
         // 2. Let return be ? GetMethod(obj, "return").
-        let return_method = object.get_method(vm, &vm.names.return_)?;
+        let return_method = object.get_method(vm, &NAMES.return_)?;
 
         // 3. If return is not undefined, then
         if let Some(return_method) = return_method {
@@ -1096,7 +1090,7 @@ impl IteratorPrototype {
         // 1. Return "Iterator".
         Ok(Value::from_string(PrimitiveString::create_from_fly_string(
             vm,
-            vm.names.Iterator.as_string(),
+            NAMES.Iterator.as_string(),
         )))
     }
 

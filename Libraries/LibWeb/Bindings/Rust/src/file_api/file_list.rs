@@ -11,9 +11,10 @@
 use libjs_rust::api::{DeferGc, GcRefCell, MarkedVec, Trace, Vm};
 
 use super::file::File;
+use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 
 #[derive(Trace)]
 pub(crate) struct FileList {
@@ -33,6 +34,10 @@ impl FileList {
         self.files.borrow_mut(vm).push(file);
     }
 
+    pub(crate) fn clear(&self, vm: &Vm) {
+        self.files.borrow_mut(vm).clear();
+    }
+
     pub(crate) fn file_count(&self) -> u32 {
         u32::try_from(self.files.borrow().len()).expect("a list has fewer than 2^32 files")
     }
@@ -42,12 +47,12 @@ impl FileList {
     }
 
     // https://w3c.github.io/FileAPI/#dfn-length
-    pub(crate) fn length(&self, _: &mut CallContext) -> WebIdlResult<u32> {
+    pub(crate) fn length(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
         Ok(self.file_count())
     }
 
     // https://w3c.github.io/FileAPI/#dfn-item
-    pub(crate) fn item(&self, _: &mut CallContext, index: u32) -> WebIdlResult<Option<Ref<File>>> {
+    pub(crate) fn item(&self, _: &BrandedCallContext<'_>, index: u32) -> WebIdlResult<Option<Ref<File>>> {
         Ok(self.file(index))
     }
 }
@@ -55,7 +60,7 @@ impl FileList {
 impl Serializable for FileList {
     fn serialization_steps(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         serialized: &mut SerializationWriter,
         for_storage: bool,
     ) -> WebIdlResult<()> {
@@ -73,7 +78,10 @@ impl Serializable for FileList {
         Ok(())
     }
 
-    fn deserialization_steps(cx: &mut CallContext, serialized: &mut SerializationReader) -> WebIdlResult<Ref<Self>> {
+    fn deserialization_steps(
+        cx: &BrandedCallContext<'_>,
+        serialized: &mut SerializationReader,
+    ) -> WebIdlResult<Ref<Self>> {
         // 1. For each file of serialized.[[Files]], add the sub-deserialization of file to value.
         let count = serialized.read_u64()?;
         let files = MarkedVec::new(cx.vm());

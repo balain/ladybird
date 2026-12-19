@@ -11,17 +11,15 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use crate::embedding::abi_types::{
-    CellAbi, JSOwnedUtf16String, JSRealm, JSUtf16View, cell_from_abi, cell_into_abi, completion_into_abi,
-    optional_cell_from_abi, owned_utf16_string_into_abi, vm_from_abi,
+    CellAbi, JSEnvironment, JSOwnedUtf16String, JSRealm, JSUtf16View, cell_from_abi, cell_into_abi,
+    completion_into_abi, optional_cell_from_abi, owned_utf16_string_into_abi, vm_from_abi,
 };
-use crate::embedding::environment::JSEnvironment;
 use crate::gc::foreign::ForeignCellSlot;
 use crate::layout::host_class::{JSCompletion, JSVM};
 use crate::parser_error::ParserError;
 use crate::script::Script;
 
-/// A Script Record, which C only ever sees behind a pointer. It is the cell that a JSScriptOrModule with the script tag
-/// holds.
+/// A Script Record, which C only ever sees behind a pointer.
 pub struct JSScript {
     _opaque: [u8; 0],
 }
@@ -148,17 +146,4 @@ pub unsafe extern "C" fn js_script_run(
         )
     };
     completion_into_abi(vm.run_script(script, lexical_environment_override))
-}
-
-/// Script::host_defined(): the [[HostDefined]] cell the script was created with, or null for none. Only the VM's thread
-/// may call this.
-///
-/// # Safety
-///
-/// `script` must be live.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_script_host_defined(script: *mut JSScript) -> *mut c_void {
-    // SAFETY: The caller passes a live script.
-    let script = unsafe { cell_from_abi(script) };
-    script.host_defined().map_or(core::ptr::null_mut(), NonNull::as_ptr)
 }

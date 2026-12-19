@@ -1,0 +1,25 @@
+chrome.extension: ViewType, getBackgroundPage, getURL, getViews, inIncognitoContext, isAllowedFileSchemeAccess, isAllowedIncognitoAccess, lastError, onRequest, onRequestExternal
+browser.extension: ViewType, getBackgroundPage, getURL, getViews, inIncognitoContext, isAllowedFileSchemeAccess, isAllowedIncognitoAccess, lastError, onRequest, onRequestExternal
+inIncognitoContext: false
+lastError: undefined
+getURL: true
+isAllowedIncognitoAccess: false
+isAllowedFileSchemeAccess: false
+getBackgroundPage(): /_generated_background_page.html
+runtime.getBackgroundPage(): true
+getViews() has the background page: true
+getViews() has this frame: false
+getViews({ windowId: -2 }) has the background page: false
+getViews({ type: "sidebar" }): 0
+tab views: /war/views-tab.html
+views of the tab: /war/views-tab.html
+popups of the tab: 0
+views of another window: 0
+views of a tab ID above any: 0
+getContexts() has the background page: true
+getContexts() has this frame: false
+context of the tab: 1 TAB true frame 0, window true, origin true, incognito false
+context of the background page: tab -1, window -1, ids true
+getContexts() by contextId: true
+getContexts() in private: 0
+getContexts(): error: The filter is not an object

@@ -10,11 +10,12 @@ use core::ops::Deref;
 use ak::Utf16String;
 use libgc_api::Trace;
 
-use crate::gc::class::{Finalize, GcCell, define_cell};
+use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::intl::intl_object::{IntlObject, ResolutionOptionDescriptor};
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
@@ -38,7 +39,13 @@ pub struct Segmenter {
     segmenter: RefCell<Option<unicode::Segmenter>>,
 }
 
-define_cell!(Segmenter, Object, extends: [Object], finalize: finalize);
+define_cell!(
+    Segmenter,
+    Object,
+    extends: [Object],
+    finalize: finalize,
+    external_memory_size: external_memory_size
+);
 
 impl Deref for Segmenter {
     type Target = Object;
@@ -51,6 +58,15 @@ impl Deref for Segmenter {
 impl Finalize for Segmenter {
     fn finalize(&self) {
         drop(self.segmenter.replace(None));
+    }
+}
+
+impl ExternalMemorySize for Segmenter {
+    fn external_memory_size(&self) -> usize {
+        self.segmenter
+            .borrow()
+            .as_ref()
+            .map_or(0, unicode::Segmenter::memory_size)
     }
 }
 
@@ -100,7 +116,8 @@ impl Segmenter {
             .clone_segmenter()
     }
 
-    pub fn set_segmenter(&self, segmenter: unicode::Segmenter) {
+    pub fn set_segmenter(&self, vm: &Vm, segmenter: unicode::Segmenter) {
+        vm.heap().did_allocate_external_memory(segmenter.memory_size());
         self.segmenter.replace(Some(segmenter));
     }
 }
@@ -113,7 +130,7 @@ impl IntlObject for Segmenter {
     }
 
     // 19.2.3 Internal slots, https://tc39.es/ecma402/#sec-intl.segmenter-internal-slots
-    fn resolution_option_descriptors<'vm>(&self, _: &'vm Vm) -> Vec<ResolutionOptionDescriptor<'vm>> {
+    fn resolution_option_descriptors(&self) -> Vec<ResolutionOptionDescriptor> {
         // The value of the [[ResolutionOptionDescriptors]] internal slot is « ».
         Vec::new()
     }
@@ -131,7 +148,7 @@ pub fn create_segment_data_object(
     end_index: usize,
 ) -> ThrowCompletionOr<Gc<Object>> {
     let realm = vm.current_realm().expect("CreateSegmentDataObject runs in a realm");
-    let names = &vm.names;
+    let names = &NAMES;
 
     // 1. Let len be the length of string.
     let length = string.length_in_code_units();

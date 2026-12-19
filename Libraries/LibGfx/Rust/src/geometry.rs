@@ -281,6 +281,7 @@ impl IntRect {
             self.height + top + bottom,
         )
     }
+    #[inline]
     pub fn united(self, other: Self) -> Self {
         if self.is_empty() {
             return other;
@@ -294,6 +295,7 @@ impl IntRect {
         let bottom = self.bottom().max(other.bottom());
         Self::new(left, top, right - left, bottom - top)
     }
+    #[inline]
     pub fn intersected(self, other: Self) -> Self {
         let left = self.x.max(other.x);
         let right = self.right().min(other.right());
@@ -418,5 +420,13 @@ pub fn enclosing_int_rect(rect: FloatRect) -> IntRect {
     let y = rect.y.floor();
     let right = rect.right().ceil();
     let bottom = rect.bottom().ceil();
+    IntRect::new(x as i32, y as i32, (right - x) as i32, (bottom - y) as i32)
+}
+
+pub fn enclosed_int_rect(rect: FloatRect) -> IntRect {
+    let x = rect.x.ceil();
+    let y = rect.y.ceil();
+    let right = rect.right().floor();
+    let bottom = rect.bottom().floor();
     IntRect::new(x as i32, y as i32, (right - x) as i32, (bottom - y) as i32)
 }

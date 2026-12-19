@@ -20,7 +20,6 @@ use crate::gc::class::{GcCell, define_cell};
 use crate::gc::foreign::ForeignCellSlot;
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::root::MarkedVec;
-use crate::hash_table::Utf16FlyStringHashTable;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::realm::Realm;
@@ -35,21 +34,9 @@ use crate::runtime::module_request::LoadedModuleRequest;
 use crate::runtime::private_environment::PrivateEnvironment;
 use crate::runtime::shared_function_instance_data::SharedFunctionInstanceData;
 use crate::source_code::SourceCode;
-use ak::Utf16String;
+use indexmap::IndexSet;
 
-/// Script::FunctionToInitialize.
-#[derive(Trace)]
-pub struct FunctionToInitialize {
-    pub shared_data: Gc<SharedFunctionInstanceData>,
-    pub name: Utf16FlyString,
-}
-
-/// Script::LexicalBinding.
-#[derive(Clone, Trace)]
-pub struct LexicalBinding {
-    pub name: Utf16FlyString,
-    pub is_constant: bool,
-}
+pub use crate::compile::LexicalBinding;
 
 // 16.1.4 Script Records, https://tc39.es/ecma262/#sec-script-records
 #[repr(C)]
@@ -68,29 +55,19 @@ pub struct Script {
     // Pre-computed global declaration instantiation data.
     // These are extracted from the AST at parse time so that GDI can run
     // without needing to walk the AST.
-    lexical_names: Vec<Utf16FlyString>,
     var_names: Vec<Utf16FlyString>,
-    functions_to_initialize: Vec<FunctionToInitialize>,
+    functions_to_initialize: Vec<Gc<SharedFunctionInstanceData>>,
     #[gc(untraced)]
     declared_function_names: HashSet<Utf16FlyString>,
-    var_scoped_names: Vec<Utf16FlyString>,
     annex_b_candidate_names: Vec<Utf16FlyString>,
+    #[gc(untraced)]
     lexical_bindings: Vec<LexicalBinding>,
-    is_strict_mode: bool,
 
     // Needed for potential lookups of modules.
     filename: String,
 }
 
 define_cell!(Script, Other);
-
-fn fly_string_of(name: &Utf16String) -> Utf16FlyString {
-    crate::utf16::Utf16View::of_string(name).to_utf16_fly_string()
-}
-
-fn fly_strings_of(names: &[Utf16String]) -> Vec<Utf16FlyString> {
-    names.iter().map(fly_string_of).collect()
-}
 
 impl Script {
     // 16.1.5 ParseScript ( sourceText, realm, hostDefined ), https://tc39.es/ecma262/#sec-parse-script
@@ -200,26 +177,19 @@ impl Script {
 
         // The functions stay rooted until the script that holds them is allocated.
         let rooted_shared_data = MarkedVec::with_capacity(vm, declarations.functions_to_initialize.len());
-        let mut function_names = Vec::with_capacity(declarations.functions_to_initialize.len());
         for function in &declarations.functions_to_initialize {
-            rooted_shared_data.push(SharedFunctionInstanceData::create_from_pending_shared_function_data(
+            rooted_shared_data.push(SharedFunctionInstanceData::create(
                 vm,
-                &function.shared_function_data,
+                function,
                 is_strict,
                 Some(&source_code),
             ));
-            function_names.push(fly_string_of(&function.name));
         }
-        let lexical_bindings = declarations
-            .lexical_bindings
+        let declared_function_names = rooted_shared_data
+            .values()
             .iter()
-            .map(|binding| LexicalBinding {
-                name: fly_string_of(&binding.name),
-                is_constant: binding.is_constant,
-            })
+            .map(|function| function.name())
             .collect();
-
-        let declared_function_names = function_names.iter().cloned().collect();
 
         vm.heap().allocate(|_| Script {
             header: CellHeader::for_class(Self::CLASS),
@@ -228,21 +198,11 @@ impl Script {
             host_defined,
             executable: Cell::new(Some(executable)),
             source_code,
-            lexical_names: fly_strings_of(&declarations.lexical_names),
-            var_names: fly_strings_of(&declarations.var_names),
-            functions_to_initialize: rooted_shared_data
-                .values()
-                .iter()
-                .zip(function_names)
-                .map(|(&shared_data, name)| FunctionToInitialize { shared_data, name })
-                .collect(),
+            var_names: declarations.var_names.clone(),
+            functions_to_initialize: rooted_shared_data.to_vec(),
             declared_function_names,
-            var_scoped_names: fly_strings_of(&declarations.var_scoped_names),
-            annex_b_candidate_names: fly_strings_of(&declarations.annex_b_candidate_names),
-            lexical_bindings,
-            // NB: A script is never marked strict here, so Annex B function hoisting always runs; the frontend only
-            //     collects candidates for sloppy scripts.
-            is_strict_mode: false,
+            annex_b_candidate_names: declarations.annex_b_candidate_names.clone(),
+            lexical_bindings: declarations.lexical_bindings.clone(),
             filename: filename.to_string(),
         })
     }
@@ -277,10 +237,6 @@ impl Script {
         &self.source_code
     }
 
-    pub fn functions_to_initialize(&self) -> &[FunctionToInitialize] {
-        &self.functions_to_initialize
-    }
-
     // 16.1.7 GlobalDeclarationInstantiation ( script, env ), https://tc39.es/ecma262/#sec-globaldeclarationinstantiation
     pub fn global_declaration_instantiation(
         &self,
@@ -292,112 +248,108 @@ impl Script {
         // 1. Let lexNames be the LexicallyDeclaredNames of script.
         // 2. Let varNames be the VarDeclaredNames of script.
         // 3. For each element name of lexNames, do
-        for name in self.lexical_names.clone() {
+        for LexicalBinding { name, .. } in &self.lexical_bindings {
             // a. If env.HasLexicalDeclaration(name) is true, throw a SyntaxError exception.
-            if global_environment.has_lexical_declaration(&name) {
+            if global_environment.has_lexical_declaration(name) {
                 return vm.throw_completion(
                     ErrorKind::SyntaxError,
                     ErrorType::TopLevelVariableAlreadyDeclared,
-                    &[&name],
+                    &[name],
                 );
             }
 
             // b. Let hasRestrictedGlobal be ? HasRestrictedGlobalProperty(env, name).
-            let has_restricted_global = global_environment.has_restricted_global_property(vm, &name)?;
+            let has_restricted_global = global_environment.has_restricted_global_property(vm, name)?;
 
             // d. If hasRestrictedGlobal is true, throw a SyntaxError exception.
             if has_restricted_global {
-                return vm.throw_completion(ErrorKind::SyntaxError, ErrorType::RestrictedGlobalProperty, &[&name]);
+                return vm.throw_completion(ErrorKind::SyntaxError, ErrorType::RestrictedGlobalProperty, &[name]);
             }
         }
 
         // 4. For each element name of varNames, do
-        for name in self.var_names.clone() {
+        for name in &self.var_names {
             // a. If env.HasLexicalDeclaration(name) is true, throw a SyntaxError exception.
-            if global_environment.has_lexical_declaration(&name) {
+            if global_environment.has_lexical_declaration(name) {
                 return vm.throw_completion(
                     ErrorKind::SyntaxError,
                     ErrorType::TopLevelVariableAlreadyDeclared,
-                    &[&name],
+                    &[name],
                 );
             }
         }
-
-        let function_names: Vec<Utf16FlyString> = self
-            .functions_to_initialize
-            .iter()
-            .map(|function| function.name.clone())
-            .collect();
 
         // 5. Let varDeclarations be the VarScopedDeclarations of script.
         // 6. Let functionsToInitialize be a new empty List.
         // 7. Let declaredFunctionNames be a new empty List.
         // 8. For each element d of varDeclarations, in reverse List order, do
-        for function_name in &function_names {
+        for function in &self.functions_to_initialize {
+            let function_name = function.name();
             // 1. Let fnDefinable be ? env.CanDeclareGlobalFunction(fn).
-            let function_definable = global_environment.can_declare_global_function(vm, function_name)?;
+            let function_definable = global_environment.can_declare_global_function(vm, &function_name)?;
 
             // 2. If fnDefinable is false, throw a TypeError exception.
             if !function_definable {
                 return vm.throw_completion(
                     ErrorKind::TypeError,
                     ErrorType::CannotDeclareGlobalFunction,
-                    &[function_name],
+                    &[&function_name],
                 );
             }
         }
 
         // 9. Let declaredVarNames be a new empty List.
-        let mut declared_var_names = Utf16FlyStringHashTable::default();
+        let mut declared_var_names = IndexSet::new();
 
         // 10. For each element d of varDeclarations, do
-        for name in self.var_scoped_names.clone() {
+        for name in &self.var_names {
             // 1. If vn is not an element of declaredFunctionNames, then
-            if self.declared_function_names.contains(&name) {
+            if self.declared_function_names.contains(name) {
                 continue;
             }
 
             // a. Let vnDefinable be ? env.CanDeclareGlobalVar(vn).
-            let var_definable = global_environment.can_declare_global_var(vm, &name)?;
+            let var_definable = global_environment.can_declare_global_var(vm, name)?;
 
             // b. If vnDefinable is false, throw a TypeError exception.
             if !var_definable {
-                return vm.throw_completion(ErrorKind::TypeError, ErrorType::CannotDeclareGlobalVariable, &[&name]);
+                return vm.throw_completion(ErrorKind::TypeError, ErrorType::CannotDeclareGlobalVariable, &[name]);
             }
 
             // c. If vn is not an element of declaredVarNames, then
             // i. Append vn to declaredVarNames.
-            declared_var_names.set(name);
+            declared_var_names.insert(name);
         }
 
         // 12. NOTE: Annex B.3.2.2 adds additional steps at this point.
         // 12. Let strict be IsStrict of script.
         // 13. If strict is false, then
-        if !self.is_strict_mode {
-            // a. Let declaredFunctionOrVarNames be the list-concatenation of declaredFunctionNames and declaredVarNames.
-            // b. For each FunctionDeclaration f that is directly contained in the StatementList of a Block, CaseClause, or DefaultClause Contained within script, do
-            for function_name in self.annex_b_candidate_names.clone() {
-                // i. Let F be StringValue of the BindingIdentifier of f.
+        // NB: Scope analysis only supplies Annex B candidates for non-strict code.
+        // a. Let declaredFunctionOrVarNames be the list-concatenation of declaredFunctionNames and declaredVarNames.
+        // b. For each FunctionDeclaration f that is directly contained in the StatementList of a Block, CaseClause, or DefaultClause Contained within script, do
+        for (candidate, function_name) in self.annex_b_candidate_names.iter().enumerate() {
+            // i. Let F be StringValue of the BindingIdentifier of f.
 
-                // 1. If env.HasLexicalDeclaration(F) is false, then
-                if global_environment.has_lexical_declaration(&function_name) {
-                    continue;
-                }
+            // 1. If env.HasLexicalDeclaration(F) is false, then
+            if global_environment.has_lexical_declaration(function_name) {
+                continue;
+            }
 
-                // a. Let fnDefinable be ? env.CanDeclareGlobalVar(F).
-                let function_definable = global_environment.can_declare_global_var(vm, &function_name)?;
-                // b. If fnDefinable is true, then
-                if !function_definable {
-                    continue;
-                }
+            // a. Let fnDefinable be ? env.CanDeclareGlobalVar(F).
+            let function_definable = global_environment.can_declare_global_var(vm, function_name)?;
+            // b. If fnDefinable is true, then
+            if !function_definable {
+                continue;
+            }
 
-                // ii. If declaredFunctionOrVarNames does not contain F, then
-                if !self.declared_function_names.contains(&function_name)
-                    && !declared_var_names.contains(&function_name)
-                {
-                    // i. Perform ? env.CreateGlobalVarBinding(F, false).
-                    global_environment.create_global_var_binding(vm, &function_name, false)?;
-                }
+            self.cached_executable()
+                .expect("declaration instantiation precedes evaluation")
+                .enable_block_function(candidate);
+
+            // ii. If declaredFunctionOrVarNames does not contain F, then
+            if !self.declared_function_names.contains(function_name) && !declared_var_names.contains(function_name) {
+                // i. Perform ? env.CreateGlobalVarBinding(F, false).
+                global_environment.create_global_var_binding(vm, function_name, false)?;
             }
         }
 
@@ -405,7 +357,7 @@ impl Script {
         let private_environment: Option<Gc<PrivateEnvironment>> = None;
 
         // 15. For each element d of lexDeclarations, do
-        for binding in self.lexical_bindings.clone() {
+        for binding in &self.lexical_bindings {
             // i. If IsConstantDeclaration of d is true, then
             if binding.is_constant {
                 // 1. Perform ? env.CreateImmutableBinding(dn, true).
@@ -419,13 +371,14 @@ impl Script {
         }
 
         // 16. For each Parse Node f of functionsToInitialize, do
-        for (function_index, function_name) in function_names.iter().enumerate() {
+        for &shared_data in &self.functions_to_initialize {
             // a. Let fn be the sole element of the BoundNames of f.
+            let function_name = shared_data.name();
             // b. Let fo be InstantiateFunctionObject of f with arguments env and privateEnv.
             let function = EcmascriptFunctionObject::create_from_function_data(
                 vm,
                 realm.expect("GlobalDeclarationInstantiation runs in an execution context with a realm"),
-                self.functions_to_initialize[function_index].shared_data,
+                shared_data,
                 Some(global_environment.upcast()),
                 private_environment,
             );
@@ -434,14 +387,14 @@ impl Script {
             // NB: The function's name is the sole element of the BoundNames of f.
             global_environment.create_global_function_binding(
                 vm,
-                function_name,
+                &function_name,
                 Value::from_object(function),
                 false,
             )?;
         }
 
         // 17. For each String vn of declaredVarNames, do
-        for var_name in declared_var_names.iter() {
+        for var_name in declared_var_names {
             // a. Perform ? env.CreateGlobalVarBinding(vn, false).
             global_environment.create_global_var_binding(vm, var_name, false)?;
         }

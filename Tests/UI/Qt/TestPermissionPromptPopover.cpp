@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibCore/BrowserVersion.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
 #include <UI/Qt/PermissionPromptPopover.h>
@@ -219,13 +220,13 @@ TEST_CASE(notifications_prompt_has_two_answers)
 TEST_CASE(hint_text_names_the_feature)
 {
     PermissionPromptPopover location(nullptr, request_for("https://maps.example.com/"sv, PermissionName::Geolocation, true));
-    EXPECT_EQ(child<QLabel>(location, "LadybirdPermissionPromptHint").text(), QStringLiteral("Your system will then ask you to let Ladybird know your location."));
+    EXPECT_EQ(child<QLabel>(location, "LadybirdPermissionPromptHint").text(), QStringLiteral("Your system will then ask you to let " BROWSER_NAME " know your location."));
 
     PermissionPromptPopover microphone(nullptr, request_for("https://talk.example.org/"sv, PermissionName::Microphone, true));
-    EXPECT_EQ(child<QLabel>(microphone, "LadybirdPermissionPromptHint").text(), QStringLiteral("Your system will then ask you to let Ladybird use your microphone."));
+    EXPECT_EQ(child<QLabel>(microphone, "LadybirdPermissionPromptHint").text(), QStringLiteral("Your system will then ask you to let " BROWSER_NAME " use your microphone."));
 
     PermissionPromptPopover notifications(nullptr, request_for("https://mail.example.com/"sv, PermissionName::Notifications, true));
-    EXPECT_EQ(child<QLabel>(notifications, "LadybirdPermissionPromptHint").text(), QStringLiteral("Your system will then ask you to let Ladybird send you notifications."));
+    EXPECT_EQ(child<QLabel>(notifications, "LadybirdPermissionPromptHint").text(), QStringLiteral("Your system will then ask you to let " BROWSER_NAME " send you notifications."));
 }
 
 TEST_CASE(hint_shows_only_when_requested)
@@ -236,7 +237,7 @@ TEST_CASE(hint_shows_only_when_requested)
     PermissionPromptPopover with_hint(nullptr, request_for("https://maps.example.com/"sv, PermissionName::Geolocation, true));
     auto& hint = child<QLabel>(with_hint, "LadybirdPermissionPromptHint");
     EXPECT(!hint.isHidden());
-    EXPECT_EQ(hint.text(), QStringLiteral("Your system will then ask you to let Ladybird know your location."));
+    EXPECT_EQ(hint.text(), QStringLiteral("Your system will then ask you to let " BROWSER_NAME " know your location."));
 }
 
 TEST_CASE(suspending_hides_without_an_answer)
@@ -275,6 +276,46 @@ TEST_CASE(a_prompt_closed_as_its_window_goes_inactive_waits)
     EXPECT(recorder.outcomes == Vector { PromptOutcome::AllowOnce });
 }
 
+TEST_CASE(a_prompt_closed_for_another_window_waits)
+{
+    PermissionPromptPopover popover(nullptr, request_for("https://maps.example.com/"sv));
+    Recorder recorder;
+    recorder.attach(popover);
+    popover.show();
+
+    popover.close_for_other_window();
+    EXPECT(!popover.isVisible());
+    let_time_pass();
+    EXPECT(recorder.outcomes.is_empty());
+
+    popover.resume();
+    EXPECT(popover.isVisible());
+    child<QPushButton>(popover, "LadybirdPermissionPromptAllowOnce").click();
+    EXPECT(recorder.outcomes == Vector { PromptOutcome::AllowOnce });
+}
+
+TEST_CASE(a_prompt_closed_for_another_window_comes_back_if_that_window_is_not_activated)
+{
+    QWidget window;
+    window.show();
+    window.activateWindow();
+    wait_until([&] { return window.isActiveWindow(); });
+
+    PermissionPromptPopover popover(&window, request_for("https://maps.example.com/"sv));
+    Recorder recorder;
+    recorder.attach(popover);
+    popover.show();
+    popover.close_for_other_window();
+    EXPECT(!popover.isVisible());
+
+    // The offscreen platform does not give the focus back to the window as a popup closes.
+    window.activateWindow();
+    wait_until([&] { return popover.isVisible(); });
+    EXPECT(popover.isVisible());
+    EXPECT(recorder.outcomes.is_empty());
+    popover.ignore();
+}
+
 TEST_CASE(queued_requests_show_one_at_a_time)
 {
     PermissionPromptQueue queue;
@@ -303,8 +344,8 @@ TEST_CASE(queued_requests_show_one_at_a_time)
 TEST_CASE(a_notice_tells_and_offers_the_setting)
 {
     PermissionPromptPopover popover(nullptr, notice_for("https://talk.example.org/"sv));
-    EXPECT_EQ(child<QLabel>(popover, "LadybirdPermissionPromptTitle").text(), QStringLiteral("Ladybird can't use your microphone"));
-    EXPECT_EQ(child<QLabel>(popover, "LadybirdPermissionPromptBody").text(), QStringLiteral("Your system's privacy settings don't let Ladybird use your microphone."));
+    EXPECT_EQ(child<QLabel>(popover, "LadybirdPermissionPromptTitle").text(), QStringLiteral(BROWSER_NAME " can't use your microphone"));
+    EXPECT_EQ(child<QLabel>(popover, "LadybirdPermissionPromptBody").text(), QStringLiteral("Your system's privacy settings don't let " BROWSER_NAME " use your microphone."));
     EXPECT(!popover.findChild<QPushButton*>(QStringLiteral("LadybirdPermissionPromptAllowAlways")));
 
     Recorder recorder;

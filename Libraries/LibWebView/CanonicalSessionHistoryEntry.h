@@ -57,6 +57,12 @@ public:
     Web::Fetch::Infrastructure::RequestReferrerType request_referrer { Web::Fetch::Infrastructure::RequestReferrer::Client };
     Web::ReferrerPolicy::ReferrerPolicy request_referrer_policy { Web::ReferrerPolicy::DEFAULT_REFERRER_POLICY };
     Optional<URL::Origin> initiator_origin;
+    // The origin that content scripts match for an opaque initiator origin, kept with the origin it stands for.
+    struct InitiatorContentScriptPrecursor {
+        URL::Origin initiator_origin;
+        String precursor;
+    };
+    Optional<InitiatorContentScriptPrecursor> initiator_content_script_precursor;
     Optional<URL::Origin> origin;
     Optional<URL::URL> about_base_url;
     Web::HTML::DocumentResource resource;
@@ -70,6 +76,10 @@ public:
 
     // Whether the UI process populated local file content for this document state.
     bool held_local_file_content { false };
+    // The UUID of the WebExtension whose page the UI process populated for this document state, if any. Traversing
+    // back to the entry may load every file of that extension again.
+    // FIXME: Keep this in the session history that is saved and restored, as held_local_file_content is.
+    Optional<String> held_extension_uuid;
 
 private:
     explicit CanonicalDocumentState(Web::HTML::CrossProcessId);

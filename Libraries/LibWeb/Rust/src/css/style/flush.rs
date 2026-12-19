@@ -47,24 +47,26 @@ impl RetainedState {
     }
 
     pub(super) fn is_referenceable_in_display_none_subtree(&self, node: StyleNodeID) -> bool {
-        use bridge::element_adjustment_fact::IS_SVG_ELEMENT;
         use bridge::element_construction_fact::{IS_SVG_GEOMETRY_ELEMENT, IS_SVG_RESOURCE_ELEMENT};
         if self.projection.construction_facts(node) & IS_SVG_GEOMETRY_ELEMENT != 0
             && self.projection.facts(node).is_some_and(|facts| !facts.id().is_none())
         {
             return true;
         }
+        self.is_in_svg_resource(node, IS_SVG_RESOURCE_ELEMENT)
+    }
+
+    /// Whether the element or an SVG ancestor is a resource of the requested kind.
+    pub(super) fn is_in_svg_resource(&self, node: StyleNodeID, resource_kind: u32) -> bool {
+        use bridge::element_adjustment_fact::IS_SVG_ELEMENT;
         let mut current = Some(node);
         while let Some(element) = current
             && self.projection.adjustment_facts(element) & IS_SVG_ELEMENT != 0
         {
-            if self.projection.construction_facts(element) & IS_SVG_RESOURCE_ELEMENT != 0 {
+            if self.projection.construction_facts(element) & resource_kind != 0 {
                 return true;
             }
-            current = self
-                .projection
-                .parent(element)
-                .map(|parent| self.projection.host_of(parent).unwrap_or(parent));
+            current = self.parent_element_or_host(element);
         }
         false
     }
@@ -74,9 +76,8 @@ impl StyleEngine {
     fn run_style_update_with_clock(
         &mut self,
         root: StyleNodeID,
-        mut emit: impl FnMut(&[PublishedStyleDeltaRecord]),
         clock: &mut TransactionClock,
-    ) {
+    ) -> Vec<PublishedStyleDeltaRecord> {
         self.reclaim_unreachable_computed_records();
         for (node, input) in std::mem::take(&mut self.host.deferred_element_style_inputs) {
             self.host.element_inputs.note_style_input(
@@ -114,18 +115,15 @@ impl StyleEngine {
         self.own_from_the_start(root);
         let rows = self.install_restyled(root);
         self.release_transaction_and_sweep_atoms(transaction);
-        if !rows.is_empty() {
-            emit(&rows);
-        }
         clock.enter(Counter::TransactionRemainderMicroseconds, &self.retained.counters);
+        rows
     }
-}
 
-impl StyleEngine {
-    pub fn run_style_update(&mut self, root: StyleNodeID, emit: impl FnMut(&[PublishedStyleDeltaRecord])) {
+    pub fn run_style_update(&mut self, root: StyleNodeID) -> Vec<PublishedStyleDeltaRecord> {
         let mut clock = TransactionClock::new();
-        self.run_style_update_with_clock(root, emit, &mut clock);
+        let rows = self.run_style_update_with_clock(root, &mut clock);
         // Include transaction-local destruction.
         clock.finish(&self.retained.counters);
+        rows
     }
 }

@@ -20,6 +20,7 @@ struct BookmarkItem {
         URL::URL url;
         Optional<String> title;
         Optional<String> favicon_hash;
+        bool favicon_is_site_fallback { false };
     };
 
     struct Folder {

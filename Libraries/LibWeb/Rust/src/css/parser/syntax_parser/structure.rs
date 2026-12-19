@@ -621,22 +621,15 @@ pub(super) trait Sink {
     /// A rule starts. `rule` has no declarations and no children: they come next, up to [`Sink::end_rule`].
     /// `prelude` is the tokens of the prelude of a qualified rule that is a selector list, or none if they are nested
     /// too deep to be a list of component values.
+    /// A qualified rule ends the list of declarations that is open, unless it is an invalid rule error, which a nested
+    /// rule's invalid selector list makes it: the declarations around that one are a single list.
+    /// https://drafts.csswg.org/css-syntax-3/#consume-block-contents
     fn begin_rule(&mut self, rule: Rule, prelude: Option<&Rows>);
     fn end_rule(&mut self);
     /// A declaration of the list of declarations that is open, which the first declaration after a rule opens.
     fn declaration(&mut self, declaration: Declaration);
     /// The list of declarations that is open, if one is, ends here.
     fn end_declarations(&mut self);
-}
-
-/// Takes nothing.
-struct NoSink;
-
-impl Sink for NoSink {
-    fn begin_rule(&mut self, _: Rule, _: Option<&Rows>) {}
-    fn end_rule(&mut self) {}
-    fn declaration(&mut self, _: Declaration) {}
-    fn end_declarations(&mut self) {}
 }
 
 pub(super) struct Core<'a, U: Unit> {
@@ -646,6 +639,8 @@ pub(super) struct Core<'a, U: Unit> {
     lines: LineCursor,
     /// The tokens that end the blocks and functions that are open, while a component value is skipped.
     closers: Vec<Kind>,
+    /// Whether a skipped component value had a closing token in it that matches no block or function it opened.
+    saw_unmatched_closer: bool,
     /// The tokens of the prelude of the qualified rule that is parsed, for the selector parser.
     prelude_rows: Rows,
 }
@@ -659,6 +654,7 @@ impl<'a, U: Unit> Core<'a, U> {
             rule_names,
             lines: LineCursor::default(),
             closers: Vec::new(),
+            saw_unmatched_closer: false,
             prelude_rows: Rows::default(),
         }
     }
@@ -727,6 +723,8 @@ impl<'a, U: Unit> Core<'a, U> {
             } else if let Some(closer) = closer_of(token.kind) {
                 note_function(&self.stream, token);
                 self.closers.push(closer);
+            } else if matches!(token.kind, Kind::CloseParen | Kind::CloseSquare | Kind::CloseCurly) {
+                self.saw_unmatched_closer = true;
             }
         }
     }
@@ -744,7 +742,7 @@ impl<'a, U: Unit> Core<'a, U> {
                     }
                 }
                 _ => {
-                    if self.consume_qualified_rule(None, Nested::No, sink).is_ok() {
+                    if self.consume_qualified_rule(false, Nested::No, sink).is_ok() {
                         return true;
                     }
                 }
@@ -758,7 +756,7 @@ impl<'a, U: Unit> Core<'a, U> {
         let is_rule = match self.kind() {
             Kind::EndOfFile => return false,
             Kind::AtKeyword => self.consume_at_rule(nested, sink),
-            _ => self.consume_qualified_rule(None, nested, sink).is_ok(),
+            _ => self.consume_qualified_rule(false, nested, sink).is_ok(),
         };
         is_rule && self.kind() == Kind::EndOfFile
     }
@@ -819,7 +817,7 @@ impl<'a, U: Unit> Core<'a, U> {
     /// Consumes a qualified rule, and gives it to `sink`.
     fn consume_qualified_rule<S: Sink>(
         &mut self,
-        stop: Option<Kind>,
+        accepts_declarations: bool,
         nested: Nested,
         sink: &mut S,
     ) -> Result<(), QualifiedRuleResult> {
@@ -840,23 +838,23 @@ impl<'a, U: Unit> Core<'a, U> {
         loop {
             let token = self.stream.token;
             let kind = token.kind;
-            if kind == Kind::EndOfFile || stop == Some(kind) {
+            if kind == Kind::EndOfFile || (accepts_declarations && kind == Kind::Semicolon) {
                 return Err(QualifiedRuleResult::Invalid);
             }
             match kind {
                 Kind::CloseCurly if nested == Nested::Yes => return Err(QualifiedRuleResult::Invalid),
                 Kind::OpenCurly => {
                     if looks_like_custom_property {
-                        if nested == Nested::Yes {
+                        if accepts_declarations {
                             self.consume_bad_declaration(nested);
                         } else {
                             // NB: Nothing in the block is part of the style sheet.
-                            self.consume_block(&mut NoSink);
+                            self.skip_block();
                         }
                         return Err(QualifiedRuleResult::Invalid);
                     }
-                    // NB: The declarations before the rule are a list of their own.
-                    sink.end_declarations();
+                    // NB: Whether the declarations before the rule are a list of their own depends on whether the rule is
+                    //     valid, which the sink tells as it parses the prelude.
                     let rows_are_valid = is_selector && self.prelude_rows.finish(token, token.start as usize).is_ok();
                     let rule = Rule::Qualified(QualifiedRule {
                         prelude: Prelude {
@@ -935,6 +933,21 @@ impl<'a, U: Unit> Core<'a, U> {
     // https://drafts.csswg.org/css-syntax-3/#consume-block-contents
     /// Consumes the contents of a block, and gives the rules and the declarations in them to `sink`.
     fn consume_block_contents<S: Sink>(&mut self, sink: &mut S) {
+        // AD-HOC: CSS Syntax uses declaration recovery in every block. In a rule list that can turn the tail of an
+        // invalid selector into a rule of its own or discard the next rule along with it.
+        let accepts_declarations = match self.rule_context.last().copied() {
+            Some(
+                RuleContext::AtContainer
+                | RuleContext::AtLayer
+                | RuleContext::AtMedia
+                | RuleContext::AtStartingStyle
+                | RuleContext::AtSupports,
+            ) => self
+                .rule_context
+                .iter()
+                .any(|context| matches!(context, RuleContext::Style | RuleContext::AtFunction)),
+            _ => true,
+        };
         loop {
             match self.kind() {
                 Kind::Semicolon => self.stream.advance(),
@@ -947,7 +960,7 @@ impl<'a, U: Unit> Core<'a, U> {
                     self.consume_at_rule(Nested::Yes, sink);
                 }
                 kind => {
-                    if kind == Kind::Ident {
+                    if accepts_declarations && kind == Kind::Ident {
                         let start = self.stream.checkpoint();
                         let name = self.stream.token;
                         self.stream.advance();
@@ -961,7 +974,7 @@ impl<'a, U: Unit> Core<'a, U> {
                         self.stream.restore(start);
                     }
                     if self
-                        .consume_qualified_rule(Some(Kind::Semicolon), Nested::Yes, sink)
+                        .consume_qualified_rule(accepts_declarations, Nested::Yes, sink)
                         .is_err()
                         && self.kind() == Kind::Semicolon
                     {
@@ -982,8 +995,11 @@ impl<'a, U: Unit> Core<'a, U> {
         let mut ends = [value_start; 3];
         let mut count = 0usize;
         let mut curly_block_count = 0usize;
+        let mut has_unmatched_closer = false;
+        self.saw_unmatched_closer = false;
         loop {
             let token = self.stream.token;
+            has_unmatched_closer |= matches!(token.kind, Kind::CloseParen | Kind::CloseSquare);
             let top_level = match token.kind {
                 Kind::EndOfFile | Kind::Semicolon | Kind::CloseCurly => break,
                 Kind::OpenCurly => TopLevel::CurlyBlock,
@@ -1015,6 +1031,13 @@ impl<'a, U: Unit> Core<'a, U> {
                 (name_token.end - name_token.start) as usize
             };
             if length == 2 {
+                return None;
+            }
+            // https://drafts.csswg.org/css-variables-2/#defining-variables
+            // The value of a custom property is a <declaration-value>, which can't contain an unmatched ) or ].
+            // NB: Rejecting it here makes a nested rule that looks like such a declaration consume the remnants of a bad
+            //     declaration, rather than leave behind an empty list of declarations.
+            if has_unmatched_closer || self.saw_unmatched_closer {
                 return None;
             }
         }
@@ -1087,10 +1110,6 @@ impl<'a, U: Unit> Core<'a, U> {
             ]
             .iter()
             .any(|property| self.stream.name_is(name, property)),
-            RuleContext::AtContainer | RuleContext::AtLayer | RuleContext::AtMedia | RuleContext::AtSupports => self
-                .rule_context
-                .iter()
-                .any(|context| matches!(context, RuleContext::Style | RuleContext::AtFunction)),
             RuleContext::AtPositionTry => {
                 property_id_from_name(self.stream.name(name).as_ref()).is_some_and(is_accepted_position_try_property)
             }
@@ -1107,9 +1126,13 @@ impl<'a, U: Unit> Core<'a, U> {
                 | RuleContext::Margin
                 | RuleContext::AtPositionTry,
             ) => true,
-            Some(RuleContext::AtContainer | RuleContext::AtLayer | RuleContext::AtMedia | RuleContext::AtSupports) => {
-                self.rule_context.contains(&RuleContext::Style)
-            }
+            Some(
+                RuleContext::AtContainer
+                | RuleContext::AtLayer
+                | RuleContext::AtMedia
+                | RuleContext::AtStartingStyle
+                | RuleContext::AtSupports,
+            ) => self.rule_context.contains(&RuleContext::Style),
             _ => false,
         }
     }
@@ -1123,9 +1146,16 @@ impl<'a, U: Unit> Core<'a, U> {
             return !is_margin_rule_name(name) && !is_font_feature_value_rule_name(name);
         }
         if self.rule_context.contains(&RuleContext::Style) {
-            return [b"container".as_slice(), b"layer", b"media", b"scope", b"supports"]
-                .iter()
-                .any(|expected| equals_ascii_case_insensitive(name, expected));
+            return [
+                b"container".as_slice(),
+                b"layer",
+                b"media",
+                b"scope",
+                b"starting-style",
+                b"supports",
+            ]
+            .iter()
+            .any(|expected| equals_ascii_case_insensitive(name, expected));
         }
         if self.rule_context.contains(&RuleContext::AtFunction) {
             return [b"container".as_slice(), b"media", b"supports"]
@@ -1137,6 +1167,7 @@ impl<'a, U: Unit> Core<'a, U> {
             | RuleContext::AtLayer
             | RuleContext::AtMedia
             | RuleContext::AtScope
+            | RuleContext::AtStartingStyle
             | RuleContext::AtSupports => {
                 !equals_ascii_case_insensitive(name, b"import")
                     && !equals_ascii_case_insensitive(name, b"namespace")
@@ -1157,6 +1188,7 @@ impl<'a, U: Unit> Core<'a, U> {
                     | RuleContext::AtLayer
                     | RuleContext::AtMedia
                     | RuleContext::AtScope
+                    | RuleContext::AtStartingStyle
                     | RuleContext::AtSupports
                     | RuleContext::AtKeyframes
             )
@@ -1387,6 +1419,13 @@ mod tests {
         let mut depths = Depths::default();
         Parser::new(&source, Vec::new()).parse_stylesheet(&mut depths);
         assert_eq!(depths.deepest, MAXIMUM_RULE_NESTING_DEPTH + 1);
+        assert_eq!((depths.open, depths.rules, depths.declarations), (0, 2, 1));
+
+        let deep = "@media all {".to_string() + &"--x:{".repeat(count) + &"}".repeat(count + 1) + " d { e: f }";
+        let source = source_of(deep.as_bytes().into());
+        let mut depths = Depths::default();
+        Parser::new(&source, Vec::new()).parse_stylesheet(&mut depths);
+        assert_eq!(depths.deepest, 1);
         assert_eq!((depths.open, depths.rules, depths.declarations), (0, 2, 1));
 
         let source = source_of(format!("{}}}", "a {".repeat(count)).as_bytes().into());

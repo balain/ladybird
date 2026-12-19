@@ -9,7 +9,6 @@
 #include <AK/Span.h>
 #include <AK/String.h>
 #include <AK/Vector.h>
-#include <LibMedia/Forward.h>
 #include <LibWeb/Forward.h>
 
 namespace Web::HTML {
@@ -37,9 +36,9 @@ struct MediaStatisticsSection {
     bool operator==(MediaStatisticsSection const&) const = default;
 };
 
-// Describes how a media element's media is decoded and played, from the element's own state and its playback's
-// description of itself.
-Vector<MediaStatisticsSection> describe_media_statistics(HTMLMediaElement const&, Media::PlaybackDebugInfo const&);
+// Describes how a media element's media is decoded and played, from the element's state and the latest report of its
+// playback, if there is one.
+Vector<MediaStatisticsSection> describe_media_statistics(HTMLMediaElement const&);
 String media_statistics_as_text(ReadonlySpan<MediaStatisticsSection>);
 
 }

@@ -6,9 +6,7 @@
 
 //! Works out what a tile holds over a part of its cell from its records, without rastering it.
 
-use super::{
-    BandBoundToListAndGeometry, BandTileKeys, KeyedTile, TileKeyingOfList, TileKeyingOfRasterSpace, TileReplayItem,
-};
+use super::{KeyedTile, LayerTileKeys, PlacedRecordRange, TileKeyingOfList, TileKeyingOfRasterSpace, TileReplayItem};
 use crate::display_list::commands::{ClipMode, ClipNodeIndex, ContextRef, EffectNodeIndex};
 use crate::display_list::effect_geometry::nearest_effects_at_or_above_where;
 use crate::display_list::window_server_placement::RoundedRect;
@@ -173,7 +171,7 @@ impl TileKeyingOfRasterSpace<'_> {
                 break;
             }
             if !self.clip_chain_leaves_area_unclipped(
-                self.list.effect_clips.output_clip(effect),
+                self.list.tree.effect_output_clip(effect),
                 area_in_device_pixels,
                 known,
             ) {
@@ -206,19 +204,10 @@ impl TileKeyingOfRasterSpace<'_> {
 
     fn what_one_fill_item_does_within_area(
         &self,
-        bound_band: &BandBoundToListAndGeometry,
-        item: TileReplayItem,
+        range: &PlacedRecordRange,
         area_in_device_pixels: FloatRect,
         known: &mut WhatLeavesAreaOfTileUnclipped,
     ) -> Option<WhatOneFillDoesWithinArea> {
-        let TileReplayItem::PlacedRecordRange {
-            chunk_index,
-            range_index,
-        } = item
-        else {
-            return None;
-        };
-        let range = bound_band.placed_record_range(chunk_index, range_index);
         let fill = range.device_aligned_fill.as_ref()?;
         // The inner rect's corners curve only within the outer rect's corners.
         let area_is_inside_unfilled_inner_rect = fill.rect.covers(area_in_device_pixels)
@@ -240,58 +229,42 @@ impl TileKeyingOfRasterSpace<'_> {
         .then_some(WhatOneFillDoesWithinArea::CoversItWith(fill.color))
     }
 
-    fn item_can_lower_destination_alpha(&self, bound_band: &BandBoundToListAndGeometry, item: TileReplayItem) -> bool {
-        let chunk = self.list.display_list.chunk(item.chunk_index());
-        self.records_of_item(bound_band, item).iter().any(|record| {
-            let context = chunk.runs()[record.run_index.0 as usize].context;
-            record.can_lower_destination_alpha
-                || self
-                    .list
-                    .effects_applied_in_tiles_can_lower_destination_alpha(context.effect)
-        })
-    }
-
     /// What a raster of `tile` holds over `area` of its cell, in the device pixels of the space, as its replay items
     /// tell in paint order from `clear_color`, the color its layer's surface starts as.
     pub fn coverage_of_tile(
         &self,
-        band_tile_keys: &BandTileKeys,
+        tile_keys: &LayerTileKeys,
         tile: &KeyedTile,
         area: IntRect,
         clear_color: Color,
     ) -> TileCoverage {
-        let bound_band = &band_tile_keys.bound_band;
-        if self.list.replays_every_record_into_every_tile || area.is_empty() {
-            return TileCoverage::Unknown;
-        }
-        // Fills are walked in list order, which depth-sorted planes are not replayed in.
-        if self.list.tree_sorts_planes_by_depth
-            && tile
-                .replay_items_in_paint_order
-                .iter()
-                .any(|&item| self.root_of_context_sorting_item_by_depth(bound_band, item).is_some())
-        {
+        let bound_layer = &tile_keys.bound_layer;
+        if bound_layer.replays_every_record_into_every_tile || area.is_empty() {
             return TileCoverage::Unknown;
         }
         let area_in_device_pixels = area.to_float();
         let mut known_to_leave_area_unclipped = WhatLeavesAreaOfTileUnclipped::default();
         let mut coverage = TileCoverage::OneColor(clear_color);
-        for &item in &tile.replay_items_in_paint_order {
-            if matches!(item, TileReplayItem::PlacedRecordRange { .. })
-                && bound_band.reach_of_item(item).part_of(area).is_empty()
-            {
+        for &TileReplayItem { slot, range_index } in &tile.replay_items_in_paint_order {
+            let (range, reach) = bound_layer.placed_range_and_reach(slot, range_index);
+            // Fills are walked in list order, which depth-sorted planes are not replayed in.
+            if self.depth_sorting_root(range.context.spatial).is_some() {
+                return TileCoverage::Unknown;
+            }
+            if reach.part_of(area).is_empty() {
                 continue;
             }
             coverage = match self.what_one_fill_item_does_within_area(
-                bound_band,
-                item,
+                range,
                 area_in_device_pixels,
                 &mut known_to_leave_area_unclipped,
             ) {
                 Some(WhatOneFillDoesWithinArea::DrawsNothing) => coverage,
                 Some(WhatOneFillDoesWithinArea::CoversItWith(color)) => coverage.under_plain_fill_of(color),
-                None => coverage
-                    .under_content_other_than_plain_fill(self.item_can_lower_destination_alpha(bound_band, item)),
+                None => coverage.under_content_other_than_plain_fill(
+                    self.list
+                        .effects_applied_in_tiles_can_lower_destination_alpha(range.context.effect),
+                ),
             };
             if coverage == TileCoverage::Unknown {
                 break;

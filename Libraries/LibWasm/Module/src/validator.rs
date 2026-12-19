@@ -43,6 +43,10 @@
 
 use crate::error::{Error, Result};
 use crate::instruction_tables::{AtomicKind, SimdKind, atomic_kind, simd_kind};
+use crate::limits::{
+    MAX_ARRAY_NEW_FIXED_OPERANDS, MAX_FUNCTION_LOCALS, MAX_FUNCTION_PARAMS, MAX_FUNCTION_RESULTS,
+    MAX_FUNCTION_STACK_SLOTS, MAX_STRUCT_FIELDS, MAX_SUBTYPING_DEPTH,
+};
 use crate::module::{ConstantExpression, DataMode, ElementItems, ElementMode, ExternalKind, ImportDescription, Module};
 use crate::opcode;
 use crate::parser::{parse_heap_type, parse_value_type};
@@ -138,28 +142,6 @@ impl FunctionInfo {
 /// The largest number of pages a memory may declare.
 const MEMORY32_MAX_PAGES: u64 = 1 << 16;
 const MEMORY64_MAX_PAGES: u64 = 1 << 48;
-
-// https://webassembly.github.io/spec/js-api/#limits
-
-// The maximum depth of a defined subtype hierarchy is 63 (where a type defined with no supertype has depth 0).
-const MAX_SUBTYPING_DEPTH: u32 = 63;
-
-// The maximum number of parameters to any function or block is 1,000.
-const MAX_FUNCTION_PARAMS: usize = 1_000;
-
-// The maximum number of return values for any function or block is 1,000.
-const MAX_FUNCTION_RESULTS: usize = 1_000;
-
-// The maximum number of locals declared in a function, including implicitly declared as parameters, is 50,000.
-const MAX_FUNCTION_LOCALS: usize = 50_000;
-
-// The maximum number of fields in a struct is 10,000.
-const MAX_STRUCT_FIELDS: usize = 10_000;
-
-// AD-HOC: A function's operand stack lives in its frame, 8 bytes per slot. Its height is capped so the frame size
-//         stays far from wrapping a u32 and validation memory stays bounded. A function that needs more than 8 MiB of
-//         operand stack could not be entered on a thread stack anyway.
-const MAX_FUNCTION_STACK_SLOTS: u32 = 1 << 20;
 
 fn invalid<T>(message: impl Into<String>) -> Result<T> {
     Err(Error::invalid(message))
@@ -1556,6 +1538,9 @@ impl FunctionValidator<'_> {
             opcode::gc::ARRAY_NEW_FIXED => {
                 let type_index = reader.read_u32()?;
                 let count = reader.read_u32()?;
+                if count > MAX_ARRAY_NEW_FIXED_OPERANDS {
+                    return invalid("too many operands to array.new_fixed");
+                }
                 let element = self.array_type(type_index)?;
                 // NB: Beyond the operands on the stack, an unreachable frame's stack is polymorphic and every pop
                 //     succeeds; those pops change nothing, so they are skipped rather than done up to 2^32 times.
@@ -2080,6 +2065,9 @@ fn validate_constant_expression(
                     opcode::gc::ARRAY_NEW_FIXED => {
                         let type_index = reader.read_u32()?;
                         let count = reader.read_u32()?;
+                        if count > MAX_ARRAY_NEW_FIXED_OPERANDS {
+                            return invalid("too many operands to array.new_fixed");
+                        }
                         let CompositeType::Array(element) = composite(type_index)? else {
                             return type_mismatch();
                         };

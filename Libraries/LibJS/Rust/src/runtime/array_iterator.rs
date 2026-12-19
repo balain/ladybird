@@ -32,7 +32,10 @@ use crate::runtime::typed_array::{
     typed_array_of_object,
 };
 
-/// An Array Iterator instance, the iterator CreateArrayIterator creates.
+pub(crate) fn uses_builtin_array_iterator(vm: &Vm, realm: Gc<Realm>, method: Gc<FunctionObject>) -> bool {
+    method == realm.array_prototype_values_function() && realm_watchpoints::array_iterators_have_builtin_next(vm, realm)
+}
+
 /// Returns true if iterating `array` with `iterator_method` cannot be observed: `iterator_method` is this realm's
 /// original Array.prototype.values, array iterators of the realm have the builtin next method, and the array is a
 /// simple packed array. Its packed elements are then what the iterator protocol produces.
@@ -42,9 +45,7 @@ pub fn packed_array_iteration_is_unobservable(
     array: &Array,
     iterator_method: Gc<FunctionObject>,
 ) -> bool {
-    iterator_method == realm.array_prototype_values_function()
-        && array.is_simple_packed_array()
-        && realm_watchpoints::array_iterators_have_builtin_next(vm, realm)
+    array.is_simple_packed_array() && uses_builtin_array_iterator(vm, realm, iterator_method)
 }
 
 #[repr(C)]
@@ -217,10 +218,8 @@ pub fn iterated_array_like_element(vm: &Vm, array: &Object, index: u64) -> Throw
     // NB: The index is passed to the storage as the u32 it takes, which truncates indices past 2^32 - 1.
     let storage_index = index as u32;
     if !array.may_interfere_with_indexed_property_access() {
-        if array.indexed_has(storage_index) {
-            if let Some(element) = array.indexed_get(storage_index)
-                && !element.value.is_accessor()
-            {
+        if let Some(element) = array.indexed_get(storage_index) {
+            if !element.value.is_accessor() {
                 return Ok(element.value);
             }
         }

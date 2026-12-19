@@ -60,6 +60,7 @@ pub use verify::verify;
 
 use crate::CompileFailure;
 use crate::asm::Gpr;
+use crate::asm::GprSet;
 use crate::code::Repr;
 use crate::codegen::lowering_info::Clobbers;
 use crate::codegen::lowering_info::FixedRegister;
@@ -78,7 +79,6 @@ use coalescing::Coalescing;
 use core::fmt;
 use liveness::ValueLiveness;
 use liveness::is_allocated_value;
-use liveness::state_predecessor;
 use loops::Loops;
 
 /// The number of the first floating point register in `Location`s and
@@ -128,7 +128,15 @@ impl RegisterMask {
     }
 
     pub fn iter(self) -> impl Iterator<Item = u8> {
-        (0..64).filter(move |register| self.contains(*register))
+        let mut bits = self.0;
+        core::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
+            }
+            let register = bits.trailing_zeros() as u8;
+            bits &= bits - 1;
+            Some(register)
+        })
     }
 }
 
@@ -173,10 +181,11 @@ impl RegisterSet {
         }
     }
 
-    /// Where an input of `constraint` must be on this target, if it is a constant (`is_constant`) or not.
-    pub fn resolve(&self, constraint: InputConstraint, is_constant: bool) -> InputConstraint {
+    /// Where an input of `constraint` must be on this target. Only a shift amount can need
+    /// a different register depending on whether the input is a constant.
+    pub fn resolve(&self, constraint: InputConstraint, is_constant: impl FnOnce() -> bool) -> InputConstraint {
         match constraint {
-            InputConstraint::ShiftAmount if is_constant || self.shift_amount_gpr.is_none() => {
+            InputConstraint::ShiftAmount if self.shift_amount_gpr.is_none() || is_constant() => {
                 InputConstraint::RegisterOrConstant
             }
             InputConstraint::ShiftAmount => InputConstraint::Fixed(FixedRegister::ShiftAmount),
@@ -273,6 +282,9 @@ pub struct NodeAllocation<'a> {
     /// Where the node finds each input: a register, or a constant for
     /// inputs that may be immediates.
     pub inputs: &'a [Location],
+    /// General purpose registers holding values that live across the node. Excludes the output and
+    /// inputs that die here, including values needed only to exit.
+    pub live_gprs: GprSet,
     pub temps: &'a [u8],
     /// Where the node puts its value: a register, or a stack slot for phis.
     pub output: Option<Location>,
@@ -293,6 +305,7 @@ struct NodeRow {
     exit_values: Run,
     output: Option<Location>,
     spill_slot: Option<u32>,
+    live_gprs: GprSet,
     temps: [u8; MAX_TEMPS],
     temp_count: u8,
 }
@@ -304,32 +317,23 @@ struct Size {
     frame_states: usize,
     /// The inputs of all the nodes.
     inputs: usize,
-    /// The edges from the blocks to the blocks they continue at.
-    edges: usize,
 }
 
 impl Size {
     /// The size of `graph`. A compile whose graph is larger than the allocator takes fails.
     fn of(graph: &Graph) -> Result<Self, CompileFailure> {
-        let mut edges = 0;
-        for index in 0..graph.blocks.len() {
-            graph
-                .control(BlockId::from_index(index))
-                .op
-                .for_each_successor(|_| edges += 1);
-        }
+        let edges: usize = graph.blocks.iter().map(|block| block.predecessors.len()).sum();
         let size = Self {
             nodes: graph.nodes.len(),
             blocks: graph.blocks.len(),
             frame_states: graph.frame_states.len(),
             inputs: graph.nodes.iter().map(|node| node.inputs.len()).sum(),
-            edges,
         };
         if size.nodes > Allocation::MAX_NODES
             || size.blocks > Allocation::MAX_BLOCKS
             || size.frame_states > Allocation::MAX_NODES
             || size.inputs > Allocation::MAX_ITEMS
-            || size.edges > Allocation::MAX_ITEMS
+            || edges > Allocation::MAX_ITEMS
         {
             return Err(CompileFailure::TooLarge);
         }
@@ -395,9 +399,41 @@ impl<'w> Allocation<'w> {
         }
     }
 
+    /// The registers used by the allocation, including moves at the ends of blocks.
+    pub(crate) fn used_registers(&self) -> RegisterMask {
+        // Visit the input and move tables directly. Each input and each move is in
+        // exactly one run, and it doesn't matter which node or block the run is for.
+        let mut registers = RegisterMask::default();
+        let mut add = |location: &Location| {
+            if let Location::Register(register) = location {
+                registers = registers.with(*register);
+            }
+        };
+        self.locations.iter().for_each(&mut add);
+        for m in &self.moves {
+            add(&m.from);
+            add(&m.to);
+        }
+        for node in &self.nodes {
+            node.output.iter().for_each(&mut add);
+            for &temp in &node.temps[..usize::from(node.temp_count)] {
+                add(&Location::Register(temp));
+            }
+        }
+        registers
+    }
+
     /// How many nodes have an allocation.
     pub fn node_count(&self) -> usize {
         self.nodes.len()
+    }
+
+    pub(crate) fn inputs(&self, node: NodeId) -> &[Location] {
+        &self.locations[self.nodes[node.index()].inputs.range()]
+    }
+
+    pub(crate) fn output(&self, node: NodeId) -> Option<Location> {
+        self.nodes[node.index()].output
     }
 
     pub fn node(&self, node: NodeId) -> NodeAllocation<'_> {
@@ -405,6 +441,7 @@ impl<'w> Allocation<'w> {
         NodeAllocation {
             moves_before: &self.moves[row.moves_before.range()],
             inputs: &self.locations[row.inputs.range()],
+            live_gprs: row.live_gprs,
             temps: &row.temps[..usize::from(row.temp_count)],
             output: row.output,
             spill_slot: row.spill_slot,
@@ -499,10 +536,9 @@ pub fn allocate<'w>(graph: &Graph, registers: &RegisterSet, work: &'w Zone) -> R
         liveness: &liveness,
         allocation: Allocation::for_graph(&size, work),
         contents: [None; REGISTER_COUNT],
+        occupied: RegisterMask::default(),
         value_registers: ZoneVec::from_elem_in(None, size.nodes, work),
-        end_contents: ZoneVec::from_elem_in(None, size.blocks * REGISTER_COUNT, work),
-        finished: ZoneVec::from_elem_in(false, size.blocks, work),
-        position: 0,
+        end_contents: ZoneVec::with_capacity_in(size.blocks, work),
         slot_classes: &coalescing.classes,
         class_slots: ZoneVec::from_elem_in(None, size.nodes, work),
         parallel_moves: ZoneVec::new_in(work),
@@ -521,14 +557,12 @@ struct Allocator<'a, 'w> {
     liveness: &'a ValueLiveness<'w>,
     allocation: Allocation<'w>,
     contents: Contents,
+    /// Registers with a value in `contents`.
+    occupied: RegisterMask,
     /// The register each value is in, if any.
     value_registers: ZoneVec<'w, Option<u8>>,
-    /// The register contents at the end of each finished block: `REGISTER_COUNT` values for each block.
-    end_contents: ZoneVec<'w, Option<NodeId>>,
-    /// Whether each block is finished.
-    finished: ZoneVec<'w, bool>,
-    /// The position of the node being allocated.
-    position: u32,
+    /// The occupied registers and their values at the end of each finished block.
+    end_contents: ZoneVec<'w, &'w [(u8, NodeId)]>,
     /// The spill slot class of each value (see `coalescing`), and the
     /// slot of each class that has one.
     slot_classes: &'a [u32],
@@ -549,7 +583,7 @@ impl<'w> Allocator<'_, 'w> {
         for (index, block) in self.graph.blocks.iter().enumerate() {
             // NB: The phis of merges with a state predecessor get their
             //     locations when it ends (see `place_merge_phis()`).
-            if state_predecessor(self.graph, BlockId::from_index(index)).is_some() {
+            if block.phis.is_empty() || self.liveness.state_predecessors[index].is_some() {
                 continue;
             }
             let is_loop_header = block
@@ -571,12 +605,11 @@ impl<'w> Allocator<'_, 'w> {
         // Values live into blocks reached over back edges may be defined
         // after them in linear order; give them their slots up front too.
         for (index, block) in self.graph.blocks.iter().enumerate() {
-            let block_id = BlockId::from_index(index);
             if block
                 .predecessors
                 .iter()
                 .any(|predecessor| predecessor.index() >= index)
-                && state_predecessor(self.graph, block_id).is_none()
+                && self.liveness.state_predecessors[index].is_none()
             {
                 let liveness = self.liveness;
                 for value in liveness.live_in.get(index) {
@@ -595,9 +628,12 @@ impl<'w> Allocator<'_, 'w> {
             }
             self.allocation.block_end_moves[block.index()] = self.phi_moves(block, &mut cycle_temp);
             self.allocate_node(self.graph.control_id(block));
-            let start = block.index() * REGISTER_COUNT;
-            self.end_contents[start..start + REGISTER_COUNT].copy_from_slice(&self.contents);
-            self.finished[block.index()] = true;
+            let mut end = ZoneVec::with_capacity_in(self.occupied.0.count_ones() as usize, self.work);
+            for register in self.occupied.iter() {
+                let value = self.contents[register as usize].expect("occupied register");
+                end.push((register, value));
+            }
+            self.end_contents.push(end.into_slice());
             // NB: How many moves and exit values a node gets is known only when it is allocated.
             check_items(self.allocation.moves.len())?;
             check_items(self.allocation.exit_values.len())?;
@@ -655,36 +691,6 @@ impl<'w> Allocator<'_, 'w> {
         }
     }
 
-    fn set_contents(&mut self, contents: Contents) {
-        for value in self.contents.iter().flatten() {
-            self.value_registers[value.index()] = None;
-        }
-        self.contents = contents;
-        for (register, value) in self.contents.iter().enumerate() {
-            if let Some(value) = value {
-                self.value_registers[value.index()] = Some(u8::try_from(register).expect("register numbers fit in u8"));
-            }
-        }
-    }
-
-    /// The register contents at the end of `predecessor` (which comes before
-    /// `block` in linear order) that are live into `block`.
-    fn contents_entering(&self, predecessor: BlockId, block: BlockId) -> Contents {
-        assert!(
-            self.finished[predecessor.index()],
-            "blocks come after the predecessor whose state they start with"
-        );
-        let start = predecessor.index() * REGISTER_COUNT;
-        let mut contents = [None; REGISTER_COUNT];
-        contents.copy_from_slice(&self.end_contents[start..start + REGISTER_COUNT]);
-        for value in &mut contents {
-            if value.is_some_and(|value| !self.liveness.is_live_in(block, value)) {
-                *value = None;
-            }
-        }
-        contents
-    }
-
     /// Whether the loop with the header `block`, if it is one, leaves `value` in its stack slot: a value that has one
     /// from its definition on and that the loop only carries through, so that its register is free for the loop.
     fn loop_leaves_in_stack(&self, block: BlockId, value: NodeId) -> bool {
@@ -694,60 +700,56 @@ impl<'w> Allocator<'_, 'w> {
             && self.liveness.needs_spill(value)
     }
 
-    /// The register contents a merge with a state predecessor starts with:
-    /// those at the end of that predecessor, live into the merge (but those
-    /// a loop leaves in their stack slots), and the phis in their registers.
-    fn merge_contents(&self, block: BlockId) -> Option<Contents> {
-        let predecessor = state_predecessor(self.graph, block)?;
-        let mut contents = self.contents_entering(predecessor, block);
-        for value in &mut contents {
-            if value.is_some_and(|value| self.loop_leaves_in_stack(block, value)) {
-                *value = None;
-            }
-        }
-        for phi in &self.graph.block(block).phis {
-            if let Some(Location::Register(register)) = self.allocation.nodes[phi.index()].output {
-                debug_assert!(contents[register as usize].is_none());
-                contents[register as usize] = Some(*phi);
-            }
-        }
-        Some(contents)
+    /// A merge inherits values live on entry, except those left on the stack throughout a loop.
+    fn inherits_at_merge(&self, block: BlockId, value: NodeId) -> bool {
+        self.liveness.is_live_in(block, value) && !self.loop_leaves_in_stack(block, value)
     }
 
     fn start_block(&mut self, block: BlockId) {
         let block_data = self.graph.block(block);
-        if let Some(contents) = self.merge_contents(block) {
-            self.set_contents(contents);
-            if let Some(first) = self.graph.block_nodes(block).next() {
-                self.position = self.liveness.positions[first.index()];
+        // Where we just allocated the only predecessor, the incoming values are still in their registers.
+        if let [predecessor] = block_data.predecessors.as_slice()
+            && predecessor.index() + 1 == block.index()
+        {
+            for &(register, value) in self.end_contents[predecessor.index()] {
+                if !self.liveness.is_live_in(block, value) {
+                    self.free_register(register);
+                }
             }
             return;
         }
-        let contents = match block_data.predecessors.as_slice() {
-            // NB: The only predecessor of a loop header that on-stack
-            //     replacement entries lead to may be a back edge, which is
-            //     allocated after it.
-            [predecessor] if predecessor.index() < block.index() => self.contents_entering(*predecessor, block),
-            // Merges and loop headers start with every value in its stack
-            // slot, and phis in their registers.
-            _ => {
-                let mut contents = [None; REGISTER_COUNT];
-                for phi in &block_data.phis {
-                    if let Some(Location::Register(register)) = self.allocation.nodes[phi.index()].output {
-                        contents[register as usize] = Some(*phi);
+        for register in self.occupied.iter() {
+            self.free_register(register);
+        }
+        // NB: The only predecessor of a loop header that on-stack replacement entries lead to
+        //     may be a back edge, which is allocated after it.
+        if let [predecessor] = block_data.predecessors.as_slice()
+            && *predecessor < block
+        {
+            for &(register, value) in self.end_contents[predecessor.index()] {
+                if self.liveness.is_live_in(block, value) {
+                    self.assign_register(register, value);
+                }
+            }
+        } else {
+            if let Some(predecessor) = self.liveness.state_predecessors[block.index()] {
+                for &(register, value) in self.end_contents[predecessor.index()] {
+                    if self.inherits_at_merge(block, value) {
+                        self.assign_register(register, value);
                     }
                 }
-                contents
             }
-        };
-        self.set_contents(contents);
-        if let Some(first) = self.graph.block_nodes(block).next() {
-            self.position = self.liveness.positions[first.index()];
+            for phi in &block_data.phis {
+                if let Some(Location::Register(register)) = self.allocation.nodes[phi.index()].output {
+                    self.assign_register(register, *phi);
+                }
+            }
         }
     }
 
     fn free_register(&mut self, register: u8) {
         if let Some(value) = self.contents[register as usize].take() {
+            self.occupied.0 &= !(1 << register);
             self.value_registers[value.index()] = None;
         }
     }
@@ -755,6 +757,7 @@ impl<'w> Allocator<'_, 'w> {
     fn assign_register(&mut self, register: u8, value: NodeId) {
         debug_assert!(self.contents[register as usize].is_none());
         self.contents[register as usize] = Some(value);
+        self.occupied = self.occupied.with(register);
         self.value_registers[value.index()] = Some(register);
     }
 
@@ -770,11 +773,11 @@ impl<'w> Allocator<'_, 'w> {
     /// How soon `value` is needed again, as a key that orders the values by it (smaller is sooner). Inside a loop,
     /// the uses later in the iteration come first, then the values the next iteration reads (live into the loop and
     /// used in it before here), in the order it reads them, then the values used after the loop.
-    fn next_use(&self, value: NodeId) -> (u8, u32) {
+    fn next_use(&self, value: NodeId, at: u32) -> (u8, u32) {
         let uses = self.liveness.use_positions(value);
-        let index = uses.partition_point(|position| *position <= self.position);
+        let index = uses.partition_point(|position| *position <= at);
         let next = uses.get(index).copied();
-        let Some(loop_) = self.loops.innermost_at(self.position) else {
+        let Some(loop_) = self.loops.innermost_at(at) else {
             return next.map_or((3, 0), |position| (0, position));
         };
         if let Some(position) = self.loops.first_use_in(loop_, uses, index..uses.len()) {
@@ -790,20 +793,19 @@ impl<'w> Allocator<'_, 'w> {
 
     /// A register of `class` that is not `blocked`, freeing one if necessary
     /// by evicting the value used furthest in the future.
-    fn pick_register(&mut self, blocked: RegisterMask, class: RegisterClass) -> u8 {
-        let candidates = || {
-            self.registers
-                .allocatable(class)
-                .iter()
-                .filter(move |register| !blocked.contains(*register))
-        };
-        if let Some(free) = candidates().find(|register| self.contents[*register as usize].is_none()) {
-            return free;
+    fn pick_register(&mut self, node: NodeId, blocked: RegisterMask, class: RegisterClass) -> u8 {
+        let candidates = RegisterMask(self.registers.allocatable(class).0 & !blocked.0);
+        let free = candidates.0 & !self.occupied.0;
+        if free != 0 {
+            return free.trailing_zeros() as u8;
         }
-        let victim = candidates()
+        // Only an eviction needs to look ahead from this node.
+        let at = self.liveness.positions[node.index()];
+        let victim = candidates
+            .iter()
             .max_by_key(|register| {
                 let value = self.contents[*register as usize].expect("no free register");
-                (self.next_use(value), core::cmp::Reverse(*register))
+                (self.next_use(value, at), core::cmp::Reverse(*register))
             })
             .expect("a node needs more registers than the target has");
         self.evict(victim);
@@ -844,7 +846,6 @@ impl<'w> Allocator<'_, 'w> {
 
     fn allocate_node(&mut self, node_id: NodeId) {
         let node = self.graph.node(node_id);
-        self.position = self.liveness.positions[node_id.index()];
         let constraints = lowering_info(node);
         // NB: The moves, the input locations and the exit values of the node go to the ends of their columns, where
         //     nothing else is added while the node is allocated.
@@ -855,10 +856,9 @@ impl<'w> Allocator<'_, 'w> {
             .resize(inputs_start + node.inputs.len(), Location::Register(0));
         let constrained_inputs = node.inputs.len().min(constraints.inputs.len());
         let constraint_of = |allocator: &Self, index: usize| {
-            allocator.registers.resolve(
-                constraints.inputs.get(index),
-                allocator.graph.constant_value(node.inputs[index]).is_some(),
-            )
+            allocator.registers.resolve(constraints.inputs.get(index), || {
+                allocator.graph.constant_value(node.inputs[index]).is_some()
+            })
         };
         let mut blocked = RegisterMask::default();
 
@@ -900,17 +900,13 @@ impl<'w> Allocator<'_, 'w> {
                     Location::Constant(bits, constant_repr(self.graph, input));
                 continue;
             }
-            if constraint == InputConstraint::Anywhere {
-                self.allocation.locations[inputs_start + index] = self.current_location(input);
-                continue;
-            }
-            if matches!(constraint, InputConstraint::Fixed(_)) {
+            if matches!(constraint, InputConstraint::Anywhere | InputConstraint::Fixed(_)) {
                 continue;
             }
             let register = match self.value_registers[input.index()] {
                 Some(register) if is_allocated_value(self.graph, input) => register,
                 _ => {
-                    let register = self.pick_register(blocked, RegisterClass::of(self.graph.node(input).repr));
+                    let register = self.pick_register(node_id, blocked, RegisterClass::of(self.graph.node(input).repr));
                     let from = self.current_location(input);
                     self.add_move(from, Location::Register(register));
                     if is_allocated_value(self.graph, input) {
@@ -930,9 +926,16 @@ impl<'w> Allocator<'_, 'w> {
         );
         let mut temps = [0; MAX_TEMPS];
         for temp in &mut temps[..temp_count] {
-            let register = self.pick_register(blocked, RegisterClass::General);
+            let register = self.pick_register(node_id, blocked, RegisterClass::General);
             blocked = blocked.with(register);
             *temp = register;
+        }
+        // NB: An Anywhere input leaves its register free for other inputs and temporaries.
+        //     Find its location only now, after they have taken their registers.
+        for index in 0..constrained_inputs {
+            if constraints.inputs.get(index) == InputConstraint::Anywhere {
+                self.allocation.locations[inputs_start + index] = self.current_location(node.inputs[index]);
+            }
         }
 
         // NB: Two-address instructions (like those of x86) write their output
@@ -959,7 +962,8 @@ impl<'w> Allocator<'_, 'w> {
         let pick_output = |allocator: &mut Self| match constraints.output {
             OutputConstraint::None => None,
             OutputConstraint::Register => Some(
-                first_input_register.unwrap_or_else(|| allocator.pick_register(blocked, RegisterClass::of(node.repr))),
+                first_input_register
+                    .unwrap_or_else(|| allocator.pick_register(node_id, blocked, RegisterClass::of(node.repr))),
             ),
             OutputConstraint::Return => {
                 let register = allocator.registers.return_gpr;
@@ -973,19 +977,16 @@ impl<'w> Allocator<'_, 'w> {
             Clobbers::Floats => self.registers.allocatable(RegisterClass::Float),
             Clobbers::Nothing => RegisterMask::default(),
         };
-        {
-            for register in clobbered.iter() {
-                if let Some(value) = self.contents.get(register as usize).copied().flatten() {
-                    debug_assert!(
-                        self.allocation.nodes[value.index()].spill_slot.is_some()
-                            || frame_home(self.graph, value).is_some()
-                            || !self.is_live_after(value, node_id),
-                        "v{} is live across a call that clobbers its register without a spill slot",
-                        value.0
-                    );
-                    self.free_register(register);
-                }
-            }
+        for register in RegisterMask(clobbered.0 & self.occupied.0).iter() {
+            let value = self.contents[register as usize].expect("occupied register");
+            debug_assert!(
+                self.allocation.nodes[value.index()].spill_slot.is_some()
+                    || frame_home(self.graph, value).is_some()
+                    || !self.is_live_after(value, node_id),
+                "v{} is live across a call that clobbers its register without a spill slot",
+                value.0
+            );
+            self.free_register(register);
         }
         let output = pick_output(self);
         // Lazy exits of calls happen after the call returns, so they find
@@ -1006,6 +1007,9 @@ impl<'w> Allocator<'_, 'w> {
             }
         }
 
+        // The output belongs to the code after the node. A helper returning it must not overwrite
+        // it by restoring the old contents of its register.
+        self.allocation.nodes[node_id.index()].live_gprs = GprSet(self.occupied.0 as u32);
         if let Some(register) = output {
             self.assign_register(register, node_id);
             if self.liveness.needs_spill(node_id) {
@@ -1033,27 +1037,22 @@ impl<'w> Allocator<'_, 'w> {
     /// (preferably the input's own), or stack slots if there are none.
     fn place_merge_phis(&mut self, predecessor: BlockId, join: BlockId) {
         let mut taken = RegisterMask::default();
-        for (register, value) in self.contents.iter().enumerate() {
-            if value
-                .is_some_and(|value| self.liveness.is_live_in(join, value) && !self.loop_leaves_in_stack(join, value))
-            {
-                taken = taken.with(u8::try_from(register).expect("register numbers fit in u8"));
+        for register in self.occupied.iter() {
+            let value = self.contents[register as usize].expect("occupied register");
+            if self.inherits_at_merge(join, value) {
+                taken = taken.with(register);
             }
         }
         for (phi, input) in liveness::phi_inputs_from(self.graph, predecessor, join) {
             let own = self.value_registers[input.index()]
                 .filter(|register| is_allocated_value(self.graph, input) && !taken.contains(*register));
             let register = own.or_else(|| {
-                let mut free = self
-                    .registers
-                    .allocatable(RegisterClass::of(self.graph.node(phi).repr))
+                let allocatable = self.registers.allocatable(RegisterClass::of(self.graph.node(phi).repr));
+                let candidates = RegisterMask(allocatable.0 & !taken.0);
+                RegisterMask(candidates.0 & !self.occupied.0)
                     .iter()
-                    .filter(|register| !taken.contains(*register));
-                let first = free.next()?;
-                core::iter::once(first)
-                    .chain(free)
-                    .find(|register| self.contents[*register as usize].is_none())
-                    .or(Some(first))
+                    .next()
+                    .or_else(|| candidates.iter().next())
             });
             self.place_phi(phi, register);
             if let Some(register) = register {
@@ -1075,17 +1074,12 @@ impl<'w> Allocator<'_, 'w> {
 
     /// Adds the moves at the end of `block` that put the values live into the
     /// merge `join` (and its phis' inputs) where the merge expects them, as moves that happen in parallel.
-    fn add_merge_moves(&mut self, block: BlockId, join: BlockId) {
-        let contents = self.merge_contents(join).expect("the merge has a state predecessor");
-        let phis = &self.graph.block(join).phis;
-        for (register, value) in contents.iter().enumerate() {
-            let Some(value) = *value else {
-                continue;
-            };
-            if phis.contains(&value) {
+    fn add_merge_moves(&mut self, block: BlockId, join: BlockId, predecessor: BlockId) {
+        for &(register, value) in self.end_contents[predecessor.index()] {
+            if !self.inherits_at_merge(join, value) {
                 continue;
             }
-            let to = Location::Register(u8::try_from(register).expect("register numbers fit in u8"));
+            let to = Location::Register(register);
             let from = self.current_location(value);
             if from != to {
                 self.parallel_moves.push(Move { from, to });
@@ -1097,22 +1091,27 @@ impl<'w> Allocator<'_, 'w> {
     /// The moves at the end of `block` that put the inputs of the phis of its
     /// successor in place, as a part of the moves of the allocation.
     fn phi_moves(&mut self, block: BlockId, cycle_temp: &mut Option<u32>) -> Run {
-        let liveness = self.liveness;
-        let successors = liveness.successors.get(block.index());
-        let [successor] = successors else {
-            for successor in successors {
-                debug_assert!(self.graph.block(*successor).phis.is_empty(), "critical edge into a phi");
-            }
+        let successors = self.graph.successors(block);
+        let [successor] = *successors else {
+            debug_assert!(
+                successors
+                    .iter()
+                    .all(|successor| self.graph.block(*successor).phis.is_empty()),
+                "critical edge into a phi"
+            );
             return Run::default();
         };
         self.parallel_moves.clear();
-        match state_predecessor(self.graph, *successor) {
-            Some(predecessor) if predecessor != block => self.add_merge_moves(block, *successor),
+        match self.liveness.state_predecessors[successor.index()] {
+            Some(predecessor) if predecessor != block => self.add_merge_moves(block, successor, predecessor),
             merge => {
-                if merge.is_some() {
-                    self.place_merge_phis(block, *successor);
+                if self.graph.block(successor).phis.is_empty() {
+                    return Run::default();
                 }
-                self.add_phi_moves(block, *successor);
+                if merge.is_some() {
+                    self.place_merge_phis(block, successor);
+                }
+                self.add_phi_moves(block, successor);
             }
         }
         if self.parallel_moves.is_empty() {

@@ -31,6 +31,7 @@ use super::node_ref::NodeRef;
 use super::rare_extras::ensure_rare_extras;
 use super::rare_extras::rare_extras;
 use super::slots::NodeListField;
+use crate::css::style::element_facts;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -117,6 +118,13 @@ fn remove_from_list(list: &NodeListField, element: NodeRef) {
 }
 
 #[inline(always)]
+/// Whether `element` is rendered in the top layer.
+pub(crate) fn rendered_in_top_layer(element: NodeRef) -> bool {
+    element
+        .element_core()
+        .is_some_and(|core| core.extra_flags() & ELEMENT_EXTRA_RENDERED_IN_TOP_LAYER != 0)
+}
+
 fn has_flag(element: NodeRef, flag: u8) -> bool {
     element
         .element_core()
@@ -170,6 +178,9 @@ fn set_rendered_in_top_layer(main_thread: &mut MainThread<'_>, element: NodeRef,
         return;
     }
     set_flag(element, ELEMENT_EXTRA_RENDERED_IN_TOP_LAYER, rendered_in_top_layer);
+    // NB: The top layer is one of the few element facts the tree build reads that moves during the element's lifetime,
+    //     so the style mirror is told here rather than where the element arrives.
+    element_facts::record_element_facts(main_thread, element, element_facts::ELEMENT_FACTS_ALL);
     hooks::top_layer_step(main_thread, element, TopLayerStep::RenderedInTopLayerChanged);
 }
 
@@ -201,7 +212,7 @@ pub(crate) fn add_an_element_to_the_top_layer(main_thread: &mut MainThread<'_>, 
     // FIXME: 4. At the UA !important cascade origin, add a rule targeting el containing an overlay: auto declaration.
     set_rendered_in_top_layer(main_thread, element, true);
     hooks::top_layer_step(main_thread, element, TopLayerStep::MembershipChanged);
-    hooks::top_layer_step(main_thread, document, TopLayerStep::TopLayerChanged);
+    crate::css::style::arrival_walk::record_top_layer_changed(document);
 }
 
 /// https://drafts.csswg.org/css-position-4/#request-an-element-to-be-removed-from-the-top-layer
@@ -244,7 +255,7 @@ pub(crate) fn remove_an_element_from_the_top_layer_immediately(main_thread: &mut
     set_rendered_in_top_layer(main_thread, element, false);
 
     hooks::top_layer_step(main_thread, element, TopLayerStep::MembershipChanged);
-    hooks::top_layer_step(main_thread, document, TopLayerStep::TopLayerChanged);
+    crate::css::style::arrival_walk::record_top_layer_changed(document);
 }
 
 /// https://drafts.csswg.org/css-position-4/#process-top-layer-removals
@@ -273,7 +284,7 @@ fn process_top_layer_removals(main_thread: &mut MainThread<'_>, document: NodeRe
     }
     if removed_any {
         top_layer_membership_changed(document, lists);
-        hooks::top_layer_step(main_thread, document, TopLayerStep::TopLayerChanged);
+        crate::css::style::arrival_walk::record_top_layer_changed(document);
     }
 }
 
@@ -286,9 +297,7 @@ fn process_top_layer_removals(main_thread: &mut MainThread<'_>, document: NodeRe
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_process_top_layer_removals(document: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
     process_top_layer_removals(&mut main_thread, document);
 }
 
@@ -302,9 +311,7 @@ pub unsafe extern "C" fn rust_dom_process_top_layer_removals(document: &NodeCell
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_top_layer_elements(document: &NodeCell, count: &mut usize) -> *const NodeMember {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (_, document) = unsafe { main_thread_and_node(document) };
     match top_layer_lists(document) {
         Some(lists) => {
             *count = lists.top_layer.len();

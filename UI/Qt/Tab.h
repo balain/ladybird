@@ -10,7 +10,9 @@
 #include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/Optional.h>
+#include <AK/OwnPtr.h>
 #include <AK/String.h>
+#include <AK/Variant.h>
 #include <AK/Vector.h>
 #include <AK/kmalloc.h>
 #include <LibCompositing/Types.h>
@@ -22,8 +24,6 @@
 #include <LibWebView/TabPerformanceStats.h>
 #include <UI/Qt/FindInPageWidget.h>
 #include <UI/Qt/LocationEdit.h>
-#include <UI/Qt/PasskeyPopover.h>
-#include <UI/Qt/PermissionPromptPopover.h>
 #include <UI/Qt/SessionStore.h>
 #include <UI/Qt/WebContentView.h>
 
@@ -37,10 +37,6 @@
 #include <QWidget>
 
 class QAction;
-class QColorDialog;
-class QDialog;
-class QFileDialog;
-class QMessageBox;
 class QTimer;
 class QVariantAnimation;
 
@@ -49,9 +45,9 @@ namespace Ladybird {
 class BookmarkPopover;
 class BrowserWindow;
 enum class ChromeIcon;
-class JavaScriptDialog;
 class MessagePopover;
-class PastePopover;
+class PageDialogs;
+class PagePrompts;
 
 class HyperlinkLabel final : public QLabel {
 public:
@@ -64,15 +60,20 @@ public:
     }
 };
 
-// What a restored tab shows until it's selected: It has no view, and so no WebContent process, until then.
+// What a tab that waits to load shows until it loads, such as a restored tab, or one of many tabs that the user opened
+// in the background: It has no view, and so no WebContent process, until then.
 struct DeferredTab {
-    SessionTabId session_tab_id { 0 };
+    // NB: A tab that the user just opened has no ID yet, as the window registers the tab with the session store.
+    Optional<SessionTabId> session_tab_id;
     URL::URL url;
     QString title;
     QIcon favicon;
     // The history of a discarded tab, which it restores once it is selected, and the state the Hub keeps for it.
     Optional<WebView::SessionHistorySnapshot> history;
     Optional<u64> discarded_tab_state_id;
+    // A tab that the user just opened has no history yet, so it goes to its URL, or starts the navigation that opened
+    // it, instead.
+    Variant<Empty, URL::URL, Web::HTML::PreparedNavigationDescriptor> first_load;
 };
 
 class Popover;
@@ -101,6 +102,7 @@ public:
     }
 
     bool is_loaded() const { return m_view != nullptr; }
+    bool is_pointer_over_link() const { return !m_hover_text.isEmpty(); }
     // Builds the tab's view and toolbar, and restores its history, if it hasn't loaded yet.
     void ensure_loaded();
 
@@ -129,7 +131,8 @@ public:
     void cancel_window_close_preflight();
     Function<void()> prepare_for_window_close();
 
-    QIcon const& favicon() const { return m_favicon; }
+    QIcon favicon() const;
+    QIcon favicon_on_panel() const;
     QIcon tab_icon() const;
     bool is_loading() const { return m_is_loading; }
     // Whether the page being loaded has yet to respond.
@@ -220,8 +223,6 @@ private:
     void leave_report_review();
     void position_private_session_popover();
     QWidget& site_settings_anchor() const;
-    void update_permission_prompts();
-    PasskeyPopover& passkey_popover();
     void hide_hover_label();
     bool hover_text_belongs_on_right(QPoint pointer) const;
     QImage render_hover_text(QString const&) const;
@@ -231,7 +232,6 @@ private:
     void set_screen_wake_lock_state(Web::ScreenWakeLockState);
 
     QPointer<MessagePopover> m_private_session_popover;
-    QPointer<PastePopover> m_paste_popover;
     QPointer<SiteSettingsPopover> m_site_settings_popover;
     // The site the open popover shows, which its changes apply to whatever the tab shows by then.
     Optional<URL::Origin> m_site_settings_popover_origin;
@@ -274,21 +274,9 @@ private:
     WebView::TabPerformanceStats m_performance_stats;
     Optional<Compositing::CompositorLayersDescription> m_compositor_layers;
 
-    JavaScriptDialog* m_javascript_dialog { nullptr };
-    Function<void(bool)> m_before_unload_completion;
-    QPointer<QColorDialog> m_color_picker_dialog;
-    QPointer<QDialog> m_date_picker_dialog;
-    QPointer<QFileDialog> m_file_picker_dialog;
-    QPointer<QMessageBox> m_external_url_confirmation_dialog;
-    PermissionPromptQueue m_permission_prompts;
-    QPointer<PasskeyPopover> m_passkey_popover;
+    PageDialogs* m_page_dialogs { nullptr };
+    OwnPtr<PagePrompts> m_page_prompts;
 
-    bool m_suppress_javascript_dialogs_until_navigation { false };
-    // The dialogs the current document has shown, and whether the user stopped it from showing more.
-    u64 m_javascript_dialogs_shown_by_document { 0 };
-    bool m_javascript_dialogs_blocked_for_document { false };
-    bool m_already_requested_close { false };
-    bool m_preserve_close_retry_state_on_dialog_dismissal { false };
     bool m_window_is_closing { false };
     bool m_is_pinned { false };
 

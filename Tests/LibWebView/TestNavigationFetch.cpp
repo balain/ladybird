@@ -10,6 +10,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/File.h>
 #include <LibCore/Timer.h>
+#include <LibFetch/Fetch/Fetching/EngineFetching.h>
 #include <LibHTTP/HSTS/ParsedHSTSPolicy.h>
 #include <LibIPC/Transport.h>
 #include <LibRequests/RequestClient.h>
@@ -354,7 +355,7 @@ Vector<Optional<NavigationRequestSites>> sites_of_a_redirected_fetch(NonnullRefP
 {
     Clients clients;
     auto outcome = make_ref_counted<Outcome>();
-    auto fetch = WebView::fetch(WebView::Application::default_session(), move(request), clients.loader(), recording(outcome));
+    auto fetch = WebView::fetch(WebView::Application::default_session(), move(request), clients.loader(), FetchController::ResponseBody::LeftInRequestServer, FetchController::ManualRedirects::Processed, recording(outcome));
 
     auto& first = clients.wait_for_request_server(0);
     first.send_headers(first.wait_for_request("GET"sv), 302, { { "Location"sv, redirect_url } });
@@ -391,7 +392,7 @@ TEST_CASE(a_cross_site_redirect_gets_a_client_for_each_site)
 
     Clients clients;
     auto outcome = make_ref_counted<Outcome>();
-    auto fetch = WebView::fetch(WebView::Application::default_session(), navigation_request("http://a.test/"sv), clients.loader(), recording(outcome));
+    auto fetch = WebView::fetch(WebView::Application::default_session(), navigation_request("http://a.test/"sv), clients.loader(), FetchController::ResponseBody::LeftInRequestServer, FetchController::ManualRedirects::Processed, recording(outcome));
 
     auto& a = clients.wait_for_request_server(0);
     auto a_request = a.wait_for_request("GET"sv);
@@ -420,7 +421,7 @@ TEST_CASE(a_redirect_after_its_request_server_dies_gets_another_client)
 
     Clients clients;
     auto outcome = make_ref_counted<Outcome>();
-    auto fetch = WebView::fetch(WebView::Application::default_session(), navigation_request("http://a.test/"sv), clients.loader(), recording(outcome));
+    auto fetch = WebView::fetch(WebView::Application::default_session(), navigation_request("http://a.test/"sv), clients.loader(), FetchController::ResponseBody::LeftInRequestServer, FetchController::ManualRedirects::Processed, recording(outcome));
 
     auto& a = clients.wait_for_request_server(0);
     auto a_request = a.wait_for_request("GET"sv);
@@ -447,7 +448,7 @@ TEST_CASE(a_redirect_that_http_redirect_fetch_turns_down_ends_the_fetch_with_its
 
     Clients clients;
     auto outcome = make_ref_counted<Outcome>();
-    auto fetch = WebView::fetch(WebView::Application::default_session(), navigation_request("http://a.test/"sv), clients.loader(), recording(outcome));
+    auto fetch = WebView::fetch(WebView::Application::default_session(), navigation_request("http://a.test/"sv), clients.loader(), FetchController::ResponseBody::LeftInRequestServer, FetchController::ManualRedirects::Processed, recording(outcome));
 
     // The 21st redirect is one more than HTTP-redirect fetch follows.
     auto& request_server = clients.wait_for_request_server(0);
@@ -581,6 +582,45 @@ TEST_CASE(the_pdf_viewer_uses_its_own_document_params_and_keeps_the_pdf_response
     EXPECT_EQ(*loader->history_entry_updates().request_referrer, fetched_request_referrer);
 }
 
+TEST_CASE(a_rewritten_url_needs_its_own_read_permission)
+{
+    Test::HeadlessTestEnvironment environment { "TestRewrittenURLPermission"sv };
+    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
+
+    class ReadableURLs final : public Web::Fetch::Fetching::URLSet {
+    public:
+        virtual bool contains(URL::URL const& url) const override { return url.serialize() == "https://a.test/page?ref=x"sv; }
+    };
+
+    auto origin = URL::Parser::basic_parse("https://b.test/"sv)->origin();
+    Web::Fetch::Fetching::set_urls_readable_by_origin(origin, adopt_ref(*new ReadableURLs));
+    WebView::Application::settings().set_custom_content_blocker_filters("/page$removeparam=ref"_string);
+    ScopeGuard clear_settings = [&] {
+        WebView::Application::settings().set_custom_content_blocker_filters({});
+        Web::Fetch::Fetching::set_urls_readable_by_origin(origin, nullptr);
+    };
+
+    auto request = Request::create();
+    request->set_url_list({ URL::Parser::basic_parse("https://a.test/page?ref=x"sv).release_value() });
+    request->set_origin(origin);
+    request->set_mode(Request::Mode::CORS);
+    request->set_initiator_type(Request::InitiatorType::Fetch);
+    request->set_use_cors_preflight(true);
+    request->set_policy_container(Web::HTML::PolicyContainer::create());
+    request->set_referrer(Request::Referrer::NoReferrer);
+
+    Clients clients;
+    auto outcome = make_ref_counted<Outcome>();
+    auto fetch = WebView::fetch(WebView::Application::default_session(), move(request), clients.loader(NetworkLoader::ContentBlocking::Enabled), FetchController::ResponseBody::Delivered, FetchController::ManualRedirects::NotProcessed, recording(outcome));
+    auto& server = clients.wait_for_request_server(0);
+    auto id = server.wait_for_request("OPTIONS"sv);
+    EXPECT_EQ(server.url_of(id).serialize(), "https://a.test/page"sv);
+    server.send_headers(id, 200);
+    server.send_finished(id);
+    spin_until([&] { return outcome->responses.size() == 1; });
+    EXPECT(outcome->responses[0]->is_network_error());
+}
+
 TEST_CASE(a_blocked_request_gets_no_client)
 {
     Test::HeadlessTestEnvironment environment { "TestNavigationFetchBlocked"sv };
@@ -591,7 +631,7 @@ TEST_CASE(a_blocked_request_gets_no_client)
 
     Clients clients;
     auto outcome = make_ref_counted<Outcome>();
-    auto fetch = WebView::fetch(WebView::Application::default_session(), navigation_request("http://blocked.test/"sv), clients.loader(NetworkLoader::ContentBlocking::Enabled), recording(outcome));
+    auto fetch = WebView::fetch(WebView::Application::default_session(), navigation_request("http://blocked.test/"sv), clients.loader(NetworkLoader::ContentBlocking::Enabled), FetchController::ResponseBody::LeftInRequestServer, FetchController::ManualRedirects::Processed, recording(outcome));
     spin_until([&] { return outcome->responses.size() == 1; });
 
     EXPECT(outcome->responses[0]->is_network_error());
@@ -607,7 +647,7 @@ TEST_CASE(a_request_under_a_proxy_autoconfig_fails_without_a_client)
     auto loader = clients.loader();
     loader->set_uses_proxy_autoconfig();
     auto outcome = make_ref_counted<Outcome>();
-    auto fetch = WebView::fetch(WebView::Application::default_session(), navigation_request("http://a.test/"sv), loader, recording(outcome));
+    auto fetch = WebView::fetch(WebView::Application::default_session(), navigation_request("http://a.test/"sv), loader, FetchController::ResponseBody::LeftInRequestServer, FetchController::ManualRedirects::Processed, recording(outcome));
     spin_until([&] { return outcome->responses.size() == 1; });
 
     EXPECT(outcome->responses[0]->is_network_error());
@@ -632,7 +672,7 @@ TEST_CASE(a_request_under_a_site_without_content_blocking_is_not_filtered)
     loader->set_sites_without_content_blocking(move(sites_without_content_blocking));
 
     auto outcome = make_ref_counted<Outcome>();
-    auto fetch = WebView::fetch(WebView::Application::default_session(), canonical_navigation_request(traversable, population_request(traversable, "http://blocked.test/"sv)), loader, recording(outcome));
+    auto fetch = WebView::fetch(WebView::Application::default_session(), canonical_navigation_request(traversable, population_request(traversable, "http://blocked.test/"sv)), loader, FetchController::ResponseBody::LeftInRequestServer, FetchController::ManualRedirects::Processed, recording(outcome));
     (void)clients.wait_for_request_server(0).wait_for_request("GET"sv);
     EXPECT(clients.sites == (Vector<Optional<NavigationRequestSites>> { sites_of("http://blocked.test"sv) }));
 }
@@ -725,7 +765,7 @@ TEST_CASE(a_blob_url_is_fetched_from_the_sessions_store)
 
     Clients clients;
     auto outcome = make_ref_counted<Outcome>();
-    auto fetch = WebView::fetch(session, navigation_request(url), clients.loader(), recording(outcome));
+    auto fetch = WebView::fetch(session, navigation_request(url), clients.loader(), FetchController::ResponseBody::LeftInRequestServer, FetchController::ManualRedirects::Processed, recording(outcome));
     spin_until([&] { return outcome->responses.size() == 1; });
 
     EXPECT(!outcome->responses[0]->is_network_error());
@@ -740,7 +780,7 @@ TEST_CASE(a_fetch_cancelled_while_its_redirect_waits_stops_and_runs_no_hop)
 
     Clients clients;
     auto outcome = make_ref_counted<Outcome>();
-    auto fetch = WebView::fetch(WebView::Application::default_session(), navigation_request("http://a.test/"sv), clients.loader(), recording(outcome));
+    auto fetch = WebView::fetch(WebView::Application::default_session(), navigation_request("http://a.test/"sv), clients.loader(), FetchController::ResponseBody::LeftInRequestServer, FetchController::ManualRedirects::Processed, recording(outcome));
 
     auto& a = clients.wait_for_request_server(0);
     auto request_id = a.wait_for_request("GET"sv);

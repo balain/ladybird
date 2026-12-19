@@ -20,13 +20,22 @@ class WEBVIEW_API CanonicalEnvironmentSettingsObject {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    virtual ~CanonicalEnvironmentSettingsObject() = default;
+    virtual ~CanonicalEnvironmentSettingsObject();
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-id
     Web::HTML::EnvironmentId const& id() const { return m_id; }
 
+    u64 creation_order() const { return m_creation_order; }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-execution-ready-flag
+    bool execution_ready_flag() const { return m_execution_ready_flag; }
+    void set_execution_ready_flag(bool value) const { m_execution_ready_flag = value; }
+
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-settings-object-origin
     virtual URL::Origin const& origin() const = 0;
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-creation-url
+    virtual Optional<URL::URL> creation_url() const = 0;
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-top-level-creation-url
     virtual Optional<URL::URL> top_level_creation_url() const = 0;
@@ -37,13 +46,12 @@ public:
     bool may_use_cookies_of(URL::URL const&) const;
 
 protected:
-    explicit CanonicalEnvironmentSettingsObject(Web::HTML::EnvironmentId id)
-        : m_id(move(id))
-    {
-    }
+    explicit CanonicalEnvironmentSettingsObject(Web::HTML::EnvironmentId id);
 
 private:
     Web::HTML::EnvironmentId m_id;
+    u64 m_creation_order { 0 };
+    mutable bool m_execution_ready_flag { true };
 };
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#script-settings-for-window-objects
@@ -52,6 +60,7 @@ public:
     CanonicalWindowEnvironmentSettingsObject(CanonicalWindow&, Web::HTML::EnvironmentId id, URL::URL top_level_creation_url);
 
     virtual URL::Origin const& origin() const override;
+    virtual Optional<URL::URL> creation_url() const override;
     virtual Optional<URL::URL> top_level_creation_url() const override { return m_top_level_creation_url; }
     virtual Optional<URL::Origin> top_level_origin() const override;
 
@@ -66,14 +75,23 @@ public:
     CanonicalWorkerEnvironmentSettingsObject(URL::Origin, Optional<URL::Origin> top_level_origin, bool has_cross_site_ancestor, Web::HTML::EnvironmentId id);
 
     virtual URL::Origin const& origin() const override { return m_origin; }
+    virtual Optional<URL::URL> creation_url() const override { return m_creation_url; }
     virtual Optional<URL::URL> top_level_creation_url() const override { return {}; }
+    void set_creation_url(URL::URL url) { m_creation_url = move(url); }
     virtual Optional<URL::Origin> top_level_origin() const override { return m_top_level_origin; }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-settings-object-has-cross-site-ancestor
     bool has_cross_site_ancestor() const { return m_has_cross_site_ancestor; }
 
+    // The id of the environment settings object that started the worker, which is the client of the request for the
+    // worker's script.
+    Optional<Web::HTML::EnvironmentId> const& outside_settings_id() const { return m_outside_settings_id; }
+    void set_outside_settings_id(Web::HTML::EnvironmentId id) { m_outside_settings_id = move(id); }
+
 private:
     URL::Origin m_origin;
+    Optional<URL::URL> m_creation_url;
+    Optional<Web::HTML::EnvironmentId> m_outside_settings_id;
     Optional<URL::Origin> m_top_level_origin;
     bool m_has_cross_site_ancestor { false };
 };

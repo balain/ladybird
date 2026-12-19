@@ -8,9 +8,10 @@ use crate::css::css_enums::{
     background_box, display_inside, display_outside, keyword, keyword_from_ascii_case_insensitive,
     keyword_to_background_box, keyword_to_counter_style_name_keyword, keyword_to_cross_origin_modifier_value,
     keyword_to_cursor_predefined, keyword_to_display_inside, keyword_to_display_outside,
-    keyword_to_referrer_policy_modifier_value, keyword_to_symbols_type, keyword_to_text_decoration_line,
-    keyword_to_text_underline_position_horizontal, keyword_to_text_underline_position_vertical, repetition,
-    symbols_type, text_underline_position_horizontal, text_underline_position_vertical,
+    keyword_to_referrer_policy_modifier_value, keyword_to_symbols_type, keyword_to_text_box_trim,
+    keyword_to_text_decoration_line, keyword_to_text_underline_position_horizontal,
+    keyword_to_text_underline_position_vertical, repetition, symbols_type, text_underline_position_horizontal,
+    text_underline_position_vertical,
 };
 use crate::css::css_pixels::CssPixels;
 use crate::css::css_string::{CssString, CssStringList};
@@ -191,11 +192,43 @@ fn single_non_whitespace_value(values: &[ComponentValue]) -> Option<&ComponentVa
     values.next().is_none().then_some(value)
 }
 
+/// Whether `values` has more components than one, one of which is a CSS-wide keyword, which a shorthand whose components
+/// never take one as an identifier rejects.
+/// https://drafts.csswg.org/css-cascade-5/#defaulting-keywords
+fn combines_css_wide_keyword(values: &[ComponentValue]) -> bool {
+    values.iter().filter(|value| !value.is_whitespace()).count() > 1
+        && values.iter().any(|value| {
+            value
+                .ident()
+                .and_then(keyword_from_ascii_case_insensitive)
+                .is_some_and(|keyword| is_css_wide_keyword_value(&StyleValueData::Keyword { keyword }))
+        })
+}
+
+fn is_css_wide_keyword_value(value: &StyleValueData) -> bool {
+    matches!(
+        value,
+        StyleValueData::Keyword {
+            keyword: keyword::INHERIT
+                | keyword::INITIAL
+                | keyword::UNSET
+                | keyword::REVERT
+                | keyword::REVERT_LAYER
+                | keyword::REVERT_RULE
+        }
+    )
+}
+
 fn parse_builtin_value(values: &[ComponentValue]) -> Option<StyleValueData> {
     let keyword = keyword_from_ascii_case_insensitive(single_non_whitespace_value(values)?.ident()?)?;
     matches!(
         keyword,
-        keyword::INHERIT | keyword::INITIAL | keyword::UNSET | keyword::REVERT | keyword::REVERT_LAYER
+        keyword::INHERIT
+            | keyword::INITIAL
+            | keyword::UNSET
+            | keyword::REVERT
+            | keyword::REVERT_LAYER
+            | keyword::REVERT_RULE
     )
     .then_some(StyleValueData::Keyword { keyword })
 }
@@ -280,6 +313,7 @@ fn property_uses_special_keyword_parser(property: u16) -> bool {
             | property_id::QUOTES
             | property_id::ROTATE
             | property_id::SCALE
+            | property_id::TEXT_BOX_EDGE
             | property_id::TEXT_DECORATION_LINE
             | property_id::TEXT_EMPHASIS_POSITION
             | property_id::TEXT_INDENT
@@ -355,7 +389,12 @@ pub(crate) fn equals_ascii_case_insensitive(value: &[u16], expected: &[u8]) -> b
 pub(crate) fn is_css_wide_keyword(keyword: u16) -> bool {
     matches!(
         keyword,
-        keyword::INHERIT | keyword::INITIAL | keyword::UNSET | keyword::REVERT | keyword::REVERT_LAYER
+        keyword::INHERIT
+            | keyword::INITIAL
+            | keyword::UNSET
+            | keyword::REVERT
+            | keyword::REVERT_LAYER
+            | keyword::REVERT_RULE
     )
 }
 
@@ -363,9 +402,16 @@ fn is_valid_custom_ident_matching<F>(matches: F, blacklist: &[&str]) -> bool
 where
     F: Fn(&[u8]) -> bool,
 {
-    if [b"inherit".as_slice(), b"initial", b"unset", b"revert", b"revert-layer"]
-        .iter()
-        .any(|keyword| matches(keyword))
+    if [
+        b"inherit".as_slice(),
+        b"initial",
+        b"unset",
+        b"revert",
+        b"revert-layer",
+        b"revert-rule",
+    ]
+    .iter()
+    .any(|keyword| matches(keyword))
         || matches(b"default")
     {
         return false;
@@ -699,8 +745,10 @@ pub(crate) fn parse_length_value(
         if !allows_unitless {
             return None;
         }
-        let value = if value == 0.0 {
-            0.0
+        // NB: An SVG presentation attribute's unitless number is a length in user units, which a transform can scale up
+        //     a lot, as objectBoundingBox units do, so it keeps its precision.
+        let value = if value == 0.0 || context.is_svg_presentation_attribute {
+            value
         } else {
             CssPixels::nearest_value_for(value).to_double()
         };
@@ -957,7 +1005,7 @@ fn parse_opacity_value(value: &ComponentValue) -> Option<StyleValueData> {
 
 pub(crate) fn is_arbitrary_substitution_function(name: &[u16]) -> bool {
     (name.len() >= 2 && name[0] == u16::from(b'-') && name[1] == u16::from(b'-'))
-        || ["attr", "env", "if", "inherit", "var"]
+        || ["attr", "env", "ident", "if", "inherit", "random-item", "var"]
             .iter()
             .any(|function| equals_ascii_case_insensitive(name, function.as_bytes()))
 }
@@ -1432,11 +1480,14 @@ fn parse_specific_keyword(value: &ComponentValue, accepted: &[u16]) -> Option<St
 }
 
 fn keyword_sequence(values: &[ComponentValue]) -> Option<Vec<u16>> {
+    keywords_of(values).collect()
+}
+
+fn keywords_of(values: &[ComponentValue]) -> impl Iterator<Item = Option<u16>> {
     values
         .iter()
         .filter(|value| !value.is_whitespace())
         .map(|value| keyword_from_ascii_case_insensitive(value.ident()?))
-        .collect()
 }
 
 fn keyword_value_list(keywords: Vec<u16>) -> StyleValueData {
@@ -1992,6 +2043,93 @@ fn parse_text_emphasis_position_property(values: &[ComponentValue]) -> ParseOutc
         None => horizontal,
     };
     ParseOutcome::Parsed(shared_style_value(position))
+}
+
+// https://drafts.csswg.org/css-inline-3/#typedef-text-edge
+// [ text | ideographic | ideographic-ink ] | [ text | ideographic | ideographic-ink | cap | ex ] [ text | ideographic | ideographic-ink | alphabetic ]
+pub(crate) fn text_edges_from_keywords(keywords: &[u16]) -> Option<(u16, u16)> {
+    let is_over_edge = |keyword| {
+        matches!(
+            keyword,
+            keyword::TEXT | keyword::IDEOGRAPHIC | keyword::IDEOGRAPHIC_INK | keyword::CAP | keyword::EX
+        )
+    };
+    let is_under_edge = |keyword| {
+        matches!(
+            keyword,
+            keyword::TEXT | keyword::IDEOGRAPHIC | keyword::IDEOGRAPHIC_INK | keyword::ALPHABETIC
+        )
+    };
+    match *keywords {
+        // If only one value is specified, both edges are assigned that same keyword if possible; else text is
+        // assumed as the missing value.
+        [edge] if is_over_edge(edge) && is_under_edge(edge) => Some((edge, edge)),
+        [over] if is_over_edge(over) => Some((over, keyword::TEXT)),
+        [under] if is_under_edge(under) => Some((keyword::TEXT, under)),
+        [over, under] if is_over_edge(over) && is_under_edge(under) => Some((over, under)),
+        _ => None,
+    }
+}
+
+/// The shortest <text-edge> that sets both of these edges.
+fn text_edge_value(over: u16, under: u16) -> StyleValueData {
+    if let Some(&edge) = [over, under]
+        .iter()
+        .find(|&&edge| text_edges_from_keywords(&[edge]) == Some((over, under)))
+    {
+        return StyleValueData::Keyword { keyword: edge };
+    }
+    keyword_value_list(vec![over, under])
+}
+
+// https://drafts.csswg.org/css-inline-3/#text-box-edge
+// auto | <text-edge>
+fn parse_text_box_edge_property(values: &[ComponentValue]) -> ParseOutcome {
+    let Some(keywords) = keyword_sequence(values) else {
+        return ParseOutcome::Invalid;
+    };
+    if keywords == [keyword::AUTO] {
+        return ParseOutcome::Parsed(shared_style_value(StyleValueData::Keyword { keyword: keyword::AUTO }));
+    }
+    match text_edges_from_keywords(&keywords) {
+        Some((over, under)) => ParseOutcome::Parsed(shared_style_value(text_edge_value(over, under))),
+        None => ParseOutcome::Invalid,
+    }
+}
+
+// https://drafts.csswg.org/css-inline-3/#text-box-shorthand
+// normal | <'text-box-trim'> || <'text-box-edge'>
+fn parse_text_box_shorthand(values: &[ComponentValue]) -> ParseOutcome {
+    let Some(keywords) = keyword_sequence(values) else {
+        return ParseOutcome::Invalid;
+    };
+    // If the single keyword normal is specified, it sets text-box-trim to none and text-box-edge to auto.
+    let (trim, edge) = if keywords == [keyword::NORMAL] {
+        (keyword::NONE, StyleValueData::Keyword { keyword: keyword::AUTO })
+    } else {
+        let is_trim = |keyword: &u16| keyword_to_text_box_trim(*keyword).is_some();
+        let (trim, edge_keywords) = match keywords.iter().position(is_trim) {
+            Some(0) => (Some(keywords[0]), &keywords[1..]),
+            Some(index) if index == keywords.len() - 1 => (Some(keywords[index]), &keywords[..index]),
+            Some(_) => return ParseOutcome::Invalid,
+            None => (None, &keywords[..]),
+        };
+        let edge = match edge_keywords {
+            [] | [keyword::AUTO] => StyleValueData::Keyword { keyword: keyword::AUTO },
+            _ => match text_edges_from_keywords(edge_keywords) {
+                Some((over, under)) => text_edge_value(over, under),
+                None => return ParseOutcome::Invalid,
+            },
+        };
+        // Otherwise, omitting the text-box-trim value sets it to trim-both (not the initial value), while omitting
+        // the text-box-edge value sets it to auto (the initial value).
+        (trim.unwrap_or(keyword::TRIM_BOTH), edge)
+    };
+    ParseOutcome::Parsed(shared_style_value(shorthand_value(
+        property_id::TEXT_BOX,
+        vec![property_id::TEXT_BOX_TRIM, property_id::TEXT_BOX_EDGE],
+        vec![StyleValueData::Keyword { keyword: trim }, edge],
+    )))
 }
 
 fn parse_text_underline_position_property(values: &[ComponentValue]) -> ParseOutcome {
@@ -3894,7 +4032,7 @@ fn parse_generic_property_keyword(property: u16, values: &[ComponentValue]) -> P
 }
 
 fn parse_display_keyword(values: &[ComponentValue]) -> ParseOutcome {
-    let Some(keywords) = keyword_sequence(values) else {
+    let Some(keywords) = keywords_of(values).collect::<Option<smallvec::SmallVec<[u16; 4]>>>() else {
         return ParseOutcome::Invalid;
     };
     let display = if let [keyword] = keywords.as_slice() {
@@ -4020,6 +4158,11 @@ fn parse_positional_value_list_shorthand(
     let Some(parsed) = parsed.filter(|parsed| !parsed.is_empty() && parsed.len() <= longhands.len()) else {
         return ParseOutcome::Invalid;
     };
+    // https://drafts.csswg.org/css-cascade-5/#defaulting-keywords
+    // NB: A CSS-wide keyword is valid only as the entire value of a declaration.
+    if parsed.len() > 1 && parsed.iter().any(is_css_wide_keyword_value) {
+        return ParseOutcome::Invalid;
+    }
 
     let expanded = match longhands.len() {
         2 => match parsed.as_slice() {
@@ -4270,6 +4413,9 @@ fn parse_unordered_shorthand(context: &ParseContext, property: u16, values: &[Co
 fn parse_line_clamp_shorthand(context: &ParseContext, property: u16, values: &[ComponentValue]) -> ParseOutcome {
     if !matches!(property, property_id::_WEBKIT_LINE_CLAMP | property_id::LINE_CLAMP) {
         return ParseOutcome::NotHandled;
+    }
+    if combines_css_wide_keyword(values) {
+        return ParseOutcome::Invalid;
     }
 
     let mut values = values.iter().filter(|value| !value.is_whitespace()).collect::<Vec<_>>();
@@ -4616,6 +4762,9 @@ fn parse_columns_shorthand(context: &ParseContext, values: &[ComponentValue]) ->
 }
 
 fn parse_container_shorthand(context: &ParseContext, values: &[ComponentValue]) -> ParseOutcome {
+    if combines_css_wide_keyword(values) {
+        return ParseOutcome::Invalid;
+    }
     let slash = values.iter().position(|value| value.is_delim(b'/'));
     let (name_values, type_values) = match slash {
         Some(slash) => (&values[..slash], Some(&values[slash + 1..])),
@@ -4650,6 +4799,9 @@ fn parse_container_shorthand(context: &ParseContext, values: &[ComponentValue]) 
 // https://drafts.csswg.org/css-anchor-position-1/#position-try-prop
 // <'position-try-order'>? <'position-try-fallbacks'>
 fn parse_position_try_shorthand(context: &ParseContext, values: &[ComponentValue]) -> ParseOutcome {
+    if combines_css_wide_keyword(values) {
+        return ParseOutcome::Invalid;
+    }
     let first = values.iter().position(|value| !value.is_whitespace());
     let order_and_fallbacks = first.and_then(|first| {
         let ParseOutcome::Parsed(order) =
@@ -4686,6 +4838,9 @@ fn parse_place_shorthand(context: &ParseContext, property: u16, values: &[Compon
         property_id::PLACE_SELF => (property_id::ALIGN_SELF, property_id::JUSTIFY_SELF),
         _ => return ParseOutcome::NotHandled,
     };
+    if combines_css_wide_keyword(values) {
+        return ParseOutcome::Invalid;
+    }
     if let (ParseOutcome::Parsed(align_value), ParseOutcome::Parsed(justify_value)) = (
         parse_css_value(context, align, values),
         parse_css_value(context, justify, values),
@@ -4874,16 +5029,13 @@ fn parse_white_space_shorthand(context: &ParseContext, values: &[ComponentValue]
     )))
 }
 
-fn parse_overflow_clip_margin_shorthand(
-    context: &ParseContext,
-    property: u16,
-    values: &[ComponentValue],
-) -> ParseOutcome {
+fn parse_common_value_shorthand(context: &ParseContext, property: u16, values: &[ComponentValue]) -> ParseOutcome {
     if !matches!(
         property,
         property_id::OVERFLOW_CLIP_MARGIN
             | property_id::OVERFLOW_CLIP_MARGIN_BLOCK
             | property_id::OVERFLOW_CLIP_MARGIN_INLINE
+            | property_id::MARKER
     ) {
         return ParseOutcome::NotHandled;
     }
@@ -6313,7 +6465,7 @@ fn parse_css_value_after_substitution_scan(
         if property_id == property_id::WHITE_SPACE {
             return parse_white_space_shorthand(context, values);
         }
-        let outcome = parse_overflow_clip_margin_shorthand(context, property_id, values);
+        let outcome = parse_common_value_shorthand(context, property_id, values);
         if !matches!(outcome, ParseOutcome::NotHandled) {
             return outcome;
         }
@@ -6325,6 +6477,9 @@ fn parse_css_value_after_substitution_scan(
         }
         if property_id == property_id::FONT_SYNTHESIS {
             return parse_font_synthesis_shorthand(values);
+        }
+        if property_id == property_id::TEXT_BOX {
+            return parse_text_box_shorthand(values);
         }
         if property_id == property_id::FONT_VARIANT {
             return parse_font_variant_shorthand(context, values);
@@ -6419,6 +6574,9 @@ fn parse_css_value_after_substitution_scan(
     }
     if property_id == property_id::TEXT_UNDERLINE_POSITION {
         return parse_text_underline_position_property(values);
+    }
+    if property_id == property_id::TEXT_BOX_EDGE {
+        return parse_text_box_edge_property(values);
     }
     if matches!(
         property_id,
@@ -6646,11 +6804,12 @@ pub(crate) fn parse_css_value_from_source(
     property_id: u16,
     source: TokenizerInput<'_>,
 ) -> ParseOutcome {
-    let mut source_utf16 = Vec::with_capacity(source.len());
-    source.append_to(&mut source_utf16);
     match component_values_from_source(source) {
         Ok(values) => {
             if property_id == property_id::CUSTOM || contains_arbitrary_substitution_function(&values) {
+                // NB: Only such a value keeps its text, so only it is tokenized with it.
+                let mut source_utf16 = Vec::with_capacity(source.len());
+                source.append_to(&mut source_utf16);
                 match consume_a_list_of_component_values(tokenize_for_parser(source_utf16.as_slice())) {
                     Ok(values) => parse_css_value_with_utf16_source(context, property_id, &values, &source_utf16),
                     Err(()) => ParseOutcome::NotHandled,
@@ -6664,9 +6823,10 @@ pub(crate) fn parse_css_value_from_source(
 }
 
 /// Parses an attribute value as a value of the property `property_id`, as C++'s parse_css_value() does with the parsing
-/// params of a document, which is in quirks mode or not.
+/// params of a document, which is in quirks mode or not, for an SVG presentation attribute or not.
 pub(crate) fn parse_attribute_as_css_value(
     in_quirks_mode: bool,
+    is_svg_presentation_attribute: bool,
     property_id: u16,
     source: &[u16],
 ) -> Option<StyleValueArc> {
@@ -6682,6 +6842,7 @@ pub(crate) fn parse_attribute_as_css_value(
     let random_function_index = RandomFunctionIndex::new(0);
     let context = ParseContext {
         in_quirks_mode,
+        is_svg_presentation_attribute,
         value_contexts: ak::Span::new(&value_contexts),
         random_function_index: Some(&random_function_index),
         ..ParseContext::default()
@@ -6705,6 +6866,28 @@ pub(crate) fn parse_attribute_as_css_type(
     let random_function_index = RandomFunctionIndex::new(0);
     let context = ParseContext {
         in_quirks_mode,
+        random_function_index: Some(&random_function_index),
+        ..ParseContext::default()
+    };
+    // NB: C++ accepts any value of the type that a float can hold.
+    parse_entire_css_primitive_from_source(
+        &context,
+        value_type,
+        TokenizerInput::Utf16(source),
+        f64::from(f32::MIN),
+        f64::from(f32::MAX),
+    )
+}
+
+/// Parses an attribute value as one value of the primitive CSS value type `value_type`, as C++'s parse_css_type() does
+/// with the parsing params of an SVG presentation attribute, which name no document.
+pub(crate) fn parse_svg_presentation_attribute_as_css_type(value_type: u8, source: &[u16]) -> Option<StyleValueArc> {
+    if source.is_empty() {
+        return None;
+    }
+    let random_function_index = RandomFunctionIndex::new(0);
+    let context = ParseContext {
+        is_svg_presentation_attribute: true,
         random_function_index: Some(&random_function_index),
         ..ParseContext::default()
     };
@@ -6746,47 +6929,92 @@ pub unsafe extern "C" fn rust_parse_css_value(
     value
 }
 
-type VisitMarginComponent = unsafe extern "C" fn(*mut c_void, u8, f64, *const u16, usize);
+/// A pixel length or a percentage of a margin of an IntersectionObserver, as its [[rootMargin]] and [[scrollMargin]]
+/// slots hold them.
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct IntersectionObserverMargin {
+    pub value: f64,
+    pub is_percentage: bool,
+}
 
-/// Visits the dimension and percentage components accepted by intersection margins.
-///
-/// # Safety
-/// The source must remain readable during the call. The callback and context must be valid.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_visit_margin_components(
-    source: FfiUtf16View,
-    context: *mut c_void,
-    visit: VisitMarginComponent,
-) -> bool {
-    let Some(source) = source.units() else {
-        return false;
-    };
-    let Ok(values) = component_values_from_source(source) else {
-        return false;
-    };
-    let values = values.iter().filter(|value| !value.is_whitespace()).collect::<Vec<_>>();
-    if values.len() > 4
-        || values.iter().any(|value| {
-            !matches!(
-                value.kind,
-                ComponentKind::Token(ParserTokenKind::Dimension { .. } | ParserTokenKind::Percentage { .. })
-            )
+// https://w3c.github.io/IntersectionObserver/#parse-a-margin
+pub fn parse_an_intersection_observer_margin(
+    margin_string: &ak::Utf16String,
+) -> Option<[IntersectionObserverMargin; 4]> {
+    // 1. Parse a list of component values marginString, storing the result as tokens.
+    let tokens = component_values_from_source(margin_string.as_units()).ok()?;
+
+    // 2. Remove all whitespace tokens from tokens.
+    let tokens = tokens.iter().filter(|token| !token.is_whitespace()).collect::<Vec<_>>();
+
+    // 3. If the length of tokens is greater than 4, return failure.
+    if tokens.len() > 4 {
+        return None;
+    }
+
+    // 4. If there are zero elements in tokens, set tokens to ["0px"].
+    // 5. Replace each token in tokens:
+    let mut margins = tokens
+        .into_iter()
+        .map(|token| match &token.kind {
+            // If token is an absolute length dimension token, replace it with a an equivalent pixel length.
+            ComponentKind::Token(ParserTokenKind::Dimension { value, unit, .. }) => {
+                let unit = unit_index(unit, &LENGTH_UNIT_NAMES)?;
+                let px = crate::css::style_compute::absolute_length_to_px(*value, unit)?;
+                // NB: A length in another unit is rounded to CSS pixels, as CSS::Length::absolute_length_to_px() does.
+                let value = if unit == px_length_unit() {
+                    px
+                } else {
+                    CssPixels::nearest_value_for(px).to_double()
+                };
+                Some(IntersectionObserverMargin {
+                    value,
+                    is_percentage: false,
+                })
+            }
+            // If token is a <percentage> token, replace it with an equivalent percentage.
+            ComponentKind::Token(ParserTokenKind::Percentage { value, .. }) => Some(IntersectionObserverMargin {
+                value: *value,
+                is_percentage: true,
+            }),
+            // Otherwise, return failure.
+            _ => None,
         })
-    {
-        return false;
+        .collect::<Option<Vec<_>>>()?;
+    if margins.is_empty() {
+        margins.push(IntersectionObserverMargin::default());
     }
-    for value in values {
-        match &value.kind {
-            ComponentKind::Token(ParserTokenKind::Dimension { value, unit, .. }) => unsafe {
-                visit(context, 0, *value, unit.as_ptr(), unit.len());
-            },
-            ComponentKind::Token(ParserTokenKind::Percentage { value, .. }) => unsafe {
-                visit(context, 1, *value, std::ptr::null(), 0);
-            },
-            _ => unreachable!(),
+
+    // 6. If there is one element in tokens, append three duplicates of that element to tokens. Otherwise, if there are
+    //    two elements are tokens, append a duplicate of each element to tokens. Otherwise, if there are three elements
+    //    in tokens, append a duplicate of the second element to tokens.
+    // 7. Return tokens.
+    Some(match margins[..] {
+        [all] => [all; 4],
+        [vertical, horizontal] => [vertical, horizontal, vertical, horizontal],
+        [top, horizontal, bottom] => [top, horizontal, bottom, horizontal],
+        [top, right, bottom, left] => [top, right, bottom, left],
+        _ => unreachable!("a margin has one to four elements"),
+    })
+}
+
+/// The margins serialized space-separated, where pixel lengths serialize as the numeric value followed by "px", and
+/// percentages serialize as the numeric value followed by "%".
+pub fn serialize_intersection_observer_margins(margins: &[IntersectionObserverMargin; 4]) -> ak::Utf16String {
+    let mut sink = crate::css::serialize::TextSink::new();
+    for (index, margin) in margins.iter().enumerate() {
+        if index != 0 {
+            sink.push_ascii(" ");
         }
+        crate::css::serialize::serialize_a_number(
+            &mut sink,
+            margin.value,
+            crate::css::serialize::SerializationMode::Normal,
+        );
+        sink.push_ascii(if margin.is_percentage { "%" } else { "px" });
     }
-    true
+    sink.into_utf16_string()
 }
 
 fn parse_css_primitive_values(
@@ -8269,6 +8497,7 @@ mod tests {
             ("unset", keyword::UNSET),
             ("revert", keyword::REVERT),
             ("revert-layer", keyword::REVERT_LAYER),
+            ("revert-rule", keyword::REVERT_RULE),
         ] {
             let values = consume_a_list_of_component_values(tokenize_for_parser(source.as_bytes())).unwrap();
             let ParseOutcome::Parsed(value) = parse_css_value(&context(), property_id::WIDTH, &values) else {

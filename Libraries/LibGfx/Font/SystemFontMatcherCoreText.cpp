@@ -293,16 +293,31 @@ Optional<SystemFontMatch> match_family_style(StringView family, u16 weight, u16 
     return match_of(font.get());
 }
 
-Optional<SystemFontMatch> match_code_point(u32 code_point, u16 weight, u16 width, u8 slope, bool prefer_color_emoji)
+bool code_point_match_depends_on_base_family()
+{
+    return true;
+}
+
+Optional<SystemFontMatch> match_code_point(u32 code_point, StringView base_family, u16 weight, u16 width, u8 slope, bool prefer_color_emoji)
 {
     // A code point that is a surrogate or that is past the last code point gives no string, and no font has it.
     CFOwned<CFStringRef> string { CFStringCreateWithBytes(kCFAllocatorDefault, reinterpret_cast<UInt8 const*>(&code_point), sizeof(code_point), kCFStringEncodingUTF32LE, false) };
     if (!string.get())
         return {};
 
-    // The cascade list of the font that the user reads documents in gives the font for the code point.
-    CFOwned<CTFontRef> document_font { CTFontCreateUIFontForLanguage(kCTFontUIFontUser, 0, nullptr) };
-    if (!document_font.get())
+    // The cascade list of the base family gives the font for the code point, so that a monospace family falls back to
+    // monospace glyphs, e.g. Without an installed base family, the font that the user reads documents in gives it. A
+    // base family with a monochrome glyph for the code point would win over the color emoji font, so an emoji search
+    // goes without one.
+    CFOwned<CTFontRef> base_font;
+    if (!base_family.is_empty() && !prefer_color_emoji) {
+        auto base_family_name = make_string(base_family);
+        if (base_family_name.get())
+            base_font = match_font_for_family(base_family_name.get(), 400, FontWidth::Normal, 0);
+    }
+    if (!base_font.get())
+        base_font = CFOwned<CTFontRef> { CTFontCreateUIFontForLanguage(kCTFontUIFontUser, 0, nullptr) };
+    if (!base_font.get())
         return {};
 
     // https://www.unicode.org/reports/tr51/#Emoji_Script
@@ -310,11 +325,23 @@ Optional<SystemFontMatch> match_code_point(u32 code_point, u16 weight, u16 width
     CFOwned<CFStringRef> language;
     if (prefer_color_emoji)
         language = make_string("und-Zsye"sv);
-    CFOwned<CTFontRef> fallback_font { CTFontCreateForStringWithLanguage(document_font.get(), string.get(), CFRangeMake(0, CFStringGetLength(string.get())), language.get()) };
+    CFOwned<CTFontRef> fallback_font { CTFontCreateForStringWithLanguage(base_font.get(), string.get(), CFRangeMake(0, CFStringGetLength(string.get())), language.get()) };
     if (!fallback_font.get() || !has_code_point(fallback_font.get(), code_point))
         return {};
 
-    // The fallback font has the style of the document font, so look for a face of its family with the requested style
+    // https://www.unicode.org/reports/tr51/#Presentation_Style
+    // Where CoreText answers with a color font for a code point asked for in text presentation, the text presentation
+    // selector after the code point makes it look for a monochrome glyph instead.
+    if (!prefer_color_emoji && (CTFontGetSymbolicTraits(fallback_font.get()) & kCTFontTraitColorGlyphs) != 0) {
+        CFOwned<CFMutableStringRef> text_presentation { CFStringCreateMutableCopy(kCFAllocatorDefault, 0, string.get()) };
+        UniChar const text_presentation_selector = 0xFE0E;
+        CFStringAppendCharacters(text_presentation.get(), &text_presentation_selector, 1);
+        CFOwned<CTFontRef> text_font { CTFontCreateForStringWithLanguage(base_font.get(), text_presentation.get(), CFRangeMake(0, CFStringGetLength(text_presentation.get())), nullptr) };
+        if (text_font.get() && has_code_point(text_font.get(), code_point))
+            fallback_font = move(text_font);
+    }
+
+    // The fallback font has the style of the base font, so look for a face of its family with the requested style
     // that also has the code point. A family whose name starts with '.' is hidden, and no name matches it.
     CFOwned<CFStringRef> fallback_family { CTFontCopyFamilyName(fallback_font.get()) };
     if (fallback_family.get() && CFStringGetLength(fallback_family.get()) > 0 && CFStringGetCharacterAtIndex(fallback_family.get(), 0) != '.') {
@@ -325,7 +352,7 @@ Optional<SystemFontMatch> match_code_point(u32 code_point, u16 weight, u16 width
     return match_of(fallback_font.get());
 }
 
-Optional<Utf16FlyString> resolve_generic_family(StringView family, u16 weight, u8 slope)
+Optional<Utf16FlyString> resolve_family(StringView family, u16 weight, u8 slope)
 {
     auto family_name = make_string(family);
     if (!family_name.get())

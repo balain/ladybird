@@ -16,6 +16,7 @@
 
 use std::fmt::Write;
 
+use crate::dom::element::as_element;
 use crate::dom::element_core::INPUT_TYPE_STATE_COLOR;
 use crate::dom::element_core::INPUT_TYPE_STATE_DATE;
 use crate::dom::element_core::INPUT_TYPE_STATE_EMAIL;
@@ -31,19 +32,24 @@ use crate::dom::element_core::INPUT_TYPE_STATE_TIME;
 use crate::dom::element_core::INPUT_TYPE_STATE_URL;
 use crate::dom::element_core::INPUT_TYPE_STATE_WEEK;
 use crate::dom::hooks;
-use crate::dom::hooks::InputStep;
 use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
+use crate::editing::algorithms::string;
+use crate::html::color_well;
+use crate::html::date_time_fields;
 use crate::html::dates;
 use crate::html::dates::MAX_TIME_VALUE;
 use crate::html::dates::MS_PER_DAY;
 use crate::html::dates::MS_PER_HOUR;
 use crate::html::dates::MS_PER_MINUTE;
 use crate::html::dates::MS_PER_SECOND;
+use crate::html::hyperlink::url_input;
 use crate::html::input_state;
+use crate::html::input_state::INPUT_FACT_MULTIPLE_APPLIES;
+use crate::html::input_state::INPUT_FACT_PATTERN_APPLIES;
+use crate::html::input_state::type_state;
 use crate::html::microsyntaxes::CodeUnits;
 use crate::html::microsyntaxes::code_units;
-use crate::html::microsyntaxes::is_ascii_whitespace;
 use crate::html::microsyntaxes::is_valid_floating_point_number;
 use crate::html::microsyntaxes::parse_floating_point_number;
 use crate::html::microsyntaxes::parse_non_negative_integer;
@@ -51,33 +57,28 @@ use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::has_attribute;
 use crate::html::text_control;
 use crate::html::text_control::text_control_core;
-use crate::painting::dump::format_double_like_ak;
 use crate::stage::MainThread;
+use ak::float_format::format_f64;
+use ak::time::civil_from_days;
+use ak::time::days_since_epoch;
+use ak::time::is_leap_year;
+use ak::time::iso8061_weeks_in_year;
+use libregex_compiler::ast::Flags;
+use libregex_rust::regex::Regex;
+use libregex_rust::vm::VmResult;
+use liburl_rust::{BasicParseOptions, basic_parse};
+use libwebcommon_rust::infra::strings::strip_leading_and_trailing_ascii_whitespace;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
-/// The type attribute state of `input`, an input element.
-fn type_state(input: NodeRef) -> u8 {
-    input
-        .element_core()
-        .expect("an input element is an element")
-        .class_state()
-}
-
 /// The value of the attribute of `input` whose name is `name`, as code units, if it has one.
-fn attribute_units(main_thread: &MainThread<'_>, input: NodeRef, name: &str) -> Option<CodeUnits> {
-    let element = input
-        .read(main_thread)
-        .as_element()
-        .expect("an input element is an element");
+fn attribute_units(main_thread: &MainThread<'_>, input: NodeRef, name: usize) -> Option<CodeUnits> {
+    let element = as_element(main_thread, input);
     attribute(element, name).map(|value| code_units(value.units()))
 }
 
-fn input_has_attribute(main_thread: &MainThread<'_>, input: NodeRef, name: &str) -> bool {
-    let element = input
-        .read(main_thread)
-        .as_element()
-        .expect("an input element is an element");
+fn input_has_attribute(main_thread: &MainThread<'_>, input: NodeRef, name: usize) -> bool {
+    let element = as_element(main_thread, input);
     has_attribute(element, name)
 }
 
@@ -85,10 +86,6 @@ fn input_has_attribute(main_thread: &MainThread<'_>, input: NodeRef, name: &str)
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
 fn value(input: NodeRef) -> ak::Utf16String {
     text_control_core(&input).value()
-}
-
-fn ascii_string(string: &str) -> ak::Utf16String {
-    ak::Utf16String::from_ascii(string.as_bytes())
 }
 
 /// `value` with the minimum number of digits `width`, as AK formats an integer with "{:0N}": the sign does not count
@@ -163,7 +160,7 @@ pub(crate) fn convert_string_to_number(type_state: u8, input: &[u16]) -> Option<
             // elapsed from midnight UTC on the morning of 1970-01-01 (the time represented by the value
             // "1970-01-01T00:00:00.0Z") to midnight UTC on the morning of the parsed date, ignoring leap seconds.
             let date = dates::parse_a_date_string(input)?;
-            Some(dates::days_from_civil(i64::from(date.year), date.month, date.day) as f64 * MS_PER_DAY)
+            Some(days_since_epoch(i64::from(date.year), date.month, i64::from(date.day)) as f64 * MS_PER_DAY)
         }
         // https://html.spec.whatwg.org/multipage/input.html#time-state-(type=time):concept-input-value-string-number
         INPUT_TYPE_STATE_TIME => {
@@ -188,7 +185,8 @@ pub(crate) fn convert_string_to_number(type_state: u8, input: &[u16]) -> Option<
 /// The year, month from 1 and day from 1 of the time value `time`, as YearFromTime(), MonthFromTime() and
 /// DateFromTime() of ECMAScript give them.
 fn date_of_time_value(time: f64) -> (i64, u32, u32) {
-    dates::civil_from_days((time / MS_PER_DAY).floor() as i64)
+    let (year, month, day) = civil_from_days((time / MS_PER_DAY).floor() as i64);
+    (year, u32::from(month), u32::from(day))
 }
 
 /// The date of the time `input`, a number of milliseconds since the epoch, as a valid date string or a valid month
@@ -196,7 +194,7 @@ fn date_of_time_value(time: f64) -> (i64, u32, u32) {
 fn format_date(input: f64, include_day: bool) -> String {
     // NB: The milliseconds are truncated to an integer before the date is worked out.
     let milliseconds = input as i64;
-    let (year, month, day) = dates::civil_from_days(milliseconds.div_euclid(86_400_000));
+    let (year, month, day) = civil_from_days(milliseconds.div_euclid(86_400_000));
     let mut output = String::new();
     let _ = write!(output, "{year}-{month:02}");
     if include_day {
@@ -235,7 +233,7 @@ fn convert_number_to_week_string(input: f64) -> String {
     const LEAP_YEAR_DAYS: [u32; 12] = [0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335];
 
     let month_index = month as usize - 1;
-    let ordinal_day = if dates::is_leap_year(year) {
+    let ordinal_day = if is_leap_year(year) {
         LEAP_YEAR_DAYS[month_index]
     } else {
         NORMAL_YEAR_DAYS[month_index]
@@ -243,7 +241,7 @@ fn convert_number_to_week_string(input: f64) -> String {
 
     // NB: This takes the day of the week to always be Monday.
     let mut week = (10 + ordinal_day - 1) / 7;
-    if week > dates::iso8601_weeks_in_year(year) {
+    if week > iso8061_weeks_in_year(year) {
         year += 1;
         week = 1;
     }
@@ -323,7 +321,7 @@ pub(crate) fn convert_number_to_string(type_state: u8, input: f64) -> String {
     match type_state {
         // https://html.spec.whatwg.org/multipage/input.html#number-state-(type=number):concept-input-value-number-string
         // https://html.spec.whatwg.org/multipage/input.html#range-state-(type=range):concept-input-value-number-string
-        INPUT_TYPE_STATE_NUMBER | INPUT_TYPE_STATE_RANGE => format_double_like_ak(input),
+        INPUT_TYPE_STATE_NUMBER | INPUT_TYPE_STATE_RANGE => format_f64(input),
         INPUT_TYPE_STATE_MONTH => convert_number_to_month_string(input),
         INPUT_TYPE_STATE_WEEK => convert_number_to_week_string(input),
         INPUT_TYPE_STATE_DATE => convert_number_to_date_string(input),
@@ -341,7 +339,7 @@ fn make_date_of_day(year: u32, month: u32, day: u32) -> f64 {
     if i32::try_from(year).is_err() {
         return f64::NAN;
     }
-    dates::days_from_civil(i64::from(year), month + 1, day) as f64 * MS_PER_DAY
+    days_since_epoch(i64::from(year), month + 1, i64::from(day)) as f64 * MS_PER_DAY
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#concept-input-value-string-date
@@ -414,7 +412,7 @@ pub(crate) fn minimum(main_thread: &MainThread<'_>, input: NodeRef) -> Option<f6
     // the value of the min attribute is a number, then that number is the element's minimum; otherwise, if the type
     // attribute's current state defines a default minimum, then that is the minimum; otherwise, the element has no
     // minimum.
-    if let Some(min) = attribute_units(main_thread, input, "min")
+    if let Some(min) = attribute_units(main_thread, input, ak::fly_string_raw!("min"))
         .and_then(|min_string| convert_string_to_number(type_state, &min_string))
     {
         return Some(min);
@@ -431,7 +429,7 @@ pub(crate) fn maximum(main_thread: &MainThread<'_>, input: NodeRef) -> Option<f6
     // the value of the max attribute is a number, then that number is the element's maximum; otherwise, if the type
     // attribute's current state defines a default maximum, then that is the maximum; otherwise, the element has no
     // maximum.
-    if let Some(max) = attribute_units(main_thread, input, "max")
+    if let Some(max) = attribute_units(main_thread, input, ak::fly_string_raw!("max"))
         .and_then(|max_string| convert_string_to_number(type_state, &max_string))
     {
         return Some(max);
@@ -490,7 +488,7 @@ pub(crate) fn allowed_value_step(main_thread: &MainThread<'_>, input: NodeRef) -
 
     // 2. Otherwise, if the attribute is absent, then the allowed value step is the default step multiplied by the step
     //    scale factor.
-    let Some(step_string) = attribute_units(main_thread, input, "step") else {
+    let Some(step_string) = attribute_units(main_thread, input, ak::fly_string_raw!("step")) else {
         return Some(default_step(type_state) * step_scale_factor(type_state));
     };
 
@@ -515,6 +513,12 @@ pub(crate) fn allowed_value_step(main_thread: &MainThread<'_>, input: NodeRef) -
 
     // 5. Otherwise, the allowed value step is the number returned by the rules for parsing floating-point number
     //    values when they are applied to the attribute's value, multiplied by the step scale factor.
+    // AD-HOC: HTML scales the fractional step as given. For compatibility, round it first for controls that can only
+    //         represent whole days, months or weeks.
+    let step = match type_state {
+        INPUT_TYPE_STATE_DATE | INPUT_TYPE_STATE_MONTH | INPUT_TYPE_STATE_WEEK => step.round().max(1.0),
+        _ => step,
+    };
     Some(step * step_scale_factor(type_state))
 }
 
@@ -530,8 +534,8 @@ fn step_base(main_thread: &MainThread<'_>, input: NodeRef) -> f64 {
 
     // 2. If the element has a value content attribute, and the result of applying the algorithm to convert a string
     //    to a number to the value of the value content attribute is not an error, then return that result.
-    if let Some(value) =
-        attribute_units(main_thread, input, "value").and_then(|value| convert_string_to_number(type_state, &value))
+    if let Some(value) = attribute_units(main_thread, input, ak::fly_string_raw!("value"))
+        .and_then(|value| convert_string_to_number(type_state, &value))
     {
         return value;
     }
@@ -544,6 +548,14 @@ fn step_base(main_thread: &MainThread<'_>, input: NodeRef) -> f64 {
 
     // 4. Return zero.
     0.0
+}
+
+fn step_tolerance(step: f64) -> f64 {
+    if step.round() == step {
+        0.0
+    } else {
+        step / f64::from(1_u32 << f32::MANTISSA_DIGITS)
+    }
 }
 
 /// Whether `value` is an integral multiple of `step`, which is positive.
@@ -567,11 +579,7 @@ fn is_integral_multiple(value: f64, step: f64) -> bool {
 
     // NB: There is no spec for the integral multiple. However, chromium uses tolerance so we comply here.
     //     https://github.com/chromium/chromium/blob/18aeefb6d0fe94e267c08e1aaeaf2632937f4ce2/third_party/blink/renderer/core/html/forms/step_range.cc#L67
-    let acceptable_error = if step.round() == step {
-        0.0
-    } else {
-        step / f64::from(1_u32 << f32::MANTISSA_DIGITS)
-    };
+    let acceptable_error = step_tolerance(step);
     division_remainder <= acceptable_error || division_remainder >= (step - acceptable_error)
 }
 
@@ -640,6 +648,93 @@ fn is_number_mismatching_step(main_thread: &MainThread<'_>, input: NodeRef, numb
     // and that number subtracted from the step base is not an integral multiple of the allowed value step, the element
     // is suffering from a step mismatch.
     !is_integral_multiple(step_base(main_thread, input) - number, allowed_value_step)
+}
+
+fn representable_step(type_state: u8, step: f64) -> f64 {
+    if !matches!(type_state, INPUT_TYPE_STATE_TIME | INPUT_TYPE_STATE_LOCAL_DATE_AND_TIME)
+        || !step.is_finite()
+        || step.fract() == 0.0
+    {
+        return step;
+    }
+
+    let decimal = ak::convert_to_decimal_exponential_form(step, ak::RemoveTrailingZeroes::Yes);
+    let mut numerator = u128::from(decimal.fraction);
+    let Some(mut denominator) = 10_u128.checked_pow(decimal.exponent.unsigned_abs()) else {
+        return 1.0;
+    };
+    let (mut previous, mut spacing) = (0, 1);
+    while denominator != 0 {
+        let quotient = numerator / denominator;
+        (previous, spacing) = (spacing, previous + quotient * spacing);
+        if spacing != 0 && is_integral_multiple(spacing as f64, step) {
+            break;
+        }
+        (numerator, denominator) = (denominator, numerator % denominator);
+    }
+    spacing as f64
+}
+
+pub(crate) fn nearest_step_values(main_thread: &MainThread<'_>, input: NodeRef) -> [Option<f64>; 2] {
+    let Some(step) = allowed_value_step(main_thread, input) else {
+        return [None, None];
+    };
+    let base = step_base(main_thread, input);
+    let type_state = type_state(input);
+    let spacing = representable_step(type_state, step);
+    let position = (value_as_number(input) - base) / spacing;
+    let decimal_places = |n: f64| n.to_string().split_once('.').map_or(0, |(_, fraction)| fraction.len());
+    let precision = decimal_places(step).max(decimal_places(base));
+
+    [(position.floor(), -1.0), (position.ceil(), 1.0)].map(|(mut index, direction)| {
+        if spacing != step && !is_integral_multiple(index * spacing, step) {
+            let remainder = spacing % step;
+            let drift = remainder.min(step - remainder);
+            let tolerance = step_tolerance(step);
+            if drift > 0.0 && drift <= tolerance {
+                let distance_to_alignment = (-direction * index * drift).rem_euclid(step);
+                index += direction * ((distance_to_alignment - tolerance) / drift).ceil();
+            }
+        }
+
+        let mut value = base + index * spacing;
+        if !value.is_finite() {
+            return None;
+        }
+        if precision != 0 {
+            value = format!("{value:.precision$}").parse().ok()?;
+        }
+        if is_number_underflowing(main_thread, input, value) || is_number_overflowing(main_thread, input, value) {
+            return None;
+        }
+        let serialized = convert_number_to_string(type_state, value);
+        let reparsed = convert_string_to_number(type_state, &serialized.encode_utf16().collect::<Vec<_>>())?;
+        (reparsed == value && is_integral_multiple(base - value, step)).then_some(value)
+    })
+}
+
+pub(crate) fn display_value(main_thread: &mut MainThread<'_>, input: NodeRef, value: f64) -> String {
+    let type_state = type_state(input);
+    let serialized = convert_number_to_string(type_state, value);
+    match type_state {
+        INPUT_TYPE_STATE_NUMBER | INPUT_TYPE_STATE_RANGE => serialized,
+        INPUT_TYPE_STATE_WEEK => match serialized.split_once("-W") {
+            Some((year, week)) => format!("Week {week}, {year}"),
+            None => serialized,
+        },
+        _ => {
+            let milliseconds = if type_state == INPUT_TYPE_STATE_MONTH {
+                let year = 1970 + (value / 12.0).floor() as i64;
+                days_since_epoch(year, value.rem_euclid(12.0) as u32 + 1, 1) as f64 * MS_PER_DAY
+            } else {
+                value
+            };
+            if milliseconds.abs() > MAX_TIME_VALUE || milliseconds % MS_PER_SECOND != 0.0 {
+                return serialized;
+            }
+            date_time_fields::format_value(main_thread, input, milliseconds)
+        }
+    }
 }
 
 /// What `input` is suffering from among an underflow, an overflow and a step mismatch, as the VALIDITY_* bits of
@@ -724,7 +819,8 @@ pub(crate) fn suffering_from_a_type_mismatch(main_thread: &mut MainThread<'_>, i
             // AD-HOC: https://github.com/whatwg/html/issues/11083 and https://github.com/web-platform-tests/wpt/pull/51011
             //         We intentionally don't check if the value is a "valid absolute URL", because that's not what other
             //         engines actually do. So we instead just implement what matches the behavior in existing engines.
-            !value(input).is_empty() && !hooks::input_step(main_thread, input, InputStep::ValueParsesAsAURL, false)
+            let value = value(input);
+            !value.is_empty() && basic_parse(url_input(value.as_units()), BasicParseOptions::new()).is_none()
         }
 
         // https://html.spec.whatwg.org/multipage/input.html#email-state-(type%3Demail)%3Asuffering-from-a-type-mismatch
@@ -734,7 +830,7 @@ pub(crate) fn suffering_from_a_type_mismatch(main_thread: &mut MainThread<'_>, i
 
             // When the multiple attribute is not specified on the element: While the value of the element is neither
             // the empty string nor a single valid email address, the element is suffering from a type mismatch.
-            if !input_has_attribute(main_thread, input, "multiple") {
+            if !input_has_attribute(main_thread, input, ak::fly_string_raw!("multiple")) {
                 return !value.is_empty() && !is_valid_email_address(&value);
             }
 
@@ -753,6 +849,75 @@ pub(crate) fn suffering_from_a_type_mismatch(main_thread: &mut MainThread<'_>, i
 
         _ => false,
     }
+}
+
+/// The compiled pattern regular expression of `input`, or none where it has none.
+/// https://html.spec.whatwg.org/multipage/input.html#compiled-pattern-regular-expression
+fn compiled_pattern_regular_expression(main_thread: &MainThread<'_>, input: NodeRef) -> Option<Regex> {
+    // 1. If the element does not have a pattern attribute specified, then return nothing. The element has no compiled pattern regular expression.
+    // 2. Let pattern be the value of the pattern attribute of the element.
+    let pattern = attribute_units(main_thread, input, ak::fly_string_raw!("pattern"))?;
+
+    // 3. Let regexpCompletion be RegExpCreate(pattern, "v").
+    let flags = Flags {
+        unicode_sets: true,
+        ..Flags::default()
+    };
+
+    // 4. If regexpCompletion is an abrupt completion, then return nothing. The element has no compiled pattern regular expression.
+    Regex::compile_utf16(&pattern, flags, |_| ()).ok()?;
+
+    // 5. Let anchoredPattern be the string "^(?:", followed by pattern, followed by ")$".
+    let anchored_pattern: Vec<u16> = "^(?:"
+        .encode_utf16()
+        .chain(pattern.iter().copied())
+        .chain(")$".encode_utf16())
+        .collect();
+
+    // 6. Return ! RegExpCreate(anchoredPattern, "v").
+    Regex::compile_utf16(&anchored_pattern, flags, |_| ()).ok()
+}
+
+/// Whether `input` is suffering from a pattern mismatch.
+/// https://html.spec.whatwg.org/multipage/input.html#the-pattern-attribute%3Asuffering-from-a-pattern-mismatch
+pub(crate) fn suffering_from_a_pattern_mismatch(main_thread: &MainThread<'_>, input: NodeRef) -> bool {
+    // If the element's value is not the empty string, and either the element's multiple attribute is not specified or
+    // it does not apply to the input element given its type attribute's current state, and the element has a compiled
+    // pattern regular expression but that regular expression does not match the element's value, then the element is
+    // suffering from a pattern mismatch.
+
+    // If the element's value is not the empty string, and the element's multiple attribute is specified and applies to
+    // the input element, and the element has a compiled pattern regular expression but that regular expression does not
+    // match each of the element's values, then the element is suffering from a pattern mismatch.
+
+    let facts = input_state::facts(type_state(input));
+    if facts & INPUT_FACT_PATTERN_APPLIES == 0 {
+        return false;
+    }
+
+    let value = value(input);
+    if value.is_empty() {
+        return false;
+    }
+
+    let Some(regexp) = compiled_pattern_regular_expression(main_thread, input) else {
+        return false;
+    };
+    let matches = |value: &[u16]| regexp.test(value, 0) == VmResult::Match;
+
+    let value = value.to_utf16();
+    if input_has_attribute(main_thread, input, ak::fly_string_raw!("multiple"))
+        && facts & INPUT_FACT_MULTIPLE_APPLIES != 0
+    {
+        assert_eq!(type_state(input), INPUT_TYPE_STATE_EMAIL);
+        // NB: Empty values are skipped, as AK's splitting has it.
+        return !value
+            .split(|&code_unit| code_unit == u16::from(b','))
+            .filter(|value| !value.is_empty())
+            .all(matches);
+    }
+
+    !matches(&value)
 }
 
 /// Whether `input` is suffering from bad input.
@@ -790,8 +955,8 @@ pub(crate) fn suffering_from_bad_input(main_thread: &mut MainThread<'_>, input: 
         | INPUT_TYPE_STATE_WEEK
         | INPUT_TYPE_STATE_TIME
         | INPUT_TYPE_STATE_LOCAL_DATE_AND_TIME => {
-            if hooks::input_step(main_thread, input, InputStep::HasDateTimeFields, false) {
-                return hooks::input_step(main_thread, input, InputStep::DateTimeFieldsDescribeBadInput, false);
+            if date_time_fields::has_fields(input) {
+                return date_time_fields::describe_bad_input(input);
             }
             let relevant_value = text_control::relevant_value(main_thread, input);
             !relevant_value.is_empty() && !is_valid_value_string(type_state, &relevant_value.to_utf16())
@@ -812,8 +977,8 @@ pub(crate) fn suffering_from_bad_input(main_thread: &mut MainThread<'_>, input: 
         // While the element's value is not the empty string and parsing it returns failure, the control is suffering
         // from bad input.
         INPUT_TYPE_STATE_COLOR => {
-            !text_control::relevant_value(main_thread, input).is_empty()
-                && !hooks::input_step(main_thread, input, InputStep::RelevantValueParsesAsACSSColor, false)
+            let relevant_value = text_control::relevant_value(main_thread, input);
+            !relevant_value.is_empty() && !color_well::parses_as_a_css_color_value(&relevant_value)
         }
 
         _ => false,
@@ -841,19 +1006,6 @@ pub(crate) fn has_newline(units: ak::Utf16StringUnits<'_>) -> bool {
     }
 }
 
-/// https://infra.spec.whatwg.org/#strip-leading-and-trailing-ascii-whitespace
-fn trim_ascii_whitespace(value: &[u16]) -> &[u16] {
-    let start = value
-        .iter()
-        .position(|&unit| !is_ascii_whitespace(unit))
-        .unwrap_or(value.len());
-    let end = value
-        .iter()
-        .rposition(|&unit| !is_ascii_whitespace(unit))
-        .map_or(start, |position| position + 1);
-    &value[start..end.max(start)]
-}
-
 /// https://html.spec.whatwg.org/multipage/input.html#value-sanitization-algorithm
 ///
 /// For any type attribute state but the Color state, whose algorithm C++ runs. `dirty_value` is the dirty value flag
@@ -876,14 +1028,14 @@ pub(crate) fn value_sanitization_algorithm(
         // https://html.spec.whatwg.org/multipage/input.html#url-state-(type=url):value-sanitization-algorithm
         INPUT_TYPE_STATE_URL => {
             // Strip newlines from the value, then strip leading and trailing ASCII whitespace from the value.
-            trim_ascii_whitespace(&strip_newlines(value)).to_vec()
+            strip_leading_and_trailing_ascii_whitespace(&strip_newlines(value)).to_vec()
         }
         // https://html.spec.whatwg.org/multipage/input.html#email-state-(type=email):value-sanitization-algorithm
         // https://html.spec.whatwg.org/multipage/input.html#email-state-(type=email):value-sanitization-algorithm-2
         INPUT_TYPE_STATE_EMAIL => {
-            if !input_has_attribute(main_thread, input, "multiple") {
+            if !input_has_attribute(main_thread, input, ak::fly_string_raw!("multiple")) {
                 // Strip newlines from the value, then strip leading and trailing ASCII whitespace from the value.
-                return trim_ascii_whitespace(&strip_newlines(value)).to_vec();
+                return strip_leading_and_trailing_ascii_whitespace(&strip_newlines(value)).to_vec();
             }
 
             // 1. Split on commas the element's value, strip leading and trailing ASCII whitespace from each resulting
@@ -896,7 +1048,7 @@ pub(crate) fn value_sanitization_algorithm(
                 if index > 0 {
                     result.push(u16::from(b','));
                 }
-                result.extend_from_slice(trim_ascii_whitespace(token));
+                result.extend_from_slice(strip_leading_and_trailing_ascii_whitespace(token));
             }
             result
         }
@@ -952,7 +1104,7 @@ pub(crate) fn value_sanitization_algorithm(
                 Some(number)
                     if is_valid_floating_point_number(value)
                         // AD-HOC: Use the default value if the value has not been set.
-                        && (dirty_value || input_has_attribute(main_thread, input, "value"))
+                        && (dirty_value || input_has_attribute(main_thread, input, ak::fly_string_raw!("value")))
                         // AD-HOC: The spec doesn't require these checks - but other engines do them.
                         && number.is_finite() =>
                 {
@@ -990,18 +1142,18 @@ pub(crate) fn value_sanitization_algorithm(
                 if step_mismatch >= 0.5 {
                     let nearest_number = step_base + (allowed_step * steps.ceil());
                     if is_within_range(nearest_number) {
-                        return utf16_units(&format_double_like_ak(nearest_number));
+                        return utf16_units(&format_f64(nearest_number));
                     }
                 }
                 if step_mismatch <= 0.5 {
                     let nearest_number = step_base + (allowed_step * steps.floor());
                     if is_within_range(nearest_number) {
-                        return utf16_units(&format_double_like_ak(nearest_number));
+                        return utf16_units(&format_f64(nearest_number));
                     }
                 }
             }
 
-            utf16_units(&format_double_like_ak(number_value))
+            utf16_units(&format_f64(number_value))
         }
         _ => value.to_vec(),
     }
@@ -1036,7 +1188,7 @@ pub enum InputException {
 
 /// Sets the value of `input` to `value`, as the value IDL attribute's setter does.
 fn set_value(main_thread: &mut MainThread<'_>, input: NodeRef, value: &str) -> Result<(), InputException> {
-    input_state::set_value(main_thread, input, ascii_string(value))
+    input_state::set_value(main_thread, input, string(value))
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-valueasnumber
@@ -1120,18 +1272,6 @@ pub(crate) fn set_value_as_date(
     // otherwise, run the algorithm to convert a Date object to a string, as defined for that state, on the new value,
     // and set the value of the element to the resulting string.
     set_value(main_thread, input, &convert_date_to_string(type_state, value))
-}
-
-/// What stepping the value of an input element did.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StepOutcome {
-    /// The value of the element is as it was.
-    NotStepped,
-    /// The value of the element changed.
-    Stepped,
-    /// A step threw.
-    Threw,
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-stepup
@@ -1248,9 +1388,7 @@ pub(crate) fn step_up_or_down(
     //          value, and leave the value alone if that event is canceled or makes the element's node document no
     //          longer fully active.
     //          We also leave it alone if the event changes the element's type or makes it immutable.
-    if user_interaction
-        && !hooks::before_stepping_by_user_interaction(main_thread, input, ascii_string(&value_as_string))
-    {
+    if user_interaction && !hooks::before_stepping_by_user_interaction(main_thread, input, string(&value_as_string)) {
         return Ok(false);
     }
 
@@ -1282,7 +1420,7 @@ fn number_input_size_in_characters(main_thread: &MainThread<'_>, input: NodeRef)
     if type_state(input) != INPUT_TYPE_STATE_NUMBER {
         return None;
     }
-    if let Some(explicit_size) = attribute_units(main_thread, input, "size") {
+    if let Some(explicit_size) = attribute_units(main_thread, input, ak::fly_string_raw!("size")) {
         let parsed_size = parse_non_negative_integer(&explicit_size);
         if let Some(parsed_size) = parsed_size
             && parsed_size > 0
@@ -1292,9 +1430,9 @@ fn number_input_size_in_characters(main_thread: &MainThread<'_>, input: NodeRef)
         }
     }
 
-    let minimum = attribute_units(main_thread, input, "min");
-    let maximum = attribute_units(main_thread, input, "max");
-    let step = attribute_units(main_thread, input, "step");
+    let minimum = attribute_units(main_thread, input, ak::fly_string_raw!("min"));
+    let maximum = attribute_units(main_thread, input, ak::fly_string_raw!("max"));
+    let step = attribute_units(main_thread, input, ak::fly_string_raw!("step"));
     let (Some(minimum), Some(maximum)) = (minimum, maximum) else {
         return None;
     };
@@ -1373,9 +1511,7 @@ fn number_input_size_in_characters(main_thread: &MainThread<'_>, input: NodeRef)
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_input_number_size_in_characters(input: &NodeCell) -> u32 {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let (main_thread, input) = unsafe { main_thread_and_node(input) };
     number_input_size_in_characters(&main_thread, input).unwrap_or(0)
 }
 
@@ -1387,10 +1523,37 @@ pub unsafe extern "C" fn rust_html_input_number_size_in_characters(input: &NodeC
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_input_minimum(input: &NodeCell) -> InputNumber {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let (main_thread, input) = unsafe { main_thread_and_node(input) };
     minimum(&main_thread, input).into()
+}
+
+/// Where `input`, an input element, is with regard to its range limitations.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InputRangeState {
+    /// The element has no range limitations.
+    NoRangeLimitations,
+    /// The element has range limitations, and is suffering from neither an underflow nor an overflow.
+    InRange,
+    /// The element has range limitations, and is suffering from an underflow or an overflow.
+    OutOfRange,
+}
+
+/// Where `input`, an input element, is with regard to its range limitations.
+/// https://html.spec.whatwg.org/multipage/input.html#have-range-limitations
+pub(crate) fn range_state(main_thread: &mut MainThread<'_>, input: NodeRef) -> InputRangeState {
+    use crate::html::constraint_validation::{VALIDITY_RANGE_OVERFLOW, VALIDITY_RANGE_UNDERFLOW};
+
+    // If an element has a minimum or a maximum, it has range limitations.
+    if !value_as_number_applies(type_state(input))
+        || (minimum(main_thread, input).is_none() && maximum(main_thread, input).is_none())
+    {
+        return InputRangeState::NoRangeLimitations;
+    }
+    if range_and_step_validity_flags(main_thread, input, VALIDITY_RANGE_UNDERFLOW | VALIDITY_RANGE_OVERFLOW) != 0 {
+        InputRangeState::OutOfRange
+    } else {
+        InputRangeState::InRange
+    }
 }
 
 /// The maximum of `input`, an input element, for C++.
@@ -1401,9 +1564,7 @@ pub unsafe extern "C" fn rust_html_input_minimum(input: &NodeCell) -> InputNumbe
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_input_maximum(input: &NodeCell) -> InputNumber {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let (main_thread, input) = unsafe { main_thread_and_node(input) };
     maximum(&main_thread, input).into()
 }
 
@@ -1415,93 +1576,6 @@ pub unsafe extern "C" fn rust_html_input_maximum(input: &NodeCell) -> InputNumbe
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_input_allowed_value_step(input: &NodeCell) -> InputNumber {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let (main_thread, input) = unsafe { main_thread_and_node(input) };
     allowed_value_step(&main_thread, input).into()
-}
-
-/// The result of the algorithm to convert a string to a number of `input`, an input element, on the string whose raw
-/// reference `string` passes in, for C++.
-///
-/// # Safety
-///
-/// The element must be live, `string` must be a raw reference to a string, and the call must be made on the main
-/// thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_convert_string_to_number(input: &NodeCell, string: usize) -> InputNumber {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
-    // SAFETY: The caller passes one reference to the string.
-    let string = unsafe { ak::Utf16String::from_raw_owned(string) };
-    convert_string_to_number(type_state(input), &string.to_utf16()).into()
-}
-
-/// The result of the algorithm to convert a number to a string of `input`, an input element, on `number`, which passes
-/// to the caller as a raw reference, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_convert_number_to_string(input: &NodeCell, number: f64) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
-    ascii_string(&convert_number_to_string(type_state(input), number)).into_raw()
-}
-
-/// Whether the valueAsNumber attribute applies to `input`, an input element, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_value_as_number_applies(input: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
-    value_as_number_applies(type_state(input))
-}
-
-/// The valueAsNumber of `input`, an input element, which is NaN where it does not apply, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_value_as_number(input: &NodeCell) -> f64 {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
-    value_as_number(input)
-}
-
-/// Steps the value of `input`, an input element, down where `is_down` and up otherwise, `n` times, as the stepUp() and
-/// stepDown() methods do, with `user_interaction` as [`step_up_or_down`] has it, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_step_up_or_down(
-    input: &NodeCell,
-    is_down: bool,
-    n: i32,
-    user_interaction: bool,
-) -> StepOutcome {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
-    match step_up_or_down(&mut main_thread, input, is_down, n, user_interaction) {
-        Ok(true) => StepOutcome::Stepped,
-        Ok(false) => StepOutcome::NotStepped,
-        Err(_) => StepOutcome::Threw,
-    }
 }

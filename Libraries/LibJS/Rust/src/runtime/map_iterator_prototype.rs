@@ -13,6 +13,7 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::iterator::create_iterator_result_object;
 use crate::runtime::map_iterator::MapIterator;
@@ -38,7 +39,7 @@ define_object_class!(MapIteratorPrototype, extends: [Object], methods: {
 
 impl MapIteratorPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<MapIteratorPrototype> {
-        realm.create_object(vm, |_| MapIteratorPrototype {
+        realm.create_prototype_object(vm, |_| MapIteratorPrototype {
             base: Object::new_with_prototype(
                 vm,
                 Self::CLASS,
@@ -53,7 +54,7 @@ impl MapIteratorPrototype {
         object.define_native_function(
             vm,
             realm,
-            &vm.names.next,
+            &NAMES.next,
             raw_native!(MapIteratorPrototype::next),
             0,
             PropertyAttributes::new(Attribute::CONFIGURABLE | Attribute::WRITABLE),

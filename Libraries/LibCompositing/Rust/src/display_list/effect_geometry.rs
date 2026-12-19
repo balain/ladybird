@@ -11,12 +11,12 @@
 //! subtree. Content is therefore mapped into each effect's space before that effect's filter
 //! spreads it, and an effect's output becomes part of its parent's content.
 
-use crate::display_list::animated_transform_spaces::easing_stays_within_unit_interval;
 use crate::display_list::commands::{DisplayListCommandRun, EffectNodeIndex, SpatialNodeIndex};
 use crate::display_list::placement::{
     ANTIALIASING_MARGIN_IN_DEVICE_PIXELS, RasterSpaceGeometry, enclosing_int_rect_within_extent_limit, is_finite_rect,
 };
 use crate::display_list::reach::Reach;
+use crate::easing::Easing;
 use crate::filter_bytes::filter_functions_graph;
 use crate::host::FfiVisualAnimationTargetKind;
 use crate::visual_animation::VisualAnimationValue;
@@ -34,7 +34,8 @@ pub type Extent = Reach<FloatRect>;
 pub(crate) const LARGEST_FILTER_READ_REACH_IN_DEVICE_PIXELS: f32 = 2048.0;
 
 pub(crate) fn filter_read_reach_in_device_pixels(filter: &[u8], effect_to_device: &FloatMatrix4x4) -> Option<i32> {
-    if !effect_to_device.is_2d_affine() {
+    let effect_plane_to_device = effect_to_device.flattened();
+    if !effect_plane_to_device.is_2d_affine() {
         return None;
     }
     let probe = FloatRect::new(0.0, 0.0, 1.0, 1.0);
@@ -47,10 +48,12 @@ pub(crate) fn filter_read_reach_in_device_pixels(filter: &[u8], effect_to_device
     ]
     .into_iter()
     .fold(0.0f32, f32::max);
-    let affine = effect_to_device.extract_2d_affine();
-    let largest_stretch = affine.a().abs() + affine.b().abs() + affine.c().abs() + affine.d().abs();
-    let reach_in_device_pixels =
-        (reach_in_effect_space * largest_stretch).ceil() + ANTIALIASING_MARGIN_IN_DEVICE_PIXELS as f32;
+    let affine = effect_plane_to_device.extract_2d_affine();
+    // A point of the effect's space lands at the device x of a·x + c·y and at the device y of b·x + d·y.
+    let largest_stretch_along_a_device_axis =
+        (affine.a().abs() + affine.c().abs()).max(affine.b().abs() + affine.d().abs());
+    let reach_in_device_pixels = (reach_in_effect_space * largest_stretch_along_a_device_axis).ceil()
+        + ANTIALIASING_MARGIN_IN_DEVICE_PIXELS as f32;
     (reach_in_device_pixels.is_finite() && reach_in_device_pixels <= LARGEST_FILTER_READ_REACH_IN_DEVICE_PIXELS)
         .then_some(reach_in_device_pixels as i32)
 }
@@ -183,6 +186,14 @@ pub fn filter_moves_what_it_filters(node: &EffectNode) -> bool {
 pub fn filter_may_spread_at_some_sample(tree: &VisualContextTree, effect: EffectNodeIndex) -> bool {
     spreading_filter_of(&tree.effect_nodes[effect.0 as usize]).is_some()
         || tree.some_keyframe_filter_of_effect_spreads(effect)
+}
+
+fn easing_stays_within_unit_interval(easing: &Easing) -> bool {
+    match easing {
+        Easing::Linear(points) => points.iter().all(|point| (0.0..=1.0).contains(&point.output)),
+        Easing::CubicBezier { y1, y2, .. } => (0.0..=1.0).contains(y1) && (0.0..=1.0).contains(y2),
+        Easing::Steps { .. } => true,
+    }
 }
 
 /// The filters the keyframes of the filter animations of a tree give the effects they animate, which placing follows
@@ -419,6 +430,8 @@ pub struct EffectGeometry {
     pub content: Extent,
     /// The content once the effect's filter has spread it.
     pub output: Extent,
+    /// The number of runs and child effects contributing to the content, saturated at 255.
+    pub input_count: u8,
 }
 
 pub fn compute_effect_geometry<'a>(
@@ -433,6 +446,7 @@ pub fn compute_effect_geometry<'a>(
         EffectGeometry {
             content: Extent::Nothing,
             output: Extent::Nothing,
+            input_count: 0,
         },
     );
 
@@ -449,6 +463,8 @@ pub fn compute_effect_geometry<'a>(
         if run.ink_bounds.is_empty() || run.context.effect.is_none() {
             continue;
         }
+        let inputs = &mut geometry[run.context.effect.0 as usize].input_count;
+        *inputs = inputs.saturating_add(1);
         let ink = run.ink_bounds.to_float();
         match &mut ink_of_consecutive_runs_in_one_effect_and_space {
             Some((first_run, united_ink))
@@ -481,8 +497,11 @@ pub fn compute_effect_geometry<'a>(
         }
         let parent_spatial = tree.effect_nodes[node.parent.0 as usize].spatial;
         let output_in_parent_space = extent_mapped_between_spaces(output, world, node.spatial, parent_spatial);
-        let parent_content = &mut geometry[node.parent.0 as usize].content;
-        *parent_content = parent_content.united(output_in_parent_space);
+        let parent = &mut geometry[node.parent.0 as usize];
+        parent.content = parent.content.united(output_in_parent_space);
+        if output != Extent::Nothing {
+            parent.input_count = parent.input_count.saturating_add(1);
+        }
     }
 }
 
@@ -567,6 +586,7 @@ mod tests {
             EffectGeometry {
                 content: within(10.0, 20.0, 50.0, 40.0),
                 output: within(4.0, 14.0, 62.0, 52.0),
+                input_count: 2,
             }
         );
     }
@@ -620,6 +640,7 @@ mod tests {
             EffectGeometry {
                 content: within(0.0, 0.0, 40.0, 70.0),
                 output: within(0.0, 0.0, 40.0, 70.0),
+                input_count: 2,
             }
         );
     }

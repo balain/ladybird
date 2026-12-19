@@ -19,6 +19,8 @@ use crate::token::Token;
 use crate::token::TokenPayload;
 use crate::token::TokenType;
 use ak::Utf16View;
+use ak::character_types::is_unicode_surrogate;
+use ak::unicode_utils::{decode_utf16_surrogate_pair, is_utf16_high_surrogate, is_utf16_low_surrogate};
 
 /// Tokenizer states per the WHATWG HTML spec section 13.2.5.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,7 +109,7 @@ pub enum State {
 }
 
 impl State {
-    pub(crate) fn from_ffi(value: u8) -> Option<Self> {
+    pub(crate) fn from_u8(value: u8) -> Option<Self> {
         Some(match value {
             value if value == Self::Data as u8 => Self::Data,
             value if value == Self::RCDATA as u8 => Self::RCDATA,
@@ -447,16 +449,6 @@ fn numeric_char_ref_replacement(code: u32) -> Option<u32> {
     }
 }
 
-/// Check if a code point is a Unicode surrogate.
-fn is_surrogate(c: u32) -> bool {
-    (0xD800..=0xDFFF).contains(&c)
-}
-
-#[inline]
-fn is_high_surrogate(code_unit: u16) -> bool {
-    (0xD800..=0xDBFF).contains(&code_unit)
-}
-
 /// Check if a code point is a Unicode noncharacter.
 fn is_noncharacter(c: u32) -> bool {
     (0xFDD0..=0xFDEF).contains(&c) || matches!(c & 0xFFFF, 0xFFFE | 0xFFFF)
@@ -700,6 +692,10 @@ impl HtmlTokenizer {
         self.input_stream_closed = true;
     }
 
+    pub fn is_input_stream_closed(&self) -> bool {
+        self.input_stream_closed
+    }
+
     pub fn set_input_stream_closed(&mut self, closed: bool) {
         self.input_stream_closed = closed;
     }
@@ -729,17 +725,16 @@ impl HtmlTokenizer {
     fn code_point_at(&self, offset: usize) -> Option<(u32, usize)> {
         let limit = self.fast_scan_limit();
         let first = self.input.get(offset)?;
-        if is_high_surrogate(first) {
+        if is_utf16_high_surrogate(first) {
             if offset + 1 < limit {
                 let second = self.input.code_unit_at(offset + 1);
-                if (0xDC00..=0xDFFF).contains(&second) {
-                    let code_point = 0x10000 + ((u32::from(first) - 0xD800) << 10) + (u32::from(second) - 0xDC00);
-                    return Some((code_point, 2));
+                if is_utf16_low_surrogate(second) {
+                    return Some((decode_utf16_surrogate_pair(first, second), 2));
                 }
             }
             return Some((0xFFFD, 1));
         }
-        if (0xDC00..=0xDFFF).contains(&first) {
+        if is_utf16_low_surrogate(first) {
             return Some((0xFFFD, 1));
         }
         Some((u32::from(first), 1))
@@ -792,7 +787,7 @@ impl HtmlTokenizer {
         let second_to_last = self.input.code_unit_at(offset - 2);
         // NB: A CR and the LF after it are consumed as one line feed, and a surrogate pair is one code point.
         let is_one_code_point = (second_to_last == 0x0D && last == 0x0A)
-            || (is_high_surrogate(second_to_last) && (0xDC00..=0xDFFF).contains(&last));
+            || (is_utf16_high_surrogate(second_to_last) && is_utf16_low_surrogate(last));
         SourceOffset::new(offset - if is_one_code_point { 2 } else { 1 })
     }
 
@@ -923,7 +918,7 @@ impl HtmlTokenizer {
         };
         debug_assert!(length > 0);
         let end_offset = start_offset + length;
-        let ends_with_surrogate_pair = (0xDC00..=0xDFFF).contains(&self.input.code_unit_at(end_offset - 1));
+        let ends_with_surrogate_pair = is_utf16_low_surrogate(self.input.code_unit_at(end_offset - 1));
         self.prev_offset = end_offset - if ends_with_surrogate_pair { 2 } else { 1 };
         self.current_offset = end_offset;
         InputRun {
@@ -1160,7 +1155,7 @@ impl HtmlTokenizer {
 
             if self.current_offset < self.input.len()
                 && (self.input.code_unit_at(self.current_offset) == 0x0D
-                    || is_high_surrogate(self.input.code_unit_at(self.current_offset)))
+                    || is_utf16_high_surrogate(self.input.code_unit_at(self.current_offset)))
                 && self.current_offset + 1 == ip
             {
                 return true;
@@ -1176,7 +1171,7 @@ impl HtmlTokenizer {
         }
 
         (self.input.code_unit_at(self.current_offset) == 0x0D
-            || is_high_surrogate(self.input.code_unit_at(self.current_offset)))
+            || is_utf16_high_surrogate(self.input.code_unit_at(self.current_offset)))
             && self.current_offset + 1 >= self.input.len()
     }
 
@@ -3081,7 +3076,7 @@ impl HtmlTokenizer {
                     }
 
                     let code = self.character_reference_code;
-                    let code = if code == 0 || code > 0x10FFFF || is_surrogate(code) {
+                    let code = if code == 0 || code > 0x10FFFF || is_unicode_surrogate(code) {
                         0xFFFD
                     } else if is_noncharacter(code) {
                         code // parse error but keep value

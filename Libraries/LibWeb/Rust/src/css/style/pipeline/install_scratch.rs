@@ -41,12 +41,12 @@ pub(super) struct InstallScratch {
     /// the marks it gave it. Marks of an earlier generation are no marks.
     marks: Vec<u32>,
     generation: u32,
-    stack: Vec<StyleNodeID>,
-    /// The elements the installation installs, in flat tree order.
-    pub(super) ordered: Vec<StyleNodeID>,
+    stack: Vec<(StyleNodeID, Option<StyleNodeID>)>,
+    /// The elements to install in flat tree order, with the parents
+    /// they inherit from. The walk already knows those parents.
+    pub(super) ordered: Vec<(StyleNodeID, Option<StyleNodeID>)>,
     /// The ancestors of an element whose answer to whether it was hidden before is not known yet.
     pub(super) chain: Vec<StyleNodeID>,
-    pub(super) document_damage: Vec<u32>,
     pub(super) minted: MintedEnvironments,
     pub(super) installed: HashMap<PointerKey<std::sync::Arc<super::Record>>, computed::FinalStyleRecordID>,
     /// The elements the installation let go of the animation overlay of, with its view.
@@ -65,7 +65,6 @@ impl InstallScratch {
             + vec_bytes(&self.stack)
             + vec_bytes(&self.ordered)
             + vec_bytes(&self.chain)
-            + vec_bytes(&self.document_damage)
             + map_bytes(&self.minted)
             + map_bytes(&self.installed)
             + vec_bytes(&self.released_compositions)
@@ -110,32 +109,47 @@ impl InstallScratch {
     /// parent it inherits from, visiting only the subtrees that hold one.
     pub(super) fn order(&mut self, tree: &Projection, root: StyleNodeID, nodes: impl IntoIterator<Item = StyleNodeID>) {
         self.ordered.clear();
-        let mut any = false;
+        let mut listed = 0usize;
+        let mut last_listed = (root, None);
+        let mut last_reaches_root = false;
         for node in nodes {
             if !tree.is_live(node) || !self.mark(node, LISTED) {
                 continue;
             }
-            any = true;
+            listed += 1;
+            let mut top = node;
             let mut ancestor = tree.inheritance_parent(node);
+            last_listed = (node, ancestor);
             while let Some(current) = ancestor
                 && self.mark(current, HOLDING)
             {
+                top = current;
                 ancestor = tree.inheritance_parent(current);
             }
+            last_reaches_root = ancestor.is_none() && top == root;
         }
-        if !any {
+        if listed == 0 {
+            return;
+        }
+        // One element under the root is in order by itself.
+        if listed == 1 && last_reaches_root {
+            self.ordered.push(last_listed);
             return;
         }
         self.stack.clear();
-        self.stack.push(root);
-        while let Some(node) = self.stack.pop() {
+        self.stack.push((root, tree.inheritance_parent(root)));
+        while let Some((node, parent)) = self.stack.pop() {
             let marks = self.marks_of(node);
             if marks & LISTED != 0 {
-                self.ordered.push(node);
+                self.ordered.push((node, parent));
             }
             if marks & HOLDING != 0 {
                 let first = self.stack.len();
-                self.stack.extend(tree.style_children(node));
+                for child in tree.style_children(node) {
+                    if self.marks_of(child) & (LISTED | HOLDING) != 0 {
+                        self.stack.push((child, Some(node)));
+                    }
+                }
                 self.stack[first..].reverse();
             }
         }
@@ -206,7 +220,6 @@ impl InstallScratch {
         recycle(&mut self.stack);
         recycle(&mut self.ordered);
         recycle(&mut self.chain);
-        recycle(&mut self.document_damage);
         recycle(&mut self.adopted);
         self.minted.clear();
         if self.minted.capacity() > KEPT_SCRATCH_CAPACITY {
@@ -247,7 +260,10 @@ mod tests {
         let mut scratch = InstallScratch::default();
         scratch.start(tree);
         scratch.order(tree, nodes[0], [nodes[4], nodes[2], nodes[1], nodes[4], nodes[2]]);
-        assert_eq!(scratch.ordered, [nodes[1], nodes[2], nodes[4]]);
+        assert_eq!(
+            scratch.ordered,
+            [nodes[1], nodes[2], nodes[4]].map(|node| (node, tree.inheritance_parent(node)))
+        );
 
         // What one installation marked is not marked in the next.
         scratch.note_hidden_before(nodes[3], true);
@@ -256,7 +272,10 @@ mod tests {
         scratch.start(tree);
         assert_eq!(scratch.hidden_before(nodes[3]), None);
         scratch.order(tree, nodes[0], [nodes[3]]);
-        assert_eq!(scratch.ordered, [nodes[3]]);
+        assert_eq!(
+            scratch.ordered,
+            [nodes[3]].map(|node| (node, tree.inheritance_parent(node)))
+        );
 
         // Nor once the generations wrapped around.
         scratch.note_hidden_before(nodes[3], false);
@@ -264,6 +283,25 @@ mod tests {
         scratch.start(tree);
         assert_eq!(scratch.hidden_before(nodes[3]), None);
         scratch.order(tree, nodes[0], [nodes[0], nodes[1]]);
-        assert_eq!(scratch.ordered, [nodes[0], nodes[1]]);
+        assert_eq!(
+            scratch.ordered,
+            [nodes[0], nodes[1]].map(|node| (node, tree.inheritance_parent(node)))
+        );
+
+        // One element is ordered under a root above it that is not its topmost ancestor, and not
+        // at all outside the root.
+        let (mut engine, nodes) = nested_document();
+        start_live(&mut engine, nodes[0]);
+        let tree = &engine.retained.projection;
+        let mut scratch = InstallScratch::default();
+        scratch.start(tree);
+        scratch.order(tree, nodes[1], [nodes[3]]);
+        assert_eq!(
+            scratch.ordered,
+            [nodes[3]].map(|node| (node, tree.inheritance_parent(node)))
+        );
+        scratch.start(tree);
+        scratch.order(tree, nodes[3], [nodes[1]]);
+        assert!(scratch.ordered.is_empty());
     }
 }

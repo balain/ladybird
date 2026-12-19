@@ -1,0 +1,6 @@
+pull(): controller of this world: true
+cancel(): reason: an object of this world
+size(): chunk: an object of this world
+write(): chunk: an object of this world, controller of this world: true
+abort(): reason: an object of this world
+transform(): chunk: an object of this world, controller of this world: true

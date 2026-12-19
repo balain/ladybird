@@ -88,6 +88,11 @@ impl HostAtoms {
             + map_bytes(&self.withheld_attribute_names)
     }
 
+    #[cfg(test)]
+    pub(crate) fn language_has_text(&self, language: StyleAtomID) -> bool {
+        self.languages_with_text.contains(&language)
+    }
+
     /// Forgets the atoms the engine reclaimed, whose numbers may name other names from now on.
     pub(crate) fn forget(&mut self, reclaimed: &[ReclaimedStyleAtom]) {
         if reclaimed.is_empty() {
@@ -210,15 +215,13 @@ pub unsafe extern "C" fn document_host_intern_atom(host: &DocumentHost, raw: usi
 
 /// How many times the engine reclaimed atoms the host interned, which tells apart what the host keyed by the atoms
 /// before and after.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_atom_generation(host: &DocumentHost) -> u64 {
+pub(crate) fn atom_generation(host: &DocumentHost) -> u64 {
     host.engine_memo().atoms.borrow().generation
 }
 
 /// Records the language the element `node` resolves to, or none for no element. The first time the host names a
 /// language, the engine is also given its tag: a range is not a name, so `:lang()` compares against the tag itself.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_set_element_language(host: &DocumentHost, node: u32, language: u32, text: FfiUtf16View) {
+pub(crate) fn set_element_language(host: &DocumentHost, node: u32, language: u32, text: FfiUtf16View) {
     let tag_is_new = language != 0
         && !text.is_empty()
         && host
@@ -429,8 +432,8 @@ pub extern "C" fn document_host_local_link_is_known_untested(host: &DocumentHost
     host.known_selectors_test_local_link() == Some(false)
 }
 
-/// Whether the host knows that no selector of the engine tests `:valid`, `:invalid`, `:user-valid` or `:user-invalid`,
-/// which spares it checking the constraints of a control as its value moves.
+/// Whether the host knows that no selector of the engine tests `:valid`, `:invalid`, `:user-valid`, `:user-invalid`,
+/// `:in-range` or `:out-of-range`, which spares it checking the constraints of a control as its value moves.
 #[unsafe(no_mangle)]
 pub extern "C" fn document_host_validity_is_known_untested(host: &DocumentHost) -> bool {
     host.known_selectors_test_validity() == Some(false)
@@ -555,7 +558,7 @@ pub(crate) fn note_attr_names_read_by_change(host: &DocumentHost, change: &Arena
     use super::engine_calls::EngineWrite as Engine;
     use super::rule_writes::RuleWrite as Rule;
     match change {
-        ArenaChange::Rule(write) => match write {
+        ArenaChange::Rule { write, .. } => match write {
             Rule::PublishRules { rules, .. } => {
                 for declarations in rules.iter().filter_map(|rule| rule.declarations.as_ref()) {
                     note_attr_names_read_by_block(host, declarations);
@@ -591,7 +594,7 @@ pub(crate) fn note_attr_names_read_by_change(host: &DocumentHost, change: &Arena
                 }
             }
             Engine::PositionTryRules { row, .. } => {
-                for rule in row.values() {
+                for rule in row.values().flatten() {
                     note_attr_names_read_by_block(host, rule.declarations());
                 }
             }

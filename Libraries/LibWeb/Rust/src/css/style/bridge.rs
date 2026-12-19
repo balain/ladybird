@@ -64,7 +64,6 @@ mod native_rules;
 mod records;
 pub(crate) use animations::*;
 pub(crate) use container_effects::*;
-#[cfg(test)]
 pub(crate) use native_rules::*;
 pub(crate) use records::*;
 
@@ -92,6 +91,7 @@ pub enum FfiStyleInvalidationField {
     /// space text among them may gain or lose its box.
     WhiteSpaceCollapseChanged = 1 << 25,
     CursorChanged = 1 << 26,
+    BackgroundVisibilityChanged = 1 << 27,
 }
 
 /// The `InvalidationLevel` of a style move at which its box is painted again, the one at which it lays out again, and
@@ -266,6 +266,9 @@ pub struct FfiDocumentStyleComputationInputs {
     /// keeps the inputs.
     pub custom_functions: FfiHostHandle,
     pub custom_function_count: usize,
+    /// Whether a style scope of the document holds a `@starting-style` rule, without which every element's starting
+    /// style is its after-change style.
+    pub has_starting_style_rules: bool,
 }
 
 /// One `@function` rule of a scope (a `StyleScope`'s identity), or, with no function, a scope that
@@ -348,6 +351,7 @@ impl Default for FfiDocumentStyleComputationInputs {
             media_length_resolution_context: FfiHostHandle { address: 0 },
             custom_functions: FfiHostHandle { address: 0 },
             custom_function_count: 0,
+            has_starting_style_rules: false,
         }
     }
 }
@@ -369,6 +373,7 @@ pub enum FontResolutionFeatureInput {
     FontVariantAlternates,
     FontKerning,
     TextRendering,
+    FontPalette,
 }
 
 /// What a resolution request's `font-size-adjust` asks of the resolver.
@@ -387,9 +392,20 @@ pub enum FontSizeAdjustKind {
     FromFont,
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
+pub enum GenericFontLanguage {
+    #[default]
+    Default,
+    SimplifiedChinese,
+    TraditionalChinese,
+    Japanese,
+    Korean,
+}
+
 /// How many values a resolution request names, one per `FontResolutionFeatureInput`.
-pub const FONT_RESOLUTION_FEATURE_INPUT_COUNT: usize = 11;
-const _: () = assert!(FontResolutionFeatureInput::TextRendering as usize + 1 == FONT_RESOLUTION_FEATURE_INPUT_COUNT);
+pub const FONT_RESOLUTION_FEATURE_INPUT_COUNT: usize = 12;
+const _: () = assert!(FontResolutionFeatureInput::FontPalette as usize + 1 == FONT_RESOLUTION_FEATURE_INPUT_COUNT);
 
 /// The bits of `FfiFontResolutionRequest::font_synthesis`.
 pub const FONT_SYNTHESIS_NO_WEIGHT: u8 = 1;
@@ -411,6 +427,7 @@ pub struct FfiFontResolutionRequest {
     pub font_weight: f64,
     pub font_width: f64,
     pub font_optical_sizing: u8,
+    pub generic_font_language: GenericFontLanguage,
     /// The angle of the oblique style `font-style` asks for, in degrees: 14 for italic and for a bare `oblique`.
     pub font_oblique_angle: f64,
     /// Which synthesis the `font-synthesis` longhands forbid: `FONT_SYNTHESIS_NO_WEIGHT`, the
@@ -726,6 +743,8 @@ impl MainEffects {
     /// The element owes the transition step, which the host runs against the record it moves from once it applied the
     /// plan.
     pub(crate) const TRANSITION_STEP: Self = Self(1 << 18);
+    /// The style update could decide the transition step from the element's records alone.
+    pub(crate) const DECIDED_TRANSITION_STEP: Self = Self(1 << 19);
 
     pub(crate) fn with(self, other: Self, condition: bool) -> Self {
         if condition { self | other } else { self }
@@ -795,9 +814,21 @@ pub mod element_construction_fact {
     /// collapses into the cell's or the body's own start or end.
     pub const HAS_QUIRKY_BLOCK_START_MARGIN: u32 = 1 << 11;
     pub const HAS_QUIRKY_BLOCK_END_MARGIN: u32 = 1 << 12;
+    /// The element holds the editable text of a text input, inside the input's internal shadow tree. Its box has the
+    /// baselines of one empty line while it has no content, as the text has none before the input has a value.
+    pub const IS_TEXT_INPUT_INNER_EDITOR: u32 = 1 << 13;
+    /// The element is a shape, a text or a use element, the elements that can draw a clipPath's clipping path.
+    /// https://drafts.fxtf.org/css-masking/#ClipPathElement
+    pub const IS_SVG_CLIP_PATH_CONTENT_ELEMENT: u32 = 1 << 14;
+    /// An input whose type makes it a text field, whatever its appearance.
+    pub const IS_TEXT_FIELD: u32 = 1 << 15;
     /// The layout algorithm a MathML element's tag name selects, as a `MathLayoutKind` in these bits.
     pub const MATHML_LAYOUT_KIND_SHIFT: u32 = 16;
     pub const MATHML_LAYOUT_KIND_MASK: u32 = 0x1f << MATHML_LAYOUT_KIND_SHIFT;
+    /// A select element that renders as a drop-down box, rather than as a list box.
+    pub const IS_DROP_DOWN_SELECT_ELEMENT: u32 = 1 << 21;
+    pub const IS_SVG_MARKER_ELEMENT: u32 = 1 << 22;
+    pub const IS_HTML_IMAGE_ELEMENT: u32 = 1 << 23;
 }
 
 /// Which principal box an element asks for before its computed style has a say. The element's own
@@ -844,6 +875,12 @@ pub enum ElementBoxKind {
 }
 
 impl ElementBoxKind {
+    pub(crate) fn from_raw(raw: u8) -> Self {
+        assert!(raw <= Self::WordBreakOpportunity as u8);
+        // SAFETY: The kinds are numbered from zero without gaps.
+        unsafe { core::mem::transmute::<u8, Self>(raw) }
+    }
+
     /// Whether `appearance: none` suppresses the kind's native widget, leaving the box to the
     /// element's computed display.
     /// https://drafts.csswg.org/css-ui/#appearance-switching
@@ -1531,35 +1568,38 @@ pub unsafe extern "C" fn style_engine_install_host_style_record(
 
 /// The record of the document's own style, whose computed values are `values`, with the flags
 /// and dependency flags its computation settled, which no element holds and which holds the
-/// default groups until [`intern_document_style`] builds its own. Answers one reference to it.
+/// default groups until [`intern_document_style`] builds its own.
 pub(crate) fn document_style_record(
     values: crate::css::computed_values::GroupValues<'_>,
     flags: crate::css::computed_longhand_table::LonghandTableFlags,
     dependency_flags: u8,
     defaults: &crate::css::computed_values::DefaultGroups,
-) -> *const super::pipeline::Record {
-    let record = super::pipeline::Record::from_values(values, flags, dependency_flags, defaults);
-    std::sync::Arc::into_raw(std::sync::Arc::new(record))
+) -> super::pipeline::Record {
+    super::pipeline::Record::from_values(values, flags, dependency_flags, defaults)
 }
 
 /// Builds every style group of the document's own style from the longhands of `record`, which
 /// [`document_style_record`] made, against the used color-scheme and `color` they computed, and
-/// installs the record no element holds. Answers the record.
-///
-/// # Safety
-/// `record` must be a record `document_style_record` made, which the caller holds. `font` must
-/// borrow platform font resources that stay live across the call.
-pub(crate) unsafe fn intern_document_style(
+/// installs the record no element holds, with the font the document's font resolver resolves for it, which a request
+/// it refills notes as `node`'s. Answers the record, or 0 where the document published no font resolver.
+pub(crate) fn intern_document_style(
     engine: &mut StyleEngine,
-    record: *const c_void,
-    font: &crate::css::table_group_builder::FfiFontGroupBuildInputs,
+    record: &super::pipeline::Record,
+    node: StyleNodeID,
     length: &crate::css::style_compute::FfiLengthResolutionContext,
 ) -> u64 {
     use crate::css::table_group_builder::{
         LonghandSource, assemble_group_from_source, assembly_color_inputs_from_source,
     };
-    // SAFETY: Guaranteed by the caller.
-    let record = unsafe { &*record.cast::<super::pipeline::Record>() };
+    let Some(font) = engine.font_group_inputs(
+        super::ViewLonghands::of_record(record),
+        None,
+        node,
+        TreeScopeID::DOCUMENT,
+    ) else {
+        return 0;
+    };
+    let font = &font;
     let source = LonghandSource::Longhands {
         longhands: super::ViewLonghands::of_record(record),
         animated_overlay: None,
@@ -1604,6 +1644,11 @@ pub enum FfiNodeRecordReads {
     /// properties either declares: a change of the media features, of the element's environment
     /// or of the `@function` definitions reaches the records.
     CustomFunction = 1 << 4,
+    /// An `ident()` or a `random-item()` substitution, in the element's winners, its pseudo-elements'
+    /// or the custom properties either declares: the numbers it computes can resolve against the
+    /// element's place among its siblings, the viewport or the root element's font, which what it
+    /// substitutes to no longer shows.
+    ElementNumbers = 1 << 5,
 }
 
 /// Interns the UTF-16 name `units` in `engine` as a native style atom.
@@ -1658,13 +1703,10 @@ pub(crate) unsafe fn run_style_update(
         )
     };
     engine.document_style_computation_inputs = computation_inputs;
-    let mut output = FfiStyleUpdateOutput::default();
-    engine.run_style_update(root, |answers| {
-        assert!(output.answers.is_empty(), "a style update emitted more than one batch");
-        output.answers.extend_from_slice(answers);
-    });
-    output.reclaimed_style_atoms = std::mem::take(&mut engine.host.reclaimed_style_atoms);
-    output
+    FfiStyleUpdateOutput {
+        answers: engine.run_style_update(root),
+        reclaimed_style_atoms: std::mem::take(&mut engine.host.reclaimed_style_atoms),
+    }
 }
 
 impl FfiStyleUpdateOutput {
@@ -1695,11 +1737,17 @@ mod tests {
     use crate::css::style::pipeline::projection::ElementChange;
 
     fn arrived(engine: &StyleEngine, node: StyleNodeID) -> bool {
-        engine
-            .projection
-            .changes()
-            .iter()
-            .any(|&(changed, change)| changed == node && matches!(change, ElementChange::Relations(None, Some(_))))
+        engine.projection.changes().iter().any(|&(changed, change)| {
+            changed == node
+                && matches!(
+                    change,
+                    ElementChange::Relations {
+                        old: None,
+                        new: Some(_),
+                        ..
+                    }
+                )
+        })
     }
 
     fn no_relations() -> FfiTreeRelations {
@@ -1937,6 +1985,20 @@ mod tests {
         assert_eq!(child_facts.folded_tag(), StyleAtomID::NONE);
         assert!(child_facts.classes().is_empty());
         assert!(child_facts.has_text_content());
+        // The class, attribute and state arrive with the element's relations.
+        let changes = engine.projection.changes();
+        assert_eq!(changes.len(), 2);
+        for (&(node, change), expected) in changes.iter().zip([root, child]) {
+            assert_eq!(node, expected);
+            assert!(matches!(
+                change,
+                ElementChange::Relations {
+                    old: None,
+                    new: Some(_),
+                    arriving_facts: true
+                }
+            ));
+        }
         engine.release_transaction(transaction);
     }
 
@@ -2065,17 +2127,17 @@ mod tests {
         assert!(
             changes
                 .iter()
-                .any(|(_, change)| matches!(change, ElementChange::Relations(..)))
+                .any(|(_, change)| matches!(change, ElementChange::Relations { .. }))
         );
         assert!(
             changes
                 .iter()
-                .any(|(_, change)| matches!(change, ElementChange::Feature(_) | ElementChange::ArrivingFacts))
+                .any(|(_, change)| matches!(change, ElementChange::Feature(_)))
         );
         assert!(
             changes
                 .iter()
-                .any(|(_, change)| matches!(change, ElementChange::State(_) | ElementChange::ArrivingFacts))
+                .any(|(_, change)| matches!(change, ElementChange::State(_)))
         );
         assert_eq!(transaction.declarations, vec![node1]);
         assert_eq!(

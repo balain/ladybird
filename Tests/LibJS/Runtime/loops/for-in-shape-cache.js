@@ -78,3 +78,66 @@ test("dictionary objects enumerated repeatedly", () => {
     expect(keysOfAgain(object)).toEqual(keysOf(object));
     expect(keysOf(object)).not.toContain("key5");
 });
+
+test("proxy enumeration checks descriptors without calling the has trap", () => {
+    const target = Object.create({ inherited: 1, hidden: 2 });
+    Object.defineProperty(target, "hidden", { enumerable: false });
+    target.first = 1;
+    target.removed = 2;
+    const proxy = new Proxy(target, {
+        has() {
+            throw new Error("unexpected has trap");
+        },
+    });
+    const keys = [];
+    for (const key in proxy) {
+        keys.push(key);
+        delete target.removed;
+    }
+    expect(keys).toEqual(["first", "inherited"]);
+});
+
+test("cached enumeration observes indexed properties added further up the prototype chain", () => {
+    const ancestor = { inherited: 1 };
+    const parent = Object.create(ancestor);
+    const child = Object.create(parent);
+    child.own = 2;
+    expect(keysOf(child)).toEqual(["own", "inherited"]);
+    ancestor[3] = 3;
+    expect(keysOfAgain(child)).toEqual(["own", "3", "inherited"]);
+    delete ancestor[3];
+    expect(keysOf(child)).toEqual(["own", "inherited"]);
+    Object.setPrototypeOf(parent, new Proxy({ replacement: 4 }, {}));
+    expect(keysOfAgain(child)).toEqual(["own", "replacement"]);
+});
+
+test("properties added to the target during enumeration do not hide inherited ones", () => {
+    const targets = [
+        Object.setPrototypeOf({ own: 1 }, { inherited: 2 }),
+        Object.setPrototypeOf([1], { inherited: 2 }),
+        Object.setPrototypeOf({ own: 1 }, new Proxy({ inherited: 2 }, {})),
+    ];
+    for (const target of targets) {
+        const [own] = Object.keys(target);
+        const keys = [];
+        for (const key in target) {
+            keys.push(key);
+            Object.defineProperty(target, "inherited", { value: 3, enumerable: false, configurable: true });
+        }
+        expect(keys).toEqual([own, "inherited"]);
+        expect(keysOf(target)).toEqual([own]);
+    }
+});
+
+test("properties that stop being enumerable during enumeration are still visited", () => {
+    const prototype = { inherited: 3 };
+    const target = Object.setPrototypeOf({ own: 1, changed: 2 }, prototype);
+    const keys = [];
+    for (const key in target) {
+        keys.push(key);
+        Object.defineProperty(target, "changed", { enumerable: false });
+        Object.defineProperty(prototype, "inherited", { enumerable: false });
+    }
+    expect(keys).toEqual(["own", "changed", "inherited"]);
+    expect(keysOf(target)).toEqual(["own"]);
+});

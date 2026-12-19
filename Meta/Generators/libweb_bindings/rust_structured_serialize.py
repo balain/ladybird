@@ -6,7 +6,6 @@ from typing import Dict
 from typing import List
 from typing import TextIO
 
-from Generators.libweb_bindings.rust_types import is_implemented_in_rust
 from Generators.libweb_bindings.rust_types import rust_interface_path
 from Utils.webidl_parser import Interface
 
@@ -36,33 +35,26 @@ STORAGE_IDENTIFIERS = (
 # The serializable interfaces whose objects no storage record holds, so they have no storage identifier.
 IPC_ONLY_INTERFACES = ("Memory", "RTCEncodedAudioFrame")
 
-# The serializable interfaces implemented in C++ whose steps run in Rust.
-CPP_INTERFACES_WITH_RUST_STEPS = ("DOMException", "QuotaExceededError")
-
 
 def write_rust_serializable_dispatch(out: TextIO, interfaces: List[Interface], values: Dict[str, int]) -> None:
     serializable = sorted(
         (interface for interface in interfaces if "Serializable" in interface.extended_attributes),
         key=lambda interface: interface.name,
     )
-    rust_interfaces = [interface for interface in serializable if is_implemented_in_rust(interface)]
     out.write(
         """
 pub(crate) mod serializable_objects {
     use libjs_rust::api::{Gc, Object, Value};
-    use crate::bindings::{CallContext, WebIdlResult};
+    use crate::bindings::WebIdlResult;
     use crate::bindings::interface::is_exact_wrapper;
     use crate::bindings::structured_data::{self, SerializationReader, SerializationWriter};
-    use crate::html::structured_serialize::serializable::{SerializableRegistryEntry, SerializableSteps};
+    use crate::bindings::world::BrandedCallContext;
+    use crate::html::structured_serialize::serializable::SerializableRegistryEntry;
 
-    const CPP_INTERFACES: &[u16] = &["""
-        + ", ".join(str(values[name]) for name in CPP_INTERFACES_WITH_RUST_STEPS)
-        + """];
-
-    pub(crate) fn rust_interface_name(object: Gc<Object>) -> Option<u16> {
+    pub(crate) fn serializable_interface_name(object: Gc<Object>) -> Option<u16> {
 """
     )
-    for interface in rust_interfaces:
+    for interface in serializable:
         out.write(
             f"""        if is_exact_wrapper::<{rust_interface_path(interface)}>(object) {{
             return Some({values[interface.name]});
@@ -73,13 +65,9 @@ pub(crate) mod serializable_objects {
         """        None
     }
 
-    pub(crate) fn is_cpp_serializable_interface(interface_name: u16) -> bool {
-        CPP_INTERFACES.contains(&interface_name)
-    }
-
     pub(crate) fn serialization_steps(
         interface_name: u16,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         object: Gc<Object>,
         serialized: &mut SerializationWriter,
         for_storage: bool,
@@ -87,7 +75,7 @@ pub(crate) mod serializable_objects {
         match interface_name {
 """
     )
-    for interface in rust_interfaces:
+    for interface in serializable:
         out.write(
             f"            {values[interface.name]} => structured_data::serialization_steps::<{rust_interface_path(interface)}>(cx, object, serialized, for_storage),\n"
         )
@@ -98,13 +86,13 @@ pub(crate) mod serializable_objects {
 
     pub(crate) fn deserialization_steps(
         interface_name: u16,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         serialized: &mut SerializationReader,
     ) -> WebIdlResult<Value> {
         match interface_name {
 """
     )
-    for interface in rust_interfaces:
+    for interface in serializable:
         out.write(
             f"            {values[interface.name]} => structured_data::deserialization_steps::<{rust_interface_path(interface)}>(cx, serialized),\n"
         )
@@ -133,19 +121,6 @@ pub(crate) mod serializable_objects {
         matches!(interface_name, {" | ".join(str(values[name]) for name in IPC_ONLY_INTERFACES)})
             || serializable_interface_storage_identifier(interface_name).is_some()
     }}
-
-    pub(crate) fn serializable_steps(interface_name: u16) -> SerializableSteps {{
-        match interface_name {{
-"""
-    )
-    for name in CPP_INTERFACES_WITH_RUST_STEPS:
-        out.write(f"            {values[name]} => SerializableSteps::{name},\n")
-    for interface in rust_interfaces:
-        out.write(f"            {values[interface.name]} => SerializableSteps::Rust,\n")
-    out.write(
-        """            _ => unreachable!("the interface has serialization steps"),
-        }
-    }
-}
+}}
 """
     )

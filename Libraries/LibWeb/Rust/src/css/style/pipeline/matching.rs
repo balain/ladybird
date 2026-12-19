@@ -11,7 +11,7 @@ use super::super::component_matching::EntrySelector;
 use super::super::input_types::TransactionFactSide;
 use super::super::selector_evaluation::StructuralRead;
 use super::super::*;
-use super::bloom::{AncestorFilter, SiblingFilter};
+use super::bloom::{AncestorBits, AncestorFilter, SiblingFilter, SiblingKey};
 use super::extent_map::KeyHash;
 use super::projection::{ElementFacts, Projection, ProjectionEvaluator};
 use super::rules::{BucketSlots, BucketSource, Buckets, RuleIndex, ScopeGroupID, ScopeIndex};
@@ -37,10 +37,31 @@ pub(super) struct ElementMatch {
 }
 
 impl ElementMatch {
-    pub(super) fn styles(&self, index: &RuleIndex, target: super::PseudoElementTarget) -> bool {
+    /// What of the match decides a cascade, whichever tree the element is in: an entry reaches an element from one
+    /// of its encapsulation contexts, which stand at different depths.
+    pub(super) fn in_any_tree(&self) -> (u32, RuleID, Specificity, u32, u8, u32) {
+        (
+            self.entry,
+            self.rule,
+            self.specificity,
+            self.scope_proximity,
+            self.pseudo_kind,
+            self.context_depth,
+        )
+    }
+
+    pub(super) fn styles(&self, state: &RetainedState, index: &RuleIndex, target: super::PseudoElementTarget) -> bool {
+        use super::super::publication::pseudo_kind;
         self.pseudo_kind == target.kind
-            && (target.kind != super::super::publication::pseudo_kind::HIGHLIGHT
-                || index.entry_styles_custom_highlight(self.entry, target.highlight_name))
+            && match target.kind {
+                pseudo_kind::HIGHLIGHT => index.entry_styles_custom_highlight(self.entry, target.name),
+                kind if pseudo_kind::is_named_view_transition(kind) => index.entry_styles_view_transition(
+                    self.entry,
+                    target.name,
+                    state.view_transition_classes(target.name),
+                ),
+                _ => true,
+            }
     }
 
     /// Whether the entry styles a pseudo-element.
@@ -101,7 +122,7 @@ struct ElementKeys {
 fn element_bloom_of(facts: &ElementFacts, is_document_root: bool, folds_ids_and_classes: bool) -> u64 {
     match folds_ids_and_classes {
         true => u64::MAX,
-        false => facts.dispatch_bloom(is_document_root),
+        false => facts.dispatch_bloom(is_document_root) | super::bloom::namespace_bit(facts.namespace()),
     }
 }
 
@@ -125,10 +146,61 @@ impl MatchCounters {
     }
 }
 
+/// Which sheet segments supply a family of buckets. A group of shadow trees shares its own
+/// segments. Whether it draws on the author's document sheets as well can differ per tree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SheetSources {
+    Document,
+    Shadow {
+        group: Option<ScopeGroupID>,
+        non_author: bool,
+    },
+}
+
+/// The sources of the family matched last. Elements in the same scope draw from the same
+/// sheet segments for the entire pass.
+#[derive(Default)]
+struct FamilySources<'a> {
+    key: Option<(TreeScopeID, Family, SheetSources)>,
+    sources: SmallVec<[BucketSource<'a>; 4]>,
+    key_bits: u64,
+}
+
+/// The buckets reached by one element's dispatch keys that passed the subject and
+/// ancestor filters. The index and projection stay fixed during a matcher's lifetime.
+struct ReachedBuckets<'a> {
+    sheets: SheetSources,
+    family: Family,
+    facts: &'a ElementFacts,
+    is_document_root: bool,
+    buckets: SmallVec<[(BucketSlots<'a>, BucketSource<'a>); 4]>,
+    ancestors: Option<AncestorBits>,
+}
+
+impl ReachedBuckets<'_> {
+    fn applies(&self, sheets: SheetSources, reach: Reach<'_>, facts: &ElementFacts, is_document_root: bool) -> bool {
+        // These are all the inputs to Projection::for_each_dispatch_probe. The lists include
+        // the tag, id, classes, attributes, directionality, custom states and part names.
+        self.family == reach.family
+            && self.sheets == sheets
+            && self.is_document_root == is_document_root
+            && self.facts.lists_identity() == facts.lists_identity()
+            && self.facts.states() == facts.states()
+            && self.facts.heading_level() == facts.heading_level()
+            // The namespace adds to the subject filter. Equal ancestor bits
+            // also give identical answers to every ancestor probe.
+            && self.facts.namespace() == facts.namespace()
+            && self.ancestors.as_ref() == reach.filter.map(AncestorFilter::bits)
+    }
+}
+
 pub(super) struct Matcher<'a> {
     index: &'a RuleIndex,
     /// The buckets elements reach entries of `index` by: its own, or those of a part of it.
     buckets: &'a RuleIndex,
+    family_sources: FamilySources<'a>,
+    recent: Vec<ReachedBuckets<'a>>,
+    next_recent: usize,
     state: &'a RetainedState,
     evaluator: ProjectionEvaluator<'a>,
     projection: &'a Projection,
@@ -139,6 +211,7 @@ pub(super) struct Matcher<'a> {
     stamp: u32,
     /// The filter of the element asked for last, which its candidates ask for one after another.
     last_earlier_siblings: Option<(StyleNodeID, SiblingFilter)>,
+    last_previous_sibling: Option<(StyleNodeID, u32)>,
 
     pub(super) statistics: MatchCounters,
 }
@@ -169,6 +242,9 @@ impl<'a> Matcher<'a> {
         Self {
             index,
             buckets,
+            family_sources: FamilySources::default(),
+            recent: Vec::new(),
+            next_recent: 0,
             state,
             // NB: A matcher lives for one pass, over which the projection holds still, so its
             //     evaluator keeps the sibling positions and positional answers it finds for the
@@ -179,6 +255,7 @@ impl<'a> Matcher<'a> {
             offered_offset,
             stamp: 0,
             last_earlier_siblings: None,
+            last_previous_sibling: None,
 
             statistics: MatchCounters::default(),
         }
@@ -260,6 +337,43 @@ impl<'a> Matcher<'a> {
         filter
     }
 
+    /// One subject can reach several adjacent sibling selectors. Ask for the previous
+    /// element's dispatch bits once for all of them. Missing facts cannot reject a match.
+    fn previous_sibling_bits(&mut self, node: StyleNodeID) -> u32 {
+        if let Some((last, bits)) = self.last_previous_sibling
+            && node == last
+        {
+            return bits;
+        }
+        let bits = self.projection.previous_element_sibling(node).map_or(0, |previous| {
+            self.projection.facts(previous).map_or(u32::MAX, |facts| {
+                SiblingKey::previous_bits(element_bloom_of(
+                    facts,
+                    false,
+                    self.state.document_matching().fold_ids_and_classes,
+                ))
+            })
+        });
+        self.last_previous_sibling = Some((node, bits));
+        bits
+    }
+
+    fn rejected_by_siblings(&mut self, node: StyleNodeID, key: SiblingKey) -> bool {
+        let read = match key {
+            SiblingKey::Earlier(hash) if !self.earlier_siblings(node).might_contain(hash) => {
+                StructuralRead::EarlierSiblings
+            }
+            SiblingKey::Previous(bits) if bits & !self.previous_sibling_bits(node) != 0 => {
+                StructuralRead::PreviousSibling
+            }
+            _ => return false,
+        };
+        // Changing the preceding elements can make the selector match.
+        self.projection
+            .note_structural_read(TransactionFactSide::After, node, read);
+        true
+    }
+
     /// Whether `node`, with `facts`, matches the entry, outside the buckets and the ancestor filter.
     /// An entry whose rule does not decide in the element's own tree matches nothing.
     pub(super) fn matches_entry(&mut self, node: StyleNodeID, entry: u32) -> Result<bool, Incomplete> {
@@ -280,11 +394,9 @@ impl<'a> Matcher<'a> {
         // An element is rejected on the keys of its earlier siblings as a candidate of the buckets is.
         let selector = self.index.entry_selector_of_view(entry, indexed);
         if !indexed.scoped()
-            && let Some(key) = super::bloom::earlier_sibling_key(selector.selector)
-            && !self.earlier_siblings(node).might_contain(key)
+            && let Some(key) = SiblingKey::required_left_of(selector.selector)
+            && self.rejected_by_siblings(node, key)
         {
-            self.projection
-                .note_structural_read(TransactionFactSide::After, node, StructuralRead::EarlierSiblings);
             return Ok(false);
         }
         self.enter_scope(scope, None);
@@ -332,8 +444,8 @@ impl<'a> Matcher<'a> {
 
     /// Whether the rules of trees other than the element's own can match it: it hosts a shadow
     /// tree, is slotted, or is a part exposed outside its tree.
-    pub(super) fn is_reached_from_other_trees(&self, node: StyleNodeID) -> bool {
-        self.projection.is_reached_from_other_trees(node)
+    pub(super) fn is_reached_from_other_trees(&self, node: StyleNodeID, facts: &ElementFacts) -> bool {
+        self.projection.is_reached_from_other_trees(node, facts)
     }
 
     /// Append the element's matches among the entries of the trees other than its own that reach
@@ -345,23 +457,18 @@ impl<'a> Matcher<'a> {
     fn match_other_trees(
         &mut self,
         node: StyleNodeID,
+        scope: TreeScopeID,
         facts: &ElementFacts,
         revalidation: bool,
         out: &mut Vec<ElementMatch>,
     ) -> Result<(), Incomplete> {
-        if !self.is_reached_from_other_trees(node) {
-            return Ok(());
-        }
         let state = self.state;
-        let scope = self.projection.tree_scope(node);
         let inner_scope = self
             .projection
             .shadow_root_of(node)
             .and_then(|shadow_root| state.scope_by_root.get(shadow_root))
             .filter(|&inner| inner != scope);
-        if let Some(inner_scope) = inner_scope
-            && !revalidation
-        {
+        if let Some(inner_scope) = inner_scope {
             let reach = Reach {
                 scope: inner_scope,
                 family: Family::Host,
@@ -414,7 +521,8 @@ impl<'a> Matcher<'a> {
         out: &mut Vec<ElementMatch>,
     ) -> Result<(), Incomplete> {
         let start = out.len();
-        let scope = self.projection.tree_scope(node);
+        let scope = facts.tree_scope();
+        debug_assert_eq!(scope, self.projection.tree_scope(node));
         let reach = Reach {
             scope,
             family,
@@ -422,21 +530,22 @@ impl<'a> Matcher<'a> {
             filter: Some(filter),
             part_exposure: None,
         };
-        let result = self
-            .match_family(reach, node, facts, out)
-            .and_then(|()| self.match_other_trees(node, facts, family == Family::OwnRevalidation, out));
+        let other_trees = self.is_reached_from_other_trees(node, facts);
+        let mut result = self.match_family(reach, node, facts, out);
+        if result.is_ok() && other_trees {
+            result = self.match_other_trees(node, scope, facts, family == Family::OwnRevalidation, out);
+        }
         if result.is_err() {
             out.truncate(start);
         }
         result?;
         let slice = &mut out[start..];
-        if slice.len() > 1 {
-            if !self.is_reached_from_other_trees(node) {
-                if !slice.is_sorted_by_key(|matched| matched.entry) {
-                    slice.sort_unstable_by_key(|matched| matched.entry);
-                }
-            } else {
+        // A strictly increasing run is already in index order and has no duplicates.
+        if !slice.is_sorted_by(|left, right| left.entry < right.entry) {
+            if other_trees {
                 slice.sort_unstable_by_key(|matched| (matched.entry, matched.scope));
+            } else {
+                slice.sort_unstable_by_key(|matched| matched.entry);
             }
             // An entry of the document's sheets can reach an element from more than one tree. One of a
             // group of shadow trees decides from each tree of the group that reaches the element.
@@ -452,6 +561,60 @@ impl<'a> Matcher<'a> {
         Ok(())
     }
 
+    fn gather_sources(&mut self, scope: TreeScopeID, family: Family) -> SheetSources {
+        let index = self.buckets;
+        let held = &mut self.family_sources;
+        if let Some((previous_scope, previous_family, sheets)) = held.key
+            && previous_scope == scope
+            && previous_family == family
+        {
+            return sheets;
+        }
+        // https://drafts.csswg.org/css-scoping-1/#shadow-cascading
+        // NB: A shadow tree decides with the document's user agent and user sheets, and with its
+        //     author sheets as well where it is built from the document's styles. Those sheets
+        //     do not name the host of such a tree.
+        let sheets = match scope {
+            TreeScopeID::DOCUMENT => SheetSources::Document,
+            _ => SheetSources::Shadow {
+                group: index.group_of(scope),
+                non_author: family == Family::Host || !self.state.rules.scope_uses_document_sheets(scope),
+            },
+        };
+        if let Some((_, previous_family, previous_sheets)) = held.key.replace((scope, family, sheets))
+            && previous_family == family
+            && previous_sheets == sheets
+        {
+            return sheets;
+        }
+        held.sources.clear();
+        held.key_bits = 0;
+        let mut add_source = |source: BucketSource<'a>| {
+            let bits = source.buckets.family(family).key_bits();
+            if bits != 0 {
+                held.sources.push(source);
+                held.key_bits |= bits;
+            }
+        };
+        match sheets {
+            SheetSources::Document => index
+                .bucket_sources(ScopeGroupID::DOCUMENT, false)
+                .for_each(&mut add_source),
+            SheetSources::Shadow { group, non_author } => {
+                if let Some(group) = group {
+                    index.bucket_sources(group, false).for_each(&mut add_source);
+                }
+                index
+                    .bucket_sources(ScopeGroupID::DOCUMENT, non_author)
+                    .for_each(&mut add_source);
+            }
+        }
+        if let Some(source) = index.user_agent_buckets() {
+            add_source(source);
+        }
+        sheets
+    }
+
     /// Append the element's matches among the entries of one bucket family of `scope` to `out`:
     /// those of the scope's own sheets, and of the document's sheets that decide in it.
     fn match_family(
@@ -462,25 +625,22 @@ impl<'a> Matcher<'a> {
         out: &mut Vec<ElementMatch>,
     ) -> Result<(), Incomplete> {
         let (scope, family) = (reach.scope, reach.family);
-        let index = self.buckets;
-        // https://drafts.csswg.org/css-scoping-1/#shadow-cascading
-        // NB: A shadow tree decides with the document's user agent and user sheets, and with its
-        //     author sheets as well where it is built from the document's styles.
-        let mut sources: SmallVec<[BucketSource<'_>; 8]> = SmallVec::new();
-        match scope {
-            TreeScopeID::DOCUMENT => sources.extend(index.bucket_sources(ScopeGroupID::DOCUMENT, false)),
-            _ => {
-                if let Some(group) = index.group_of(scope) {
-                    sources.extend(index.bucket_sources(group, false));
-                }
-                // NB: A tree built from the document's styles stands in for what they were written for, whose host they do
-                //     not name.
-                let non_author = family == Family::Host || !self.state.rules.scope_uses_document_sheets(scope);
-                sources.extend(index.bucket_sources(ScopeGroupID::DOCUMENT, non_author));
-            }
+        let sheets = self.gather_sources(scope, family);
+        let projection = self.projection;
+        let is_document_root = projection.parent(node).is_none();
+        // OPTIMIZATION: The element already summarizes every key for_each_dispatch_probe will visit.
+        let reachable = self.family_sources.key_bits & facts.dispatch_bloom(is_document_root);
+        if reachable == 0 {
+            return Ok(());
         }
-        sources.extend(index.user_agent_buckets());
-        if sources.is_empty() {
+        // Skip preparing the matcher altogether if every bucket failed a
+        // filter. For the others, still test siblings and selectors and record
+        // the dependencies of matching this element in its own tree.
+        let recent = self
+            .recent
+            .iter()
+            .position(|held| held.applies(sheets, reach, facts, is_document_root));
+        if recent.is_some_and(|i| self.recent[i].buckets.is_empty()) {
             return Ok(());
         }
         // NB: An entry is offered once for each tree that reaches the element: the shadow trees of
@@ -491,8 +651,6 @@ impl<'a> Matcher<'a> {
             self.stamp = 1;
         }
         self.enter_scope(scope, reach.part_exposure);
-        let projection = self.projection;
-        let is_document_root = projection.parent(node).is_none();
         let keys = ElementKeys {
             bloom: element_bloom_of(
                 facts,
@@ -502,45 +660,68 @@ impl<'a> Matcher<'a> {
             // NB: A tag that is its own ASCII-lowercase form has no folding of its own.
             tag_is_lowercase: facts.folded_tag().is_none(),
         };
-        // NB: Each source is asked for the same keys, which are read from the element and hashed once.
-        let mut combined_bucket_bits: u64 = 0;
-        for source in &sources {
-            combined_bucket_bits |= source.buckets.family(family).key_bits();
-        }
-        if combined_bucket_bits == 0 {
+        let scope_group = self.index.group_of(scope);
+        if let Some(i) = recent {
+            for j in 0..self.recent[i].buckets.len() {
+                let (bucket, source) = self.recent[i].buckets[j].clone();
+                self.offer_all(bucket, source, node, reach, scope_group, keys, out)?;
+            }
             return Ok(());
         }
+        // NB: Each source is asked for the same keys, which are read from the element and hashed once.
         let mut probes: SmallVec<[(DispatchKey, KeyHash, u64); 16]> = SmallVec::new();
-        let mut probe_bits: u64 = 0;
         projection.for_each_dispatch_probe(facts, is_document_root, |key, _| {
             let bit = crate::css::style::index::dispatch_bloom_bit(key);
-            if combined_bucket_bits & bit != 0 {
-                probe_bits |= bit;
+            if reachable & bit != 0 {
                 probes.push((key, Buckets::hash_of(&key), bit));
             }
         });
-        if probe_bits == 0 {
-            return Ok(());
-        }
-        let scope_group = self.index.group_of(scope);
-        for source in sources {
+        let mut reached = SmallVec::new();
+        let mut fits = true;
+        for i in 0..self.family_sources.sources.len() {
+            let source = self.family_sources.sources[i];
             let buckets = source.buckets.family(family);
             let bucket_bits = buckets.key_bits();
-            if bucket_bits & probe_bits == 0 {
+            if bucket_bits & reachable == 0 {
                 continue;
             }
             for (key, hash, bit) in &probes {
                 if bucket_bits & *bit != 0
                     && let Some(bucket) = buckets.get_hashed(key, *hash)
+                    && self.offer_all(bucket.clone(), source, node, reach, scope_group, keys, out)?
                 {
-                    self.offer_all(bucket, source, node, reach, scope_group, keys, out)?;
+                    if reached.len() < reached.inline_size() {
+                        reached.push((bucket, source));
+                    } else {
+                        fits = false;
+                    }
                 }
+            }
+        }
+        // Bound both the number of elements and the storage for any one element.
+        if fits && let Some(held) = projection.facts(node).filter(|held| std::ptr::eq(*held, facts)) {
+            const CAPACITY: usize = 8;
+            let selection = ReachedBuckets {
+                sheets,
+                family,
+                facts: held,
+                is_document_root,
+                buckets: reached,
+                ancestors: reach.filter.map(|filter| *filter.bits()),
+            };
+            if self.recent.len() < CAPACITY {
+                self.recent.push(selection);
+            } else {
+                self.recent[self.next_recent] = selection;
+                self.next_recent = (self.next_recent + 1) % CAPACITY;
             }
         }
         Ok(())
     }
 
     /// Offer the entries of `bucket` to the element, as `reach` reaches it.
+    /// Return whether any entry survived the two filters. Sibling and selector
+    /// checks still depend on this particular element, so repeat those on reuse.
     #[allow(clippy::too_many_arguments)]
     fn offer_all(
         &mut self,
@@ -551,7 +732,7 @@ impl<'a> Matcher<'a> {
         scope_group: Option<ScopeGroupID>,
         keys: ElementKeys,
         out: &mut Vec<ElementMatch>,
-    ) -> Result<(), Incomplete> {
+    ) -> Result<bool, Incomplete> {
         let Reach {
             scope,
             family: _,
@@ -561,12 +742,13 @@ impl<'a> Matcher<'a> {
         } = reach;
         let dead_in = source.binding_with_dead_entries();
         let missing_bloom = !keys.bloom;
+        let mut reached = false;
         let mut candidates: u64 = 0;
         let mut bloom_rejections: u64 = 0;
         for bucket_entry in bucket {
             candidates += 1;
-            // The subject compound's ids and classes, which the element's bits tell it lacks, first, as
-            // they reject most candidates a bucket of one of its keys holds.
+            // Check the subject first. Its keys and namespace reject most of the candidates
+            // in a bucket the element reached by just one of its keys.
             if bucket_entry.subject_bloom() & missing_bloom != 0 {
                 bloom_rejections += 1;
                 continue;
@@ -575,6 +757,7 @@ impl<'a> Matcher<'a> {
                 bloom_rejections += 1;
                 continue;
             }
+            reached = true;
             let entry = source.first + bucket_entry.entry();
             if dead_in.is_some_and(|bound| bound.is_dead(entry)) {
                 continue;
@@ -593,12 +776,8 @@ impl<'a> Matcher<'a> {
             // ancestors.
             if filter.is_some()
                 && let Some(key) = bucket_entry.sibling_key()
-                && !self.earlier_siblings(node).might_contain(key)
+                && self.rejected_by_siblings(node, key)
             {
-                // NB: What the element's earlier siblings carry rejected it, which an element arriving among them
-                //     can move.
-                self.projection
-                    .note_structural_read(TransactionFactSide::After, node, StructuralRead::EarlierSiblings);
                 bloom_rejections += 1;
                 continue;
             }
@@ -672,7 +851,7 @@ impl<'a> Matcher<'a> {
         }
         self.statistics.candidates += candidates;
         self.statistics.bloom_rejections += bloom_rejections;
-        Ok(())
+        Ok(reached)
     }
 }
 

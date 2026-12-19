@@ -12,6 +12,7 @@ use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::call_function_object;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::native_function::{NativeFunction, raw_native};
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
@@ -35,7 +36,7 @@ define_object_class!(AsyncIteratorPrototype, extends: [Object], methods: {
 
 impl AsyncIteratorPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<AsyncIteratorPrototype> {
-        realm.create_object(vm, |_| AsyncIteratorPrototype {
+        realm.create_prototype_object(vm, |_| AsyncIteratorPrototype {
             base: Object::new_with_prototype(
                 vm,
                 Self::CLASS,
@@ -81,7 +82,7 @@ impl AsyncIteratorPrototype {
 
         // 3. Let return be Completion(GetMethod(obj, "return")).
         // 4. IfAbruptRejectPromise(return, promiseCapability).
-        let return_method = try_or_reject!(vm, promise_capability, object.get_method(vm, &vm.names.return_));
+        let return_method = try_or_reject!(vm, promise_capability, object.get_method(vm, &NAMES.return_));
 
         match return_method {
             // 5. If return is undefined, then

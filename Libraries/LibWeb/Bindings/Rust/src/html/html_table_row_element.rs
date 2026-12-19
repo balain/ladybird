@@ -9,38 +9,37 @@
 
 use libweb_rust::dom::bindings::{self as dom_bindings, CollectionFilter, TableIndex};
 
-use crate::bindings::conversions::CppInterface;
+use crate::bindings::WebIdlResult;
 use crate::bindings::dom_node::{DomNode, kept_collection};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::interface::Ref;
+use crate::bindings::world::BrandedCallContext;
+use crate::dom::html_collection::HTMLCollection;
 use crate::html::html_table_element::{node_or_exception, table_exception};
 
 /// https://html.spec.whatwg.org/multipage/tables.html#dom-tr-rowindex
-pub(crate) fn row_index(this: &DomNode, _: &mut CallContext) -> WebIdlResult<i32> {
-    // SAFETY: The node is a live tr element, and the bindings run on the main thread.
-    Ok(unsafe { dom_bindings::table_index(this.cell(), TableIndex::RowIndex) })
+pub(crate) fn row_index(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
+    Ok(dom_bindings::table_index(cx, this.cell(), TableIndex::RowIndex))
 }
 
 /// https://html.spec.whatwg.org/multipage/tables.html#dom-tr-sectionrowindex
-pub(crate) fn section_row_index(this: &DomNode, _: &mut CallContext) -> WebIdlResult<i32> {
-    // SAFETY: The node is a live tr element, and the bindings run on the main thread.
-    Ok(unsafe { dom_bindings::table_index(this.cell(), TableIndex::SectionRowIndex) })
+pub(crate) fn section_row_index(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
+    Ok(dom_bindings::table_index(cx, this.cell(), TableIndex::SectionRowIndex))
 }
 
 /// https://html.spec.whatwg.org/multipage/tables.html#dom-tr-cells
-pub(crate) fn cells(this: &DomNode, cx: &mut CallContext) -> WebIdlResult<CppInterface> {
+pub(crate) fn cells(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<HTMLCollection>> {
     // The cells attribute must return an HTMLCollection rooted at this tr element, whose filter matches only td and th
     // elements that are children of the tr element.
     Ok(kept_collection(this, cx, CollectionFilter::CellElements))
 }
 
 /// https://html.spec.whatwg.org/multipage/tables.html#dom-tr-insertcell
-pub(crate) fn insert_cell(this: &DomNode, _: &mut CallContext, index: i32) -> WebIdlResult<DomNode> {
-    // SAFETY: The node is a live tr element, and the bindings run on the main thread.
-    node_or_exception(unsafe { dom_bindings::insert_cell(this.cell(), index) })
+pub(crate) fn insert_cell(this: &DomNode, cx: &BrandedCallContext<'_>, index: i32) -> WebIdlResult<DomNode> {
+    // SAFETY: The node is wrapped before anything calls into C++.
+    node_or_exception(unsafe { dom_bindings::insert_cell(cx, this.cell(), index) })
 }
 
 /// https://html.spec.whatwg.org/multipage/tables.html#dom-tr-deletecell
-pub(crate) fn delete_cell(this: &DomNode, _: &mut CallContext, index: i32) -> WebIdlResult<()> {
-    // SAFETY: The node is a live tr element, and the bindings run on the main thread.
-    unsafe { dom_bindings::delete_cell(this.cell(), index) }.map_err(table_exception)
+pub(crate) fn delete_cell(this: &DomNode, cx: &BrandedCallContext<'_>, index: i32) -> WebIdlResult<()> {
+    dom_bindings::delete_cell(cx, this.cell(), index).map_err(table_exception)
 }

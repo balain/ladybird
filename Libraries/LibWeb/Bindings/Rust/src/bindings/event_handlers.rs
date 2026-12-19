@@ -11,17 +11,19 @@
 //! event_handler_getter() and event_handler_setter() for its number in the table, which the compiler specializes for
 //! the attribute. The C++ bindings define the attribute on its interface prototype object, or on the global object for
 //! a global interface, through web_rust_define_event_handler_attribute(), at its place among the members of the
-//! interface. The event handlers themselves stay in the event handler map of the C++ EventTarget, and
-//! dom::event_handlers compiles those whose value is uncompiled.
+//! interface. The event handlers themselves are in the event handler maps that libweb_rust keeps for the event target,
+//! and dom::event_handlers compiles those whose value is uncompiled. Script of a wrapper world other than the main one gets
+//! and sets the event handlers of its own world, see dom::event_handlers.
 
+use crate::bindings::world::on_main_thread;
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, Ordering};
 
-use ak::Utf16FlyString;
-use libjs_rust::api::{JSHostClass, RawNativeFunctionPointer, ThrowCompletionOr, Value, Vm};
+use libjs_rust::api::{Gc, JSHostClass, Object, RawNativeFunctionPointer, Realm, ThrowCompletionOr, Value, Vm};
 use libweb_rust::dom::node_class::NodeClassId;
 
+use crate::bindings::callback::event_handler_value;
 use crate::bindings::dom_event_target::{
     this_event_target_of_host_class, this_global_scope, this_window, window_of_this_value,
 };
@@ -29,30 +31,11 @@ use crate::bindings::dom_node::this_node;
 use crate::bindings::generated::event_handler_attributes::{
     EVENT_HANDLER_ATTRIBUTE_ACCESSORS, EVENT_HANDLER_ATTRIBUTES,
 };
-use crate::bindings::interface::{SecurityCheckType, define_attribute, entry_point_arguments};
-use crate::dom::event_handlers::{UncompiledEventHandler, event_handler_idl_attribute_value};
-
-unsafe extern "C" {
-    /// Steps 1 to 3 of the getter of the event handler IDL attribute, up to getting the current value of the event
-    /// handler whose name is the interned string whose raw word is `event_type`, of the event target that `owner` gives
-    /// for the object: the callback, a WebIDL::CallbackType, or null. Writes an event handler whose value is uncompiled
-    /// to `uncompiled_handler`, and returns null.
-    fn web_html_event_handler_attribute(
-        object: *mut c_void,
-        event_type: usize,
-        owner: EventHandlerOwner,
-        uncompiled_handler: *mut UncompiledEventHandler,
-    ) -> *mut c_void;
-
-    /// Sets the event handler whose name is the interned string whose raw word is `event_type`, of the event target
-    /// that `owner` gives for the object, to the value converted to an EventHandler, given as its object, or null.
-    fn web_html_set_event_handler_attribute(
-        object: *mut c_void,
-        event_type: usize,
-        owner: EventHandlerOwner,
-        value: *mut c_void,
-    );
-}
+use crate::bindings::interface::{SecurityCheckType, define_attribute};
+use crate::dom::event_handlers::{event_handler_idl_attribute_value, other_world_of_running_script};
+use crate::html::dedicated_worker_global_scope::enable_internal_port;
+use libweb_rust::dom::event_handlers;
+use libweb_rust::dom::event_target::EventTargetCell;
 
 /// The objects that an event handler IDL attribute is on, as its getter and setter check the this value.
 #[derive(Clone, Copy)]
@@ -69,18 +52,27 @@ pub(crate) enum EventHandlerReceiver {
 
 /// The event target whose event handler an attribute gets and sets, given the object that the attribute is on.
 #[derive(Clone, Copy)]
-#[repr(u8)]
 pub(crate) enum EventHandlerOwner {
     /// The object itself.
-    Object = 0,
+    Object,
     /// The object, an HTMLElement, unless it is a body or frameset element and the event handler is one of the
     /// Window-reflecting body element event handler set, whose owner is the Window of its node document.
-    HTMLElement = 1,
+    HTMLElement,
     /// The Window of the node document of the object, a body or frameset element.
-    BodyOrFrameSet = 2,
+    BodyOrFrameSet,
     /// The object, a DedicatedWorkerGlobalScope, whose onmessage setter also enables the port message queue of its
     /// inside port.
-    DedicatedWorkerGlobalScopeMessage = 3,
+    DedicatedWorkerGlobalScopeMessage,
+}
+
+impl EventHandlerOwner {
+    const fn of_event_target(self) -> event_handlers::EventHandlerOwner {
+        match self {
+            Self::Object | Self::DedicatedWorkerGlobalScopeMessage => event_handlers::EventHandlerOwner::Object,
+            Self::HTMLElement => event_handlers::EventHandlerOwner::HTMLElement,
+            Self::BodyOrFrameSet => event_handlers::EventHandlerOwner::BodyOrFrameSet,
+        }
+    }
 }
 
 /// An event handler IDL attribute of an interface implemented in C++.
@@ -130,8 +122,8 @@ macro_rules! event_handler_attributes {
             &[$($attribute),*];
 
         pub(crate) static EVENT_HANDLER_ATTRIBUTE_ACCESSORS: &[[libjs_rust::api::RawNativeFunctionPointer; 2]] = &[$([
-            libjs_rust::api::raw_native!(crate::bindings::event_handlers::event_handler_getter::<$number>),
-            libjs_rust::api::raw_native!(crate::bindings::event_handlers::event_handler_setter::<$number>),
+            crate::bindings::world_boundary::web_native!(crate::bindings::event_handlers::event_handler_getter::<$number>),
+            crate::bindings::world_boundary::web_native!(crate::bindings::event_handlers::event_handler_setter::<$number>),
         ]),*];
 
         const _: () = {
@@ -146,11 +138,6 @@ macro_rules! event_handler_attributes {
 }
 pub(crate) use event_handler_attributes;
 
-/// The raw words of the interned event types that are not short strings, by the numbers of the attributes, which
-/// web_rust_define_event_handler_attribute() interns before it defines the attribute.
-static INTERNED_EVENT_TYPES: [AtomicUsize; EVENT_HANDLER_ATTRIBUTES.len()] =
-    [const { AtomicUsize::new(0) }; EVENT_HANDLER_ATTRIBUTES.len()];
-
 /// The wrapper host classes by the numbers of the attributes whose receiver is EventHandlerReceiver::Object, which
 /// web_rust_define_event_handler_attribute() records before it defines the attribute.
 static HOST_CLASSES: [AtomicPtr<JSHostClass>; EVENT_HANDLER_ATTRIBUTES.len()] =
@@ -159,13 +146,10 @@ static HOST_CLASSES: [AtomicPtr<JSHostClass>; EVENT_HANDLER_ATTRIBUTES.len()] =
 /// The raw word of the interned event type of the attribute of the number.
 #[inline(always)]
 fn event_type<const NUMBER: usize>() -> usize {
-    match const { ak::utf16_short_string_raw(EVENT_HANDLER_ATTRIBUTES[NUMBER].event_type) } {
-        Some(raw) => raw,
-        None => {
-            let raw = INTERNED_EVENT_TYPES[NUMBER].load(Ordering::Relaxed);
-            debug_assert_ne!(raw, 0, "the event type is interned before the attribute is defined");
-            raw
-        }
+    // NB: Every event type is a short string or a static string, so its interned string is a constant.
+    const {
+        ak::utf16_constant_fly_string_raw(EVENT_HANDLER_ATTRIBUTES[NUMBER].event_type)
+            .expect("the event type is in a list of static fly strings")
     }
 }
 
@@ -208,13 +192,19 @@ pub(crate) fn event_handler_getter<const NUMBER: usize>(vm: &Vm) -> ThrowComplet
     // NB: The C++ bindings throw for a this value of another interface even where the attribute is
     //     [LegacyLenientThis], which the getter does too.
     let object = this_object::<NUMBER>(vm, SecurityCheckType::Getter)?;
-    let owner = const { EVENT_HANDLER_ATTRIBUTES[NUMBER].owner };
-    let mut uncompiled_handler = UncompiledEventHandler::none();
-    // SAFETY: The object is live, the event type is interned for as long as the program runs, and the out parameter
-    //         outlives the call.
-    let callback =
-        unsafe { web_html_event_handler_attribute(object, event_type::<NUMBER>(), owner, &raw mut uncompiled_handler) };
-    Ok(event_handler_idl_attribute_value(vm, callback, &uncompiled_handler))
+    let owner = const { EVENT_HANDLER_ATTRIBUTES[NUMBER].owner.of_event_target() };
+    let world = other_world_of_running_script(vm);
+    // SAFETY: The object and the world are live, and the event type is interned for as long as the program runs.
+    let value = unsafe {
+        event_handlers::event_handler_attribute(
+            on_main_thread(vm),
+            &*object.cast::<EventTargetCell>(),
+            event_type::<NUMBER>(),
+            owner,
+            world,
+        )
+    };
+    Ok(event_handler_idl_attribute_value(vm, value))
 }
 
 /// The setter of the event handler IDL attribute of the number.
@@ -246,52 +236,47 @@ pub(crate) fn event_handler_setter<const NUMBER: usize>(vm: &Vm) -> ThrowComplet
         }
     };
     let owner = const { EVENT_HANDLER_ATTRIBUTES[NUMBER].owner };
-    // NB: EventHandler is [LegacyTreatNonObjectAsNull], so a value that is not an object sets the handler to null.
-    let value = if value.is_object() {
-        value.as_object().as_ptr().cast()
-    } else {
-        core::ptr::null_mut()
-    };
-    // SAFETY: The object and the value are live, and the event type is interned for as long as the program runs.
-    unsafe { web_html_set_event_handler_attribute(object, event_type::<NUMBER>(), owner, value) };
+    let value = NonNull::new(event_handler_value(vm, value));
+    let world = other_world_of_running_script(vm);
+    // SAFETY: The object, the world and the value are live, and the event type is interned for as long as the program
+    //         runs.
+    unsafe {
+        event_handlers::set_event_handler_attribute_of(
+            on_main_thread(vm),
+            &*object.cast::<EventTargetCell>(),
+            event_type::<NUMBER>(),
+            owner.of_event_target(),
+            world,
+            value,
+        );
+    }
+    if matches!(owner, EventHandlerOwner::DedicatedWorkerGlobalScopeMessage) && world.is_none() {
+        // https://html.spec.whatwg.org/multipage/workers.html#dom-dedicatedworkerglobalscope-postmessage
+        // NOTE: This onmessage attribute setter implicitly sets worker's underlying MessagePort's onmessage attribute, so this
+        //       spec behavior also applies here:
+        // https://html.spec.whatwg.org/multipage/web-messaging.html#message-ports:handler-messageeventtarget-onmessage
+        // The first time a MessagePort object's onmessage IDL attribute is set, the port's port message queue must be enabled,
+        // as if the start() method had been called.
+        // NB: A worker has no wrapper world other than the main one.
+        enable_internal_port(vm, object);
+    }
     Ok(Value::UNDEFINED)
 }
 
 /// Defines the event handler IDL attribute of the number on an interface prototype object, or on the global object
-/// for Window, as the C++ bindings of its interface would define the attribute.
-///
-/// # Safety
-///
-/// The pointers must be the VM, a realm and the interface prototype object or the global object of the realm, the
-/// number that of an event handler IDL attribute of the interface, and the host class the wrapper host class of the
-/// interface, which lives for as long as the program runs, where the attribute's receiver is
+/// for Window, given the wrapper host class of the interface where the attribute's receiver is
 /// EventHandlerReceiver::Object.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_define_event_handler_attribute(
-    vm: *mut c_void,
-    realm: *mut c_void,
-    object: *mut c_void,
+pub(crate) fn define_event_handler_attribute(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    object: Gc<Object>,
     number: usize,
-    host_class: *const JSHostClass,
+    host_class: Option<&'static JSHostClass>,
 ) {
-    // SAFETY: The caller passes live pointers.
-    let (vm, realm, object) = unsafe { entry_point_arguments(vm, realm, object) };
     let attribute = &EVENT_HANDLER_ATTRIBUTES[number];
     if let EventHandlerReceiver::Object = attribute.receiver {
-        debug_assert!(
-            !host_class.is_null(),
-            "the C++ bindings pass the host class of the interface"
-        );
-        HOST_CLASSES[number].store(host_class.cast_mut(), Ordering::Relaxed);
-    }
-    if ak::utf16_short_string_raw(attribute.event_type).is_none() {
-        let interned = &INTERNED_EVENT_TYPES[number];
-        if interned.load(Ordering::Relaxed) == 0 {
-            // NB: The interned string lives for as long as the program does, as its raw word is never released.
-            let event_type = Utf16FlyString::from_utf8(attribute.event_type);
-            interned.store(event_type.raw_identity(), Ordering::Relaxed);
-            core::mem::forget(event_type);
-        }
+        let host_class = host_class.expect("the bindings pass the host class of the interface");
+        HOST_CLASSES[number].store(core::ptr::from_ref(host_class).cast_mut(), Ordering::Relaxed);
     }
     let [getter, setter]: [RawNativeFunctionPointer; 2] = EVENT_HANDLER_ATTRIBUTE_ACCESSORS[number];
     define_attribute(vm, realm, object, attribute.name, getter, setter);

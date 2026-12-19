@@ -7,17 +7,17 @@ interface SVGTextContentElement : SVGGraphicsElement {
     const unsigned short LENGTHADJUST_SPACING = 1;
     const unsigned short LENGTHADJUST_SPACINGANDGLYPHS = 2;
 
-    [SameObject, ImplementedIn=Rust, CppGetter] readonly attribute SVGAnimatedLength textLength;
-    [SameObject, ImplementedIn=Rust, CppGetter] readonly attribute SVGAnimatedEnumeration lengthAdjust;
+    [ImplementedIn=Rust] readonly attribute SVGAnimatedLength textLength;
+    [ImplementedIn=Rust] readonly attribute SVGAnimatedEnumeration lengthAdjust;
 
-    long getNumberOfChars();
-    float getComputedTextLength();
-    float getSubStringLength(unsigned long charnum, unsigned long nchars);
-    DOMPoint getStartPositionOfChar(unsigned long charnum);
-    DOMPoint getEndPositionOfChar(unsigned long charnum);
-    DOMRect getExtentOfChar(unsigned long charnum);
+    [ImplementedIn=Rust] long getNumberOfChars();
+    [ImplementedIn=Rust] float getComputedTextLength();
+    [ImplementedIn=Rust] float getSubStringLength(unsigned long charnum, unsigned long nchars);
+    [ImplementedIn=Rust] DOMPoint getStartPositionOfChar(unsigned long charnum);
+    [ImplementedIn=Rust] DOMPoint getEndPositionOfChar(unsigned long charnum);
+    [ImplementedIn=Rust] DOMRect getExtentOfChar(unsigned long charnum);
     [FIXME] float getRotationOfChar(unsigned long charnum);
-    long getCharNumAtPosition(optional DOMPointInit point = {});
+    [ImplementedIn=Rust] long getCharNumAtPosition(optional DOMPointInit point = {});
     [FIXME] undefined selectSubString(unsigned long charnum, unsigned long nchars);
 
 };

@@ -22,7 +22,7 @@ use crate::RuntimeInfo;
 use crate::asm::x86_64::{Assembler, BitwiseOp, BranchGroups, Cond, Precision, VexOperand};
 use crate::asm::{Address, Fpr, Gpr, Label, Width};
 use crate::convention::{self, Register};
-use crate::ir::{BlockId, FloatCondition, Func, IntCondition, NONE, Op, Type, Value};
+use crate::ir::{BlockId, FloatCondition, Func, IntCondition, Op, Type, Value};
 use crate::regalloc::{Allocation, Location, Move, NO_REGISTER, NO_SLOT};
 use libwasm_module::abi::{ExecutionContext, InstanceData};
 use std::mem::offset_of;
@@ -813,8 +813,8 @@ pub fn generate(
     allocation: &Allocation,
     runtime: &RuntimeInfo,
     stack_limit: u64,
+    _options: &crate::Options,
     memory: &mut crate::CodeMemory,
 ) -> Result<Generated, crate::CompileFailure> {
-    let _ = NONE;
     CodeGenerator::new(func, allocation, runtime, stack_limit, memory).generate()
 }

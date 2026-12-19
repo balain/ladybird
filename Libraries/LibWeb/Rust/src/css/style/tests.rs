@@ -174,6 +174,7 @@ fn wrapping_existing_children_recomputes_depth_from_the_arriving_parent() {
     engine.record_tree_delta(nodes[2], None, Some(relations(Some(raw[0]), Some(raw[1]), None)));
     engine.record_tree_delta(nodes[3], None, Some(relations(Some(raw[1]), None, None)));
     discard_transaction(&mut engine);
+    engine.tree.take_depth_recompute_visits();
 
     let mut wrapper_raw = [0_u32; 1];
     engine.allocate_style_nodes(&mut wrapper_raw);
@@ -191,6 +192,8 @@ fn wrapping_existing_children_recomputes_depth_from_the_arriving_parent() {
     engine.record_tree_delta(wrapper, None, Some(relations(Some(raw[0]), None, None)));
     engine.settle_tree_at_barrier();
 
+    assert_eq!(engine.tree.take_depth_recompute_visits(), 4);
+    assert_eq!(engine.retained.deepest_element_depth(), 3);
     assert_eq!(engine.element_depth(wrapper), 1);
     assert_eq!(engine.element_depth(nodes[1]), 2);
     assert_eq!(engine.element_depth(nodes[2]), 2);
@@ -610,11 +613,8 @@ fn a_departed_node_routes_from_retained_facts_without_being_published() {
     );
     engine.record_tree_delta(nodes[3], Some(relations(Some(nodes[2].raw()), None, None)), None);
 
-    let mut published = Vec::new();
-    engine.run_style_update(nodes[0], |reactions| {
-        published.extend(reactions.iter().map(|reaction| reaction.style_node));
-    });
-    assert!(!published.contains(&nodes[3].raw()));
+    let rows = engine.run_style_update(nodes[0]);
+    assert!(!rows.iter().any(|row| row.style_node == nodes[3].raw()));
 }
 
 #[test]
@@ -640,11 +640,8 @@ fn a_shadow_root_routes_without_being_published_as_a_style_output() {
         },
     );
 
-    let mut published = Vec::new();
-    engine.run_style_update(host, |reactions| {
-        published.extend(reactions.iter().map(|reaction| reaction.style_node));
-    });
-    assert!(!published.contains(&shadow_root.raw()));
+    let rows = engine.run_style_update(host);
+    assert!(!rows.iter().any(|row| row.style_node == shadow_root.raw()));
 }
 
 #[test]
@@ -1337,6 +1334,36 @@ impl Drop for StyleReplacement {
     }
 }
 
+#[test]
+fn a_restyle_tells_the_layout_node_of_every_row_built_for_the_node() {
+    let mut test = StyleReplacement::new();
+    let shared_row = test.arena.allocate_unbound();
+    let style_node = test.arena.node_style_node(test.row);
+    test.arena
+        .stamp_dom_row(shared_row, NodeKind::BlockContainer, style_node);
+    test.arena.note_rows_share_dom_node(test.row, shared_row);
+    test.arena.stamp_published_style(shared_row, test.base);
+    let restyled = test
+        .engine
+        .install_test_record(test.target, None, Some(&groups_with_width(100.0)), 0)
+        .raw();
+    assert_ne!(restyled, test.base);
+    let payloads = LayoutStyleRef::of_groups(test.engine.style_record_payloads(restyled).unwrap());
+
+    let due = crate::layout::layout_changes::LayoutChange::SetNodeStyle {
+        node: test.row,
+        record: restyled,
+        payloads: Some(payloads),
+    }
+    .apply_owing(&mut test.arena);
+
+    assert_eq!(test.arena.node_style_record(shared_row), restyled);
+    assert_eq!(due.shell_styles(), [(shared_row, restyled)]);
+    test.arena
+        .free_subtree(shared_row)
+        .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+}
+
 fn groups_with_width(width: f64) -> StyleGroups {
     let mut groups = DefaultGroups::default().groups().clone();
     // SAFETY: SIZING names SizingValues, and write_group gives this style its own copy.
@@ -1582,18 +1609,10 @@ fn shadow_text_line_break_language_follows_host_mutation() {
     engine.allocate_text_style_nodes(&mut raw_text);
     let [direct, wrapped, light, under_document, detached] = raw_text.map(|raw| StyleNodeID::from_raw(raw).unwrap());
     engine.link_style_nodes_in_dom_order(&[
-        direct.raw(),
-        shadow_root.raw(),
-        0,
-        wrapped.raw(),
-        wrapper.raw(),
-        0,
-        light.raw(),
-        host.raw(),
-        0,
-        under_document.raw(),
-        document.raw(),
-        0,
+        [direct.raw(), shadow_root.raw(), 0],
+        [wrapped.raw(), wrapper.raw(), 0],
+        [light.raw(), host.raw(), 0],
+        [under_document.raw(), document.raw(), 0],
     ]);
     let german = engine.intern_atom(0x13393);
     engine.set_element_language_text(german, &"de".encode_utf16().collect::<Vec<_>>());

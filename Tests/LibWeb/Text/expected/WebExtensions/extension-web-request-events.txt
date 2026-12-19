@@ -1,0 +1,54 @@
+handlerBehaviorChanged: undefined
+calls per 10 minutes: 20
+completed: 200
+    onSendHeaders headers
+    onResponseStarted 200 false
+    onCompleted 200 text/plain
+    document of each event: true
+redirect: 200
+    onSendHeaders headers
+    onBeforeRedirect 302 to target
+    target: onSendHeaders headers
+    target: onResponseStarted 200 false
+    target: onCompleted 200 text/plain
+    one requestId for both: true
+ended: 200
+    onSendHeaders headers
+    onBeforeRedirect 302 to endedTarget
+    target: onSendHeaders headers
+    target: onResponseStarted 200 false
+    target: onCompleted 200 text/plain
+    one requestId for both: true
+auth: 401
+    onSendHeaders headers
+    onAuthRequired basic events false true
+    onResponseStarted 401 false
+    onCompleted 401 text/plain
+blocked: TypeError
+    onErrorOccurred net::ERR_BLOCKED_BY_CLIENT (no IP)
+refused: TypeError
+    onSendHeaders headers
+    onErrorOccurred net::ERR_CONNECTION_FAILED (no IP)
+aborted: AbortError
+    onSendHeaders headers
+    onErrorOccurred net::ERR_ABORTED (loopback)
+held: AbortError
+    onErrorOccurred net::ERR_ABORTED (no IP)
+manual: 0
+    onSendHeaders headers
+    onBeforeRedirect 302 to manualTarget
+    later request for the target: onSendHeaders headers
+    later request for the target: onResponseStarted 200 false
+    later request for the target: onCompleted 200 text/plain
+    another requestId for it: true
+manualStopped: 0
+    onSendHeaders headers
+    onErrorOccurred net::ERR_ABORTED (loopback)
+frame:
+    onSendHeaders headers
+    onBeforeRedirect 302 to frameTarget
+    target: onSendHeaders headers
+    target: onResponseStarted 200 false
+    target: onCompleted 200 text/html
+    one requestId for both: true
+requests of another tab or window: 0

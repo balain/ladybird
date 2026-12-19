@@ -9,9 +9,15 @@
 /// This is the main entry point for using the regex engine.
 use crate::bytecode::NamedGroupEntry;
 use crate::copy_out;
+use crate::literal_alternatives::index_literal_alternatives;
 use crate::vm;
+use crate::vm::{
+    CompactMatchList, CompactMatchPair, FindAllError, LimitExceeded, MatchPair, MatchSink,
+    find_ascii_case_insensitive_code_unit, fold_ascii_for_compare, matches_ascii_case_insensitive_u16_at,
+};
 use crate::work_zone::with_work_zone;
 use ak::Zone;
+use ak::unicode_utils::{is_utf16_high_surrogate, is_utf16_low_surrogate};
 use libregex_compiler::ast::Flags;
 use libregex_compiler::compiler;
 use libregex_compiler::literal_hints;
@@ -19,19 +25,46 @@ use libregex_compiler::literal_hints::is_ascii_word_code_unit;
 use libregex_compiler::parser;
 use std::cell::RefCell;
 
+/// A pattern that a search for literal code units finds without the VM.
+enum LiteralFastPath {
+    Literal(Vec<u16>),
+    WordBoundaryLiteral(Vec<u16>),
+    /// An alternation of literals, in source order.
+    Alternatives(Vec<Vec<u16>>),
+}
+
+impl LiteralFastPath {
+    fn search<I: vm::Input>(&self, input: I, start: usize, flags: &Flags) -> Option<MatchPair> {
+        match self {
+            Self::Literal(needle) => Regex::literal_search(input, start, needle, flags),
+            Self::WordBoundaryLiteral(needle) => Regex::word_boundary_literal_search(input, start, needle, flags),
+            Self::Alternatives(alternatives) => Regex::literal_alt_search(input, start, alternatives, flags),
+        }
+    }
+
+    fn find_all<I: vm::Input>(&self, input: I, start: usize, flags: &Flags, sink: &mut impl MatchSink) {
+        let len = input.len();
+        match self {
+            Self::Literal(needle) => {
+                vm::find_all_from(start, len, sink, |pos| Regex::literal_search(input, pos, needle, flags));
+            }
+            Self::WordBoundaryLiteral(needle) => vm::find_all_from(start, len, sink, |pos| {
+                Regex::word_boundary_literal_search(input, pos, needle, flags)
+            }),
+            Self::Alternatives(alternatives) => vm::find_all_from(start, len, sink, |pos| {
+                Regex::literal_alt_search(input, pos, alternatives, flags)
+            }),
+        }
+    }
+}
+
 /// A compiled regular expression.
 pub struct Regex {
     /// Program for the backtracking VM (with fused loop optimizations).
     program: crate::bytecode::Program,
     flags: Flags,
     hints: vm::PatternHints,
-    /// Pre-computed u16 literal for whole-pattern literal search.
-    literal_u16: Option<Vec<u16>>,
-    /// Pre-computed u16 literal for whole-pattern `\bliteral\b` matching.
-    word_boundary_literal_u16: Option<Vec<u16>>,
-    /// Pre-computed u16 alternatives for fast literal alternation matching.
-    /// Alternatives stay in source order to preserve leftmost-first semantics.
-    literal_alt_u16: Option<Vec<Vec<u16>>>,
+    literal_fast_path: Option<LiteralFastPath>,
     /// Cached VM scratch space for reuse across exec calls.
     scratch: RefCell<vm::VmScratch>,
 }
@@ -77,26 +110,36 @@ impl Regex {
         let parsed = parser::parse(zone, source, flags)?;
         let zone_program = compiler::compile(zone, &parsed)?;
         let required_literal_hint = literal_hints::extract_required_literal_hint(zone, &parsed, flags);
-        let literal_u16 = literal_hints::extract_literal_u16(zone, &parsed, flags);
-        let word_boundary_literal_u16 = literal_hints::extract_word_boundary_literal_u16(zone, &parsed, flags);
-        let literal_alt_u16 = literal_hints::extract_literal_alternatives_u16(zone, &parsed, flags);
+        let literal_fast_path = literal_hints::extract_literal_u16(zone, &parsed, flags)
+            .map(|literal| LiteralFastPath::Literal(literal.to_vec()))
+            .or_else(|| {
+                literal_hints::extract_word_boundary_literal_u16(zone, &parsed, flags)
+                    .map(|literal| LiteralFastPath::WordBoundaryLiteral(literal.to_vec()))
+            })
+            .or_else(|| {
+                literal_hints::extract_literal_alternatives_u16(zone, &parsed, flags)
+                    .map(|alternatives| LiteralFastPath::Alternatives(copy_out::literal_alternatives(alternatives)))
+            });
 
-        let program = copy_out::program(&zone_program);
-        let hints = vm::analyze_pattern(
+        let mut program = copy_out::program(&zone_program);
+        let mut hints = vm::analyze_pattern(
             &program,
             required_literal_hint.as_ref().map(copy_out::required_literal_hint),
+            literal_fast_path.is_none().then_some(&parsed),
         );
-        let literal_u16 = literal_u16.map(<[u16]>::to_vec);
-        let word_boundary_literal_u16 = word_boundary_literal_u16.map(<[u16]>::to_vec);
-        let literal_alt_u16 = literal_alt_u16.map(copy_out::literal_alternatives);
+        if literal_fast_path.is_none() {
+            hints.find_start_characters_if_no_other_start_hint(&program);
+        }
+        // NB: The analysis above looks at the splits that this replaces.
+        if literal_fast_path.is_none() || flags.sticky {
+            index_literal_alternatives(&mut program);
+        }
 
         Ok(Self {
             program,
             flags,
             hints,
-            literal_u16,
-            word_boundary_literal_u16,
-            literal_alt_u16,
+            literal_fast_path,
             scratch: RefCell::new(vm::VmScratch::new()),
         })
     }
@@ -119,29 +162,9 @@ impl Regex {
             return vm::execute_anchored_into_with_scratch(&self.program, input, start, &self.hints, out, scratch);
         }
 
-        // Fast path for literal patterns: use fast substring search.
         // NB: Literal searches never hit the step limit.
-        if let Some(ref needle) = self.literal_u16 {
-            return if Self::literal_search(input, start, needle, &self.flags, out) {
-                vm::VmResult::Match
-            } else {
-                vm::VmResult::NoMatch
-            };
-        }
-        if let Some(ref needle) = self.word_boundary_literal_u16 {
-            return if Self::word_boundary_literal_search(input, start, needle, &self.flags, out) {
-                vm::VmResult::Match
-            } else {
-                vm::VmResult::NoMatch
-            };
-        }
-        // Fast path for literal alternation patterns.
-        if let Some(ref alts) = self.literal_alt_u16 {
-            return if Self::literal_alt_search(input, start, alts, &self.flags, out) {
-                vm::VmResult::Match
-            } else {
-                vm::VmResult::NoMatch
-            };
+        if let Some(literal_fast_path) = &self.literal_fast_path {
+            return vm::write_whole_match(literal_fast_path.search(input, start, &self.flags), out);
         }
         let scratch = &mut *self.scratch.borrow_mut();
         vm::execute_into_with_scratch(&self.program, input, start, &self.hints, out, scratch)
@@ -163,27 +186,8 @@ impl Regex {
             return vm::execute_anchored_into_with_scratch(&self.program, input, start, &self.hints, &mut out, scratch);
         }
 
-        if let Some(ref needle) = self.literal_u16 {
-            return if Self::literal_test(input, start, needle, &self.flags) {
-                vm::VmResult::Match
-            } else {
-                vm::VmResult::NoMatch
-            };
-        }
-        if let Some(ref needle) = self.word_boundary_literal_u16 {
-            return if Self::word_boundary_literal_test(input, start, needle, &self.flags) {
-                vm::VmResult::Match
-            } else {
-                vm::VmResult::NoMatch
-            };
-        }
-        if let Some(ref alts) = self.literal_alt_u16 {
-            let mut out = [-1i32; 2];
-            return if Self::literal_alt_search(input, start, alts, &self.flags, &mut out) {
-                vm::VmResult::Match
-            } else {
-                vm::VmResult::NoMatch
-            };
+        if let Some(literal_fast_path) = &self.literal_fast_path {
+            return literal_fast_path.search(input, start, &self.flags).is_some().into();
         }
         // Reuse cached scratch space for the VM. Only need group 0 for test().
         let mut out = [-1i32; 2];
@@ -192,45 +196,37 @@ impl Regex {
     }
 
     /// Fast literal substring search for whole-pattern literal fast paths.
-    fn literal_search<I: vm::Input>(input: I, start: usize, needle: &[u16], flags: &Flags, out: &mut [i32]) -> bool {
+    fn literal_search<I: vm::Input>(input: I, start: usize, needle: &[u16], flags: &Flags) -> Option<MatchPair> {
         if needle.is_empty() {
             // Empty pattern matches at start position.
-            if out.len() >= 2 {
-                out[0] = start as i32;
-                out[1] = start as i32;
-            }
-            return true;
+            return Some(MatchPair { start, end: start });
         }
 
         if flags.ignore_case {
             let needle_len = needle.len();
             if start + needle_len > input.len() {
-                return false;
+                return None;
             }
             if needle.iter().all(|ch| *ch <= 0x7F) {
                 let first = needle[0];
                 let mut pos = start;
                 let end = input.len() - needle_len + 1;
                 while pos < end {
-                    let next = if is_ascii_alpha(first) {
+                    let next = if u8::try_from(first).is_ok_and(|first| first.is_ascii_alphabetic()) {
                         find_ascii_case_insensitive_code_unit(input, pos, end, first)
                     } else {
                         input.find_code_unit(pos, end, first)
                     };
-                    match next {
-                        Some(candidate_pos) => pos = candidate_pos,
-                        None => return false,
-                    }
+                    pos = next?;
                     if matches_ascii_case_insensitive_u16_at(input, pos, needle) {
-                        if out.len() >= 2 {
-                            out[0] = pos as i32;
-                            out[1] = (pos + needle_len) as i32;
-                        }
-                        return true;
+                        return Some(MatchPair {
+                            start: pos,
+                            end: pos + needle_len,
+                        });
                     }
                     pos += 1;
                 }
-                return false;
+                return None;
             }
             // Non-ASCII case-insensitive literals fall back to linear scan with
             // full case folding.
@@ -244,46 +240,35 @@ impl Regex {
                         continue 'outer;
                     }
                 }
-                if out.len() >= 2 {
-                    out[0] = pos as i32;
-                    out[1] = (pos + needle_len) as i32;
-                }
-                return true;
+                return Some(MatchPair {
+                    start: pos,
+                    end: pos + needle_len,
+                });
             }
-            return false;
+            return None;
         }
 
         // Case-sensitive: use fast first-character scan + verify.
         let first = needle[0];
         let needle_len = needle.len();
         if start + needle_len > input.len() {
-            return false;
+            return None;
         }
         let mut pos = start;
         let end = input.len() - needle_len + 1;
         while pos < end {
             // Bulk scan for first character.
-            match input.find_code_unit(pos, end, first) {
-                Some(candidate_pos) => pos = candidate_pos,
-                None => return false,
-            }
+            pos = input.find_code_unit(pos, end, first)?;
             // Verify rest of needle.
             if input.matches_u16_at(pos, needle) {
-                if out.len() >= 2 {
-                    out[0] = pos as i32;
-                    out[1] = (pos + needle_len) as i32;
-                }
-                return true;
+                return Some(MatchPair {
+                    start: pos,
+                    end: pos + needle_len,
+                });
             }
             pos += 1;
         }
-        false
-    }
-
-    /// Fast literal test (no captures needed).
-    fn literal_test<I: vm::Input>(input: I, start: usize, needle: &[u16], flags: &Flags) -> bool {
-        let mut out = [0i32; 2];
-        Self::literal_search(input, start, needle, flags, &mut out)
+        None
     }
 
     fn word_boundary_literal_search<I: vm::Input>(
@@ -291,53 +276,28 @@ impl Regex {
         start: usize,
         needle: &[u16],
         flags: &Flags,
-        out: &mut [i32],
-    ) -> bool {
+    ) -> Option<MatchPair> {
         let mut pos = start;
-        let mut literal_out = [-1i32; 2];
         while pos < input.len() {
-            literal_out[0] = -1;
-            literal_out[1] = -1;
-            if !Self::literal_search(input, pos, needle, flags, &mut literal_out) {
-                return false;
+            let found = Self::literal_search(input, pos, needle, flags)?;
+            if has_ascii_word_boundaries_at(input, found.start, found.end) {
+                return Some(found);
             }
-
-            let match_start = literal_out[0] as usize;
-            let match_end = literal_out[1] as usize;
-            if has_ascii_word_boundaries_at(input, match_start, match_end) {
-                if out.len() >= 2 {
-                    out[0] = match_start as i32;
-                    out[1] = match_end as i32;
-                }
-                return true;
-            }
-
-            pos = match_start + 1;
+            pos = found.start + 1;
         }
-        false
-    }
-
-    fn word_boundary_literal_test<I: vm::Input>(input: I, start: usize, needle: &[u16], flags: &Flags) -> bool {
-        let mut out = [0i32; 2];
-        Self::word_boundary_literal_search(input, start, needle, flags, &mut out)
+        None
     }
 
     /// Fast literal alternation search: find the first matching alternative.
     /// Alternatives are in source order to preserve ECMAScript leftmost-first semantics.
-    fn literal_alt_search<I: vm::Input>(
-        input: I,
-        start: usize,
-        alts: &[Vec<u16>],
-        flags: &Flags,
-        out: &mut [i32],
-    ) -> bool {
+    fn literal_alt_search<I: vm::Input>(input: I, start: usize, alts: &[Vec<u16>], flags: &Flags) -> Option<MatchPair> {
         if flags.ignore_case {
-            return Self::literal_alt_search_ascii_ignore_case(input, start, alts, out);
+            return Self::literal_alt_search_ascii_ignore_case(input, start, alts);
         }
 
         let min_alt_len = alts.iter().map(|alt| alt.len()).min().unwrap_or(0);
         if min_alt_len == 0 || start > input.len() || min_alt_len > input.len() - start {
-            return false;
+            return None;
         }
         let end = input.len() - min_alt_len + 1;
 
@@ -368,15 +328,14 @@ impl Regex {
                         continue;
                     }
                     if input.matches_u16_at(pos, alt) {
-                        if out.len() >= 2 {
-                            out[0] = pos as i32;
-                            out[1] = (pos + alt_len) as i32;
-                        }
-                        return true;
+                        return Some(MatchPair {
+                            start: pos,
+                            end: pos + alt_len,
+                        });
                     }
                 }
             }
-            return false;
+            return None;
         }
 
         for pos in start..end {
@@ -390,26 +349,24 @@ impl Regex {
                     continue;
                 }
                 if input.matches_u16_at(pos, alt) {
-                    if out.len() >= 2 {
-                        out[0] = pos as i32;
-                        out[1] = (pos + alt_len) as i32;
-                    }
-                    return true;
+                    return Some(MatchPair {
+                        start: pos,
+                        end: pos + alt_len,
+                    });
                 }
             }
         }
-        false
+        None
     }
 
     fn literal_alt_search_ascii_ignore_case<I: vm::Input>(
         input: I,
         start: usize,
         alts: &[Vec<u16>],
-        out: &mut [i32],
-    ) -> bool {
+    ) -> Option<MatchPair> {
         let min_alt_len = alts.iter().map(|alt| alt.len()).min().unwrap_or(0);
         if min_alt_len == 0 || start > input.len() || min_alt_len > input.len() - start {
-            return false;
+            return None;
         }
 
         let mut first_code_units = [false; 128];
@@ -417,12 +374,51 @@ impl Regex {
             first_code_units[fold_ascii_for_compare(alt[0]) as usize] = true;
         }
 
+        // OPTIMIZATION: Alternatives that all start with the same code unit, which has only one case, have their
+        //               candidates found by the input's search for one code unit, as /<script|<style|<link/i do.
+        let shared_first_code_unit = alts
+            .iter()
+            .all(|alt| alt[0] == alts[0][0])
+            .then_some(alts[0][0])
+            .filter(|&first| first <= 0x7F && !(first as u8).is_ascii_alphabetic());
+
+        // OPTIMIZATION: Most candidates differ from every alternative within a few code units, as the < of most tags
+        //               does from /<script|<style|<link/i, so the code units of the alternatives at each of the first
+        //               few places after the first are kept as sets too, and a candidate with a code unit that is in
+        //               none of them at its place is passed over without a look at each alternative.
+        const CHECKED_PLACES: usize = 3;
+        let checked_places = (min_alt_len - 1).min(CHECKED_PLACES);
+        let mut code_units_at_places = [[false; 128]; CHECKED_PLACES];
+        let has_code_units_at_places = checked_places > 0
+            && alts
+                .iter()
+                .all(|alt| alt[1..=checked_places].iter().all(|&unit| unit <= 0x7F));
+        if has_code_units_at_places {
+            for alt in alts {
+                for (place, code_units) in code_units_at_places.iter_mut().enumerate().take(checked_places) {
+                    code_units[fold_ascii_for_compare(alt[place + 1]) as usize] = true;
+                }
+            }
+        }
+
         let mut pos = start;
         let end = input.len() - min_alt_len + 1;
         while pos < end {
-            match find_ascii_case_insensitive_code_unit_in_set(input, pos, end, &first_code_units) {
-                Some(candidate_pos) => pos = candidate_pos,
-                None => return false,
+            pos = match shared_first_code_unit {
+                Some(first) => input.find_code_unit(pos, end, first),
+                None => find_ascii_case_insensitive_code_unit_in_set(input, pos, end, &first_code_units),
+            }?;
+
+            if has_code_units_at_places {
+                // NB: The shortest alternative fits at the candidate, so the candidate has these code units after it.
+                let differs = (0..checked_places).any(|place| {
+                    let code_unit = input.code_unit(pos + 1 + place);
+                    code_unit > 0x7F || !code_units_at_places[place][fold_ascii_for_compare(code_unit) as usize]
+                });
+                if differs {
+                    pos += 1;
+                    continue;
+                }
             }
 
             let folded_first_code_unit = fold_ascii_for_compare(input.code_unit(pos));
@@ -435,122 +431,15 @@ impl Regex {
                     continue;
                 }
                 if matches_ascii_case_insensitive_u16_at(input, pos, alt) {
-                    if out.len() >= 2 {
-                        out[0] = pos as i32;
-                        out[1] = (pos + alt_len) as i32;
-                    }
-                    return true;
+                    return Some(MatchPair {
+                        start: pos,
+                        end: pos + alt_len,
+                    });
                 }
             }
             pos += 1;
         }
-        false
-    }
-
-    /// Find all literal matches, writing (start, end) pairs into result_buf.
-    fn literal_find_all<I: vm::Input>(
-        input: I,
-        start: usize,
-        needle: &[u16],
-        flags: &Flags,
-        result_buf: &mut [i32],
-    ) -> i32 {
-        let capacity = result_buf.len();
-        let mut count = 0i32;
-        let mut pos = start;
-        let mut out = [-1i32; 2];
-        loop {
-            if pos > input.len() {
-                break;
-            }
-            out[0] = -1;
-            out[1] = -1;
-            if !Self::literal_search(input, pos, needle, flags, &mut out) {
-                break;
-            }
-            let idx = count as usize * 2;
-            if idx + 1 >= capacity {
-                return -1;
-            }
-            result_buf[idx] = out[0];
-            result_buf[idx + 1] = out[1];
-            count += 1;
-            if out[1] == out[0] {
-                pos = out[1] as usize + 1;
-            } else {
-                pos = out[1] as usize;
-            }
-        }
-        count
-    }
-
-    fn word_boundary_literal_find_all<I: vm::Input>(
-        input: I,
-        start: usize,
-        needle: &[u16],
-        flags: &Flags,
-        result_buf: &mut [i32],
-    ) -> i32 {
-        let capacity = result_buf.len();
-        let mut count = 0i32;
-        let mut pos = start;
-        let mut out = [-1i32; 2];
-        loop {
-            if pos > input.len() {
-                break;
-            }
-            out[0] = -1;
-            out[1] = -1;
-            if !Self::word_boundary_literal_search(input, pos, needle, flags, &mut out) {
-                break;
-            }
-            let idx = count as usize * 2;
-            if idx + 1 >= capacity {
-                return -1;
-            }
-            result_buf[idx] = out[0];
-            result_buf[idx + 1] = out[1];
-            count += 1;
-            pos = out[1] as usize;
-        }
-        count
-    }
-
-    /// Find all literal alternation matches, writing (start, end) pairs into result_buf.
-    fn literal_alt_find_all<I: vm::Input>(
-        input: I,
-        start: usize,
-        alts: &[Vec<u16>],
-        flags: &Flags,
-        result_buf: &mut [i32],
-    ) -> i32 {
-        let capacity = result_buf.len();
-        let mut count = 0i32;
-        let mut pos = start;
-        let mut out = [-1i32; 2];
-        loop {
-            if pos > input.len() {
-                break;
-            }
-            out[0] = -1;
-            out[1] = -1;
-            if !Self::literal_alt_search(input, pos, alts, flags, &mut out) {
-                break;
-            }
-            let idx = count as usize * 2;
-            if idx + 1 >= capacity {
-                return -1;
-            }
-            result_buf[idx] = out[0];
-            result_buf[idx + 1] = out[1];
-            count += 1;
-            if out[1] == out[0] {
-                pos = out[1] as usize + 1;
-            } else {
-                pos = out[1] as usize;
-            }
-        }
-        count
+        None
     }
 
     /// Get the number of capture groups (not counting group 0).
@@ -564,73 +453,67 @@ impl Regex {
     }
 
     pub fn is_single_non_bmp_literal(&self) -> bool {
+        let Some(LiteralFastPath::Literal(literal)) = &self.literal_fast_path else {
+            return false;
+        };
         (self.flags.unicode || self.flags.unicode_sets)
             && matches!(
-                self.literal_u16.as_deref(),
-                Some([high, low])
-                    if (0xD800..=0xDBFF).contains(high) && (0xDC00..=0xDFFF).contains(low)
+                literal.as_slice(),
+                [high, low] if is_utf16_high_surrogate(*high) && is_utf16_low_surrogate(*low)
             )
     }
 
-    /// Find all non-overlapping matches starting from `start`.
-    /// Writes (match_start, match_end) i32 pairs directly into `result_buf`.
-    /// Returns number of matches found, or -1 if buffer is too small.
-    pub fn find_all_into(&self, input: &[u16], start: usize, result_buf: &mut [i32]) -> i32 {
-        self.find_all_into_input(input, start, result_buf)
+    /// Find the non-overlapping matches starting from `start`, appending them to `matches`.
+    pub fn find_all(
+        &self,
+        input: &[u16],
+        start: usize,
+        matches: &mut Vec<CompactMatchPair>,
+    ) -> Result<(), FindAllError> {
+        self.find_all_compact(input, start, matches)
     }
 
-    pub fn find_all_into_latin1(&self, input: &[u8], start: usize, result_buf: &mut [i32]) -> i32 {
-        self.find_all_into_input(input, start, result_buf)
+    pub fn find_all_latin1(
+        &self,
+        input: &[u8],
+        start: usize,
+        matches: &mut Vec<CompactMatchPair>,
+    ) -> Result<(), FindAllError> {
+        self.find_all_compact(input, start, matches)
     }
 
-    pub(crate) fn find_all_into_input<I: vm::Input>(&self, input: I, start: usize, result_buf: &mut [i32]) -> i32 {
-        // Fast path for literal patterns.
-        if let Some(ref needle) = self.literal_u16 {
-            return Self::literal_find_all(input, start, needle, &self.flags, result_buf);
+    fn find_all_compact<I: vm::Input>(
+        &self,
+        input: I,
+        start: usize,
+        matches: &mut Vec<CompactMatchPair>,
+    ) -> Result<(), FindAllError> {
+        let mut sink = CompactMatchList {
+            matches,
+            offsets_fit: true,
+        };
+        let result = self.find_all_input(input, start, &mut sink);
+        if !sink.offsets_fit {
+            return Err(FindAllError::OffsetOutOfRange);
         }
-        if let Some(ref needle) = self.word_boundary_literal_u16 {
-            return Self::word_boundary_literal_find_all(input, start, needle, &self.flags, result_buf);
-        }
-        // Fast path for literal alternation patterns.
-        if let Some(ref alts) = self.literal_alt_u16 {
-            return Self::literal_alt_find_all(input, start, alts, &self.flags, result_buf);
+        result.map_err(|LimitExceeded| FindAllError::LimitExceeded)
+    }
+
+    pub(crate) fn find_all_input<I: vm::Input>(
+        &self,
+        input: I,
+        start: usize,
+        sink: &mut impl MatchSink,
+    ) -> Result<(), LimitExceeded> {
+        // NB: Literal searches never hit the step limit.
+        if let Some(literal_fast_path) = &self.literal_fast_path {
+            literal_fast_path.find_all(input, start, &self.flags, sink);
+            return Ok(());
         }
         // Use the VM-internal find_all loop which reuses a single VM across matches.
         let scratch = &mut *self.scratch.borrow_mut();
-        vm::find_all_with_scratch(&self.program, input, start, &self.hints, result_buf, scratch)
+        vm::find_all_with_scratch(&self.program, input, start, &self.hints, sink, scratch)
     }
-}
-
-#[inline(always)]
-fn is_ascii_alpha(ch: u16) -> bool {
-    matches!(ch, 0x41..=0x5A | 0x61..=0x7A)
-}
-
-#[inline(always)]
-fn fold_ascii_for_compare(ch: u16) -> u16 {
-    match ch {
-        0x41..=0x5A => ch + 32,
-        _ => ch,
-    }
-}
-
-#[inline(always)]
-fn find_ascii_case_insensitive_code_unit<I: vm::Input>(
-    input: I,
-    start: usize,
-    end: usize,
-    needle: u16,
-) -> Option<usize> {
-    let folded_needle = fold_ascii_for_compare(needle);
-    let mut pos = start;
-    while pos < end {
-        let code_unit = input.code_unit(pos);
-        if code_unit <= 0x7F && fold_ascii_for_compare(code_unit) == folded_needle {
-            return Some(pos);
-        }
-        pos += 1;
-    }
-    None
 }
 
 #[inline(always)]
@@ -652,20 +535,6 @@ fn find_ascii_case_insensitive_code_unit_in_set<I: vm::Input>(
 }
 
 #[inline(always)]
-fn matches_ascii_case_insensitive_u16_at<I: vm::Input>(input: I, pos: usize, needle: &[u16]) -> bool {
-    if pos + needle.len() > input.len() {
-        return false;
-    }
-    for (offset, expected) in needle.iter().enumerate() {
-        let actual = input.code_unit(pos + offset);
-        if actual > 0x7F || fold_ascii_for_compare(actual) != fold_ascii_for_compare(*expected) {
-            return false;
-        }
-    }
-    true
-}
-
-#[inline(always)]
 fn has_ascii_word_boundaries_at<I: vm::Input>(input: I, match_start: usize, match_end: usize) -> bool {
     let left_is_word = match_start > 0 && is_ascii_word_code_unit(input.code_unit(match_start - 1));
     let right_is_word = match_end < input.len() && is_ascii_word_code_unit(input.code_unit(match_end));
@@ -676,15 +545,14 @@ fn has_ascii_word_boundaries_at<I: vm::Input>(input: I, match_start: usize, matc
 mod tests {
     use super::*;
 
-    fn search(ignore_case: bool, input: &str, start: usize) -> Option<[i32; 2]> {
+    fn search(ignore_case: bool, input: &str, start: usize) -> Option<[usize; 2]> {
         let alts: Vec<Vec<u16>> = ["cat", "dog"].iter().map(|alt| alt.encode_utf16().collect()).collect();
         let flags = Flags {
             ignore_case,
             ..Flags::default()
         };
         let input: Vec<u16> = input.encode_utf16().collect();
-        let mut out = [-1i32; 2];
-        Regex::literal_alt_search(input.as_slice(), start, &alts, &flags, &mut out).then_some(out)
+        Regex::literal_alt_search(input.as_slice(), start, &alts, &flags).map(|found| [found.start, found.end])
     }
 
     #[test]
@@ -701,5 +569,30 @@ mod tests {
             assert_eq!(search(ignore_case, "a dog", 2), Some([2, 5]));
             assert_eq!(search(ignore_case, "a dog", 3), None);
         }
+    }
+
+    #[test]
+    fn literal_alternation_with_shared_first_code_unit_ignores_case() {
+        let alts: Vec<Vec<u16>> = ["<script", "<style"]
+            .iter()
+            .map(|alt| alt.encode_utf16().collect())
+            .collect();
+        let flags = Flags {
+            ignore_case: true,
+            ..Flags::default()
+        };
+        let search = |input: &str, start: usize| {
+            let utf16: Vec<u16> = input.encode_utf16().collect();
+            let from_utf16 =
+                Regex::literal_alt_search(utf16.as_slice(), start, &alts, &flags).map(|found| [found.start, found.end]);
+            let from_latin1 =
+                Regex::literal_alt_search(input.as_bytes(), start, &alts, &flags).map(|found| [found.start, found.end]);
+            assert_eq!(from_utf16, from_latin1);
+            from_utf16
+        };
+        assert_eq!(search("<li><b>a < b</b><STYLE>", 0), Some([16, 22]));
+        assert_eq!(search("<li><Script><style>", 5), Some([12, 18]));
+        assert_eq!(search("<li><scrip", 0), None);
+        assert_eq!(search("<<style", 0), Some([1, 7]));
     }
 }

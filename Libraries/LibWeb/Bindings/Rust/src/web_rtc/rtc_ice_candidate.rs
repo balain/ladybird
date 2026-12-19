@@ -9,8 +9,9 @@
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 
 // https://w3c.github.io/webrtc-pc/#dom-rtcicecandidateinit
 #[derive(Clone, Default)]
@@ -84,42 +85,48 @@ impl RTCIceCandidate {
     }
 
     // https://w3c.github.io/webrtc-pc/#dom-rtcicecandidate-constructor
-    pub(crate) fn construct(cx: &mut CallContext, candidate_init_dict: RTCIceCandidateInit) -> WebIdlResult<Ref<Self>> {
+    pub(crate) fn construct(
+        cx: &BrandedCallContext<'_>,
+        candidate_init_dict: RTCIceCandidateInit,
+    ) -> WebIdlResult<Ref<Self>> {
         Ok(Self::create(cx.vm(), candidate_init_dict))
     }
 
     // https://w3c.github.io/webrtc-pc/#dom-rtcicecandidate-candidate
-    pub(crate) fn candidate(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn candidate(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.init.candidate.clone())
     }
 
     // https://w3c.github.io/webrtc-pc/#dom-rtcicecandidate-sdpmid
-    pub(crate) fn sdp_mid(&self, _: &mut CallContext) -> WebIdlResult<Option<Utf16String>> {
+    pub(crate) fn sdp_mid(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Utf16String>> {
         Ok(self.init.sdp_mid.clone())
     }
 
     // https://w3c.github.io/webrtc-pc/#dom-rtcicecandidate-sdpmlineindex
-    pub(crate) fn sdp_m_line_index(&self, _: &mut CallContext) -> WebIdlResult<Option<u16>> {
+    pub(crate) fn sdp_m_line_index(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<u16>> {
         Ok(self.init.sdp_m_line_index)
     }
 
     // https://w3c.github.io/webrtc-pc/#dom-rtcicecandidate-foundation
-    pub(crate) fn foundation(&self, _: &mut CallContext) -> WebIdlResult<Option<Utf16String>> {
+    pub(crate) fn foundation(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Utf16String>> {
         Ok(None)
     }
 
     // https://w3c.github.io/webrtc-pc/#dom-rtcicecandidate-usernamefragment
-    pub(crate) fn username_fragment(&self, _: &mut CallContext) -> WebIdlResult<Option<Utf16String>> {
+    pub(crate) fn username_fragment(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Utf16String>> {
         Ok(self.init.username_fragment.clone())
     }
 
     // https://w3c.github.io/webrtc-pc/#dom-rtcicecandidate-relayprotocol
-    pub(crate) fn relay_protocol(&self, _: &mut CallContext) -> WebIdlResult<Option<RTCIceServerTransportProtocol>> {
+    pub(crate) fn relay_protocol(
+        &self,
+        _: &BrandedCallContext<'_>,
+    ) -> WebIdlResult<Option<RTCIceServerTransportProtocol>> {
         Ok(None)
     }
 
     // https://w3c.github.io/webrtc-pc/#dom-rtcicecandidate-tojson
-    pub(crate) fn to_json(&self, _: &mut CallContext) -> WebIdlResult<RTCIceCandidateInit> {
+    pub(crate) fn to_json(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<RTCIceCandidateInit> {
         Ok(self.init.clone())
     }
 }

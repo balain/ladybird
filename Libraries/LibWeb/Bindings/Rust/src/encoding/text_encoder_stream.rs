@@ -9,12 +9,14 @@
 use core::cell::Cell;
 
 use ak::Utf16String;
+use ak::unicode_utils::{is_utf16_high_surrogate, is_utf16_low_surrogate};
 use libjs_rust::api::{EmbedderClass, EmbedderValue, Trace, Value};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::{create_uint8_array, to_dom_string};
 use crate::bindings::interface::Ref;
 use crate::bindings::interface::{Wrappable, with_temporary_execution_context};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::streams::generic_transform_stream::{TransformSteps, create_and_set_up};
 use crate::streams::readable_stream::ReadableStream;
 use crate::streams::transform_stream::TransformStream;
@@ -34,7 +36,7 @@ impl Wrappable for TextEncoderStream {}
 )]
 impl TextEncoderStream {
     // https://encoding.spec.whatwg.org/#dom-textencoderstream
-    pub(crate) fn construct(cx: &mut CallContext) -> WebIdlResult<Self> {
+    pub(crate) fn construct(cx: &BrandedCallContext<'_>) -> WebIdlResult<Self> {
         // 1. Set this's encoder to an instance of the UTF-8 encoder.
         let encoder = Encoder {
             leading_surrogate: Cell::new(None),
@@ -53,19 +55,19 @@ impl TextEncoderStream {
     }
 
     // https://encoding.spec.whatwg.org/#dom-textencoder-encoding
-    pub(crate) fn encoding(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn encoding(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         // The encoding getter steps are to return "utf-8".
         Ok(Utf16String::from_ascii(b"utf-8"))
     }
 
     // https://streams.spec.whatwg.org/#dom-generictransformstream-readable
-    pub(crate) fn readable(&self, _: &mut CallContext) -> WebIdlResult<Ref<ReadableStream>> {
+    pub(crate) fn readable(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<ReadableStream>> {
         // The readable getter steps are to return this's transform.[[readable]].
         Ok(self.transform.readable_stream())
     }
 
     // https://streams.spec.whatwg.org/#dom-generictransformstream-writable
-    pub(crate) fn writable(&self, _: &mut CallContext) -> WebIdlResult<Ref<WritableStream>> {
+    pub(crate) fn writable(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<WritableStream>> {
         // The writable getter steps are to return this's transform.[[writable]].
         Ok(self.transform.writable_stream())
     }
@@ -99,7 +101,7 @@ impl Encoder {
 
             // 3. If item is a trailing surrogate, then return a scalar value from surrogates given leadingSurrogate
             //    and item.
-            if is_trailing_surrogate(item) {
+            if is_utf16_low_surrogate(item) {
                 return Some(scalar_value_from_surrogates(leading_surrogate, item));
             }
 
@@ -111,27 +113,19 @@ impl Encoder {
         }
 
         // 2. If item is a leading surrogate, then set encoder's leading surrogate to item and return continue.
-        if is_leading_surrogate(item) {
+        if is_utf16_high_surrogate(item) {
             self.leading_surrogate.set(Some(item));
             return None;
         }
 
         // 3. If item is a trailing surrogate, then return U+FFFD (�).
-        if is_trailing_surrogate(item) {
+        if is_utf16_low_surrogate(item) {
             return Some(char::REPLACEMENT_CHARACTER);
         }
 
         // 4. Return item.
         Some(char::from_u32(u32::from(item)).expect("a code unit that is not a surrogate is a scalar value"))
     }
-}
-
-fn is_leading_surrogate(code_unit: u16) -> bool {
-    (0xD800..=0xDBFF).contains(&code_unit)
-}
-
-fn is_trailing_surrogate(code_unit: u16) -> bool {
-    (0xDC00..=0xDFFF).contains(&code_unit)
 }
 
 // https://encoding.spec.whatwg.org/#scalar-value-from-surrogates
@@ -144,7 +138,12 @@ fn scalar_value_from_surrogates(leading: u16, trailing: u16) -> char {
 
 impl TransformSteps for Encoder {
     // https://encoding.spec.whatwg.org/#encode-and-enqueue-a-chunk
-    fn transform(&self, cx: &CallContext, transform: Ref<TransformStream>, chunk: Value) -> WebIdlResult<()> {
+    fn transform(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        transform: Ref<TransformStream>,
+        chunk: Value,
+    ) -> WebIdlResult<()> {
         // 1. Let input be the result of converting chunk to a DOMString.
         let input = with_temporary_execution_context(cx.realm(), || to_dom_string(cx.vm(), chunk))?;
 
@@ -188,7 +187,7 @@ impl TransformSteps for Encoder {
     }
 
     // https://encoding.spec.whatwg.org/#encode-and-flush
-    fn flush(&self, cx: &CallContext, transform: Ref<TransformStream>) -> WebIdlResult<()> {
+    fn flush(&self, cx: &BrandedCallContext<'_>, transform: Ref<TransformStream>) -> WebIdlResult<()> {
         // 1. If encoder's leading surrogate is non-null:
         if self.leading_surrogate.get().is_some() {
             // 1. Let chunk be the result of creating a Uint8Array object given « 0xEF, 0xBF, 0xBD » and encoder's

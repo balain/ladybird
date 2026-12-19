@@ -15,9 +15,7 @@ use super::compositor_update::{
 use super::document_animations::{DocumentAnimationSetKind, DocumentAnimations};
 use super::effect::{AnimationEffectCell, EffectFlag, EffectHandle, ObservationSampleRequest};
 use super::element_animations::ElementAnimations;
-use super::ffi::{
-    FfiKeepAlive, HostEffectPerformer, host_tree_order, run_procedure, web_animation_compare_elements_in_tree_order,
-};
+use super::ffi::{FfiKeepAlive, HostEffectPerformer, element_tree_order, run_procedure};
 use super::host_timing::FfiAnimationKind;
 use super::throttling::{can_skip_per_frame_animation_tick, can_skip_per_frame_style_update};
 use super::timing::{AnimationPlayState, OptionalNumber, TimeValueType};
@@ -136,7 +134,7 @@ unsafe fn sample_effects_in_composite_order(
     has_throttled: bool,
     host: &FfiAnimatedStyleSampleHost,
 ) -> bool {
-    let mut tree_order = host_tree_order(web_animation_compare_elements_in_tree_order);
+    let mut tree_order = element_tree_order();
     effects.sort_by(|(a, _), (b, _)| {
         if a.ptr_eq(b) {
             return std::cmp::Ordering::Equal;
@@ -269,7 +267,8 @@ pub enum DocumentAnimationsQuery {
     AssociatedCount,
     /// Whether the associated effect of one of them can skip its per-frame style update, as one or zero.
     AnyCanSkipPerFrameStyleUpdate,
-    /// Whether a scroll timeline is associated with the document, as one or zero.
+    /// Whether a scroll timeline is associated with the document, or an animation looked up the timelines its elements
+    /// declare by name, as one or zero.
     AnyScrollTimeline,
 }
 
@@ -301,7 +300,8 @@ pub unsafe extern "C" fn animations_document_animations_query(
             document
                 .timelines
                 .iter()
-                .any(|timeline| timeline.borrow().scroll().is_some()),
+                .any(|timeline| timeline.borrow().scroll().is_some())
+                || document.named_timelines.is_some(),
         ),
     }
 }
@@ -371,7 +371,9 @@ pub unsafe extern "C" fn animations_document_animations_frame_pump(
 }
 
 /// Whether `animation` is a CSS animation or transition that the style of a rendering update began, which the update
-/// makes ready once its style and layout are done.
+/// makes ready once its style and layout are done. A transition the compositor may run is left out: the compositor runs
+/// it while its play is pending, from the time of its style change event, which it also starts at once it is ready.
+/// So is an animation on a scroll timeline, whose next update aligns its start time before its play runs.
 fn rendering_update_makes_ready(animation: &AnimationCell) -> bool {
     let record = animation.borrow();
     let Some(effect) = record.effect() else {
@@ -379,11 +381,12 @@ fn rendering_update_makes_ready(animation: &AnimationCell) -> bool {
     };
     let playback = record.playback();
     (playback.has_pending_play_task || playback.has_pending_pause_task)
-        && matches!(
-            record.ffi_kind(),
-            FfiAnimationKind::CssAnimation | FfiAnimationKind::CssTransition
-        )
-        && !effect.borrow().may_run_on_the_compositor()
+        && record.has_monotonically_increasing_timeline()
+        && match record.ffi_kind() {
+            FfiAnimationKind::CssAnimation => true,
+            FfiAnimationKind::CssTransition => !effect.borrow().may_run_on_the_compositor(),
+            _ => false,
+        }
 }
 
 /// Runs the pending play tasks of the CSS animations and transitions associated with the timelines of a document whose
@@ -441,15 +444,4 @@ pub extern "C" fn animations_document_timelines_hold_rendering_update_tasks(
                     .is_some_and(|effect| effect.borrow().has_flag(EffectFlag::CompositorDriven))
         })
     })
-}
-
-#[cfg(test)]
-mod ffi_test_stubs {
-    #[unsafe(no_mangle)]
-    extern "C" fn web_animation_compare_elements_in_tree_order(
-        _first: *mut std::ffi::c_void,
-        _second: *mut std::ffi::c_void,
-    ) -> i32 {
-        unreachable!("the tests sample no animated style")
-    }
 }

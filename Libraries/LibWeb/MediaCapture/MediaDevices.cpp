@@ -13,15 +13,10 @@
 #include <LibGC/Heap.h>
 #include <LibGC/Root.h>
 #include <LibGC/RootVector.h>
-#include <LibJS/Runtime/Array.h>
-#include <LibJS/Runtime/Error.h>
-#include <LibJS/Runtime/NativeFunction.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Event.h>
-#include <LibWeb/DOM/IDLEventListener.h>
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
@@ -65,22 +60,12 @@ GC_DEFINE_ALLOCATOR(MediaDevices);
 
 static void resolve_media_stream_promise(WebIDL::Promise& promise, GC::Ref<MediaStream> stream)
 {
-    auto& realm = HTML::relevant_realm(*promise.promise());
-    WebIDL::resolve_promise(promise, Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, stream));
+    WebIDL::resolve_promise(promise, stream);
 }
 
 static void resolve_media_device_info_list_promise(WebIDL::Promise& promise, GC::RootVector<GC::Ref<MediaDeviceInfo>> const& result_list)
 {
-    auto& realm = HTML::relevant_realm(*promise.promise());
-    GC::Ref<JS::Array> array = MUST(JS::Array::create(realm, result_list.size()));
-    for (size_t index = 0; index < result_list.size(); ++index) {
-        JS::PropertyKey property_index { index };
-        if (array->create_data_property(property_index, Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, result_list[index])).is_error()) {
-            WebIDL::reject_promise(promise, WebIDL::OperationError::create(realm, "Failed to build enumerateDevices result"_utf16));
-            return;
-        }
-    }
-    WebIDL::resolve_promise(promise, array);
+    WebIDL::resolve_promise<MediaDeviceInfo>(promise, result_list.span());
 }
 
 GC::Ref<MediaDevices> MediaDevices::create(HTML::Window& window)
@@ -109,14 +94,10 @@ MediaDevices::MediaDevices(HTML::Window& window)
 
 void MediaDevices::initialize_pending_request_state_change_listener()
 {
-    auto& realm = m_window->principal_realm();
-    auto pending_request_state_change_callback_function = JS::NativeFunction::create(realm, GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& media_devices, JS::VM&) -> JS::ThrowCompletionOr<JS::Value> {
+    m_pending_request_state_change_listener = WebIDL::create_native_callback(m_window->relevant_settings_object(), GC::create_function(GC::Heap::the(), GC::captures(*this), [](MediaDevices& media_devices, DOM::Event*) {
         media_devices.process_pending_enumerate_devices_requests();
         media_devices.process_pending_get_user_media_requests();
-        return JS::js_undefined(); }), 0, Utf16FlyString {}, &realm);
-
-    auto pending_request_state_change_callback = GC::Heap::the().allocate<WebIDL::CallbackType>(*pending_request_state_change_callback_function, realm);
-    m_pending_request_state_change_listener = DOM::IDLEventListener::create(pending_request_state_change_callback);
+    }));
 
     m_window->associated_document().add_event_listener(HTML::EventNames::visibilitychange, m_pending_request_state_change_listener, {});
     m_window->add_event_listener(HTML::EventNames::focus, m_pending_request_state_change_listener, {});
@@ -213,7 +194,7 @@ void MediaDevices::system_focus_changed()
 {
     // 11.7 While hasSystemFocus is false, the User Agent MUST wait to proceed to the next step until a task queued to set
     //      hasSystemFocus to the result of the has system focus algorithm, would set hasSystemFocus to true.
-    HTML::queue_global_task(HTML::Task::Source::UserInteraction, HTML::relevant_global_object(*m_window),
+    HTML::queue_global_task(HTML::Task::Source::UserInteraction, HTML::relevant_settings_object(*m_window),
         GC::create_function(heap(), GC::captures(GC::Ref(*this)), [](auto& media_devices) {
             media_devices->process_pending_enumerate_devices_requests();
             media_devices->process_pending_get_user_media_requests();
@@ -497,8 +478,7 @@ void MediaDevices::queue_get_user_media_task(GC::Ref<WebIDL::Promise> promise, O
     auto audio_input_devices = Audio::AudioDevices::the().input_devices();
 
     Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(GC::Heap::the(), GC::captures(GC::Root(promise), media_devices, move(device_id_constraint), move(audio_input_devices), move(video_request)), [](auto& promise, auto& media_devices, auto& device_id_constraint, auto& audio_input_devices, auto& video_request) {
-        auto& realm = WebIDL::promise_realm(*promise);
-        HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+        HTML::TemporaryExecutionContext execution_context { WebIDL::promise_relevant_settings_object(*promise), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
         auto reject_not_found = [&](Utf16String const& message) {
             WebIDL::reject_promise(*promise, WebIDL::NotFoundError::create(message));
@@ -567,8 +547,7 @@ void MediaDevices::queue_get_user_media_task(GC::Ref<WebIDL::Promise> promise, O
         // 11.5.1 Request permission to use a PermissionDescriptor with its name member set to the permission name associated with kind.
         auto& settings_object = HTML::relevant_settings_object(*media_devices->m_window);
         PermissionsAPI::request_permission_with_user_prompt(microphone_permission, settings_object, GC::create_function(GC::Heap::the(), GC::captures(promise, media_devices, device_id_constraint, stream, video_request), [](auto& promise, auto& media_devices, auto& device_id_constraint, auto& stream, auto& video_request, PermissionsAPI::PermissionState microphone_permission_result) {
-            auto& realm = WebIDL::promise_realm(*promise);
-            HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+            HTML::TemporaryExecutionContext execution_context { WebIDL::promise_relevant_settings_object(*promise), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
             // AD-HOC: The prompt may outlive the document, and capture must not start for one the user has left.
             if (!media_devices->m_window->associated_document().is_fully_active()) {
@@ -586,8 +565,7 @@ void MediaDevices::queue_get_user_media_task(GC::Ref<WebIDL::Promise> promise, O
             // AD-HOC: The input devices' names and ids reach this process only once the Browser has told its AudioServer
             // of the grant, so finalSet is gathered again from a list fetched after it.
             media_devices->run_with_fresh_audio_device_list(GC::create_function(GC::Heap::the(), GC::captures(promise, media_devices, device_id_constraint, stream, video_request), [](auto& promise, auto& media_devices, auto& device_id_constraint, auto& stream, auto& video_request) {
-                auto& realm = WebIDL::promise_realm(*promise);
-                HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+                HTML::TemporaryExecutionContext execution_context { WebIDL::promise_relevant_settings_object(*promise), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
                 // AD-HOC: The user may have taken the permission away while the device list was fetched, and no track
                 //         is created for a document that may no longer capture.
@@ -650,16 +628,11 @@ void MediaDevices::queue_get_user_media_task(GC::Ref<WebIDL::Promise> promise, O
                     MediaStreamTrackKind::Audio,
                     Utf16String::from_utf8_with_replacement_character(granted_device.label.view()));
 
-                MediaTrackSettings settings;
-                settings.device_id = salted_identifier(media_devices->device_id_salt(), granted_device_id);
-                settings.sample_rate = granted_device.sample_rate_hz;
-                settings.channel_count = granted_device.channel_count;
-                track->set_settings(move(settings));
-                track->set_media_devices({}, *media_devices, granted_device_id);
+                track->set_microphone_settings(salted_identifier(media_devices->device_id_salt(), granted_device_id), granted_device.sample_rate_hz, granted_device.channel_count);
+                track->media().set_media_devices({}, *media_devices, granted_device_id);
 
-                track->start_audio_capture(GC::create_function(GC::Heap::the(), GC::captures(promise, media_devices, stream, track, move(granted_device_id), video_request), [](auto& promise, auto& media_devices, auto& stream, auto& track, auto& granted_device_id, auto& video_request, ErrorOr<void> access) {
-                    auto& realm = WebIDL::promise_realm(*promise);
-                    HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+                track->media().start_audio_capture(GC::create_function(GC::Heap::the(), GC::captures(promise, media_devices, stream, track, move(granted_device_id), video_request), [](auto& promise, auto& media_devices, auto& stream, auto& track, auto& granted_device_id, auto& video_request, ErrorOr<void> access) {
+                    HTML::TemporaryExecutionContext execution_context { WebIDL::promise_relevant_settings_object(*promise), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
                     if (access.is_error()) {
                         WebIDL::reject_promise(*promise, device_access_failure(access.error()));
@@ -714,8 +687,7 @@ void MediaDevices::queue_enumerate_devices_task(GC::Ref<WebIDL::Promise> promise
     GC::Ref<MediaDevices> media_devices = *this;
 
     Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(GC::Heap::the(), GC::captures(GC::Root(promise), media_devices), [](auto& promise, auto& media_devices) {
-        auto& realm = WebIDL::promise_realm(*promise);
-        HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+        HTML::TemporaryExecutionContext execution_context { WebIDL::promise_relevant_settings_object(*promise), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
         auto result_list = media_devices->create_list_of_device_info_objects(media_devices->m_stored_device_list);
         resolve_media_device_info_list_promise(*promise, result_list);
@@ -804,12 +776,12 @@ void MediaDevices::run_device_change_notification_steps(Vector<StoredDevice> con
     // 6. Queue a task that fires an event named devicechange, using the DeviceChangeEvent constructor
     //    with devices initialized to newExposedDevices, at mediaDevices.
     // FIXME: Dispatch DeviceChangeEvent with devices once DeviceChangeEvent is implemented in LibWeb.
-    auto& relevant_global_object = HTML::relevant_global_object(*m_window);
+    auto& relevant_settings_object = HTML::relevant_settings_object(*m_window);
     HTML::queue_global_task(HTML::Task::Source::DOMManipulation,
-        relevant_global_object,
-        GC::create_function(GC::Heap::the(), GC::captures(GC::Ref(*this), GC::Ref(relevant_global_object)), [](auto& media_devices, auto& relevant_global_object) {
+        relevant_settings_object,
+        GC::create_function(GC::Heap::the(), GC::captures(GC::Ref(*this), GC::Ref(relevant_settings_object)), [](auto& media_devices, auto& relevant_settings_object) {
             media_devices->dispatch_event(DOM::Event::create(HTML::EventNames::devicechange,
-                HighResolutionTime::current_high_resolution_time(*relevant_global_object)));
+                HighResolutionTime::current_high_resolution_time(*relevant_settings_object)));
         }));
 }
 
@@ -823,8 +795,7 @@ void MediaDevices::get_user_media(Optional<MediaStreamConstraints> const& constr
 
     // 1. Let constraints be the method's first argument.
     if (!constraints.has_value()) {
-        auto& realm = WebIDL::promise_realm(promise);
-        WebIDL::reject_promise(promise, JS::TypeError::create(realm, "getUserMedia requires constraints"sv));
+        WebIDL::reject_promise(promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "getUserMedia requires constraints"_utf16 });
         return;
     }
 
@@ -858,8 +829,7 @@ void MediaDevices::get_user_media(Optional<MediaStreamConstraints> const& constr
 
     // 3. If requestedMediaTypes is the empty set, return a promise rejected with a TypeError.
     if (!audio_requested && !video_requested) {
-        auto& realm = WebIDL::promise_realm(promise);
-        WebIDL::reject_promise(promise, JS::TypeError::create(realm, "No media types requested"sv));
+        WebIDL::reject_promise(promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "No media types requested"_utf16 });
         return;
     }
 
@@ -924,15 +894,13 @@ void MediaDevices::finish_get_user_media(GC::Ref<WebIDL::Promise> promise, GC::R
     }
 
     // 11.12 Resolve p with stream and abort these steps.
-    auto& realm = WebIDL::promise_realm(promise);
-    HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+    HTML::TemporaryExecutionContext execution_context { WebIDL::promise_relevant_settings_object(promise), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
     resolve_media_stream_promise(promise, stream);
 }
 
 void MediaDevices::fail_get_user_media(WebIDL::Promise& promise, MediaStream& stream, GC::Ref<WebIDL::DOMException> exception)
 {
-    auto& realm = WebIDL::promise_realm(promise);
-    HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+    HTML::TemporaryExecutionContext execution_context { WebIDL::promise_relevant_settings_object(promise), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
     // AD-HOC: The page never sees the stream, so nothing else would stop a microphone it already has a track of.
     for (auto const& track : stream.get_tracks())
@@ -1090,8 +1058,7 @@ void MediaDevices::acquire_video_track(GC::Ref<WebIDL::Promise> promise, GC::Ref
                             return;
                         }
 
-                        auto& realm = WebIDL::promise_realm(*promise);
-                        HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+                        HTML::TemporaryExecutionContext execution_context { WebIDL::promise_relevant_settings_object(*promise), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
                         // 11.9.3 Let grantedDevice be finalCandidate's source device.
                         // 11.9.4 Using grantedDevice's deviceId, deviceId, set mediaDevices.[[devicesLiveMap]][deviceId]
@@ -1105,16 +1072,9 @@ void MediaDevices::acquire_video_track(GC::Ref<WebIDL::Promise> promise, GC::Ref
                         //        mediaDevices. The source of the MediaStreamTrack MUST NOT change.
                         auto track = MediaStreamTrack::create(MediaStreamTrackKind::Video, Utf16String::from_utf8_with_replacement_character(device.label.view()));
                         // NB: Use the CameraServer's output settings after cropping and scaling to the request.
-                        MediaTrackSettings settings;
-                        settings.device_id = salted_identifier(media_devices->device_id_salt(), granted_device_id);
-                        settings.width = source->width();
-                        settings.height = source->height();
-                        settings.frame_rate = source->frame_rate();
-                        if (source->height() != 0)
-                            settings.aspect_ratio = static_cast<double>(source->width()) / source->height();
-                        track->set_settings(move(settings));
-                        track->set_media_devices({}, *media_devices, granted_device_id);
-                        track->set_video_picture_source(source);
+                        track->set_camera_settings(salted_identifier(media_devices->device_id_salt(), granted_device_id), source->width(), source->height(), source->frame_rate());
+                        track->media().set_media_devices({}, *media_devices, granted_device_id);
+                        track->media().set_video_picture_source(source);
 
                         // 11.9.6 Add track to stream's track set.
                         stream->add_track(track);
@@ -1240,7 +1200,7 @@ void MediaDevices::end_tracks_of_removed_devices()
         auto track = weak_track.ptr();
         if (!track || track->track_ready_state() == MediaStreamTrackState::Ended)
             return true;
-        auto device_id = track->device_id();
+        auto device_id = track->media().device_id();
         auto const& present_device_ids = track->is_video() ? present_camera_ids : present_microphone_ids;
         if (!device_id.has_value() || present_device_ids.contains_slow(device_id.value()))
             return false;
@@ -1282,7 +1242,7 @@ bool MediaDevices::may_capture_for(MediaStreamTrack const& track) const
 
 // A clone of a device's track captures from the device too, so it ends with the permission like its original. A clone
 // made once the permission is gone (from an ended listener of another track, e.g.) ends at once.
-void MediaDevices::track_was_cloned(Badge<MediaStreamTrack>, MediaStreamTrack& clone)
+void MediaDevices::track_was_cloned(Badge<TrackMedia>, MediaStreamTrack& clone)
 {
     if (!may_capture_for(clone)) {
         GC::RootVector<GC::Ref<MediaStreamTrack>> tracks_to_end;
@@ -1293,7 +1253,7 @@ void MediaDevices::track_was_cloned(Badge<MediaStreamTrack>, MediaStreamTrack& c
     m_media_stream_track_sources.append(clone);
 }
 
-void MediaDevices::track_source_ended(Badge<MediaStreamTrack>, MediaStreamTrack& track)
+void MediaDevices::track_source_ended(Badge<TrackMedia>, MediaStreamTrack& track)
 {
     GC::RootVector<GC::Ref<MediaStreamTrack>> tracks_to_end;
     tracks_to_end.append(track);
@@ -1307,9 +1267,9 @@ void MediaDevices::end_tracks(GC::RootVector<GC::Ref<MediaStreamTrack>> tracks_t
 
     // When a MediaStreamTrack track ends for any reason other than the stop() method being invoked, the User Agent
     // MUST queue a task that runs the following steps:
-    HTML::queue_global_task(HTML::Task::Source::DOMManipulation, HTML::relevant_global_object(*m_window),
+    HTML::queue_global_task(HTML::Task::Source::DOMManipulation, HTML::relevant_settings_object(*m_window),
         GC::create_function(heap(), GC::captures(move(tracks_to_end), m_window), [](auto& tracks, auto& window) {
-            HTML::TemporaryExecutionContext execution_context { window->principal_realm(), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+            HTML::TemporaryExecutionContext execution_context { window->relevant_settings_object(), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
             // 1. If the track's [[ReadyState]] slot has the value "ended", abort these steps.
             // 2. Set track's [[ReadyState]] slot to "ended".
             // 3. Notify track's source that track is ended so that the source may be stopped, unless other MediaStreamTrack objects depend on it.

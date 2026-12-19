@@ -14,15 +14,16 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, GcRefCell, MarkedVec, Object, Realm, Trace, Value};
+use libjs_rust::api::{Gc, GcRefCell, MarkedVec, Realm, Trace};
 use liburl_rust::RustUrl;
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::dom_node::dom_exception;
 use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::{self, BrandedCallContext, StoredValue};
 use crate::fetch::request::RequestCredentials;
 use crate::html::message_port::{MessagePort, StructuredSerializeOptions};
 use crate::trusted_types::trusted_script_url::TrustedScriptURLOrUSVString;
@@ -91,9 +92,14 @@ impl GetTheParent for Worker {
 }
 
 impl Worker {
+    /// The WorkerAgentParent that runs the worker, until the worker is terminated.
+    pub(crate) fn agent(&self) -> Option<CppCell> {
+        self.agent.borrow().clone()
+    }
+
     // https://html.spec.whatwg.org/multipage/workers.html#dom-worker
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         script_url: TrustedScriptURLOrUSVString,
         options: WorkerOptions,
     ) -> WebIdlResult<Ref<Self>> {
@@ -161,7 +167,7 @@ impl Worker {
     }
 
     // https://html.spec.whatwg.org/multipage/workers.html#dom-worker-terminate
-    pub(crate) fn terminate(&self, cx: &mut CallContext) -> WebIdlResult<()> {
+    pub(crate) fn terminate(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // The terminate() method steps are to terminate a worker given this's worker.
 
         // 1. Set the worker's WorkerGlobalScope object's closing flag to true.
@@ -185,11 +191,11 @@ impl Worker {
     }
 
     // https://html.spec.whatwg.org/multipage/workers.html#dom-worker-postmessage
-    pub(crate) fn post_message(
+    pub(crate) fn post_message<'w>(
         &self,
-        cx: &mut CallContext,
-        message: Value,
-        transfer: MarkedVec<'_, Gc<Object>>,
+        cx: &mut BrandedCallContext<'w>,
+        message: world::Value<'w>,
+        transfer: MarkedVec<'_, StoredValue>,
     ) -> WebIdlResult<()> {
         // The postMessage(message, transfer) and postMessage(message, options) methods on Worker objects act as if,
         // when invoked, they immediately invoked the respective postMessage(message, transfer) and
@@ -198,10 +204,10 @@ impl Worker {
     }
 
     // https://html.spec.whatwg.org/multipage/workers.html#dom-worker-postmessage
-    pub(crate) fn post_message_with_options(
+    pub(crate) fn post_message_with_options<'w>(
         &self,
-        cx: &mut CallContext,
-        message: Value,
+        cx: &mut BrandedCallContext<'w>,
+        message: world::Value<'w>,
         options: StructuredSerializeOptions<'_>,
     ) -> WebIdlResult<()> {
         // The postMessage(message, transfer) and postMessage(message, options) methods on Worker objects act as if,
@@ -216,8 +222,6 @@ impl Worker {
 pub extern "C" fn web_rust_worker_agent(worker: &InterfaceCell) -> *mut c_void {
     worker
         .implementation::<Worker>()
-        .agent
-        .borrow()
-        .as_ref()
-        .map_or(core::ptr::null_mut(), CppCell::as_ptr)
+        .agent()
+        .map_or(core::ptr::null_mut(), |agent| agent.as_ptr())
 }

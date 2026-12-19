@@ -12,10 +12,9 @@ use libjs_rust::api::{DeferGc, GcRefCell, MarkedVec, Trace, Value, Vm};
 
 use crate::bindings::conversions::{ArrayBufferView, BufferSource};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::promise::{
-    WebIdlPromise, create_promise, create_rejected_promise_from_exception, exception_value,
-};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::promise::exception_value;
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::streams::read_request::ReadIntoRequest;
 use crate::streams::readable_byte_stream_controller::readable_byte_stream_controller_pull_into;
 use crate::streams::readable_stream::{
@@ -82,7 +81,7 @@ impl ReadableStreamBYOBReader {
     }
 
     // https://streams.spec.whatwg.org/#byob-reader-constructor
-    pub(crate) fn construct(cx: &mut CallContext, stream: Ref<ReadableStream>) -> WebIdlResult<Ref<Self>> {
+    pub(crate) fn construct(cx: &BrandedCallContext<'_>, stream: Ref<ReadableStream>) -> WebIdlResult<Ref<Self>> {
         let reader = allocate(cx.vm(), Self::new);
 
         // 1. Perform ? SetUpReadableStreamBYOBReader(this, stream).
@@ -91,98 +90,108 @@ impl ReadableStreamBYOBReader {
     }
 
     // https://streams.spec.whatwg.org/#generic-reader-closed
-    pub(crate) fn closed(&self, _: &mut CallContext) -> WebIdlResult<WebIdlPromise> {
-        self.generic.closed()
+    pub(crate) fn closed<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Promise<'w>> {
+        Ok(self.generic.closed()?.load(cx))
     }
 
     // https://streams.spec.whatwg.org/#byob-reader-read
-    pub(crate) fn read(
+    fn read_steps(
         this: &Ref<Self>,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         view: ArrayBufferView,
         options: ReadableStreamBYOBReaderReadOptions,
-    ) -> WebIdlResult<WebIdlPromise> {
-        let cx = &this.generic.context(cx.vm());
-        let vm = cx.vm();
-        let extent = BufferSource::from(view).extent();
+    ) -> WebIdlResult<StoredPromise> {
+        this.generic.with_context(cx.vm(), |cx| {
+            let vm = cx.vm();
+            let extent = BufferSource::from(view).extent();
 
-        // 1. If view.[[ByteLength]] is 0, return a promise rejected with a TypeError exception.
-        if extent.byte_length == 0 {
-            let exception = Exception::type_error("Cannot read in an empty buffer");
-            return Ok(create_rejected_promise_from_exception(vm, cx.realm(), exception));
-        }
+            // 1. If view.[[ByteLength]] is 0, return a promise rejected with a TypeError exception.
+            if extent.byte_length == 0 {
+                let exception = Exception::type_error("Cannot read in an empty buffer");
+                return Ok(StoredPromise::create_rejected_with_exception(vm, cx.realm(), exception));
+            }
 
-        // 2. If view.[[ViewedArrayBuffer]].[[ByteLength]] is 0, return a promise rejected with a TypeError
-        //    exception.
-        if extent.buffer.byte_length() == 0 {
-            let exception = Exception::type_error("Cannot read in an empty buffer");
-            return Ok(create_rejected_promise_from_exception(vm, cx.realm(), exception));
-        }
+            // 2. If view.[[ViewedArrayBuffer]].[[ByteLength]] is 0, return a promise rejected with a TypeError
+            //    exception.
+            if extent.buffer.byte_length() == 0 {
+                let exception = Exception::type_error("Cannot read in an empty buffer");
+                return Ok(StoredPromise::create_rejected_with_exception(vm, cx.realm(), exception));
+            }
 
-        // 3. If ! IsDetachedBuffer(view.[[ViewedArrayBuffer]]) is true, return a promise rejected with a TypeError
-        //    exception.
-        if extent.buffer.is_detached() {
-            let exception = Exception::type_error("Cannot read in a detached buffer");
-            return Ok(create_rejected_promise_from_exception(vm, cx.realm(), exception));
-        }
+            // 3. If ! IsDetachedBuffer(view.[[ViewedArrayBuffer]]) is true, return a promise rejected with a TypeError
+            //    exception.
+            if extent.buffer.is_detached() {
+                let exception = Exception::type_error("Cannot read in a detached buffer");
+                return Ok(StoredPromise::create_rejected_with_exception(vm, cx.realm(), exception));
+            }
 
-        // 4. If options["min"] is 0, return a promise rejected with a TypeError exception.
-        if options.min == 0 {
-            let exception = Exception::type_error("options[\"min\"] cannot have a value of 0.");
-            return Ok(create_rejected_promise_from_exception(vm, cx.realm(), exception));
-        }
+            // 4. If options["min"] is 0, return a promise rejected with a TypeError exception.
+            if options.min == 0 {
+                let exception = Exception::type_error("options[\"min\"] cannot have a value of 0.");
+                return Ok(StoredPromise::create_rejected_with_exception(vm, cx.realm(), exception));
+            }
 
-        match view {
-            // 5. If view has a [[TypedArrayName]] internal slot,
-            ArrayBufferView::TypedArray(_) => {
-                // 1. If options["min"] > view.[[ArrayLength]], return a promise rejected with a RangeError exception.
-                let array_length = extent.byte_length / extent.element_size;
-                if options.min > array_length as u64 {
-                    let exception =
-                        Exception::range_error("options[\"min\"] cannot be larger than the length of the view.");
-                    return Ok(create_rejected_promise_from_exception(vm, cx.realm(), exception));
+            match view {
+                // 5. If view has a [[TypedArrayName]] internal slot,
+                ArrayBufferView::TypedArray(_) => {
+                    // 1. If options["min"] > view.[[ArrayLength]], return a promise rejected with a RangeError exception.
+                    let array_length = extent.byte_length / extent.element_size;
+                    if options.min > array_length as u64 {
+                        let exception =
+                            Exception::range_error("options[\"min\"] cannot be larger than the length of the view.");
+                        return Ok(StoredPromise::create_rejected_with_exception(vm, cx.realm(), exception));
+                    }
+                }
+                // 6. Otherwise (i.e., it is a DataView),
+                ArrayBufferView::DataView(_) => {
+                    // 1. If options["min"] > view.[[ByteLength]], return a promise rejected with a RangeError exception.
+                    if options.min > extent.byte_length as u64 {
+                        let exception =
+                            Exception::range_error("options[\"min\"] cannot be larger than the length of the view.");
+                        return Ok(StoredPromise::create_rejected_with_exception(vm, cx.realm(), exception));
+                    }
                 }
             }
-            // 6. Otherwise (i.e., it is a DataView),
-            ArrayBufferView::DataView(_) => {
-                // 1. If options["min"] > view.[[ByteLength]], return a promise rejected with a RangeError exception.
-                if options.min > extent.byte_length as u64 {
-                    let exception =
-                        Exception::range_error("options[\"min\"] cannot be larger than the length of the view.");
-                    return Ok(create_rejected_promise_from_exception(vm, cx.realm(), exception));
-                }
+
+            // 7. If this.[[stream]] is undefined, return a promise rejected with a TypeError exception.
+            if this.generic.stream().is_none() {
+                let exception = Exception::type_error("Cannot read from an empty stream");
+                return Ok(StoredPromise::create_rejected_with_exception(vm, cx.realm(), exception));
             }
-        }
 
-        // 7. If this.[[stream]] is undefined, return a promise rejected with a TypeError exception.
-        if this.generic.stream().is_none() {
-            let exception = Exception::type_error("Cannot read from an empty stream");
-            return Ok(create_rejected_promise_from_exception(vm, cx.realm(), exception));
-        }
+            // 8. Let promise be a new promise.
+            let promise = StoredPromise::create(vm, cx.realm());
 
-        // 8. Let promise be a new promise.
-        let promise = create_promise(vm, cx.realm());
+            // 9. Let readIntoRequest be a new read-into request with the following items:
+            //    chunk steps, given chunk
+            //        1. Resolve promise with «[ "value" → chunk, "done" → false ]».
+            //    close steps, given chunk
+            //        1. Resolve promise with «[ "value" → chunk, "done" → true ]».
+            //    error steps, given e
+            //        1. Reject promise with e.
+            let read_into_request = ReadIntoRequest::BYOBReaderRead(promise);
 
-        // 9. Let readIntoRequest be a new read-into request with the following items:
-        //    chunk steps, given chunk
-        //        1. Resolve promise with «[ "value" → chunk, "done" → false ]».
-        //    close steps, given chunk
-        //        1. Resolve promise with «[ "value" → chunk, "done" → true ]».
-        //    error steps, given e
-        //        1. Reject promise with e.
-        let read_into_request = ReadIntoRequest::BYOBReaderRead(promise);
+            // 10. Perform ! ReadableStreamBYOBReaderRead(this, view, options["min"], readIntoRequest).
+            this.generic.run_read_steps_in_reader_realm(vm, || {
+                readable_stream_byob_reader_read(vm, *this, view, options.min, read_into_request);
+            });
 
-        // 10. Perform ! ReadableStreamBYOBReaderRead(this, view, options["min"], readIntoRequest).
-        this.generic.run_read_steps_in_reader_realm(vm, || {
-            readable_stream_byob_reader_read(vm, *this, view, options.min, read_into_request);
-        });
+            // 11. Return promise.
+            Ok(promise)
+        })
+    }
 
-        // 11. Return promise.
-        Ok(promise)
+    pub(crate) fn read<'w>(
+        this: &Ref<Self>,
+        cx: &mut BrandedCallContext<'w>,
+        view: ArrayBufferView,
+        options: ReadableStreamBYOBReaderReadOptions,
+    ) -> WebIdlResult<world::Promise<'w>> {
+        Ok(Self::read_steps(this, cx, view, options)?.load(cx))
     }
 
     // https://streams.spec.whatwg.org/#byob-reader-release-lock
-    pub(crate) fn release_lock(this: &Ref<Self>, cx: &mut CallContext) -> WebIdlResult<()> {
+    pub(crate) fn release_lock(this: &Ref<Self>, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // 1. If this.[[stream]] is undefined, return.
         if this.generic.stream().is_none() {
             return Ok(());
@@ -194,9 +203,14 @@ impl ReadableStreamBYOBReader {
     }
 
     // https://streams.spec.whatwg.org/#generic-reader-cancel
-    pub(crate) fn cancel(this: &Ref<Self>, cx: &mut CallContext, reason: Option<Value>) -> WebIdlResult<WebIdlPromise> {
+    pub(crate) fn cancel<'w>(
+        this: &Ref<Self>,
+        cx: &mut BrandedCallContext<'w>,
+        reason: Option<world::Value<'w>>,
+    ) -> WebIdlResult<world::Promise<'w>> {
+        let reason = reason.map(world::Value::raw);
         let reader = ReadableStreamReader::ReadableStreamBYOBReader(*this);
-        Ok(ReadableStreamGenericReader::cancel(cx.vm(), reader, reason))
+        Ok(ReadableStreamGenericReader::cancel(cx.vm(), reader, reason).load(cx))
     }
 }
 
@@ -228,26 +242,26 @@ pub(crate) fn readable_stream_byob_reader_read(
     min: u64,
     read_into_request: ReadIntoRequest,
 ) {
-    let cx = &reader.generic.context(vm);
+    reader.generic.with_context(vm, |cx| {
+        // 1. Let stream be reader.[[stream]].
+        // 2. Assert: stream is not undefined.
+        let stream = reader.generic.stream().expect("a reader that reads has a stream");
 
-    // 1. Let stream be reader.[[stream]].
-    // 2. Assert: stream is not undefined.
-    let stream = reader.generic.stream().expect("a reader that reads has a stream");
+        // 3. Set stream.[[disturbed]] to true.
+        stream.set_disturbed(true);
 
-    // 3. Set stream.[[disturbed]] to true.
-    stream.set_disturbed(true);
-
-    // 4. If stream.[[state]] is "errored", perform readIntoRequest’s error steps given stream.[[storedError]].
-    if stream.state() == ReadableStreamState::Errored {
-        read_into_request.error_steps(vm, stream.stored_error());
-    }
-    // 5. Otherwise, perform ! ReadableByteStreamControllerPullInto(stream.[[controller]], view, min, readIntoRequest).
-    else {
-        let Some(ReadableStreamController::ReadableByteStreamController(controller)) = stream.controller() else {
-            panic!("a stream with a BYOB reader has a ReadableByteStreamController");
-        };
-        readable_byte_stream_controller_pull_into(cx, controller, view, min, read_into_request);
-    }
+        // 4. If stream.[[state]] is "errored", perform readIntoRequest’s error steps given stream.[[storedError]].
+        if stream.state() == ReadableStreamState::Errored {
+            read_into_request.error_steps(vm, stream.stored_error());
+        }
+        // 5. Otherwise, perform ! ReadableByteStreamControllerPullInto(stream.[[controller]], view, min, readIntoRequest).
+        else {
+            let Some(ReadableStreamController::ReadableByteStreamController(controller)) = stream.controller() else {
+                panic!("a stream with a BYOB reader has a ReadableByteStreamController");
+            };
+            readable_byte_stream_controller_pull_into(cx, controller, view, min, read_into_request);
+        }
+    });
 }
 
 // https://streams.spec.whatwg.org/#abstract-opdef-readablestreambyobreaderrelease
@@ -266,7 +280,7 @@ pub(crate) fn readable_stream_byob_reader_release(vm: &Vm, reader: Ref<ReadableS
 
 // https://streams.spec.whatwg.org/#set-up-readable-stream-byob-reader
 pub(crate) fn set_up_readable_stream_byob_reader(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     reader: Ref<ReadableStreamBYOBReader>,
     stream: Ref<ReadableStream>,
 ) -> WebIdlResult<()> {

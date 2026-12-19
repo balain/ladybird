@@ -7,13 +7,14 @@
 //! What the host writes of a document's paint state, as typed changes its render state applies to the arena: what the
 //! user scrolled, what is selected, and the state of the chrome the host draws.
 
-use super::ffi::{FfiImageMapArea, ScrollDirection};
+use super::ffi::ScrollDirection;
 use super::host::{
-    FfiCanvasPaintFacts, FfiFormControlPaintFacts, FfiLayerImagePaintFactsEntry, FfiNavigableContainerPaintFacts,
+    FfiCanvasPaintFacts, FfiFormControlPaintFacts, FfiNaturalSize, FfiNavigableContainerPaintFacts,
     FfiReplacedImagePaintFacts, FfiVideoPaintFacts,
 };
-use super::image_map_areas::{AreaCoverage, AreaShape, PublishedImageMapArea};
-use super::layer_image_paint_facts::{LayerImagePaintFacts, LayerImagePaintFactsEntry};
+use super::image_content::ImageContent;
+use super::image_map_areas::PublishedImageMapArea;
+use super::layer_image_paint_facts::LayerImagePaintFactsEntry;
 use super::paint_read::GeometryRead;
 use super::paintable_data::{
     FfiCustomHighlightReplacedEntry, FfiCustomHighlightTextEntry, FfiSearchTextRange, FfiSelectionEntry,
@@ -26,10 +27,16 @@ use super::visual_context::dirty::VisualContextBoxDirtyKind;
 use crate::css::css_pixels::{CssPixelPoint, FfiCssPixelPoint};
 use crate::css::style::index::StyleAtomID;
 use crate::css::style::tree::StyleNodeID;
+use crate::dom::node::NodeCell;
+use crate::html::image_provider;
 use crate::layout::LayoutNodeArena;
+use crate::layout::generated_image::GeneratedImage;
 use crate::layout::node_data::NodeSlotId;
+use crate::layout::replaced_sizing::SizeWithAspectRatio;
 use crate::layout::tree_update_marks::MarkedBox;
 use crate::render_state::{ArenaChange, DocumentHost};
+use core::ffi::c_void;
+use core::ptr::NonNull;
 use std::sync::Arc;
 
 /// One write of the host to a document's paint state.
@@ -231,6 +238,14 @@ impl PaintChange {
             Self::NoteVisualContextBoxDirty { node, kind } => {
                 if arena.paintable_row_is_populated(node) {
                     arena.note_visual_context_box_dirty(node, kind);
+                    // A table box's wrapper carries some of its properties, such as its clip and what makes
+                    // its stacking context. Look it up here so the host need not read back a layout snapshot
+                    // to find the parent of every restyled box.
+                    if let Some(parent) = arena.table_wrapper_of(node)
+                        && arena.paintable_row_is_populated(parent)
+                    {
+                        arena.note_visual_context_box_dirty(parent, kind);
+                    }
                 }
             }
             Self::RequestFullVisualContextRebuild(scope) => arena.request_full_visual_context_rebuild(scope),
@@ -258,44 +273,43 @@ pub(crate) fn queue(host: &DocumentHost, change: PaintChange) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn render_state_set_viewport_scroll_offset(host: &DocumentHost, offset: FfiCssPixelPoint) {
+    host.note_scrolled_since_layout_update();
     queue(host, PaintChange::SetViewportScrollOffset(offset.into()));
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_apply_selection(
+/// Hands the render state the boxes the selection highlights, ending in a range from `start_offset` to `end_offset`.
+pub(crate) fn apply_selection(
     host: &DocumentHost,
     viewport: NodeSlotId,
-    entries: ak::Span<'_, FfiSelectionEntry>,
+    entries: Box<[FfiSelectionEntry]>,
     start_offset: usize,
     end_offset: usize,
 ) {
     let change = PaintChange::ApplySelection {
         viewport,
-        entries: entries.as_slice().into(),
+        entries,
         start_offset,
         end_offset,
     };
     queue(host, change);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_clear_selection(host: &DocumentHost, viewport: NodeSlotId) {
+pub(crate) fn clear_selection(host: &DocumentHost, viewport: NodeSlotId) {
     queue(host, PaintChange::ClearSelection { viewport });
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_apply_search_text(
+/// Hands the render state the boxes the find-in-page matches `ranges` highlight.
+pub(crate) fn apply_search_text(
     host: &DocumentHost,
     viewport: NodeSlotId,
-    ranges: ak::Span<'_, FfiSearchTextRange>,
-    entries: ak::Span<'_, FfiSelectionEntry>,
+    ranges: Box<[FfiSearchTextRange]>,
+    entries: Box<[FfiSelectionEntry]>,
 ) {
-    let ranges: Box<[FfiSearchTextRange]> = ranges.as_slice().into();
     host.host_tables().shows_search_text.set(!ranges.is_empty());
     let change = PaintChange::ApplySearchText {
         viewport,
         ranges,
-        entries: entries.as_slice().into(),
+        entries,
     };
     queue(host, change);
 }
@@ -310,13 +324,8 @@ pub extern "C" fn render_state_clear_search_text(host: &DocumentHost) {
     queue(host, PaintChange::ClearSearchText);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_apply_spelling_errors(
-    host: &DocumentHost,
-    viewport: NodeSlotId,
-    errors: ak::Span<'_, FfiSpellingError>,
-) {
-    let errors: Box<[FfiSpellingError]> = errors.as_slice().into();
+/// Hands the render state the boxes of the text the spelling markers `errors` mark.
+pub(crate) fn apply_spelling_errors(host: &DocumentHost, viewport: NodeSlotId, errors: Box<[FfiSpellingError]>) {
     host.host_tables().shows_spelling_errors.set(!errors.is_empty());
     queue(host, PaintChange::ApplySpellingErrors { viewport, errors });
 }
@@ -330,23 +339,23 @@ pub extern "C" fn render_state_clear_spelling_errors(host: &DocumentHost) {
     queue(host, PaintChange::ClearSpellingErrors);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_apply_custom_highlights(
+/// Hands the render state the boxes the custom highlights of `layers` highlight.
+pub(crate) fn apply_custom_highlights(
     host: &DocumentHost,
     viewport: NodeSlotId,
-    layers: ak::Span<'_, u32>,
-    text_entries: ak::Span<'_, FfiCustomHighlightTextEntry>,
-    replaced_entries: ak::Span<'_, FfiCustomHighlightReplacedEntry>,
+    layers: Box<[StyleAtomID]>,
+    text_entries: Box<[FfiCustomHighlightTextEntry]>,
+    replaced_entries: Box<[FfiCustomHighlightReplacedEntry]>,
 ) {
     let tables = host.host_tables();
     tables
         .shows_custom_highlights
-        .set(!text_entries.as_slice().is_empty() || !replaced_entries.as_slice().is_empty());
+        .set(!text_entries.is_empty() || !replaced_entries.is_empty());
     let change = PaintChange::ApplyCustomHighlights {
         viewport,
-        layers: layers.as_slice().iter().copied().map(StyleAtomID).collect(),
-        text_entries: text_entries.as_slice().into(),
-        replaced_entries: replaced_entries.as_slice().into(),
+        layers,
+        text_entries,
+        replaced_entries,
     };
     queue(host, change);
 }
@@ -436,31 +445,12 @@ pub extern "C" fn render_state_set_scrollbar_hidden(
     queue(host, change);
 }
 
-/// # Safety
-///
-/// `host` must be a live document host, on the document's thread, and `entries` must point at `count` readable
-/// entries whose images are live.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_set_layer_image_paint_facts(
+/// The images the background, mask and border image layers of the row `node` paint are `entries`.
+pub(crate) fn set_layer_image_paint_facts(
     host: &DocumentHost,
     node: NodeSlotId,
-    entries: *const FfiLayerImagePaintFactsEntry,
-    count: usize,
+    entries: Vec<LayerImagePaintFactsEntry>,
 ) {
-    let entries = if count == 0 {
-        Vec::new()
-    } else {
-        // SAFETY: Guaranteed by the caller.
-        unsafe { ak::slice_from_raw_parts(entries, count) }
-            .iter()
-            .map(|entry| LayerImagePaintFactsEntry {
-                list: entry.list,
-                computed_index: entry.computed_index,
-                // SAFETY: Guaranteed by the caller.
-                facts: unsafe { LayerImagePaintFacts::from_ffi(&entry.facts) },
-            })
-            .collect()
-    };
     // A row the host gave no facts has none to clear, which spares the write that would leave the rows the host holds
     // stale.
     let mut rows_with_facts = host.host_tables().rows_with_layer_image_paint_facts.borrow_mut();
@@ -487,12 +477,8 @@ fn queue_element_paint_facts(host: &DocumentHost, element: u32, facts: ReplacedP
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_form_control_paint_facts(
-    host: &DocumentHost,
-    element: u32,
-    facts: FfiFormControlPaintFacts,
-) {
+/// The checkbox or radio button with `element` paints by `facts` now.
+pub(crate) fn set_form_control_paint_facts(host: &DocumentHost, element: u32, facts: FfiFormControlPaintFacts) {
     queue_element_paint_facts(host, element, ReplacedPaintFacts::FormControl(facts));
 }
 
@@ -515,22 +501,6 @@ pub extern "C" fn render_state_set_navigable_container_paint_facts(
     queue_replaced_paint_facts(host, MarkedBox::Row(node), facts);
 }
 
-/// The image box `node` shows the image of the provider its box holds: its own, or its element's.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on the document's thread, and the image `facts` names must be live.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_set_replaced_image_paint_facts(
-    host: &DocumentHost,
-    node: NodeSlotId,
-    facts: FfiReplacedImagePaintFacts,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let facts = unsafe { ImagePaintFacts::from_ffi(&facts) };
-    queue_replaced_paint_facts(host, MarkedBox::Row(node), ReplacedPaintFacts::Image(facts));
-}
-
 /// The image of the element with `element` is the one `facts` describes, which its box shows unless the box owns the
 /// provider of an image of its own.
 ///
@@ -548,6 +518,157 @@ pub unsafe extern "C" fn render_state_set_element_image_paint_facts(
     queue_element_paint_facts(host, element, ReplacedPaintFacts::Image(facts));
 }
 
+/// The facts of the image the element `element` shows in its image box, or none for an element that shows no image
+/// there.
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+unsafe fn shown_image_paint_facts(element: &NodeCell) -> Option<ImagePaintFacts> {
+    // SAFETY: Guaranteed by the caller.
+    let (image_data, natural_size) = unsafe { image_provider::shown_image_of(element) }?;
+    // SAFETY: Guaranteed by the caller; the element keeps its image data alive.
+    let content = unsafe { image_provider::content_of_image_data(image_data) };
+    // SAFETY: Guaranteed by the caller.
+    let (preserve_aspect_ratio_align, preserve_aspect_ratio_meet_or_slice) =
+        unsafe { image_provider::shown_image_preserve_aspect_ratio(element) };
+    Some(ImagePaintFacts {
+        natural: SizeWithAspectRatio::from_ffi(&natural_size),
+        // SAFETY: The frame of the content, if any, is live for the call.
+        content: unsafe { ImageContent::from_ffi(&content) },
+        preserve_aspect_ratio_align,
+        preserve_aspect_ratio_meet_or_slice,
+    })
+}
+
+/// The image of the element `element`, with `element_style_node`, is the one it shows in its image box, which its box
+/// shows unless the box owns the provider of an image of its own.
+///
+/// # Safety
+///
+/// `host` must be a live document host, on the document's thread, and `element` a live element that shows an image in
+/// an image box.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn render_state_set_element_shown_image_paint_facts(
+    host: &DocumentHost,
+    element_style_node: u32,
+    element: &NodeCell,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let facts = unsafe { shown_image_paint_facts(element) }.expect("the element shows an image in an image box");
+    queue_element_paint_facts(host, element_style_node, ReplacedPaintFacts::Image(facts));
+}
+
+/// The facts of the image of generated content `image` that a box shows.
+fn generated_image_paint_facts(image: &GeneratedImage) -> ImagePaintFacts {
+    // SAFETY: The image data is null or live, and the image is only used on the main thread.
+    let content = unsafe { image_provider::content_of_image_data(image.image_data()) };
+    ImagePaintFacts {
+        natural: SizeWithAspectRatio::from_ffi(&image.shown_natural_size()),
+        // SAFETY: The frame of the content, if any, is live for the call.
+        content: unsafe { ImageContent::from_ffi(&content) },
+        ..ImagePaintFacts::default()
+    }
+}
+
+/// The image box `node` shows the image of generated content `image`.
+pub(crate) fn queue_generated_image_paint_facts(host: &DocumentHost, node: NodeSlotId, image: &GeneratedImage) {
+    queue_replaced_paint_facts(
+        host,
+        MarkedBox::Row(node),
+        ReplacedPaintFacts::Image(generated_image_paint_facts(image)),
+    );
+}
+
+/// The image box `node` shows the image of generated content it owns, if any, or else the image its element `element`,
+/// which may be null, shows, if that is one that shows an image in an image box.
+///
+/// # Safety
+///
+/// `host` must be a live document host, on the document's thread, and `element` null or a live element.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn render_state_set_row_shown_image_paint_facts(
+    host: &DocumentHost,
+    node: NodeSlotId,
+    element: Option<&NodeCell>,
+) {
+    let generated = host.host_tables().with_owned_image(node, generated_image_paint_facts);
+    // SAFETY: Guaranteed by the caller.
+    let facts = generated.or_else(|| element.and_then(|element| unsafe { shown_image_paint_facts(element) }));
+    if let Some(facts) = facts {
+        queue_replaced_paint_facts(host, MarkedBox::Row(node), ReplacedPaintFacts::Image(facts));
+    }
+}
+
+/// The image data of the image an image box `node` shows, or null, with the natural size it shows it at in
+/// `natural_size`: that of the image of generated content it owns, if any, or else that of its element `element`, which
+/// may be null. Answers in `shows_image` whether the box shows an image.
+///
+/// # Safety
+///
+/// `host` must be a live document host, on the document's thread, and `element` null or a live element.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_layout_box_shown_image(
+    host: &DocumentHost,
+    node: NodeSlotId,
+    element: Option<&NodeCell>,
+    natural_size: &mut FfiNaturalSize,
+    shows_image: &mut bool,
+) -> *mut c_void {
+    let generated = host
+        .host_tables()
+        .with_owned_image(node, |image| (image.image_data(), image.shown_natural_size()));
+    if let Some((image_data, shown_natural_size)) = generated {
+        *shows_image = true;
+        *natural_size = shown_natural_size;
+        return image_data.map_or(core::ptr::null_mut(), NonNull::as_ptr);
+    }
+    let Some(element) = element else {
+        *shows_image = false;
+        return core::ptr::null_mut();
+    };
+    // SAFETY: Guaranteed by the caller.
+    unsafe { rust_html_element_shown_image(element, natural_size, shows_image) }
+}
+
+/// Writes the natural size of the C++ HTML::DecodedImageData `image_data` to `natural_size`: that of the option of an
+/// image-set() at `resolution` it is the image of, or its own where that is 0.
+///
+/// # Safety
+///
+/// `image_data` must be live decoded image data, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_image_data_natural_size(
+    image_data: NonNull<c_void>,
+    resolution: f64,
+    natural_size: &mut FfiNaturalSize,
+) {
+    // SAFETY: Guaranteed by the caller.
+    *natural_size = unsafe { image_provider::natural_size_of_image_data_at(image_data, resolution) };
+}
+
+/// The C++ HTML::DecodedImageData that the element `element` shows in its image box, or null, with the natural size it
+/// shows it at in `natural_size`. Answers in `shows_image` whether the element shows an image in an image box at all.
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_element_shown_image(
+    element: &NodeCell,
+    natural_size: &mut FfiNaturalSize,
+    shows_image: &mut bool,
+) -> *mut c_void {
+    // SAFETY: Guaranteed by the caller.
+    let Some((image_data, shown_natural_size)) = (unsafe { image_provider::shown_image_of(element) }) else {
+        *shows_image = false;
+        return core::ptr::null_mut();
+    };
+    *shows_image = true;
+    *natural_size = shown_natural_size;
+    image_data.map_or(core::ptr::null_mut(), NonNull::as_ptr)
+}
+
 /// # Safety
 ///
 /// `host` must be a live document host, on the document's thread, and the poster frame `facts` names, if any, must be
@@ -563,31 +684,15 @@ pub unsafe extern "C" fn render_state_set_video_paint_facts(
     queue_element_paint_facts(host, element, ReplacedPaintFacts::Video(facts));
 }
 
-/// Publishes the `<area>` elements of the image map the image `node` is associated with, in tree order. Publishing no
-/// area is how an image with no image map is named. The areas index `coords`.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_publish_image_map_areas(
-    host: &DocumentHost,
-    node: NodeSlotId,
-    areas: ak::Span<'_, FfiImageMapArea>,
-    coords: ak::Span<'_, f64>,
-) {
-    let coords = coords.as_slice();
-    let areas = areas
-        .as_slice()
-        .iter()
-        .map(|area| {
-            let start = area.coords_offset as usize;
-            PublishedImageMapArea {
-                style_node: area.style_node,
-                coverage: AreaCoverage::new(
-                    AreaShape::from_raw(area.shape),
-                    &coords[start..start + area.coords_count as usize],
-                ),
-            }
-        })
-        .collect();
-    queue(host, PaintChange::PublishImageMapAreas { node, areas });
+/// Publishes `areas`, the areas of the image map the image `node` is associated with.
+pub(crate) fn publish_image_map_areas(host: &DocumentHost, node: NodeSlotId, areas: Vec<PublishedImageMapArea>) {
+    queue(
+        host,
+        PaintChange::PublishImageMapAreas {
+            node,
+            areas: areas.into_boxed_slice(),
+        },
+    );
 }
 
 /// Notes a style change of `node` for its visual contexts: one that changes their structure, or only their values.
@@ -603,6 +708,7 @@ pub extern "C" fn render_state_note_visual_context_style_change(
         VisualContextBoxDirtyKind::StyleValueChange
     };
     queue(host, PaintChange::NoteVisualContextBoxDirty { node, kind });
+    host.paint_preparation().visual_contexts_need_update.set(true);
 }
 
 #[unsafe(no_mangle)]
@@ -611,33 +717,24 @@ pub extern "C" fn render_state_visual_context_request_full_rebuild(
     scope: crate::painting::visual_context::dirty::VisualContextUpdateScope,
 ) {
     queue(host, PaintChange::RequestFullVisualContextRebuild(scope));
+    host.paint_preparation().visual_contexts_need_update.set(true);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_recording_trace_enabled(host: &DocumentHost, enabled: bool) {
+pub(crate) fn set_recording_trace_enabled(host: &DocumentHost, enabled: bool) {
     queue(host, PaintChange::SetRecordingTraceEnabled(enabled));
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_begin_visual_context_trace(host: &DocumentHost) {
+pub(crate) fn begin_visual_context_trace(host: &DocumentHost) {
     queue(host, PaintChange::BeginVisualContextTrace);
 }
 
-/// Hands `append_line` each line of what the updates of the visual context tree of `host`'s document did since the
-/// trace began, and stops tracing: whether the line is indented, the element of the box it is about or zero, the name
-/// of a box without an element, and the rest of the line.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread, and `append_line` must copy the bytes synchronously.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_take_visual_context_trace(
+/// The lines of what the updates of the visual context tree of `host`'s document did since the trace began, which stops
+/// tracing.
+pub(crate) fn take_visual_context_trace(
     host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    context: *mut std::ffi::c_void,
-    append_line: unsafe extern "C" fn(*mut std::ffi::c_void, bool, u32, *const u8, usize, *const u8, usize),
-) {
-    let lines = crate::layout::shell_reads::read_arena(host, read, (), |arena, ()| {
+    wait: impl crate::render_state::RenderWait,
+) -> Vec<crate::painting::visual_context::trace::TraceLine> {
+    crate::layout::shell_reads::read_arena(host, wait, (), |arena, ()| {
         arena
             .paint_state_mut()
             .visual_context
@@ -645,20 +742,5 @@ pub unsafe extern "C" fn render_state_take_visual_context_trace(
             .take()
             .map(|trace| trace.lines)
             .unwrap_or_default()
-    });
-    for line in lines {
-        let name = line.name_without_element;
-        // SAFETY: Guaranteed by the caller.
-        unsafe {
-            append_line(
-                context,
-                line.indented,
-                line.element.map_or(0, |element| element.raw()),
-                name.as_ptr(),
-                name.len(),
-                line.text.as_ptr(),
-                line.text.len(),
-            );
-        };
-    }
+    })
 }

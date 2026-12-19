@@ -34,6 +34,15 @@ struct NavigationRequestSites {
     bool operator==(NavigationRequestSites const&) const = default;
 };
 
+// The frame that a navigation the UI process fetches is for, as extensions name it: 0 for a top-level one, and its
+// parent's ID, or -1.
+struct NavigationFrame {
+    u64 frame_id { 0 };
+    i64 parent_frame_id { -1 };
+
+    bool operator==(NavigationFrame const&) const = default;
+};
+
 // One RequestServer process. The UI process speaks its control endpoint and holds a data client of its own on it, and
 // hands out the data clients of the renderers and workers it serves.
 class WEBVIEW_API RequestServerInstance
@@ -58,7 +67,9 @@ public:
 
     // Whether the client is one this RequestServer handed out for a navigation that the UI process fetches.
     bool has_navigation_client(int client_id) const { return m_navigation_clients.contains(client_id); }
+    bool navigation_client_matches(int client_id, Optional<u64> performance_owner, Optional<NavigationFrame>) const;
     Optional<u64> navigation_client_performance_owner(int client_id) const;
+    Optional<NavigationFrame> navigation_client_frame(int client_id) const;
     // A navigation's client uses the cookies of its own top-level site alone.
     bool navigation_client_may_use_cookies_under(int client_id, Utf16String const& top_level_site) const;
 
@@ -79,6 +90,7 @@ private:
         // The client's top-level site, or nothing for one bound to no site.
         Optional<Utf16String> top_level_site;
         Optional<u64> performance_owner;
+        Optional<NavigationFrame> frame;
     };
     HashMap<int, NavigationClient> m_navigation_clients;
     RefPtr<Core::Timer> m_idle_timer;
@@ -116,7 +128,7 @@ public:
 
     // Connects a client for the requests of a navigation the UI process fetches, bound to the given sites, or to none on
     // the session's RequestServer with no site.
-    ErrorOr<RequestServerClientConnection> connect_navigation_client(BrowsingSession&, Optional<NavigationRequestSites> const&, Optional<u64> performance_owner);
+    ErrorOr<RequestServerClientConnection> connect_navigation_client(BrowsingSession&, Optional<NavigationRequestSites> const&, Optional<u64> performance_owner, Optional<NavigationFrame> = {});
 
     // The recently rejected certificate for this session, host and port, if unambiguous.
     Optional<BrowsingSession::RejectedCertificate> rejected_certificate(BrowsingSession&, URL::URL const&) const;
@@ -127,9 +139,13 @@ public:
 
     void disk_cache_settings_changed();
     void dns_settings_changed();
+    // Tells each RequestServer whether to ask the Hub about requests that extensions may see.
+    void web_request_interception_changed();
 
     NonnullRefPtr<Core::Promise<Requests::CacheSizes>> estimate_cache_size_accessed_since(UnixDateTime since);
     NonnullRefPtr<Core::Promise<Empty>> clear_cache(UnixDateTime since);
+    // Clears what the disk cache keeps of the documents whose top-level site is the one given.
+    void clear_cache_of_site(Utf16String const& site);
 
     bool uses_site_request_servers() const { return m_maximum_site_instances > 0; }
 
@@ -162,6 +178,7 @@ private:
         u64 size { 0 };
     };
     HashMap<ByteString, DormantSiteCache>& dormant_site_caches();
+    static DormantSiteCache measure_site_cache(ByteString const& path);
 
     Vector<NonnullRefPtr<RequestServerInstance>> m_instances;
     size_t m_maximum_site_instances { 0 };

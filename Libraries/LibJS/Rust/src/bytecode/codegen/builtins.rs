@@ -13,7 +13,6 @@ use crate::bytecode::constant::WellKnownSymbolKind;
 use crate::bytecode::executable_data::ConstantValue;
 use crate::bytecode::instruction::typed as op;
 use crate::bytecode::operand::*;
-use crate::u32_from_usize;
 use crate::utf16::Utf16View;
 
 use super::context::Generator;
@@ -110,30 +109,18 @@ impl Generator<'_> {
                 });
             }
             [callee, this_value, rest @ ..] if is(utf16!("Call")) => {
-                self.put_builtin_call(dst, *callee, *this_value, rest);
+                self.put_call(dst, *callee, *this_value, rest);
             }
             _ => {
                 let &(_, operation) = INTRINSIC_OPERATIONS
                     .iter()
                     .find(|&&(operation, _)| text == operation)
                     .expect("a builtin operation takes the arguments it is declared with");
-                let callee = self.add_constant_abstract_operation(operation);
+                let callee = self.context.constants.add_abstract_operation(operation);
                 let undefined = self.context.constants.add_undefined();
-                self.put_builtin_call(dst, callee, undefined, arguments);
+                self.put_call(dst, callee, undefined, arguments);
             }
         }
-    }
-
-    fn put_builtin_call(&mut self, dst: Operand, callee: Operand, this_value: Operand, arguments: &[Operand]) {
-        let call_feedback = self.next_call_feedback();
-        self.put(op::Call {
-            call_feedback,
-            dst,
-            callee,
-            this_value,
-            argument_count: u32_from_usize(arguments.len()),
-            arguments,
-        });
     }
 
     /// The constant that the global `name` stands for in the JavaScript of the engine, if it is one.
@@ -143,13 +130,21 @@ impl Generator<'_> {
         }
         let text = self.tree.name_text(name);
         if text == utf16!("SYMBOL_ITERATOR") {
-            return Some(self.add_constant_well_known_symbol(WellKnownSymbolKind::SymbolIterator));
+            return Some(
+                self.context
+                    .constants
+                    .add_well_known_symbol(WellKnownSymbolKind::SymbolIterator),
+            );
         }
         if text == utf16!("SYMBOL_ASYNC_ITERATOR") {
-            return Some(self.add_constant_well_known_symbol(WellKnownSymbolKind::SymbolAsyncIterator));
+            return Some(
+                self.context
+                    .constants
+                    .add_well_known_symbol(WellKnownSymbolKind::SymbolAsyncIterator),
+            );
         }
         if text == utf16!("MAX_ARRAY_LIKE_INDEX") {
-            return Some(self.add_constant_number(9007199254740991.0));
+            return Some(self.context.constants.add_number(9007199254740991.0));
         }
         None
     }

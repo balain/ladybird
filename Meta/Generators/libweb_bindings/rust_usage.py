@@ -22,6 +22,7 @@ from Generators.libweb_bindings.rust_types import is_constructor_implemented_in_
 from Generators.libweb_bindings.rust_types import is_implemented_in_rust
 from Generators.libweb_bindings.rust_types import is_member_implemented_in_rust
 from Generators.libweb_bindings.rust_types import is_named_union
+from Generators.libweb_bindings.rust_types import legacy_factory_function
 from Generators.libweb_bindings.rust_types import runtime_union_type
 from Generators.libweb_bindings.rust_types import rust_implemented_members
 from Generators.libweb_bindings.rust_types import rust_interface
@@ -104,6 +105,12 @@ def types_named_by_interface(interface: Interface, with_unimplemented_members: b
     return [idl_type for idl_type in types if idl_type is not None]
 
 
+def is_converted_in_rust(dictionary: Dictionary) -> bool:
+    """Whether the Rust bindings convert JS values to the dictionary for an implementation in Rust, which hands the
+    result to C++ steps that take the C++ struct of the dictionary."""
+    return "ConvertedInRust" in dictionary.extended_attributes
+
+
 @dataclass
 class ConversionDirections:
     """The directions in which the Rust bindings convert a definition."""
@@ -147,19 +154,25 @@ class DefinitionUsage:
 
     def _collect_rust_dictionaries(self) -> None:
         # NB: An implementation in Rust converts JS values to a dictionary marked [ImplementedIn=Rust] itself, as the
-        #     constructor of ReadableStream converts its underlyingSource object to an UnderlyingSource.
+        #     constructor of ReadableStream converts its underlyingSource object to an UnderlyingSource. It does the
+        #     same for a dictionary marked [ConvertedInRust], which keeps its C++ struct as well, for the C++ steps
+        #     that the implementation hands the converted dictionary to.
         for dictionary in self.context.dictionaries.values():
-            if dictionary.extended_attributes.get("ImplementedIn") == "Rust":
+            if dictionary.extended_attributes.get("ImplementedIn") == "Rust" or is_converted_in_rust(dictionary):
                 self._name_for_rust(IDLType(dictionary.name), from_js=True, to_js=False)
         for module in self.context.modules:
             interface = module.interface
             rust_members_of_cpp_interface = rust_implemented_members(interface)
             constructors = cpp_constructors(interface)
-            if rust_members_of_cpp_interface is not None or constructors:
+            legacy_factory = legacy_factory_function(interface)
+            if rust_members_of_cpp_interface is not None or constructors or legacy_factory is not None:
                 assert interface is not None
                 # NB: The bindings of the members check that their this value implements the interface, and those of
-                #     the constructor find its interface prototype object.
+                #     the constructor and the legacy factory function find its interface prototype object.
                 self.cpp_interfaces_named_by_rust[interface.name] = interface
+                if legacy_factory is not None:
+                    for parameter in legacy_factory[1]:
+                        self._name_for_rust(parameter.type, from_js=True, to_js=False)
                 if rust_members_of_cpp_interface is not None:
                     self._name_members_for_rust(rust_members_of_cpp_interface)
                 for constructor in constructors:
@@ -279,7 +292,7 @@ class DefinitionUsage:
             #     or not an interface names it, unless only the Rust bindings convert JS values to it.
             for dictionary in module.dictionaries:
                 directions = self.rust_dictionaries.get(dictionary.name)
-                if directions is None or not directions.from_js:
+                if directions is None or not directions.from_js or is_converted_in_rust(dictionary):
                     self._name_for_cpp(dictionary.name)
             self._name_types_for_cpp(self.types_named_by_cpp_module(module))
 

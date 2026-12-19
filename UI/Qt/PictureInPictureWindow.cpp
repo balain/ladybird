@@ -71,6 +71,7 @@ public:
 #if defined(AK_OS_MACOS)
         // A tool window otherwise hides whenever Ladybird is inactive. Qt's WA_MacAlwaysShowToolWindow would also make
         // it order every window to the front whenever Ladybird is activated, bringing browser windows forward too.
+        create();
         keep_appkit_window_visible_while_inactive(*this);
 #endif
         setWindowTitle("Picture-in-Picture");
@@ -84,9 +85,11 @@ public:
             .display_id = m_screen_observer->display_id(),
             .high_dynamic_range_headroom = m_screen_observer->high_dynamic_range_headroom(),
             .owner_view_id = owner_view.view_id(),
+            .id_of_page_host_in_hub = {},
             .is_tab = false,
         };
         m_view = new WebContentView(this, view_id, view_initial_state);
+        m_view->show_in_page_host_of_its_own();
         m_screen_observer->on_device_pixel_ratio_change = [this] {
             m_view->set_device_pixel_ratio(m_screen_observer->device_pixel_ratio());
         };

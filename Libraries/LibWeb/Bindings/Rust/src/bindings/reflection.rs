@@ -17,12 +17,11 @@
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicUsize, Ordering};
 
 use ak::{Utf16FlyString, Utf16String, Utf16StringUnits};
 use libjs_rust::api::{
-    Array, ErrorKind, ErrorType, Gc, IntegrityLevel, MarkedVec, Must, Object, PrimitiveString, PropertyKey,
-    RawNativeFunctionPointer, ThrowCompletionOr, Value, Vm,
+    Array, Gc, IntegrityLevel, MarkedVec, Must, Object, PrimitiveString, PropertyKey, RawNativeFunctionPointer, Realm,
+    ThrowCompletionOr, Value, Vm,
 };
 use libweb_rust::dom::bindings::{self as dom_bindings, ReflectedAttribute as ContentAttribute};
 use libweb_rust::dom::node::NodeCell;
@@ -34,14 +33,14 @@ use crate::bindings::conversions::{
     to_usv_string,
 };
 use crate::bindings::cpp_cell::vm_of_cell;
-use crate::bindings::dom_node::{DomNode, this_node, to_dom_node, wrap_wrappable};
+use crate::bindings::dom_node::{DomNode, this_node, to_dom_node, wrap_node, wrap_wrappable};
 use crate::bindings::generated::reflected_attributes::{REFLECTED_ATTRIBUTE_ACCESSORS, REFLECTED_ATTRIBUTES};
-use crate::bindings::interface::{
-    SecurityCheckType, define_attribute, entry_point_arguments, perform_a_security_check,
-};
+use crate::bindings::interface::{SecurityCheckType, define_attribute, this_implementation};
 use crate::bindings::realm_data::wrapper_world_of;
 use crate::bindings::services::web_bindings_encoding_parse_and_serialize_url_relative_to_node_document;
+use crate::bindings::world::on_main_thread;
 use crate::bindings::{CallContext, Exception, with_custom_element_reactions};
+use crate::html::element_internals::ElementInternals;
 
 /// The type of a reflected IDL attribute, which says how it reflects its content attribute.
 #[derive(Clone, Copy)]
@@ -424,8 +423,8 @@ macro_rules! reflected_attributes {
         pub(crate) const REFLECTED_ATTRIBUTES: &[crate::bindings::reflection::ReflectedAttribute] = &[$($attribute),*];
 
         pub(crate) static REFLECTED_ATTRIBUTE_ACCESSORS: &[[libjs_rust::api::RawNativeFunctionPointer; 2]] = &[$([
-            libjs_rust::api::raw_native!(crate::bindings::reflection::reflected_getter::<$number>),
-            libjs_rust::api::raw_native!(crate::bindings::reflection::reflected_setter::<$number>),
+            crate::bindings::world_boundary::web_native!(crate::bindings::reflection::reflected_getter::<$number>),
+            crate::bindings::world_boundary::web_native!(crate::bindings::reflection::reflected_setter::<$number>),
         ]),*];
 
         const _: () = {
@@ -440,27 +439,11 @@ macro_rules! reflected_attributes {
 }
 pub(crate) use reflected_attributes;
 
-/// The raw words of the interned local names of the content attributes whose names are not short strings, by the
-/// numbers of the attributes, which web_rust_define_reflected_attribute() interns before it defines the attribute.
-static INTERNED_CONTENT_ATTRIBUTES: [AtomicUsize; REFLECTED_ATTRIBUTES.len()] =
-    [const { AtomicUsize::new(0) }; REFLECTED_ATTRIBUTES.len()];
-
 /// The content attribute that the attribute of the number reflects.
 #[inline(always)]
 fn content_attribute<const NUMBER: usize>() -> ContentAttribute {
-    match const { ContentAttribute::short(REFLECTED_ATTRIBUTES[NUMBER].content_attribute) } {
-        Some(content_attribute) => content_attribute,
-        None => {
-            let raw = INTERNED_CONTENT_ATTRIBUTES[NUMBER].load(Ordering::Relaxed);
-            debug_assert_ne!(
-                raw, 0,
-                "the content attribute is interned before the attribute is defined"
-            );
-            // SAFETY: The raw word is that of an interned string that is never released, see
-            //         web_rust_define_reflected_attribute().
-            unsafe { ContentAttribute::from_raw(raw) }
-        }
-    }
+    // NB: Every content attribute is a short string or a static string, so its interned string is a constant.
+    const { ContentAttribute::new(REFLECTED_ATTRIBUTES[NUMBER].content_attribute) }
 }
 
 /// The element that the getter or the setter of the attribute of the number runs on.
@@ -480,11 +463,12 @@ fn this_element<const NUMBER: usize>(vm: &Vm, check_type: SecurityCheckType) -> 
 /// NB: It is inlined into the native function that calls it, which is its only caller.
 #[inline(always)]
 pub(crate) fn reflected_getter<const NUMBER: usize>(vm: &Vm) -> ThrowCompletionOr<Value> {
-    if let ReflectedType::Element | ReflectedType::Elements = const { REFLECTED_ATTRIBUTES[NUMBER].reflected_type } {
-        return reflected_element_getter::<NUMBER>(vm);
-    }
+    let cx = on_main_thread(vm);
     if let ReflectedTarget::ElementInternals = const { REFLECTED_ATTRIBUTES[NUMBER].target } {
         return element_internals_reflected_getter::<NUMBER>(vm);
+    }
+    if let ReflectedType::Element | ReflectedType::Elements = const { REFLECTED_ATTRIBUTES[NUMBER].reflected_type } {
+        return reflected_element_getter::<NUMBER>(vm);
     }
     let element = this_element::<NUMBER>(vm, SecurityCheckType::Getter)?;
     let element = element.cell();
@@ -496,8 +480,7 @@ pub(crate) fn reflected_getter<const NUMBER: usize>(vm: &Vm) -> ThrowCompletionO
         // 5. If contentAttributeValue is null, then return the empty string.
         // 6. Return contentAttributeValue.
         ReflectedType::String | ReflectedType::StringTreatingNullAsEmpty => {
-            // SAFETY: The node is a live element, and the bindings run on the main thread.
-            let value = unsafe { dom_bindings::reflected_attribute(element, content_attribute) };
+            let value = dom_bindings::reflected_attribute(cx, element, content_attribute);
             Value::from_string(PrimitiveString::create(vm, value))
         }
         // If a reflected IDL attribute has the type USVString:
@@ -506,29 +489,30 @@ pub(crate) fn reflected_getter<const NUMBER: usize>(vm: &Vm) -> ThrowCompletionO
         // 5. Return contentAttributeValue, converted to a scalar value string.
         // NB: The empty string stands for a missing content attribute, as in the C++ bindings.
         ReflectedType::UsvString => {
-            // SAFETY: The node is a live element, and the bindings run on the main thread.
-            let value = unsafe { dom_bindings::reflected_attribute(element, content_attribute) };
+            let value = dom_bindings::reflected_attribute(cx, element, content_attribute);
             Value::from_string(PrimitiveString::create(vm, UsvString::from_utf16_string(&value).into()))
         }
         // If a reflected IDL attribute has the type USVString, optionally treated as a URL:
         ReflectedType::Url => {
-            // SAFETY: The node is a live element, and the bindings run on the main thread.
-            let value = unsafe {
+            let value = {
                 // 1. Let element be the result of running this's get the element.
                 // 2. Let contentAttributeValue be the result of running this's get the content attribute.
-                dom_bindings::with_reflected_attribute_value(element, content_attribute, |value| {
-                    // 3. If the reflected IDL attribute is treated as a URL:
-                    //    1. If contentAttributeValue is null, then return the empty string.
-                    let value = value?;
-                    //    2. Let urlString be the result of encoding-parsing-and-serializing a URL given
-                    //       contentAttributeValue, relative to element's node document.
-                    //    3. If urlString is not failure, then return urlString.
-                    if let Some(url_string) = encoding_parse_and_serialize_url(element, value) {
-                        return Some(url_string);
-                    }
-                    // 4. Return contentAttributeValue, converted to a scalar value string.
-                    Some(UsvString::from_utf16_string(&value.to_utf16_string()).into())
-                })
+                // SAFETY: The callback does not change the attributes of the element.
+                unsafe {
+                    dom_bindings::with_reflected_attribute_value(cx, element, content_attribute, |value| {
+                        // 3. If the reflected IDL attribute is treated as a URL:
+                        //    1. If contentAttributeValue is null, then return the empty string.
+                        let value = value?;
+                        //    2. Let urlString be the result of encoding-parsing-and-serializing a URL given
+                        //       contentAttributeValue, relative to element's node document.
+                        //    3. If urlString is not failure, then return urlString.
+                        if let Some(url_string) = encoding_parse_and_serialize_url(element, value) {
+                            return Some(url_string);
+                        }
+                        // 4. Return contentAttributeValue, converted to a scalar value string.
+                        Some(UsvString::from_utf16_string(&value.to_utf16_string()).into())
+                    })
+                }
             };
             Value::from_string(PrimitiveString::create(vm, value.unwrap_or_default()))
         }
@@ -542,9 +526,9 @@ pub(crate) fn reflected_getter<const NUMBER: usize>(vm: &Vm) -> ThrowCompletionO
         //        ReflectedType::NullableEnumerated.
         // 5. Return contentAttributeValue.
         ReflectedType::NullableString => {
-            // SAFETY: The node is a live element, and the bindings run on the main thread.
+            // SAFETY: The callback does not change the attributes of the element.
             let value = unsafe {
-                dom_bindings::with_reflected_attribute_value(element, content_attribute, |value| {
+                dom_bindings::with_reflected_attribute_value(cx, element, content_attribute, |value| {
                     value.map(|value| value.to_utf16_string())
                 })
             };
@@ -557,8 +541,7 @@ pub(crate) fn reflected_getter<const NUMBER: usize>(vm: &Vm) -> ThrowCompletionO
         // 2. If contentAttributeValue is null, then return false.
         // 3. Return true.
         ReflectedType::Boolean => {
-            // SAFETY: The node is a live element, and the bindings run on the main thread.
-            Value::from_bool(unsafe { dom_bindings::has_reflected_attribute(element, content_attribute) })
+            Value::from_bool(dom_bindings::has_reflected_attribute(cx, element, content_attribute))
         }
         // If a reflected IDL attribute has the type long, optionally limited to only non-negative numbers and
         // optionally with a default value defaultValue:
@@ -573,9 +556,9 @@ pub(crate) fn reflected_getter<const NUMBER: usize>(vm: &Vm) -> ThrowCompletionO
         // 5. Return 0.
         ReflectedType::Long { default_value } => {
             let non_negative = const { matches!(REFLECTED_ATTRIBUTES[NUMBER].limit, NumberLimit::NonNegative) };
-            // SAFETY: The node is a live element, and the bindings run on the main thread.
+            // SAFETY: The callback does not change the attributes of the element.
             let value = unsafe {
-                dom_bindings::with_reflected_attribute_value(element, content_attribute, |value| {
+                dom_bindings::with_reflected_attribute_value(cx, element, content_attribute, |value| {
                     let value = value?;
                     if non_negative {
                         return parse_non_negative_integer(value.units()).and_then(|value| i32::try_from(value).ok());
@@ -610,9 +593,9 @@ pub(crate) fn reflected_getter<const NUMBER: usize>(vm: &Vm) -> ThrowCompletionO
         } => {
             let positive = const { !matches!(REFLECTED_ATTRIBUTES[NUMBER].limit, NumberLimit::None) };
             let (minimum, maximum) = clamped_range.unwrap_or((u32::from(positive), MAXIMUM_UNSIGNED_LONG));
-            // SAFETY: The node is a live element, and the bindings run on the main thread.
+            // SAFETY: The callback does not change the attributes of the element.
             let value = unsafe {
-                dom_bindings::with_reflected_attribute_value(element, content_attribute, |value| {
+                dom_bindings::with_reflected_attribute_value(cx, element, content_attribute, |value| {
                     let parsed_value = parse_non_negative_integer(value?.units())?;
                     if (u64::from(minimum)..=u64::from(maximum)).contains(&parsed_value) {
                         return u32::try_from(parsed_value).ok();
@@ -630,9 +613,9 @@ pub(crate) fn reflected_getter<const NUMBER: usize>(vm: &Vm) -> ThrowCompletionO
         }
         // If a reflected IDL attribute is an enumerated attribute:
         ReflectedType::Enumerated(enumeration) => {
-            // SAFETY: The node is a live element, and the bindings run on the main thread.
+            // SAFETY: The callback does not change the attributes of the element.
             let keyword = unsafe {
-                dom_bindings::with_reflected_attribute_value(element, content_attribute, |value| {
+                dom_bindings::with_reflected_attribute_value(cx, element, content_attribute, |value| {
                     // 1. Let contentAttributeValue be the result of running this's get the content attribute.
                     // 2. If contentAttributeValue is null, then set contentAttributeValue to the missing value
                     //    default.
@@ -660,9 +643,9 @@ pub(crate) fn reflected_getter<const NUMBER: usize>(vm: &Vm) -> ThrowCompletionO
         // NB: As in the C++ bindings, a missing content attribute is in the state without a keyword, and a value that
         //     is no keyword is in the state of the invalid value default.
         ReflectedType::NullableEnumerated(enumeration) => {
-            // SAFETY: The node is a live element, and the bindings run on the main thread.
+            // SAFETY: The callback does not change the attributes of the element.
             let keyword = unsafe {
-                dom_bindings::with_reflected_attribute_value(element, content_attribute, |value| {
+                dom_bindings::with_reflected_attribute_value(cx, element, content_attribute, |value| {
                     value.map(|value| enumeration.keyword_or_invalid_value_default(&value.units()))
                 })
             };
@@ -695,11 +678,12 @@ const MAXIMUM_UNSIGNED_LONG: u32 = 2_147_483_647;
 /// NB: It is inlined into the native function that calls it, which is its only caller.
 #[inline(always)]
 pub(crate) fn reflected_setter<const NUMBER: usize>(vm: &Vm) -> ThrowCompletionOr<Value> {
-    if let ReflectedType::Element | ReflectedType::Elements = const { REFLECTED_ATTRIBUTES[NUMBER].reflected_type } {
-        return reflected_element_setter::<NUMBER>(vm);
-    }
+    let cx = on_main_thread(vm);
     if let ReflectedTarget::ElementInternals = const { REFLECTED_ATTRIBUTES[NUMBER].target } {
         return element_internals_reflected_setter::<NUMBER>(vm);
+    }
+    if let ReflectedType::Element | ReflectedType::Elements = const { REFLECTED_ATTRIBUTES[NUMBER].reflected_type } {
+        return reflected_element_setter::<NUMBER>(vm);
     }
     let value = vm.argument(0);
     let element = this_element::<NUMBER>(vm, SecurityCheckType::Setter)?;
@@ -717,8 +701,7 @@ pub(crate) fn reflected_setter<const NUMBER: usize>(vm: &Vm) -> ThrowCompletionO
             // NB: Undefined converts to null.
             ReflectedType::NullableString | ReflectedType::NullableEnumerated(_) => {
                 if value.is_nullish() {
-                    // SAFETY: The node is a live element, and the bindings run on the main thread.
-                    unsafe { dom_bindings::remove_reflected_attribute(element, content_attribute) };
+                    dom_bindings::remove_reflected_attribute(cx, element, content_attribute);
                     return Ok(());
                 }
                 to_dom_string(vm, value)?
@@ -732,8 +715,7 @@ pub(crate) fn reflected_setter<const NUMBER: usize>(vm: &Vm) -> ThrowCompletionO
             // 2. If the given value is true, then run this's set the content attribute with the empty string.
             ReflectedType::Boolean => {
                 if !value.to_boolean() {
-                    // SAFETY: The node is a live element, and the bindings run on the main thread.
-                    unsafe { dom_bindings::remove_reflected_attribute(element, content_attribute) };
+                    dom_bindings::remove_reflected_attribute(cx, element, content_attribute);
                     return Ok(());
                 }
                 Utf16String::default()
@@ -783,8 +765,7 @@ pub(crate) fn reflected_setter<const NUMBER: usize>(vm: &Vm) -> ThrowCompletionO
             }
             ReflectedType::Element | ReflectedType::Elements => unreachable!("reflected_element_setter() sets it"),
         };
-        // SAFETY: The node is a live element, and the bindings run on the main thread.
-        unsafe { dom_bindings::set_reflected_attribute(element, content_attribute, new_value) };
+        dom_bindings::set_reflected_attribute(cx, element, content_attribute, new_value);
         Ok(())
     };
     if const { REFLECTED_ATTRIBUTES[NUMBER].custom_element_reactions } {
@@ -795,89 +776,82 @@ pub(crate) fn reflected_setter<const NUMBER: usize>(vm: &Vm) -> ThrowCompletionO
     Ok(Value::UNDEFINED)
 }
 
-unsafe extern "C" {
-    /// Whether the object is a wrapper of an ElementInternals object, and if it is, the value of its target element's
-    /// internal content attribute map for the interned content attribute name whose raw word is `content_attribute`:
-    /// the raw word of a string that the caller takes, or zero if the map has no such entry.
-    fn web_html_element_internals_reflected_attribute(
-        wrapper: *mut c_void,
-        content_attribute: usize,
-        value: *mut usize,
-    ) -> bool;
-
-    /// The ElementInternals object that the object is a wrapper of, or null if it is no wrapper of one.
-    fn web_html_element_internals_of_wrapper(wrapper: *mut c_void) -> *mut c_void;
-
-    /// Sets the entry of the internal content attribute map of the ElementInternals object's target element for the
-    /// interned content attribute name whose raw word is `content_attribute` to the string whose raw word is `value`,
-    /// which the callee takes, or removes the entry if `value` is zero.
-    fn web_html_element_internals_set_reflected_attribute(
-        element_internals: *mut c_void,
-        content_attribute: usize,
-        value: usize,
-    );
-}
-
-/// The this value of a binding of the attribute of the number, a reflected attribute of ElementInternals. A nullish
-/// this value stands for the global object of the current realm.
-#[inline(always)]
-fn element_internals_this_value(vm: &Vm) -> Value {
-    let this_value = vm.this_value();
-    if this_value.is_nullish() {
-        let current_realm = vm.current_realm().expect("a native function runs in a realm");
-        return Value::from_object(current_realm.global_object());
-    }
-    this_value
-}
-
-#[cold]
-#[inline(never)]
-fn this_is_no_element_internals(
-    vm: &Vm,
-    this_value: Value,
-    identifier: &str,
-    check_type: SecurityCheckType,
-) -> ThrowCompletionOr<Value> {
-    perform_a_security_check(vm, this_value, identifier, check_type)?;
-    vm.throw_completion(
-        ErrorKind::TypeError,
-        ErrorType::NotAnObjectOfType,
-        &[&"ElementInternals"],
-    )
-}
-
 /// The getter of the reflected attribute of the number, an attribute of ElementInternals, whose reflected target is the
 /// ElementInternals object.
 #[inline(always)]
 fn element_internals_reflected_getter<const NUMBER: usize>(vm: &Vm) -> ThrowCompletionOr<Value> {
     let name = const { REFLECTED_ATTRIBUTES[NUMBER].name };
-    let this_value = element_internals_this_value(vm);
-    let mut value = 0;
-    // SAFETY: The object is live, the content attribute is interned for as long as the program runs, and LibWeb
-    //         initializes the out-param.
-    if !this_value.is_object()
-        || !this_value.as_object().is_platform_object()
-        || !unsafe {
-            web_html_element_internals_reflected_attribute(
-                this_value.as_object().as_ptr().cast(),
-                content_attribute::<NUMBER>().raw(),
-                &raw mut value,
-            )
+    let (_, internals, cx) = this_implementation::<ElementInternals>(vm, name, SecurityCheckType::Getter)?;
+    let content_attribute = content_attribute::<NUMBER>();
+    Ok(match const { REFLECTED_ATTRIBUTES[NUMBER].reflected_type } {
+        // If a reflected IDL attribute has the type DOMString?:
+        // 1. Let element be the result of running this's get the element.
+        // 2. Let contentAttributeValue be the result of running this's get the content attribute.
+        // 5. Return contentAttributeValue.
+        // NB: ElementInternals has no attribute definitions, and so no enumerated attributes, which steps 3 and 4 are
+        //     for.
+        ReflectedType::NullableString => internals
+            .get_the_content_attribute(content_attribute)
+            .map_or(Value::NULL, |value| {
+                Value::from_string(PrimitiveString::create(vm, value))
+            }),
+        // If a reflected IDL attribute has the type T?, where T is either Element or an interface that inherits from
+        // Element:
+        // The getter steps are to return the result of running this's get the attr-associated element.
+        ReflectedType::Element => internals
+            .get_the_attr_associated_element(vm, content_attribute)
+            .map_or(Value::NULL, |element| {
+                Value::from_object(cx.with_brand(|cx| wrap_node(cx, element)))
+            }),
+        // If a reflected IDL attribute has the type FrozenArray<T>?, where T is either Element or an interface that
+        // inherits from Element:
+        ReflectedType::Elements => {
+            // 1. Let elements be the result of running this's get the attr-associated elements.
+            let Some(elements) = internals.get_the_attr_associated_elements(vm, content_attribute) else {
+                cx.with_brand(|cx| internals.set_cached_attr_associated_elements_object(cx, content_attribute, None));
+                return Ok(Value::NULL);
+            };
+
+            // 2. If the contents of elements is equal to the contents of this's cached attr-associated elements, then
+            //    return this's cached attr-associated elements object.
+            // AD-HOC: An empty list does not equal the initial cached attr-associated elements, whose object is null.
+            //         https://github.com/whatwg/html/pull/12148
+            let cached_object =
+                cx.with_brand(|cx| internals.cached_attr_associated_elements_object(cx, content_attribute));
+            let elements = elements.values();
+            if let Some(cached_object) = cached_object
+                && frozen_element_array_contains_same_elements(
+                    vm,
+                    cached_object,
+                    elements.iter().map(|element| element.as_ptr()),
+                )
+            {
+                return Ok(Value::from_object(cached_object));
+            }
+
+            // 3. Let elementsAsFrozenArray be elements, converted to a FrozenArray<T>?.
+            let elements_as_frozen_array = frozen_element_array(
+                &cx,
+                elements
+                    .iter()
+                    .map(|element| NonNull::from(element.cell()).cast::<c_void>()),
+            );
+
+            // 4. Set this's cached attr-associated elements to elements.
+            // 5. Set this's cached attr-associated elements object to elementsAsFrozenArray.
+            cx.with_brand(|cx| {
+                internals.set_cached_attr_associated_elements_object(
+                    cx,
+                    content_attribute,
+                    Some(elements_as_frozen_array),
+                );
+            });
+
+            // 6. Return elementsAsFrozenArray.
+            Value::from_object(elements_as_frozen_array)
         }
-    {
-        return this_is_no_element_internals(vm, this_value, name, SecurityCheckType::Getter);
-    }
-    // If a reflected IDL attribute has the type DOMString?:
-    // 1. Let element be the result of running this's get the element.
-    // 2. Let contentAttributeValue be the result of running this's get the content attribute.
-    // 5. Return contentAttributeValue.
-    // NB: ElementInternals has no attribute definitions, and so no enumerated attributes, which steps 3 and 4 are for.
-    if value == 0 {
-        return Ok(Value::NULL);
-    }
-    // SAFETY: LibWeb hands over a reference to a live string.
-    let value = unsafe { Utf16String::from_raw_owned(value) };
-    Ok(Value::from_string(PrimitiveString::create(vm, value)))
+        _ => unreachable!("ElementInternals reflects no other type"),
+    })
 }
 
 /// The setter of the reflected attribute of the number, an attribute of ElementInternals, whose reflected target is the
@@ -886,31 +860,78 @@ fn element_internals_reflected_getter<const NUMBER: usize>(vm: &Vm) -> ThrowComp
 fn element_internals_reflected_setter<const NUMBER: usize>(vm: &Vm) -> ThrowCompletionOr<Value> {
     let name = const { REFLECTED_ATTRIBUTES[NUMBER].name };
     let value = vm.argument(0);
-    let this_value = element_internals_this_value(vm);
-    let mut element_internals = core::ptr::null_mut();
-    if this_value.is_object() && this_value.as_object().is_platform_object() {
-        // SAFETY: The object is live.
-        element_internals = unsafe { web_html_element_internals_of_wrapper(this_value.as_object().as_ptr().cast()) };
-    }
-    if element_internals.is_null() {
-        return this_is_no_element_internals(vm, this_value, name, SecurityCheckType::Setter);
-    }
+    let (_, internals, _) = this_implementation::<ElementInternals>(vm, name, SecurityCheckType::Setter)?;
     let content_attribute = content_attribute::<NUMBER>();
+    // NB: The value is converted in the steps that [CEReactions] wraps. Undefined converts to null.
     let steps = || -> ThrowCompletionOr<()> {
-        // If a reflected IDL attribute has the type DOMString?, then its setter steps are:
-        // 1. If the given value is null, then run this's delete the content attribute.
-        // 2. Otherwise, run this's set the content attribute with the given value.
-        // NB: Undefined converts to null.
-        let new_value = if value.is_nullish() {
-            0
-        } else {
-            to_dom_string(vm, value)?.into_raw()
-        };
-        // SAFETY: The ElementInternals object is live, which its wrapper keeps alive, the content attribute is
-        //         interned for as long as the program runs, and LibWeb takes the string.
-        unsafe {
-            web_html_element_internals_set_reflected_attribute(element_internals, content_attribute.raw(), new_value)
-        };
+        match const { REFLECTED_ATTRIBUTES[NUMBER].reflected_type } {
+            // If a reflected IDL attribute has the type DOMString?, then its setter steps are:
+            ReflectedType::NullableString => {
+                // 1. If the given value is null, then run this's delete the content attribute.
+                if value.is_nullish() {
+                    internals.delete_the_content_attribute(content_attribute);
+                }
+                // 2. Otherwise, run this's set the content attribute with the given value.
+                else {
+                    internals.set_the_content_attribute(content_attribute, to_dom_string(vm, value)?);
+                }
+            }
+            // If a reflected IDL attribute has the type T?, where T is either Element or an interface that inherits
+            // from Element, then its setter steps are:
+            ReflectedType::Element => {
+                // 1. If the given value is null:
+                if value.is_nullish() {
+                    // 1. Set this's explicitly set attr-element to null.
+                    internals.set_explicitly_set_attr_element(vm, content_attribute, None);
+
+                    // 2. Run this's delete the content attribute.
+                    internals.delete_the_content_attribute(content_attribute);
+
+                    // 3. Return.
+                    return Ok(());
+                }
+                let element = to_dom_node(vm, value, NodeClassId::Element, "Element")?;
+
+                // 2. Run this's set the content attribute with the empty string.
+                internals.set_the_content_attribute(content_attribute, Utf16String::default());
+
+                // 3. Set this's explicitly set attr-element to a weak reference to the given value.
+                internals.set_explicitly_set_attr_element(vm, content_attribute, Some(element));
+            }
+            // If a reflected IDL attribute has the type FrozenArray<T>?, where T is either Element or an interface that
+            // inherits from Element, then its setter steps are:
+            ReflectedType::Elements => {
+                let given_value = if value.is_nullish() {
+                    None
+                } else {
+                    Some(sequence_from_js(vm, value, MarkedVec::new(vm), |next| {
+                        to_dom_node(vm, next, NodeClassId::Element, "Element")
+                    })?)
+                };
+
+                // 1. If the given value is null:
+                let Some(given_value) = given_value else {
+                    // 1. Set this's explicitly set attr-elements to null.
+                    internals.set_explicitly_set_attr_elements(vm, content_attribute, None);
+
+                    // 2. Run this's delete the content attribute.
+                    internals.delete_the_content_attribute(content_attribute);
+
+                    // 3. Return.
+                    return Ok(());
+                };
+
+                // 2. Run this's set the content attribute with the empty string.
+                internals.set_the_content_attribute(content_attribute, Utf16String::default());
+
+                // 3. Let elements be an empty list.
+                // 4. For each element in the given value:
+                //    1. Append a weak reference to element to elements.
+                // 5. Set this's explicitly set attr-elements to elements.
+                internals.set_explicitly_set_attr_elements(vm, content_attribute, Some(&given_value));
+            }
+            _ => unreachable!("ElementInternals reflects no other type"),
+        }
         Ok(())
     };
     if const { REFLECTED_ATTRIBUTES[NUMBER].custom_element_reactions } {
@@ -922,36 +943,26 @@ fn element_internals_reflected_setter<const NUMBER: usize>(vm: &Vm) -> ThrowComp
 }
 
 unsafe extern "C" {
-    /// The DOM::Element that the reflected Element? attribute of the element, or of the ElementInternals object if
-    /// `is_element_internals` is true, that reflects the interned content attribute whose raw word is
-    /// `content_attribute` gets, or null.
-    fn web_aria_reflected_element_attribute(
-        object: *mut c_void,
-        is_element_internals: bool,
-        content_attribute: usize,
-    ) -> *mut c_void;
+    /// The DOM::Element that the reflected Element? attribute of the element that reflects the interned content
+    /// attribute whose raw word is `content_attribute` gets, or null.
+    fn web_aria_reflected_element_attribute(element: *const NodeCell, content_attribute: usize) -> *mut c_void;
 
     /// The frozen array of the wrappers in the Bindings::WrapperWorld of the elements that the reflected
-    /// FrozenArray<Element>? attribute of the element, or of the ElementInternals object if `is_element_internals` is
-    /// true, that reflects the interned content attribute whose raw word is `content_attribute` gets, or null. LibWeb
-    /// keeps the array that it got last, and calls `create_frozen_array` with the context and the elements for a new
-    /// one if they changed.
+    /// FrozenArray<Element>? attribute of the element that reflects the interned content attribute whose raw word is
+    /// `content_attribute` gets, or null. LibWeb keeps the array that it got last, and calls `create_frozen_array` with
+    /// the context and the elements for a new one if they changed.
     fn web_aria_reflected_elements_attribute(
-        object: *mut c_void,
-        is_element_internals: bool,
+        element: *const NodeCell,
         wrapper_world: *mut c_void,
         content_attribute: usize,
         context: *mut c_void,
         create_frozen_array: unsafe extern "C" fn(*mut c_void, *const *mut c_void, usize) -> *mut c_void,
     ) -> *mut c_void;
 
-    /// Sets the reflected Element? or FrozenArray<Element>? attribute of the element, or of the ElementInternals object
-    /// if `is_element_internals` is true, whose wrapper is in the Bindings::WrapperWorld, that reflects the interned
+    /// Sets the reflected Element? or FrozenArray<Element>? attribute of the element that reflects the interned
     /// content attribute whose raw word is `content_attribute`, to null or to the elements.
     fn web_aria_set_reflected_element_attribute(
-        object: *mut c_void,
-        is_element_internals: bool,
-        wrapper_world: *mut c_void,
+        element: *const NodeCell,
         content_attribute: usize,
         is_list: bool,
         is_null: bool,
@@ -960,8 +971,20 @@ unsafe extern "C" {
     );
 }
 
-/// CreateArrayFromList() of the wrappers of the elements in the realm of the call context, frozen, for LibWeb, which
-/// keeps the elements alive for the call.
+/// The caller keeps the elements alive for the call.
+fn frozen_element_array(cx: &CallContext, elements: impl Iterator<Item = NonNull<c_void>>) -> Gc<Object> {
+    let vm = cx.vm();
+    let wrappers = MarkedVec::new(vm);
+    for element in elements {
+        // SAFETY: The element is live, and an Element is a Bindings::GCAllocatedWrappable.
+        let wrapper = unsafe { cx.with_brand(|cx| wrap_wrappable(cx, element)) };
+        wrappers.push(Value::from_object(wrapper));
+    }
+    let array = Array::create_from_list(vm, cx.realm(), &wrappers);
+    array.set_integrity_level(vm, IntegrityLevel::Frozen).must();
+    array.upcast()
+}
+
 unsafe extern "C" fn create_frozen_element_array(
     cx: *mut c_void,
     elements: *const *mut c_void,
@@ -969,22 +992,33 @@ unsafe extern "C" fn create_frozen_element_array(
 ) -> *mut c_void {
     // SAFETY: The getter passes its call context, which outlives the call.
     let cx = unsafe { &*cx.cast::<CallContext>() };
-    let vm = cx.vm();
     // SAFETY: LibWeb lends the live elements for the call.
     let elements = unsafe { ak::slice_from_raw_parts(elements, count) };
-    let wrappers = MarkedVec::new(vm);
-    for &element in elements {
-        // SAFETY: The element is live, and an Element is a Bindings::GCAllocatedWrappable.
-        let wrapper = unsafe { wrap_wrappable(cx, NonNull::new(element).expect("LibWeb lends elements")) };
-        wrappers.push(Value::from_object(wrapper));
-    }
-    let array = Array::create_from_list(vm, cx.realm(), &wrappers);
-    array.set_integrity_level(vm, IntegrityLevel::Frozen).must();
-    array.as_ptr().cast()
+    let elements = elements
+        .iter()
+        .map(|&element| NonNull::new(element).expect("LibWeb lends elements"));
+    frozen_element_array(cx, elements).as_ptr().cast()
 }
 
-/// Whether the frozen array of a reflected FrozenArray<Element>? attribute holds the wrappers of the same elements as
-/// the list, in any order, for LibWeb, which lends the array and the elements.
+fn frozen_element_array_contains_same_elements(
+    vm: &Vm,
+    array: Gc<Object>,
+    elements: impl ExactSizeIterator<Item = *mut c_void>,
+) -> bool {
+    let size = array.indexed_array_like_size();
+    if u32::try_from(elements.len()) != Ok(size) {
+        return false;
+    }
+    (0..size).zip(elements).all(|(index, element)| {
+        let cached_value = array.get_without_side_effects(vm, &PropertyKey::from(index));
+        let cached_element = (cached_value.is_object())
+            .then(|| DomNode::of_wrapper(&cached_value.as_object(), NodeClassId::Element))
+            .flatten()
+            .expect("the frozen array holds the wrappers of elements");
+        cached_element.as_ptr() == element
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn web_bindings_frozen_element_array_contains_same_elements(
     array: NonNull<c_void>,
@@ -995,20 +1029,7 @@ pub extern "C" fn web_bindings_frozen_element_array_contains_same_elements(
     let array = unsafe { Gc::<Object>::from_non_null(array.cast()) };
     // SAFETY: LibWeb lends the elements for the call.
     let elements = unsafe { ak::slice_from_raw_parts(elements, count) };
-    let size = array.indexed_array_like_size();
-    if u32::try_from(elements.len()) != Ok(size) {
-        return false;
-    }
-    let vm = vm_of_array(array);
-    (0..size).all(|index| {
-        let cached_value = array.get_without_side_effects(vm, &PropertyKey::from(index));
-        let cached_element = (cached_value.is_object())
-            .then(|| DomNode::of_wrapper(&cached_value.as_object(), NodeClassId::Element))
-            .flatten()
-            .expect("the frozen array holds the wrappers of elements");
-        let cached_element = NonNull::from(cached_element.cell()).cast::<c_void>().as_ptr();
-        elements.contains(&cached_element)
-    })
+    frozen_element_array_contains_same_elements(vm_of_array(array), array, elements.iter().copied())
 }
 
 /// The VM whose heap the array lives in.
@@ -1017,7 +1038,7 @@ fn vm_of_array<'a>(array: Gc<Object>) -> &'a Vm {
     unsafe { vm_of_cell(array.as_ptr().cast_const().cast()) }
 }
 
-/// The getter of the reflected attribute of the number, an Element? or a FrozenArray<Element>?,
+/// The getter of the reflected attribute of the number, an Element? or a FrozenArray<Element>? of an element,
 /// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes
 #[inline(always)]
 fn reflected_element_getter<const NUMBER: usize>(vm: &Vm) -> ThrowCompletionOr<Value> {
@@ -1026,46 +1047,32 @@ fn reflected_element_getter<const NUMBER: usize>(vm: &Vm) -> ThrowCompletionOr<V
         ReflectedType::Elements
     );
     let content_attribute = content_attribute::<NUMBER>().raw();
-    let (object, realm, is_element_internals) = match const { REFLECTED_ATTRIBUTES[NUMBER].target } {
-        ReflectedTarget::Element(class) => {
-            let interface = const { REFLECTED_ATTRIBUTES[NUMBER].interface };
-            let name = const { REFLECTED_ATTRIBUTES[NUMBER].name };
-            let (element, realm) = this_node(vm, class, interface, name, SecurityCheckType::Getter)?;
-            (NonNull::from(element.cell()).cast::<c_void>().as_ptr(), realm, false)
-        }
-        ReflectedTarget::ElementInternals => {
-            let name = const { REFLECTED_ATTRIBUTES[NUMBER].name };
-            let this_value = element_internals_this_value(vm);
-            let mut element_internals = core::ptr::null_mut();
-            if this_value.is_object() && this_value.as_object().is_platform_object() {
-                // SAFETY: The object is live.
-                element_internals =
-                    unsafe { web_html_element_internals_of_wrapper(this_value.as_object().as_ptr().cast()) };
-            }
-            if element_internals.is_null() {
-                return this_is_no_element_internals(vm, this_value, name, SecurityCheckType::Getter);
-            }
-            (element_internals, this_value.as_object().shape().realm(), true)
-        }
+    let class = match const { REFLECTED_ATTRIBUTES[NUMBER].target } {
+        ReflectedTarget::Element(class) => class,
+        ReflectedTarget::ElementInternals => unreachable!("element_internals_reflected_getter() gets it"),
     };
+    let interface = const { REFLECTED_ATTRIBUTES[NUMBER].interface };
+    let name = const { REFLECTED_ATTRIBUTES[NUMBER].name };
+    let (element, realm) = this_node(vm, class, interface, name, SecurityCheckType::Getter)?;
     let cx = CallContext::new(vm, realm);
     if !is_list {
-        // SAFETY: The object is live, which its wrapper keeps alive, and the content attribute is interned for as long
+        // SAFETY: The element is live, which its wrapper keeps alive, and the content attribute is interned for as long
         //         as the program runs.
-        let element = unsafe { web_aria_reflected_element_attribute(object, is_element_internals, content_attribute) };
+        let element = unsafe { web_aria_reflected_element_attribute(element.cell(), content_attribute) };
         let Some(element) = NonNull::new(element) else {
             return Ok(Value::NULL);
         };
-        // SAFETY: The element is live, which the object keeps alive, and an Element is a
+        // SAFETY: The element is live, as nothing has run since LibWeb returned it, and an Element is a
         //         Bindings::GCAllocatedWrappable.
-        return Ok(Value::from_object(unsafe { wrap_wrappable(&cx, element) }));
+        return Ok(Value::from_object(unsafe {
+            cx.with_brand(|cx| wrap_wrappable(cx, element))
+        }));
     }
-    // SAFETY: The object is live, which its wrapper keeps alive, the realm keeps its wrapper world alive, the content
+    // SAFETY: The element is live, which its wrapper keeps alive, the realm keeps its wrapper world alive, the content
     //         attribute is interned for as long as the program runs, and the call context outlives the call.
     let array = unsafe {
         web_aria_reflected_elements_attribute(
-            object,
-            is_element_internals,
+            element.cell(),
             wrapper_world_of(vm, realm).as_ptr(),
             content_attribute,
             core::ptr::from_ref(&cx).cast_mut().cast(),
@@ -1079,7 +1086,7 @@ fn reflected_element_getter<const NUMBER: usize>(vm: &Vm) -> ThrowCompletionOr<V
     Ok(Value::from_object(unsafe { Gc::<Object>::from_non_null(array.cast()) }))
 }
 
-/// The setter of the reflected attribute of the number, an Element? or a FrozenArray<Element>?,
+/// The setter of the reflected attribute of the number, an Element? or a FrozenArray<Element>? of an element,
 /// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes
 #[inline(always)]
 fn reflected_element_setter<const NUMBER: usize>(vm: &Vm) -> ThrowCompletionOr<Value> {
@@ -1087,38 +1094,15 @@ fn reflected_element_setter<const NUMBER: usize>(vm: &Vm) -> ThrowCompletionOr<V
         const { REFLECTED_ATTRIBUTES[NUMBER].reflected_type },
         ReflectedType::Elements
     );
-    let name = const { REFLECTED_ATTRIBUTES[NUMBER].name };
     let value = vm.argument(0);
-    let (object, realm, is_element_internals) = match const { REFLECTED_ATTRIBUTES[NUMBER].target } {
-        ReflectedTarget::Element(class) => {
-            let interface = const { REFLECTED_ATTRIBUTES[NUMBER].interface };
-            let (element, realm) = this_node(vm, class, interface, name, SecurityCheckType::Setter)?;
-            (NonNull::from(element.cell()).cast::<c_void>().as_ptr(), realm, false)
-        }
-        ReflectedTarget::ElementInternals => {
-            let this_value = element_internals_this_value(vm);
-            let mut element_internals = core::ptr::null_mut();
-            if this_value.is_object() && this_value.as_object().is_platform_object() {
-                // SAFETY: The object is live.
-                element_internals =
-                    unsafe { web_html_element_internals_of_wrapper(this_value.as_object().as_ptr().cast()) };
-            }
-            if element_internals.is_null() {
-                return this_is_no_element_internals(vm, this_value, name, SecurityCheckType::Setter);
-            }
-            (element_internals, this_value.as_object().shape().realm(), true)
-        }
-    };
+    let element = this_element::<NUMBER>(vm, SecurityCheckType::Setter)?;
     let content_attribute = content_attribute::<NUMBER>().raw();
-    let wrapper_world = wrapper_world_of(vm, realm).as_ptr();
     let set = |is_null: bool, elements: &[*mut c_void]| {
-        // SAFETY: The object, which its wrapper keeps alive, the wrapper world, which the realm keeps alive, and the
-        //         elements are live, and the content attribute is interned for as long as the program runs.
+        // SAFETY: The element, which its wrapper keeps alive, and the elements are live, and the content attribute is
+        //         interned for as long as the program runs.
         unsafe {
             web_aria_set_reflected_element_attribute(
-                object,
-                is_element_internals,
-                wrapper_world,
+                element.cell(),
                 content_attribute,
                 is_list,
                 is_null,
@@ -1297,33 +1281,9 @@ fn is_ascii_digit(unit: u16) -> bool {
     (u16::from(b'0')..=u16::from(b'9')).contains(&unit)
 }
 
-/// Defines the reflected attribute of the number on an interface prototype object, as the C++ bindings of its interface
-/// would define the attribute.
-///
-/// # Safety
-///
-/// The pointers must be the VM, a realm and the interface prototype object of the realm, and the number that of a
-/// reflected attribute of the interface.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_define_reflected_attribute(
-    vm: *mut c_void,
-    realm: *mut c_void,
-    prototype: *mut c_void,
-    number: usize,
-) {
-    // SAFETY: The caller passes live pointers.
-    let (vm, realm, prototype) = unsafe { entry_point_arguments(vm, realm, prototype) };
+/// Defines the reflected attribute of the number on an interface prototype object.
+pub(crate) fn define_reflected_attribute(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>, number: usize) {
     let attribute = &REFLECTED_ATTRIBUTES[number];
-    if ContentAttribute::short(attribute.content_attribute).is_none() {
-        let interned = &INTERNED_CONTENT_ATTRIBUTES[number];
-        if interned.load(Ordering::Relaxed) == 0 {
-            // NB: The interned string lives for as long as the program does, as its raw word is never released.
-            interned.store(
-                ContentAttribute::leak(Utf16FlyString::from_utf8(attribute.content_attribute)).raw(),
-                Ordering::Relaxed,
-            );
-        }
-    }
     let [getter, setter]: [RawNativeFunctionPointer; 2] = REFLECTED_ATTRIBUTE_ACCESSORS[number];
     define_attribute(vm, realm, prototype, attribute.name, getter, setter);
 }

@@ -7,6 +7,7 @@
 #include <LibCore/BrowserVersion.h>
 #include <LibCore/Environment.h>
 #include <LibCore/GeolocationProvider.h>
+#include <LibCore/Process.h>
 #include <LibCore/System.h>
 #include <LibMain/Main.h>
 #include <LibWebView/Application.h>
@@ -32,6 +33,10 @@
 #    include <QColorSpace>
 #    include <QSurfaceFormat>
 #    include <UI/Qt/MacWindow.h>
+#endif
+
+#if defined(AK_OS_LINUX) || defined(AK_OS_FREEBSD)
+#    include <LibWebView/GeolocationProviderPortal.h>
 #endif
 
 #if defined(AK_OS_WINDOWS)
@@ -73,6 +78,30 @@ static void hold_mutex_that_tells_installer_the_browser_is_running()
 {
     (void)CreateMutexA(nullptr, FALSE, LADYBIRD_MUTEX_HELD_WHILE_RUNNING);
 }
+
+static BOOL WINAPI leave_console_interrupts_to_the_hub(DWORD event)
+{
+    return event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT;
+}
+
+static ErrorOr<int> run_hub_in_place_of_this_process(ByteString const& hub_path, Main::Arguments const& arguments)
+{
+    Vector<ByteString> hub_arguments;
+    for (auto argument : arguments.strings.slice(1))
+        hub_arguments.append(argument);
+    hub_arguments.append(ByteString::formatted("--ui-pid={}", Core::System::getpid()));
+
+    Core::ProcessSpawnOptions spawn_options {
+        .name = "ladybird-hub"sv,
+        .executable = hub_path,
+        .arguments = hub_arguments,
+    };
+    spawn_options.without_console = GetConsoleWindow() == nullptr;
+
+    SetConsoleCtrlHandler(leave_console_interrupts_to_the_hub, TRUE);
+    auto hub = TRY(Core::Process::spawn(spawn_options));
+    return hub.wait_for_termination();
+}
 #endif
 
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
@@ -86,14 +115,16 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 
     AK::set_rich_debug_enabled(true);
 
-#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
     // Headless mode has no use for a UI, so the Hub takes over this process.
     if (any_of(arguments.strings, [](auto argument) { return argument.starts_with("--headless"sv); })) {
         auto hub_path = TRY(Ladybird::Application::hub_executable_path());
+#if defined(AK_OS_WINDOWS)
+        return run_hub_in_place_of_this_process(hub_path, arguments);
+#else
         execv(hub_path.characters(), arguments.argv);
         return Error::from_syscall("execv"sv, errno);
-    }
 #endif
+    }
 
 #ifdef LADYBIRD_QT_PLUGINS_PATH
     // Qt ignores the path when it is absent, so the build tree still uses vcpkg's plugins.
@@ -112,6 +143,11 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     auto surface_format = QSurfaceFormat::defaultFormat();
     surface_format.setColorSpace(QColorSpace::SRgb);
     QSurfaceFormat::setDefaultFormat(surface_format);
+#endif
+
+#if defined(AK_OS_LINUX) || defined(AK_OS_FREEBSD)
+    if (WebView::GeolocationProviderPortal::should_be_used())
+        WebView::GeolocationProviderPortal::install();
 #endif
 
 #if defined(LADYBIRD_QT_HAVE_POSITIONING)
@@ -140,8 +176,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 #endif
                 view.setFocus();
                 window->show();
-                window->activateWindow();
-                window->raise();
+                window->bring_to_front();
                 return;
             }
             app->new_window({ file_url });
@@ -151,21 +186,28 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         app->on_new_tab = [&](auto const& urls) {
             auto* non_private_window = app->non_private_window_if_any();
             if (!non_private_window) {
-                app->new_window(urls);
+                if (urls.is_empty())
+                    app->open_new_window(WebView::IsPrivate::No);
+                else
+                    app->new_window(urls);
                 return;
             }
 
             auto& window = *non_private_window;
+            if (urls.is_empty())
+                window.open_new_tab();
             for (size_t i = 0; i < urls.size(); ++i) {
                 window.new_tab_from_url(urls[i], (i == 0) ? Web::HTML::ActivateTab::Yes : Web::HTML::ActivateTab::No, Ladybird::BrowserWindow::TabLocation::end());
             }
             window.show();
-            window.activateWindow();
-            window.raise();
+            window.bring_to_front();
         };
 
         app->on_new_window = [&](auto const& urls, WebView::IsPrivate is_private) {
-            app->new_window(urls, app->configuration_for_new_window(), Ladybird::BrowserWindow::IsPopupWindow::No, is_private);
+            if (urls.is_empty())
+                app->open_new_window(is_private);
+            else
+                app->new_window(urls, app->configuration_for_new_window(), Ladybird::BrowserWindow::IsPopupWindow::No, is_private);
         };
 
         auto configuration = app->configuration_for_new_window();

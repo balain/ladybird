@@ -38,6 +38,7 @@ pub(crate) enum MathLayoutKind {
     None,
     Mpadded,
     Mtext,
+    Mtd,
 }
 
 impl MathLayoutKind {
@@ -63,6 +64,7 @@ impl MathLayoutKind {
             17 => Self::None,
             18 => Self::Mpadded,
             19 => Self::Mtext,
+            20 => Self::Mtd,
             _ => Self::NotMathML,
         }
     }
@@ -75,7 +77,7 @@ impl MathLayoutKind {
 
     // https://w3c.github.io/mathml-core/#dfn-grouping-elements
     fn is_grouping_element(self) -> bool {
-        matches!(self, Self::Mrow | Self::Math | Self::Mprescripts)
+        matches!(self, Self::Mrow | Self::Math | Self::Mtd | Self::Mprescripts)
     }
 
     // https://w3c.github.io/mathml-core/#dfn-scripted-elements
@@ -125,8 +127,8 @@ pub(super) fn table_baseline(style: &StyleValues<'_>, cells: used_values::RootIn
         - cells.border_box_top(collapsed)
 }
 
-/// The unit of a MathML attribute value that is a `<length-percentage>`. Mirrors the C++ `MathLengthUnit`, where 0
-/// stands for an attribute that is absent or invalid.
+/// The unit of a MathML attribute value that is a `<length-percentage>`, where 0 stands for an attribute that is absent
+/// or invalid.
 pub(crate) mod math_length_unit {
     pub(crate) const PX: u8 = 1;
     pub(crate) const EM: u8 = 2;
@@ -134,16 +136,15 @@ pub(crate) mod math_length_unit {
     pub(crate) const PERCENTAGE: u8 = 4;
 }
 
-/// A MathML attribute value that is a `<length-percentage>`, as the host parsed it. Font-relative lengths are kept
-/// in their unit, as they resolve against the font of the box that reads them.
+/// A MathML attribute value that is a `<length-percentage>`, as the element's attribute parses. Font-relative lengths
+/// are kept in their unit, as they resolve against the font of the box that reads them.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[repr(C)]
-pub struct FfiMathLength {
+pub struct MathLength {
     pub unit: u8,
     pub value: f32,
 }
 
-impl FfiMathLength {
+impl MathLength {
     fn is_percentage(self) -> bool {
         self.unit == math_length_unit::PERCENTAGE
     }
@@ -161,8 +162,8 @@ impl FfiMathLength {
     }
 }
 
-/// The value of a MathML attribute that is a boolean. Mirrors the C++ `MathBoolean`, where 0 stands for an attribute
-/// that is absent or invalid and 2 for false.
+/// The value of a MathML attribute that is a boolean, where 0 stands for an attribute that is absent or invalid and 2
+/// for false.
 pub(crate) mod math_boolean {
     pub(crate) const TRUE: u8 = 1;
     pub(crate) const FALSE: u8 = 2;
@@ -177,20 +178,19 @@ fn math_boolean_or(value: u8, default: bool) -> bool {
     }
 }
 
-/// The MathML attributes of an element that its layout reads, as the host parsed them. Every element publishes all
+/// The MathML attributes of an element that its layout reads, as its attributes parse. Every element publishes all
 /// of them; the layout of its box reads those its tag name gives a meaning to.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[repr(C)]
-pub struct FfiMathAttributeFacts {
-    pub width: FfiMathLength,
-    pub height: FfiMathLength,
-    pub depth: FfiMathLength,
-    pub lspace: FfiMathLength,
-    pub rspace: FfiMathLength,
-    pub voffset: FfiMathLength,
-    pub linethickness: FfiMathLength,
-    pub minsize: FfiMathLength,
-    pub maxsize: FfiMathLength,
+pub struct MathAttributeFacts {
+    pub width: MathLength,
+    pub height: MathLength,
+    pub depth: MathLength,
+    pub lspace: MathLength,
+    pub rspace: MathLength,
+    pub voffset: MathLength,
+    pub linethickness: MathLength,
+    pub minsize: MathLength,
+    pub maxsize: MathLength,
     /// The form attribute: 1 for infix, 2 for prefix and 3 for postfix, or 0 if it is absent or invalid.
     pub form: u8,
     pub stretchy: u8,
@@ -1464,6 +1464,7 @@ pub(super) fn layout_operator(
         inline_alignment: None,
         first: Some(ascent),
         last: Some(ascent),
+        ..Default::default()
     };
     run.fragments.is_some().then(|| {
         let content = MathContent {
@@ -2349,7 +2350,11 @@ impl<'pass> MathFormattingContext<'pass> {
         let centers_math_content = match kind {
             // If the computed display property is equal to block math then that math content box is rendered
             // horizontally centered within the content box.
-            MathLayoutKind::Math => self.facts(root).display().is_block_outside(),
+            // AD-HOC: The spec centers block math even when it's wider than its content box, which puts its start
+            //         beyond the scrollable area: https://github.com/w3c/mathml-core/issues/190
+            MathLayoutKind::Math => {
+                self.facts(root).display().is_block_outside() && content.inline_size <= content_box_inline_size
+            }
             // The math content box is placed within the content box so that their block-start edges are aligned and
             // the middles of these edges are at the same position.
             MathLayoutKind::Mfrac | MathLayoutKind::Munder | MathLayoutKind::Mover | MathLayoutKind::Munderover => true,
@@ -2363,10 +2368,17 @@ impl<'pass> MathFormattingContext<'pass> {
         let is_rtl = root_style.direction() == direction::RTL;
         let mut math_content_line_left = CssPixels::default();
         if content_box_is_known {
-            if centers_math_content {
-                math_content_line_left = (content_box_inline_size - content.inline_size) / 2;
+            let excess = content_box_inline_size - content.inline_size;
+            if kind == MathLayoutKind::Mtd {
+                let align = match line_builder::line_text_align(root_style, true) {
+                    text_align::JUSTIFY => text_align::START,
+                    align => align,
+                };
+                math_content_line_left = line_builder::text_alignment_offset(align, root_style.direction(), excess);
+            } else if centers_math_content {
+                math_content_line_left = excess / 2;
             } else if is_rtl {
-                math_content_line_left = content_box_inline_size - content.inline_size;
+                math_content_line_left = excess;
             }
         }
 
@@ -2387,7 +2399,17 @@ impl<'pass> MathFormattingContext<'pass> {
                 y: margin_box_top + metrics.margin_box_top(collapsed),
             };
             let fragment_arrival = self.take_fragment_arrival_of_child(child.node);
-            let placed_child = self.placed_child(child.node);
+            let insets = abspos_engine::compute_inset_native(
+                run,
+                child.node,
+                &self.root_cells,
+                geometry::LogicalSize {
+                    inline_size: self.root_cells.content_inline_size(),
+                    block_size: self.root_cells.content_block_size(),
+                },
+                run.percentage_block_insets_of_root_children_have_definite_basis(&self.root_cells),
+            );
+            let placed_child = self.placed_child(child.node).with_in_flow_box_insets(insets);
             formatting_context::place_child(run, child.node, placed_child, offset, None, fragment_arrival);
         }
         for fragment_arrival in self.fragment_arrivals_of_children.take() {
@@ -2415,6 +2437,7 @@ impl<'pass> MathFormattingContext<'pass> {
             inline_alignment: None,
             first: Some(content.ascent),
             last: Some(content.ascent),
+            ..Default::default()
         };
         self.content = content;
     }
@@ -2522,7 +2545,7 @@ impl<'pass> MathFormattingContext<'pass> {
     // https://w3c.github.io/mathml-core/#adjust-space-around-content-mpadded
     fn layout_padded(&self, inner: MathContent, style: &StyleValues<'_>) -> MathContent {
         let attributes = self.run.pass.arena().math_attribute_facts(self.run.box_);
-        let resolve = |length: FfiMathLength| {
+        let resolve = |length: MathLength| {
             (!length.is_percentage())
                 .then(|| length.resolve(style, CssPixels::default()))
                 .flatten()
@@ -2718,6 +2741,8 @@ impl<'pass> MathFormattingContext<'pass> {
                 inline_alignment: AxisEdge::Start,
                 block_alignment: AxisEdge::Start,
                 alignment_derives_from_own_computed_values: false,
+                inline_safe_fallback: None,
+                block_safe_fallback: None,
             };
             formatting_context::register_contained_abspos_child(
                 &self.run.pass,

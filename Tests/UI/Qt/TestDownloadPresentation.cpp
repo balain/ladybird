@@ -41,12 +41,19 @@ TEST_CASE(status_text)
         .total_size = 19'300'000,
         .error = {},
         .can_resume = true,
-        .connection_count = 1,
         .bytes_per_second = 862'500,
         .is_waiting_to_retry = false,
         .created_time = {},
     };
-    EXPECT_EQ(Ladybird::download_status_text(download), "12.4 of 19.3 MB · 8 seconds left"_string);
+    EXPECT_EQ(Ladybird::download_status_text(download), "12.4 of 19.3 MB, 8 seconds left"_string);
+
+    download.is_waiting_to_retry = true;
+    EXPECT_EQ(Ladybird::download_status_text(download), "Waiting to retry, 12.4 of 19.3 MB downloaded"_string);
+    download.is_waiting_to_retry = false;
+
+    download.status = WebView::FileDownloader::DownloadStatus::Paused;
+    EXPECT_EQ(Ladybird::download_status_text(download), "Paused at 12.4 of 19.3 MB"_string);
+    download.status = WebView::FileDownloader::DownloadStatus::InProgress;
 
     download.total_size = {};
     EXPECT_EQ(Ladybird::download_status_text(download), "12.4 MB downloaded"_string);
@@ -59,5 +66,5 @@ TEST_CASE(status_text)
 
     download.status = WebView::FileDownloader::DownloadStatus::Failed;
     download.error = "The connection was interrupted"_string;
-    EXPECT_EQ(Ladybird::download_status_text(download), "Failed · The connection was interrupted"_string);
+    EXPECT_EQ(Ladybird::download_status_text(download), "Failed: The connection was interrupted"_string);
 }

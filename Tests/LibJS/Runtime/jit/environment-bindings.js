@@ -1,5 +1,4 @@
-// Bindings at static environment coordinates are read and written in place, and their slow paths run where a binding
-// is uninitialized or immutable.
+// Only mutable bindings use direct stores. A slot can still be in its temporal dead zone.
 
 test("reading an uninitialized binding throws", () => {
     function readsEarly(early) {
@@ -118,6 +117,32 @@ test("reading the truthiness of a local checked in both branches of a loop throw
     }
 });
 
+test("a compiled store checks the slot of each closure after evaluating its right-hand side", () => {
+    let calls = 0;
+    function make(early) {
+        const write = () => (value = ++calls);
+        if (early) return write;
+        let value;
+        return write;
+    }
+    const initialized = make(false);
+    const uninitialized = make(true);
+    jit.prepare(initialized);
+    for (let i = 0; i < 10; ++i) initialized();
+    const compiled = jit.compile(initialized);
+    if (!jit.forcesExits) expect(compiled).toBe(jit.enabled);
+    expect(uninitialized).toThrow(ReferenceError);
+    expect(initialized()).toBe(12);
+});
+
+test("assigning a captured constant checks initialization before mutability", () => {
+    const write = () => (value = 1);
+    expect(write).toThrow(ReferenceError);
+    const value = 2;
+    expect(write).toThrow(TypeError);
+    expect(value).toBe(2);
+});
+
 test("assigning a constant binding throws", () => {
     function assigns(assign) {
         const constant = 1;
@@ -191,4 +216,22 @@ test("assigning an uninitialized binding with a number throws", () => {
     }
     for (let i = 0; i < 200; ++i)
         expect(() => assignEarly(i)).toThrowWithMessage(ReferenceError, "Binding binding is not initialized");
+});
+
+test("captured var bindings start out with undefined or the value of their parameter", () => {
+    function create(parameter, readParameter = () => parameter) {
+        const before = [first, parameter, second];
+        var first = 1;
+        var parameter;
+        var second = 2;
+        const read = () => [first, parameter, second];
+        parameter = "var";
+        return [before, read(), readParameter()];
+    }
+    jit.prepare(create);
+    for (let i = 0; i < 10; ++i) create(i);
+    const compiled = jit.compile(create);
+    if (!jit.forcesExits) expect(compiled).toBe(jit.enabled);
+    for (const value of [undefined, null, 1, 1.5, "string", { property: 1 }])
+        expect(create(value)).toEqual([[undefined, value, undefined], [1, "var", 2], value]);
 });

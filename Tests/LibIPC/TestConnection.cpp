@@ -111,9 +111,9 @@ public:
         m_unprocessed_messages.append(move(message));
     }
 
-    OwnPtr<IPC::Message> call_wait_for_specific_endpoint_message_impl(u32 endpoint_magic, int message_id, MayCancel may_cancel = MayCancel::No)
+    OwnPtr<IPC::Message> call_wait_for_specific_endpoint_message_impl(u32 endpoint_magic, int message_id, MayCancel may_cancel = MayCancel::No, Optional<MonotonicTime> deadline = {})
     {
-        return wait_for_specific_endpoint_message_impl(endpoint_magic, message_id, may_cancel);
+        return wait_for_specific_endpoint_message_impl(endpoint_magic, message_id, may_cancel, deadline);
     }
 
 protected:
@@ -211,6 +211,28 @@ TEST_CASE(taking_unprocessed_messages_includes_the_current_dispatch_batch)
     EXPECT_EQ(taken_count, 2u);
     EXPECT_EQ(stub.handle_count(), 1u);
     EXPECT(connection->take_unprocessed_messages(TEST_MAGIC, TARGET_MESSAGE_ID).is_empty());
+}
+
+TEST_CASE(waiting_for_a_message_takes_it_from_the_current_dispatch_batch)
+{
+    Core::EventLoop loop;
+    auto pair = TRY_OR_FAIL(IPC::Transport::create_paired());
+    CountingStub stub;
+    auto connection = TestConnection::construct(stub, move(pair.local));
+    Optional<u64> taken_sequence;
+    stub.on_message = [&](IPC::Message const& message) {
+        if (message.message_id() != OTHER_MESSAGE_ID)
+            return;
+        auto taken = connection->call_wait_for_specific_endpoint_message_impl(TEST_MAGIC, TARGET_MESSAGE_ID, TestConnection::MayCancel::No, MonotonicTime::now() + AK::Duration::from_seconds(1));
+        if (taken)
+            taken_sequence = static_cast<TestMessage const&>(*taken).sequence();
+    };
+    connection->inject_unprocessed_message(make<TestMessage>(OTHER_MESSAGE_ID));
+    connection->inject_unprocessed_message(make<TestMessage>(TARGET_MESSAGE_ID, 1));
+    connection->inject_unprocessed_message(make<TestMessage>(TARGET_MESSAGE_ID, 2));
+    connection->handle_messages();
+    EXPECT_EQ(taken_sequence, 1u);
+    EXPECT_EQ(stub.handle_count(), 2u);
 }
 
 TEST_CASE(taking_unprocessed_messages_preserves_nested_batch_order_and_unrelated_messages)
@@ -422,6 +444,53 @@ TEST_CASE(cancelled_thread_does_not_take_a_late_response)
         connection->shutdown();
         while (loop.pump(Core::EventLoop::WaitMode::PollForEvents) != 0)
             ;
+        return 0;
+    });
+    thread->start();
+    TRY_OR_FAIL(thread->join());
+}
+
+TEST_CASE(a_wait_without_a_canceller_is_not_registered)
+{
+    auto thread = Threading::Thread::construct("Uncancellable"sv, [] -> intptr_t {
+        auto start = IPC::SyncRequestCanceller::begin_wait_on_this_thread(nullptr, [](void*) { VERIFY_NOT_REACHED(); });
+        EXPECT_EQ(start, IPC::SyncRequestCanceller::WaitStart::NoCancellerInstalled);
+        return 0;
+    });
+    thread->start();
+    TRY_OR_FAIL(thread->join());
+}
+
+TEST_CASE(canceller_interrupts_a_registered_wait_from_another_thread)
+{
+    // A canceller stays on its thread until that thread ends.
+    auto thread = Threading::Thread::construct("Cancelled"sv, [] -> intptr_t {
+        auto canceller = IPC::SyncRequestCanceller::create();
+        canceller->install_on_this_thread();
+
+        Atomic<size_t> interrupt_count { 0 };
+        auto interrupt = [](void* context) {
+            (*static_cast<Atomic<size_t>*>(context))++;
+        };
+
+        // A wait that is over is not interrupted.
+        EXPECT_EQ(IPC::SyncRequestCanceller::begin_wait_on_this_thread(&interrupt_count, interrupt), IPC::SyncRequestCanceller::WaitStart::MayWait);
+        IPC::SyncRequestCanceller::end_wait_on_this_thread();
+
+        EXPECT_EQ(IPC::SyncRequestCanceller::begin_wait_on_this_thread(&interrupt_count, interrupt), IPC::SyncRequestCanceller::WaitStart::MayWait);
+        auto cancelling_thread = Threading::Thread::construct("Canceller"sv, [canceller] -> intptr_t {
+            canceller->cancel();
+            return 0;
+        });
+        cancelling_thread->start();
+        MUST(cancelling_thread->join());
+        EXPECT_EQ(interrupt_count.load(), 1u);
+        IPC::SyncRequestCanceller::end_wait_on_this_thread();
+
+        // The canceller stays cancelled, so no later wait is registered, and none is interrupted.
+        EXPECT_EQ(IPC::SyncRequestCanceller::begin_wait_on_this_thread(&interrupt_count, interrupt), IPC::SyncRequestCanceller::WaitStart::AlreadyCancelled);
+        canceller->cancel();
+        EXPECT_EQ(interrupt_count.load(), 1u);
         return 0;
     });
     thread->start();

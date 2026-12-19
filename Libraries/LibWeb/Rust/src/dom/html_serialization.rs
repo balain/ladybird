@@ -9,11 +9,9 @@
 
 use ak::Utf16StringUnits;
 
-use super::attributes::HTML_NAMESPACE;
 use super::attributes::synchronize_attribute;
+use super::attributes::{HTML_NAMESPACE, SVG_NAMESPACE};
 use super::hooks;
-use super::hooks::HtmlSerializationStep;
-use super::node::NodeCell;
 use super::node_class::NodeClassId;
 use super::node_core::NodeType;
 use super::node_ref::NodeRef;
@@ -23,26 +21,16 @@ use super::qualified_name::XMLNS_NAMESPACE;
 use super::slots::SHADOW_ROOT_CLONABLE;
 use super::slots::SHADOW_ROOT_DELEGATES_FOCUS;
 use super::slots::SHADOW_ROOT_SERIALIZABLE;
-use super::strings::units_equal_ascii;
+use super::strings::{push_units, units_equal_ascii};
+use crate::html::custom_element_registry::CustomElementRegistry;
+use crate::html::custom_element_registry::is_a_global_custom_element_registry;
+use crate::html::custom_element_registry::is_value;
+use crate::html::custom_element_registry::look_up_a_custom_element_registry;
 use crate::html::template::template_contents;
 use crate::stage::MainThread;
 
-crate::stage::main_thread_ffi_entries!(without_host);
-
 const MATHML_NAMESPACE: &str = "http://www.w3.org/1998/Math/MathML";
-const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
 const XLINK_NAMESPACE: &str = "http://www.w3.org/1999/xlink";
-
-/// Appends the code units `units` to `markup`.
-#[inline(always)]
-fn append(markup: &mut Vec<u16>, units: Utf16StringUnits<'_>) {
-    match units {
-        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => {
-            markup.extend(units.iter().map(|&unit| u16::from(unit)));
-        }
-        Utf16StringUnits::Utf16(units) => markup.extend_from_slice(units),
-    }
-}
 
 /// Appends the ASCII string `ascii` to `markup`.
 #[inline(always)]
@@ -54,6 +42,30 @@ fn append_ascii(markup: &mut Vec<u16>, ascii: &str) {
 enum AttributeMode {
     No,
     Yes,
+}
+
+/// The steps that decide shouldAppendRegistryAttribute for `shadow`.
+/// https://html.spec.whatwg.org/multipage/parsing.html#html-fragment-serialisation-algorithm
+fn should_append_registry_attribute(shadow: NodeRef) -> bool {
+    // 1. Let documentRegistry be shadow's node document's custom element registry.
+    let document_registry = CustomElementRegistry::of_document(shadow.document());
+
+    // 2. Let shadowRegistry be shadow's custom element registry.
+    let shadow_registry = look_up_a_custom_element_registry(shadow);
+
+    // 3. If documentRegistry is null and shadowRegistry is null, then return false.
+    if document_registry.is_none() && shadow_registry.is_none() {
+        return false;
+    }
+
+    // 4. If documentRegistry is a global custom element registry and shadowRegistry is a global custom
+    //    element registry, then return false.
+    if is_a_global_custom_element_registry(document_registry) && is_a_global_custom_element_registry(shadow_registry) {
+        return false;
+    }
+
+    // 5. Return true.
+    true
 }
 
 /// https://html.spec.whatwg.org/multipage/parsing.html#escapingString
@@ -85,7 +97,7 @@ fn namespace_is(namespace: Option<Utf16StringUnits<'_>>, ascii: &str) -> bool {
 }
 
 /// https://html.spec.whatwg.org/multipage/parsing.html#serializes-as-void
-fn serializes_as_void(element: NodeRef) -> bool {
+pub(crate) fn serializes_as_void(element: NodeRef) -> bool {
     let name = element
         .element_core()
         .expect("the node is an element")
@@ -132,16 +144,16 @@ impl Serializer<'_, '_> {
 
         // Append a U+003C LESS-THAN SIGN character (<), followed by tagname.
         append_ascii(self.markup, "<");
-        append(self.markup, tag_name.as_units());
+        push_units(self.markup, tag_name.as_units());
 
         // If current node's is value is not null, and the element does not have an is attribute in its attribute list,
         // then append the string " is="", followed by current node's is value escaped as described below in attribute
         // mode, followed by a U+0022 QUOTATION MARK character (").
         let has_is_attribute = core.attributes().iter().any(|attribute| {
             let name = attribute.name().parts();
-            name.prefix().is_none() && units_equal_ascii(name.local_name().units(), "is")
+            name.prefix().is_none() && name.local_name().raw_identity() == ak::fly_string_raw!("is")
         });
-        if !has_is_attribute && let Some(is_value) = hooks::html_serialization_is_value(self.main_thread, element) {
+        if !has_is_attribute && let Some(is_value) = is_value(element) {
             append_ascii(self.markup, " is=\"");
             append_escaped(self.markup, is_value.as_units(), AttributeMode::Yes);
             append_ascii(self.markup, "\"");
@@ -165,17 +177,17 @@ impl Serializer<'_, '_> {
             // -> If the attribute has no namespace:
             if attribute_namespace.is_none() {
                 // The attribute's serialized name is the attribute's local name.
-                append(self.markup, local_name.as_units());
+                push_units(self.markup, local_name.as_units());
             }
             // -> If the attribute is in the XML namespace:
             else if namespace_is(attribute_namespace, XML_NAMESPACE) {
                 // The attribute's serialized name is the string "xml:" followed by the attribute's local name.
                 append_ascii(self.markup, "xml:");
-                append(self.markup, local_name.as_units());
+                push_units(self.markup, local_name.as_units());
             }
             // -> If the attribute is in the XMLNS namespace and the attribute's local name is xmlns:
             else if namespace_is(attribute_namespace, XMLNS_NAMESPACE)
-                && units_equal_ascii(local_name.as_units(), "xmlns")
+                && local_name.raw_identity() == ak::fly_string_raw!("xmlns")
             {
                 // The attribute's serialized name is the string "xmlns".
                 append_ascii(self.markup, "xmlns");
@@ -184,18 +196,18 @@ impl Serializer<'_, '_> {
             else if namespace_is(attribute_namespace, XMLNS_NAMESPACE) {
                 // The attribute's serialized name is the string "xmlns:" followed by the attribute's local name.
                 append_ascii(self.markup, "xmlns:");
-                append(self.markup, local_name.as_units());
+                push_units(self.markup, local_name.as_units());
             }
             // -> If the attribute is in the XLink namespace:
             else if namespace_is(attribute_namespace, XLINK_NAMESPACE) {
                 // The attribute's serialized name is the string "xlink:" followed by the attribute's local name.
                 append_ascii(self.markup, "xlink:");
-                append(self.markup, local_name.as_units());
+                push_units(self.markup, local_name.as_units());
             }
             // -> If the attribute is in some other namespace:
             else {
                 // The attribute's serialized name is the attribute's qualified name.
-                append(self.markup, name.as_string().units());
+                push_units(self.markup, name.as_string().units());
             }
 
             append_ascii(self.markup, "=\"");
@@ -217,7 +229,7 @@ impl Serializer<'_, '_> {
         // GREATER-THAN SIGN character (>).
         self.serialize_fragment(element);
         append_ascii(self.markup, "</");
-        append(self.markup, tag_name.as_units());
+        push_units(self.markup, tag_name.as_units());
         append_ascii(self.markup, ">");
     }
 
@@ -321,11 +333,7 @@ impl Serializer<'_, '_> {
 
         // 7. Let shouldAppendRegistryAttribute be the result of running these steps:
         // 8. If shouldAppendRegistryAttribute is true, then append " shadowrootcustomelementregistry=""".
-        if hooks::html_serialization_step(
-            self.main_thread,
-            shadow,
-            HtmlSerializationStep::ShouldAppendRegistryAttribute,
-        ) {
+        if should_append_registry_attribute(shadow) {
             append_ascii(self.markup, " shadowrootcustomelementregistry=\"\"");
         }
 
@@ -355,7 +363,7 @@ impl Serializer<'_, '_> {
                     .is_some_and(|parent| self.text_in_parent_is_literal(parent));
                 let data = current_node.read(self.main_thread).data().units();
                 if literally {
-                    append(self.markup, data);
+                    push_units(self.markup, data);
                 } else {
                     append_escaped(self.markup, data, AttributeMode::No);
                 }
@@ -367,7 +375,7 @@ impl Serializer<'_, '_> {
                 // followed by the literal string "-->" (U+002D HYPHEN-MINUS, U+002D HYPHEN-MINUS, U+003E GREATER-THAN
                 // SIGN).
                 append_ascii(self.markup, "<!--");
-                append(self.markup, current_node.read(self.main_thread).data().units());
+                push_units(self.markup, current_node.read(self.main_thread).data().units());
                 append_ascii(self.markup, "-->");
             }
             // -> If current node is a ProcessingInstruction
@@ -381,9 +389,9 @@ impl Serializer<'_, '_> {
                     .expect("the node is a processing instruction")
                     .target()
                     .units();
-                append(self.markup, target);
+                push_units(self.markup, target);
                 append_ascii(self.markup, " ");
-                append(self.markup, current_node.read(self.main_thread).data().units());
+                push_units(self.markup, current_node.read(self.main_thread).data().units());
                 append_ascii(self.markup, ">");
             }
             // -> If current node is a DocumentType
@@ -394,7 +402,7 @@ impl Serializer<'_, '_> {
                 // E), followed by a space (U+0020 SPACE), followed by the value of current node's name IDL attribute,
                 // followed by the literal string ">" (U+003E GREATER-THAN SIGN).
                 append_ascii(self.markup, "<!DOCTYPE ");
-                append(
+                push_units(
                     self.markup,
                     current_node
                         .document_type_core()
@@ -419,43 +427,49 @@ impl Serializer<'_, '_> {
             .qualified_name()
             .parts()
             .local_name()
-            .units();
-        if ["style", "script", "xmp", "iframe", "noembed", "noframes", "plaintext"]
-            .iter()
-            .any(|name| units_equal_ascii(local_name, name))
-        {
-            return true;
+            .raw_identity();
+        match local_name {
+            ak::fly_string_raw!("style")
+            | ak::fly_string_raw!("script")
+            | ak::fly_string_raw!("xmp")
+            | ak::fly_string_raw!("iframe")
+            | ak::fly_string_raw!("noembed")
+            | ak::fly_string_raw!("noframes")
+            | ak::fly_string_raw!("plaintext") => true,
+            ak::fly_string_raw!("noscript") => !hooks::scripting_is_disabled(self.main_thread, parent),
+            _ => false,
         }
-        units_equal_ascii(local_name, "noscript")
-            && !hooks::html_serialization_step(self.main_thread, parent, HtmlSerializationStep::ScriptingIsDisabled)
     }
 }
 
-/// The HTML fragment serialization of `node` given `serializable_shadow_roots` and the `shadow_root_count` shadow roots
-/// at `shadow_roots`, or with `outer`, the serialization of the element `node` itself, which outerHTML returns.
-/// Returns the raw word of the markup, owned.
+/// The HTML fragment serialization of `node`, given false and no shadow roots, as the fragment serializing algorithm
+/// steps take it for a node of an HTML document.
 /// https://html.spec.whatwg.org/multipage/parsing.html#html-fragment-serialisation-algorithm
-///
-/// # Safety
-///
-/// The node and the shadow roots must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_html_fragment_serialization(
-    node: &NodeCell,
-    serializable_shadow_roots: bool,
-    shadow_roots: *const RawNodeRef,
-    shadow_root_count: usize,
-    outer: bool,
-) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
-    // SAFETY: Guaranteed by the caller.
-    let shadow_roots = unsafe { ak::slice_from_raw_parts(shadow_roots, shadow_root_count) };
+pub(crate) fn html_fragment_serialization(main_thread: &mut MainThread<'_>, node: NodeRef) -> Vec<u16> {
     let mut markup = Vec::new();
     let mut serializer = Serializer {
-        main_thread: &mut main_thread,
+        main_thread,
+        serializable_shadow_roots: false,
+        shadow_roots: &[],
+        markup: &mut markup,
+    };
+    serializer.serialize_fragment(node);
+    markup
+}
+
+/// The HTML fragment serialization of `node` given `serializable_shadow_roots` and `shadow_roots`, or with `outer`, the
+/// serialization of the element `node` itself, which outerHTML returns.
+/// https://html.spec.whatwg.org/multipage/parsing.html#html-fragment-serialisation-algorithm
+pub(crate) fn html_fragment_serialization_given(
+    main_thread: &mut MainThread<'_>,
+    node: NodeRef,
+    serializable_shadow_roots: bool,
+    shadow_roots: &[RawNodeRef],
+    outer: bool,
+) -> ak::Utf16String {
+    let mut markup = Vec::new();
+    let mut serializer = Serializer {
+        main_thread,
         serializable_shadow_roots,
         shadow_roots,
         markup: &mut markup,
@@ -466,5 +480,5 @@ pub unsafe extern "C" fn rust_dom_html_fragment_serialization(
     } else {
         serializer.serialize_fragment(node);
     }
-    ak::Utf16String::from_utf16(&markup).into_raw()
+    ak::Utf16String::from_utf16(&markup)
 }

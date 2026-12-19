@@ -36,7 +36,9 @@
 // - Support Firefox less permissive punctuation but more permissive punctuation
 //   syntax.
 
-use crate::runtime::date::{days_since_epoch, time_clip, utc_time};
+use ak::time::days_since_epoch;
+
+use crate::runtime::date::{time_clip, utc_time};
 use crate::utf16::Utf16View;
 
 /// A hard failure, after which the parse returns NaN.
@@ -66,8 +68,12 @@ fn pow10(pow: usize) -> u64 {
     10_u64.pow(pow as u32)
 }
 
+/// Stands in for a non-ASCII code unit of the input. No date component accepts it, so a string that holds one only
+/// parses when a parenthesized time zone name encloses it.
+const NON_ASCII: u8 = 0x80;
+
 pub struct DateParser {
-    /// The input, all ASCII, as a Utf16GenericLexer over it would see it.
+    /// The input, with NON_ASCII in place of every non-ASCII code unit.
     input: Vec<u8>,
     index: usize,
 
@@ -96,10 +102,15 @@ pub struct DateParser {
 
 impl DateParser {
     pub fn parse(string: Utf16View<'_>) -> f64 {
-        if !string.code_units().all(|code_unit| code_unit < 0x80) {
-            return f64::NAN;
-        }
-        let input = string.code_units().map(|code_unit| code_unit as u8).collect();
+        let input = string
+            .code_units()
+            .map(|code_unit| match code_unit {
+                // NB: Locale-formatted times separate the time from AM or PM with a narrow no-break space.
+                0x202F => b' ',
+                0x00..0x80 => code_unit as u8,
+                _ => NON_ASCII,
+            })
+            .collect();
         DateParser::new(input).parse_date().unwrap_or(f64::NAN)
     }
 
@@ -181,9 +192,17 @@ impl DateParser {
         self.consume_while(predicate);
     }
 
-    fn ignore_until(&mut self, stop: u8) {
-        while !self.is_eof() && self.peek(0) != stop {
-            self.index += 1;
+    /// Skips a parenthesized time zone name. It may hold further pairs of parentheses, and the end of the input may
+    /// close it.
+    fn ignore_time_zone_name(&mut self) {
+        let mut depth = 0;
+        while !self.is_eof() {
+            match self.consume() {
+                b'(' => depth += 1,
+                b')' if depth == 1 => return,
+                b')' => depth -= 1,
+                _ => {}
+            }
         }
     }
 
@@ -441,8 +460,7 @@ impl DateParser {
                 true
             }
             b'(' => {
-                self.ignore_until(b')'); // Consume time zone name (Anything in brackets).
-                self.ignore();
+                self.ignore_time_zone_name();
                 self.ignore_while(is_ascii_space);
                 true
             }
@@ -1075,12 +1093,10 @@ impl DateParser {
         }
 
         // local time
-        // AK::UnixDateTime::from_unix_time_parts(), whose year is an i32.
-        let year = year as i32;
         let days = days_since_epoch(
             year,
-            i32::from(self.month.unwrap_or(1)),
-            i32::from(self.day.unwrap_or(1)),
+            u32::from(self.month.unwrap_or(1)),
+            i64::from(self.day.unwrap_or(1)),
         );
         let seconds_since_epoch = days * 86_400
             + i64::from(self.hours.unwrap_or(0)) * 3_600

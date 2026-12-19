@@ -20,6 +20,7 @@ pub mod entry_table;
 pub mod executable_memory;
 pub mod feedback_dump;
 pub mod helper_calls;
+pub mod hints;
 pub mod intrinsics;
 pub mod runtime_info;
 pub mod snapshot;
@@ -72,16 +73,19 @@ fn executable_of(frame: &ExecutionContext) -> Gc<Executable> {
     Executable::from_head(frame.executable.get().expect("the frame runs an executable"))
 }
 
-/// The frames above `frame` on the running frame's chain of callers, innermost first, or `None` if `frame` is not on
-/// it.
-fn frames_above(vm: &Vm, frame: NonNull<ExecutionContext>) -> Option<Vec<NonNull<ExecutionContext>>> {
-    let mut frames = Vec::new();
+/// Visits the frames above `frame` on the running frame's chain of callers, innermost first. Returns `None` if
+/// the walk reaches the end of the chain without finding `frame`. The visitor must leave the chain intact.
+fn visit_frames_above(
+    vm: &Vm,
+    frame: NonNull<ExecutionContext>,
+    mut visit: impl FnMut(NonNull<ExecutionContext>),
+) -> Option<()> {
     let mut running = NonNull::new(vm.head.running_execution_context.get());
     while let Some(current) = running {
         if current == frame {
-            return Some(frames);
+            return Some(());
         }
-        frames.push(current);
+        visit(current);
         running = NonNull::new(frame_of(current).caller_frame.get());
     }
     None
@@ -215,6 +219,8 @@ pub struct JitState {
     next_code_id: Cell<u64>,
     /// Whether an object with the `[[IsHTMLDDA]]` internal slot was ever made.
     pub(crate) htmldda_objects_exist: Cell<bool>,
+    /// What the hints did, unless the "no-hints" option is given (see `hints`).
+    pub(crate) hint_stats: hints::HintStats,
 }
 
 impl JitState {
@@ -265,6 +271,7 @@ impl JitState {
             dependents: dependencies::Dependents::default(),
             next_code_id: Cell::new(1),
             htmldda_objects_exist: Cell::new(false),
+            hint_stats: hints::HintStats::default(),
         }
     }
 
@@ -405,6 +412,15 @@ impl JitState {
         {
             self.write_coverage(directory);
             self.coverage.borrow_mut().clear();
+        }
+    }
+
+    /// With the "hint-stats" option, prints what the JIT hints did in one line to stderr (see
+    /// `hints::print_stats()`). VMs do this when they go away, and `js` does it after running a script, as it never
+    /// destroys its VM. Other processes that keep their VM until they exit print only at evictions.
+    pub fn print_hint_stats(&self) {
+        if self.options.hint_stats {
+            hints::print_stats(self, "exit");
         }
     }
 
@@ -550,6 +566,7 @@ impl JitState {
 impl Drop for JitState {
     fn drop(&mut self) {
         self.flush_coverage();
+        self.print_hint_stats();
     }
 }
 

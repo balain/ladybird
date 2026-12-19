@@ -8,15 +8,16 @@
 //! Credential, https://w3c.github.io/webappsec-credential-management/#credential
 
 use ak::Utf16String;
-use libjs_rust::api::{ArrayBuffer, Gc, Trace, Value};
+use libjs_rust::api::Trace;
 
 use super::federated_credential::FederatedCredential;
 use super::password_credential::PasswordCredential;
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::UsvString;
 use crate::bindings::interface::{Ref, Wrappable};
-use crate::bindings::promise::{WebIdlPromise, create_resolved_promise};
-use crate::bindings::{CallContext, WebIdlResult};
-use crate::web_authentication::public_key_credential::{PublicKeyCredential, base64url_of_array_buffer};
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
+use crate::web_authentication::public_key_credential::{PublicKeyCredential, base64url_encode};
+use crate::webidl::world_bytes::WorldBytesRef;
 
 /// https://w3c.github.io/webappsec-credential-management/#dictdef-credentialdata
 pub(crate) struct CredentialData {
@@ -43,7 +44,7 @@ pub(crate) struct Credential {
 enum CredentialId {
     Text(UsvString),
     /// https://w3c.github.io/webauthn/#dom-publickeycredential-identifier-slot
-    Identifier(Gc<ArrayBuffer>),
+    Identifier(WorldBytesRef),
 }
 
 impl Wrappable for Credential {}
@@ -57,7 +58,7 @@ impl Credential {
     }
 
     /// A credential whose id is the base64url encoding of the data that its [[identifier]] internal slot has.
-    pub(crate) fn with_identifier(identifier: Gc<ArrayBuffer>, r#type: &str) -> Self {
+    pub(crate) fn with_identifier(identifier: WorldBytesRef, r#type: &str) -> Self {
         Self {
             id: CredentialId::Identifier(identifier),
             r#type: Utf16String::from_utf8(r#type),
@@ -72,25 +73,27 @@ impl Credential {
             // instead returning the base64url encoding of the data contained in the object's [[identifier]] internal
             // slot.
             CredentialId::Identifier(identifier) => {
-                UsvString::from_utf16_string(&base64url_of_array_buffer(identifier))
+                UsvString::from_utf16_string(&base64url_encode(&identifier.to_vec()))
             }
         }
     }
 
     // https://w3c.github.io/webappsec-credential-management/#dom-credential-id
-    pub(crate) fn id(&self, _: &mut CallContext) -> WebIdlResult<UsvString> {
+    pub(crate) fn id(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<UsvString> {
         Ok(self.id_string())
     }
 
     // https://w3c.github.io/webappsec-credential-management/#dom-credential-type
-    pub(crate) fn r#type(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn r#type(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.r#type.clone())
     }
 
     // https://w3c.github.io/webappsec-credential-management/#dom-credential-isconditionalmediationavailable
-    pub(crate) fn is_conditional_mediation_available(cx: &mut CallContext) -> WebIdlResult<WebIdlPromise> {
+    pub(crate) fn is_conditional_mediation_available<'w>(
+        cx: &mut BrandedCallContext<'w>,
+    ) -> WebIdlResult<world::Promise<'w>> {
         // 1. Return a promise resolved with with false.
-        Ok(create_resolved_promise(cx.vm(), cx.realm(), Value::from_bool(false)))
+        Ok(StoredPromise::create_resolved(cx.vm(), cx.realm(), false).load(cx))
     }
 }
 

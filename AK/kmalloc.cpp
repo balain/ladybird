@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AddOnlyAtomicSet.h>
 #include <AK/Assertions.h>
 #include <AK/Atomic.h>
 #include <AK/FFIHelpers.h>
@@ -89,6 +90,10 @@ void ak_kmalloc_collect()
 {
 }
 
+void ak_kmalloc_did_fork()
+{
+}
+
 extern "C" void ladybird_did_start_short_lived_thread()
 {
 }
@@ -99,7 +104,7 @@ extern "C" void ladybird_did_end_short_lived_thread()
 
 #else
 
-#    if defined(AK_OS_LINUX) || defined(AK_OS_MACOS)
+#    if defined(AK_OS_LINUX) || defined(AK_OS_MACOS) || defined(AK_OS_WINDOWS)
 static struct MimallocConfiguration {
     MimallocConfiguration()
     {
@@ -110,6 +115,9 @@ static struct MimallocConfiguration {
         mi_option_set_default(mi_option_eager_commit, 0);
         mi_option_set_default(mi_option_arena_eager_commit, 0);
         mi_option_set_default(mi_option_abandoned_page_purge, 1);
+#        elif defined(AK_OS_WINDOWS)
+        mi_option_set_default(mi_option_eager_commit, 0);
+        mi_option_set_default(mi_option_purge_delay, 100);
 #        else
         // mimalloc otherwise purges with MADV_DONTNEED, and every later reuse of a purged page takes a page fault.
         mi_option_set_default(mi_option_purge_decommits, 0);
@@ -189,6 +197,14 @@ void ak_kmalloc_collect()
     mi_collect(true);
 }
 
+void ak_kmalloc_did_fork()
+{
+    // mimalloc scrambles the links between free blocks with keys that it takes from a random number generator of each
+    // heap. The fork copied the state of those generators, so this process would give its new pages the same keys as
+    // every other copy.
+    mi_thread_reseed_heaps();
+}
+
 // MADV_FREE leaves the pages in this process until the system runs short of memory. That pays off when they get reused
 // soon, which is not what happens to the memory of a thread that ended. mimalloc reads this option each time it purges.
 // NB: A thread that starts while another ends can leave the wrong value behind, until the next one of them. All that
@@ -217,26 +233,19 @@ extern "C" void ladybird_did_end_short_lived_thread()
 
 // NB: Each library that links a Rust crate with a per-thread pool has a copy of that pool, and each copy adds its own
 //     release function.
-static Atomic<void (*)(), AK::MemoryOrder::memory_order_relaxed> s_idle_thread_memory_releases[8] {};
+static AddOnlyAtomicSet<void (*)(), 8> s_idle_thread_memory_releases;
 
 extern "C" void ladybird_add_idle_thread_memory_release(void (*release)())
 {
-    for (auto& slot : s_idle_thread_memory_releases) {
-        void (*expected)() = nullptr;
-        if (slot.compare_exchange_strong(expected, release) || expected == release)
-            return;
-    }
-    VERIFY_NOT_REACHED();
+    s_idle_thread_memory_releases.add(release);
 }
 
 void ak_release_idle_thread_memory()
 {
-    for (auto& slot : s_idle_thread_memory_releases) {
-        auto* release = slot.load();
-        if (!release)
-            return;
+    s_idle_thread_memory_releases.for_each([](auto* release) {
         release();
-    }
+        return IterationDecision::Continue;
+    });
 }
 
 extern "C" void ladybird_release_idle_thread_memory()

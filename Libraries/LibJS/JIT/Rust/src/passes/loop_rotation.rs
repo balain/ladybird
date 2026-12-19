@@ -200,7 +200,7 @@ fn rotate(graph: &mut Graph, test: BlockId, region: &ZoneBitSet, sources: &[Bloc
             inputs[0]
         } else {
             let data = graph.node(phi);
-            let copy = graph.add(Op::Phi, &inputs, data.repr, data.pc);
+            let copy = graph.add(Op::Phi, &inputs, data.repr);
             graph.blocks[test_copy.index()].phis.push(copy);
             copy
         });
@@ -392,12 +392,6 @@ fn rotate(graph: &mut Graph, test: BlockId, region: &ZoneBitSet, sources: &[Bloc
         if let Some(copy) = node_copy.get(guard.index()).copied().flatten() {
             let nodes = ZoneVec::from_iter_in(nodes.iter().map(|node| map(*node, &node_copy)), zone);
             graph.legacy_arguments_guards.push((copy, nodes));
-        }
-    }
-    for index in 0..graph.slow_paths_initializing_frame.len() {
-        let node = graph.slow_paths_initializing_frame[index];
-        if let Some(copy) = node_copy.get(node.index()).copied().flatten() {
-            graph.slow_paths_initializing_frame.push(copy);
         }
     }
 }

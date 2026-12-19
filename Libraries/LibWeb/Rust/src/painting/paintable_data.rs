@@ -17,8 +17,7 @@ pub enum PaintableFlag {
     VerticalScrollbarHidden = 1 << 2,
     InLaterContainingBlockFragment = 1 << 3,
     HasLaterBoxFragments = 1 << 4,
-    /// An SVG mask or clip path of the box covers no area, which leaves nothing of the box.
-    HiddenByEmptySvgMaskOrClip = 1 << 5,
+    HasEmptySvgClip = 1 << 5,
     ScrollContainer = 1 << 6,
     OverlayPaintedAfterHoistedBoxes = 1 << 7,
 }
@@ -52,20 +51,22 @@ pub struct FfiOverflowData {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
+// OPTIMIZATION: The one-byte fields sit together ahead of the four-byte ones, so a row is 48 bytes and not 64. The C++
+//               side reads the fields by name from the generated header.
 pub struct PaintableData {
     pub containing_block: NodeSlotId,
     pub selection_state: u8,
     pub slot_generation: u8,
-    pub flags: u32,
-
     pub establishes_stacking_context: bool,
-
+    pub has_accumulated_visual_context: bool,
+    pub flags: u32,
     pub own_scroll_node_index: SpatialNodeIndex,
     pub node_identity: i64,
-    pub has_accumulated_visual_context: bool,
     pub accumulated_visual_context: ContextRef,
     pub accumulated_visual_context_for_descendants: ContextRef,
 }
+
+const _: () = assert!(size_of::<PaintableData>() == 48);
 
 impl Default for PaintableData {
     fn default() -> Self {
@@ -149,16 +150,6 @@ pub const SELECTION_STATE_END: u8 = 2;
 pub const SELECTION_STATE_START_AND_END: u8 = 3;
 pub const SELECTION_STATE_FULL: u8 = 4;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum PaintableRowResetKind {
-    Recommitted = 0,
-    Cleared = 1,
-    Freed = 2,
-    /// The viewport's row, which the document is bound to, was recommitted.
-    ViewportRecommitted = 3,
-}
-
 pub use crate::layout::inline_content::{FragmentRecord, GlyphRunRecord, InlineBoxPieceRecord};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -230,8 +221,8 @@ pub(crate) struct CommittedBoxFragment {
 pub(crate) struct CommittedSideData {
     pub(crate) inline_content: Option<std::sync::Arc<crate::layout::inline_content::InlineContent>>,
     /// The bounds of the SVG filter the box references, as the visual context update resolved
-    /// them.
-    pub(crate) svg_filter_bounds: Option<used_values::FfiCssPixelRect>,
+    /// them. Boxed since few boxes reference an SVG filter, which keeps the row at 64 bytes.
+    pub(crate) svg_filter_bounds: Option<Box<used_values::FfiCssPixelRect>>,
     // Only meaningful while is_self_painting(); assigned by the containing block's
     // assign_fragment_ownership().
     pub(crate) fragment_ownership: Option<std::sync::Arc<crate::painting::fragment_ownership::FragmentOwnershipFilter>>,
@@ -241,6 +232,9 @@ pub(crate) struct CommittedSideData {
     pub(crate) box_fragments: Option<std::sync::Arc<Vec<CommittedBoxFragment>>>,
     pub(crate) hit_test_bounds_of_lines: Option<std::sync::Arc<[crate::painting::ink_overflow::HitTestBoundOfLine]>>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<CommittedSideData>() == 64);
 
 /// Rows are the same when they hold equal records; a shared record is compared only when the rows
 /// hold different allocations of it.

@@ -117,7 +117,7 @@ pub(crate) fn range_rect(
     ) {
         Some(offsets) => {
             // CSSOM geometry measures rendered text. Selection painting can extend into trimmed whitespace.
-            let length = fragment.length_in_code_units;
+            let length = fragment.length_in_code_units();
             rect_for_selection_offsets(
                 layout_arena,
                 fragment,
@@ -139,13 +139,13 @@ pub(crate) fn compute_selection_offsets(
     end_offset_in_code_units: usize,
 ) -> Option<SelectionOffsets> {
     let length_with_trailing_whitespace =
-        fragment.length_in_code_units + fragment.trimmed_trailing_whitespace.length_in_code_units;
-    let dom_start = fragment.dom_start_offset_in_node;
-    let dom_end = fragment.dom_end_offset_with_trailing_whitespace;
+        fragment.length_in_code_units() + fragment.trimmed_trailing_whitespace.length_in_code_units as usize;
+    let dom_start = fragment.dom_start_offset_in_node();
+    let dom_end = fragment.dom_end_offset_with_trailing_whitespace();
     let rendered_offset_for_dom_offset = |dom_offset, boundary| {
         let rendered_offset =
             layout_arena.rendered_text_offset_for_dom_offset(fragment.layout_node, dom_offset, boundary);
-        rendered_offset.clamp(fragment.start, fragment.start + length_with_trailing_whitespace) - fragment.start
+        rendered_offset.clamp(fragment.start(), fragment.start() + length_with_trailing_whitespace) - fragment.start()
     };
     match selection_state {
         crate::painting::paintable_data::SELECTION_STATE_NONE => None,
@@ -222,8 +222,8 @@ pub(crate) enum CaretMatch {
 }
 
 pub(crate) fn caret_match(fragment: &FragmentRecord, offset: usize, affinity_is_downstream: bool) -> CaretMatch {
-    let dom_start = fragment.dom_start_offset_in_node;
-    let dom_end_with_trailing_whitespace = fragment.dom_end_offset_with_trailing_whitespace;
+    let dom_start = fragment.dom_start_offset_in_node();
+    let dom_end_with_trailing_whitespace = fragment.dom_end_offset_with_trailing_whitespace();
     if offset < dom_start || offset > dom_end_with_trailing_whitespace {
         return CaretMatch::None;
     }
@@ -240,9 +240,9 @@ pub(crate) fn selection_offsets_for_dom_range(
     end_offset_in_code_units: usize,
 ) -> Option<SelectionOffsets> {
     let length_with_trailing_whitespace =
-        fragment.length_in_code_units + fragment.trimmed_trailing_whitespace.length_in_code_units;
-    let dom_start = fragment.dom_start_offset_in_node;
-    let dom_end = fragment.dom_end_offset_with_trailing_whitespace;
+        fragment.length_in_code_units() + fragment.trimmed_trailing_whitespace.length_in_code_units as usize;
+    let dom_start = fragment.dom_start_offset_in_node();
+    let dom_end = fragment.dom_end_offset_with_trailing_whitespace();
     if dom_start > end_offset_in_code_units || dom_end < start_offset_in_code_units {
         return None;
     }
@@ -257,8 +257,10 @@ pub(crate) fn selection_offsets_for_dom_range(
         crate::layout::RenderedTextBoundary::End,
     );
     Some(SelectionOffsets {
-        start: rendered_start.clamp(fragment.start, fragment.start + length_with_trailing_whitespace) - fragment.start,
-        end: rendered_end.clamp(fragment.start, fragment.start + length_with_trailing_whitespace) - fragment.start,
+        start: rendered_start.clamp(fragment.start(), fragment.start() + length_with_trailing_whitespace)
+            - fragment.start(),
+        end: rendered_end.clamp(fragment.start(), fragment.start() + length_with_trailing_whitespace)
+            - fragment.start(),
     })
 }
 
@@ -279,16 +281,16 @@ pub(crate) fn for_each_dom_offset_x(
     let Some(rendered_text) = layout_arena.rendered_text(fragment.layout_node) else {
         return;
     };
-    let length = fragment.length_in_code_units;
+    let length = fragment.length_in_code_units();
     let x = absolute_rect(layout_arena, fragment).x.to_float();
     run.with_cluster_geometry(|geometry| {
         rendered_text.for_each_rendered_text_offset_of_dom_offsets(
-            fragment.dom_start_offset_in_node,
-            fragment.dom_end_offset_in_node,
+            fragment.dom_start_offset_in_node(),
+            fragment.dom_end_offset_in_node(),
             crate::layout::RenderedTextBoundary::End,
             |dom_offset, rendered_offset| {
                 let offset_in_fragment =
-                    rendered_offset.clamp(fragment.start, fragment.start + length) - fragment.start;
+                    rendered_offset.clamp(fragment.start(), fragment.start() + length) - fragment.start();
                 let inline_x = geometry
                     .x_for_offset(offset_in_fragment, true)
                     .unwrap_or_else(|| geometry.end_x(length));
@@ -325,7 +327,10 @@ pub(crate) fn rect_for_selection_offsets_in_geometry<'geometry>(
     geometry: impl FnOnce() -> Option<&'geometry ClusterGeometry>,
 ) -> CssPixelRect {
     let horizontal = is_horizontal(fragment);
-    let length = fragment.length_in_code_units;
+    let length = fragment.length_in_code_units();
+    let mut geometry = Some(geometry);
+    let mut built = None;
+    let mut geometry = || *built.get_or_insert_with(|| geometry.take().and_then(|geometry| geometry()));
 
     let start_in_text = offsets.start.min(length);
     let end_in_text = offsets.end.min(length);
@@ -346,13 +351,18 @@ pub(crate) fn rect_for_selection_offsets_in_geometry<'geometry>(
     let trimmed = fragment.trimmed_trailing_whitespace;
     if trimmed.length_in_code_units > 0 {
         let trimmed_advance_of = |offset: usize| {
-            let units = offset.saturating_sub(length).min(trimmed.length_in_code_units);
+            let units = offset.saturating_sub(length).min(trimmed.length_in_code_units as usize);
             CssPixels::from_raw(
                 (i64::from(trimmed.inline_size.raw_value()) * units as i64 / trimmed.length_in_code_units as i64)
                     as i32,
             )
         };
-        pixel_offset += trimmed_advance_of(offsets.start);
+        // NB: Trimmed RTL whitespace extends the fragment's logical end to the left.
+        if geometry().is_some_and(|geometry| geometry.is_rtl_before(length)) {
+            pixel_offset -= trimmed_advance_of(offsets.end);
+        } else {
+            pixel_offset += trimmed_advance_of(offsets.start);
+        }
         pixel_width += trimmed_advance_of(offsets.end) - trimmed_advance_of(offsets.start);
     }
 
@@ -427,7 +437,7 @@ pub(crate) fn glyph_ink_rect_in_containing_block(fragment: &FragmentRecord) -> C
         rect,
         SelectionOffsets {
             start: 0,
-            end: fragment.length_in_code_units,
+            end: fragment.length_in_code_units(),
         },
     ));
     ink
@@ -441,7 +451,7 @@ pub(crate) fn rects_for_selection_offsets(
     offsets: SelectionOffsets,
 ) -> Vec<CssPixelRect> {
     let rect = rect_for_selection_offsets(layout_arena, fragment, offsets);
-    let length = fragment.length_in_code_units;
+    let length = fragment.length_in_code_units();
     let extents = fragment.glyph_run.as_ref().map_or_else(Vec::new, |run| {
         run.cluster_geometry()
             .range_extents(offsets.start.min(length), offsets.end.min(length), length)
@@ -491,7 +501,7 @@ pub(crate) fn physical_edge_offset(
     Some((
         arena.dom_offset_for_rendered_text_offset(
             fragment.layout_node,
-            fragment.start + boundary,
+            fragment.start() + boundary,
             crate::layout::RenderedTextBoundary::End,
         ),
         at_cluster_end,
@@ -513,7 +523,7 @@ pub(crate) fn index_in_node_for_point(
     if fragment.is_text_overflow_ellipsis {
         return layout_arena.dom_offset_for_rendered_text_offset(
             fragment.layout_node,
-            fragment.start,
+            fragment.start(),
             crate::layout::RenderedTextBoundary::End,
         );
     }
@@ -530,17 +540,17 @@ pub(crate) fn index_in_node_for_point(
         layout_arena
             .with_grapheme_segmenter(fragment.layout_node, |segmenter| {
                 run.cluster_geometry()
-                    .offset_for_x(x, fragment.length_in_code_units, |offset| {
+                    .offset_for_x(x, fragment.length_in_code_units(), |offset| {
                         segmenter
-                            .next_boundary(fragment.start + offset, false)
-                            .map(|boundary| boundary - fragment.start)
+                            .next_boundary(fragment.start() + offset, false)
+                            .map(|boundary| boundary - fragment.start())
                     })
             })
             .unwrap_or_default()
     });
     layout_arena.dom_offset_for_rendered_text_offset(
         fragment.layout_node,
-        fragment.start + offset,
+        fragment.start() + offset,
         crate::layout::RenderedTextBoundary::End,
     )
 }

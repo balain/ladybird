@@ -12,11 +12,13 @@ use core::ffi::c_void;
 use ak::Utf16String;
 use libjs_rust::api::{Gc, MarkedVec, Realm, Trace, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::ByteString;
-use crate::bindings::environment_settings_object::relevant_settings_object;
+use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
+use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
 use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
 use crate::bindings::lent_string::LentUtf16FlyString;
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::fetch::infrastructure::fetch_timing_info::CppFetchTimingInfo;
 use crate::performance_timeline::performance_entry::{AnyPerformanceEntry, PerformanceEntry};
 use crate::performance_timeline::performance_timeline::PerformanceTimeline;
@@ -166,19 +168,19 @@ impl PerformanceResourceTiming {
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-initiatortype
-    pub(crate) fn initiator_type(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn initiator_type(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         // The initiatorType getter steps are to return the initiator type for this.
         Ok(self.initiator_type.clone())
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-deliverytype
-    pub(crate) fn delivery_type(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn delivery_type(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         // The deliveryType getter steps are to return the delivery type for this.
         Ok(self.delivery_type.clone())
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-nexthopprotocol
-    pub(crate) fn next_hop_protocol(&self, _: &mut CallContext) -> WebIdlResult<ByteString> {
+    pub(crate) fn next_hop_protocol(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<ByteString> {
         // The nextHopProtocol getter steps are to isomorphic decode this's timing info's final connection timing info's
         // ALPN negotiated protocol. See Recording connection timing info for more info.
         // NOTE: "final connection timing info" can be null, e.g. if this is the timing of a cross-origin resource and
@@ -187,7 +189,7 @@ impl PerformanceResourceTiming {
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-workerstart
-    pub(crate) fn worker_start(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn worker_start(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         // The workerStart getter steps are to convert fetch timestamp for this's timing info's final service worker start
         // time and the relevant global object for this. See HTTP fetch for more info.
         Ok(convert_fetch_timestamp(
@@ -197,7 +199,7 @@ impl PerformanceResourceTiming {
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-redirectstart
-    pub(crate) fn redirect_start(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn redirect_start(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         if let AnyPerformanceEntry::PerformanceNavigationTiming(entry) = self.entry.object() {
             return Ok(entry.redirect_start());
         }
@@ -211,7 +213,7 @@ impl PerformanceResourceTiming {
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-redirectend
-    pub(crate) fn redirect_end(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn redirect_end(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         if let AnyPerformanceEntry::PerformanceNavigationTiming(entry) = self.entry.object() {
             return Ok(entry.redirect_end());
         }
@@ -225,7 +227,7 @@ impl PerformanceResourceTiming {
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-fetchstart
-    pub(crate) fn fetch_start(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn fetch_start(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         // The fetchStart getter steps are to convert fetch timestamp for this's timing info's post-redirect start time and
         // the relevant global object for this. See HTTP fetch for more info.
         Ok(convert_fetch_timestamp(
@@ -235,7 +237,7 @@ impl PerformanceResourceTiming {
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-domainlookupstart
-    pub(crate) fn domain_lookup_start(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn domain_lookup_start(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         // The domainLookupStart getter steps are to convert fetch timestamp for this's timing info's final connection
         // timing info's domain lookup start time and the relevant global object for this. See Recording connection timing
         // info for more info.
@@ -252,7 +254,7 @@ impl PerformanceResourceTiming {
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-domainlookupend
-    pub(crate) fn domain_lookup_end(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn domain_lookup_end(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         // The domainLookupEnd getter steps are to convert fetch timestamp for this's timing info's final connection timing
         // info's domain lookup end time and the relevant global object for this. See Recording connection timing info for
         // more info.
@@ -269,7 +271,7 @@ impl PerformanceResourceTiming {
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-connectstart
-    pub(crate) fn connect_start(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn connect_start(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         // The connectStart getter steps are to convert fetch timestamp for this's timing info's final connection timing
         // info's connection start time and the relevant global object for this. See Recording connection timing info for
         // more info.
@@ -286,7 +288,7 @@ impl PerformanceResourceTiming {
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-connectend
-    pub(crate) fn connect_end(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn connect_end(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         // The connectEnd getter steps are to convert fetch timestamp for this's timing info's final connection timing
         // info's connection end time and the relevant global object for this. See Recording connection timing info for
         // more info.
@@ -303,7 +305,7 @@ impl PerformanceResourceTiming {
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-secureconnectionstart
-    pub(crate) fn secure_connection_start(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn secure_connection_start(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         // The secureConnectionStart getter steps are to convert fetch timestamp for this's timing info's final connection
         // timing info's secure connection start time and the relevant global object for this. See Recording connection
         // timing info for more info.
@@ -320,7 +322,7 @@ impl PerformanceResourceTiming {
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-requeststart
-    pub(crate) fn request_start(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn request_start(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         // The requestStart getter steps are to convert fetch timestamp for this's timing info's final network-request
         // start time and the relevant global object for this. See HTTP fetch for more info.
         Ok(convert_fetch_timestamp(
@@ -330,7 +332,7 @@ impl PerformanceResourceTiming {
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-finalresponseheadersstart
-    pub(crate) fn final_response_headers_start(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn final_response_headers_start(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         // The finalResponseHeadersStart getter steps are to convert fetch timestamp for this's timing info's final
         // network-response start time and the relevant global object for this. See HTTP fetch for more info.
         Ok(convert_fetch_timestamp(
@@ -340,7 +342,7 @@ impl PerformanceResourceTiming {
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-firstinterimresponsestart
-    pub(crate) fn first_interim_response_start(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn first_interim_response_start(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         // The firstInterimResponseStart getter steps are to convert fetch timestamp for this's timing info's first interim
         // network-response start time and the relevant global object for this. See HTTP fetch for more info.
         Ok(convert_fetch_timestamp(
@@ -350,7 +352,7 @@ impl PerformanceResourceTiming {
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-responsestart
-    pub(crate) fn response_start(&self, cx: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn response_start(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         // The responseStart getter steps are to return this's firstInterimResponseStart if it is not 0;
         // Otherwise this's finalResponseHeadersStart.
         let first_interim_response_start_time = self.first_interim_response_start(cx)?;
@@ -362,7 +364,7 @@ impl PerformanceResourceTiming {
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-responseend
-    pub(crate) fn response_end(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn response_end(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         // The responseEnd getter steps are to convert fetch timestamp for this's timing info's end time and the relevant
         // global object for this. See fetch for more info.
         Ok(convert_fetch_timestamp(
@@ -372,19 +374,19 @@ impl PerformanceResourceTiming {
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-encodedbodysize
-    pub(crate) fn encoded_body_size(&self, _: &mut CallContext) -> WebIdlResult<u64> {
+    pub(crate) fn encoded_body_size(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u64> {
         // The encodedBodySize getter steps are to return this's resource info's encoded size.
         Ok(self.response_body_info.encoded_size)
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-decodedbodysize
-    pub(crate) fn decoded_body_size(&self, _: &mut CallContext) -> WebIdlResult<u64> {
+    pub(crate) fn decoded_body_size(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u64> {
         // The decodedBodySize getter steps are to return this's resource info's decoded size.
         Ok(self.response_body_info.decoded_size)
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-transfersize
-    pub(crate) fn transfer_size(&self, _: &mut CallContext) -> WebIdlResult<u64> {
+    pub(crate) fn transfer_size(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u64> {
         if let Some(cache_mode) = self.cache_mode {
             // 1. If this's cache mode is "local", then return 0.
             if cache_mode == CacheState::Local {
@@ -404,7 +406,7 @@ impl PerformanceResourceTiming {
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-responsestatus
-    pub(crate) fn response_status(&self, _: &mut CallContext) -> WebIdlResult<u16> {
+    pub(crate) fn response_status(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u16> {
         // The responseStatus getter steps are to return this's response status.
         // Spec Note: responseStatus is determined in Fetch. For a cross-origin no-cors request it would be 0 because the
         // response would be an opaque filtered response.
@@ -412,7 +414,7 @@ impl PerformanceResourceTiming {
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-renderblockingstatus
-    pub(crate) fn render_blocking_status(&self, _: &mut CallContext) -> WebIdlResult<RenderBlockingStatusType> {
+    pub(crate) fn render_blocking_status(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<RenderBlockingStatusType> {
         // The renderBlockingStatus getter steps are to return blocking if this's timing info's render-blocking is true;
         // otherwise non-blocking.
         if self.timing_info.read().render_blocking {
@@ -422,7 +424,7 @@ impl PerformanceResourceTiming {
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-contenttype
-    pub(crate) fn content_type(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn content_type(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         // The contentType getter steps are to return this's resource info's content type.
         Ok(self.response_body_info.content_type.clone())
     }
@@ -430,7 +432,7 @@ impl PerformanceResourceTiming {
     // https://w3c.github.io/server-timing/#dom-performanceresourcetiming-servertiming
     pub(crate) fn server_timing<'vm>(
         &self,
-        cx: &mut CallContext<'vm>,
+        cx: &BrandedCallContext<'vm>,
     ) -> WebIdlResult<MarkedVec<'vm, Ref<PerformanceServerTiming>>> {
         // The serverTiming getter steps are the following:
         // 1. Let entries be a new list.
@@ -494,12 +496,13 @@ fn mark_resource_timing(
 ///
 /// # Safety
 ///
-/// `realm` must be the live realm of the global object, `timing_info` a fetch timing info that LibWeb
-/// hands over a reference to, `requested_url` and the content type of `body_info` raw AK::Utf16Strings that LibWeb hands
-/// over, and `initiator_type` and `delivery_type` raw AK::Utf16FlyStrings that LibWeb lends for the call.
+/// `global_settings_object` must be the relevant settings object of the global object, `timing_info` a fetch timing
+/// info that LibWeb hands over a reference to, `requested_url` and the content type of `body_info` raw AK::Utf16Strings
+/// that LibWeb hands over, and `initiator_type` and `delivery_type` raw AK::Utf16FlyStrings that LibWeb lends for the
+/// call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_resource_timing_mark_resource_timing(
-    realm: Gc<Realm>,
+    global_settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
     timing_info: *mut c_void,
     requested_url: Utf16String,
     initiator_type: LentUtf16FlyString<'_>,
@@ -508,8 +511,8 @@ pub unsafe extern "C" fn web_rust_resource_timing_mark_resource_timing(
     response_status: u16,
     delivery_type: LentUtf16FlyString<'_>,
 ) {
-    // SAFETY: The caller passes a live realm.
-    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
+    let vm = global_settings_object.vm();
+    let realm = CppEnvironmentSettingsObject::from_lent(global_settings_object).realm();
     // SAFETY: The caller hands over a reference to the timing info and the strings, and lends the fly strings.
     unsafe {
         mark_resource_timing(

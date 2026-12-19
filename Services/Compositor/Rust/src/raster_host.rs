@@ -11,26 +11,31 @@
 use crate::backing_stores::{FfiNewStore, NewStore, Publication, SharedImageToPublish, StoreKind};
 use crate::cpp_object::{CppObject, FfiCppObject};
 use crate::host::WebContentClientId;
-use crate::surfaces::painting_surface::{PaintingSurface, PixelRange};
+use crate::surfaces::painting_surface::{PaintingSurface, PixelRange, TargetState};
 use crate::surfaces::presentable_surface::PresentableSurface;
 use crate::webgl::host::{
-    ContextOptions, DefaultBuffers, ImageConversion, ImageConversionOutcome, PresentOutcome, VideoFrameCopy, WebGLHost,
+    ContextOptions, DefaultBuffers, ImageConversion, ImageConversionOutcome, ImageCopy, PresentOutcome, WebGLHost,
 };
-use crate::window_server::{VideoColorMetadata, VideoFrameForWindowServer};
+use crate::window_server::{VideoFrameForWindowServer, frame_has_surface};
+use ak::time::MonotonicTime;
+use libcompositing_rust::display_list::canvas_2d_replay::{Canvas2DPixelWrite, Canvas2DState};
 use libcompositing_rust::display_list::commands::VideoSinkHandle;
-use libcompositing_rust::display_list::commands::{CanvasId, CompositorContextId, DisplayListCommandType};
+use libcompositing_rust::display_list::commands::{
+    Canvas2DColorSpace, CanvasId, CompositorContextId, ImageFrameResourceId,
+};
 use libcompositing_rust::display_list::storage::{
     ListChunk, PackedChunkSize, receive_packed_chunks_from_shared_memory,
 };
 use libcompositing_rust::host::FfiRasterPainter;
 use libcompositing_rust::ipc_types::{Core_AnonymousBuffer, Gfx_AlphaType, Web_Bindings_PredefinedColorSpace};
-use libcompositing_rust::time::MonotonicTime;
 use libcompositing_rust::webgl::ImageSource;
-use libgfx_rust::{Color, IntRect, IntSize};
+use libgfx_rust::{Color, IntPoint, IntRect, IntSize};
+use libmedia_rust::video_frame::VideoFrame;
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// How a surface is drawn into another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,7 +57,7 @@ pub enum SurfaceSampling {
 }
 
 /// Whose resources a painting draws with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum PaintingResources {
     Page,
@@ -71,23 +76,15 @@ pub enum FrameHandOff {
 pub struct FfiCanvasContent {
     pub id: u64,
     pub content_generation: u64,
-    /// The surface the canvas presents from, lent for the call, or null where it has none.
+    /// The surface the canvas presents from, lent for the call, or null where the window server cannot show it.
     pub presentable_surface: *const PresentableSurface,
 }
 
 #[repr(C)]
 pub struct FfiVideoSinkContent {
     pub handle: u64,
-    pub frame_id: u64,
-    /// Whether the frame is in a surface the window server can show as it is.
-    pub frame_has_surface: bool,
-    /// The frame, handed over, or null without a frame.
-    pub frame: FfiCppObject,
-    /// The surface of the frame that the window server reads, an IOSurface on macOS, which lives as long as the frame,
-    /// or null.
-    pub frame_surface: *mut c_void,
-    pub frame_visible_size: IntSize,
-    pub frame_color: FfiVideoColorMetadata,
+    // The frame, handed over with one reference, or null without a frame.
+    pub frame: *const VideoFrame,
 }
 
 /// SMPTE ST 2086 mastering display color volume, with chromaticities as x and y, and luminances in cd/m².
@@ -110,33 +107,6 @@ pub struct ContentLightLevelInformation {
     pub maximum_frame_average_light_level: u16,
 }
 
-#[repr(C)]
-pub struct FfiVideoColorMetadata {
-    pub color_primaries: u8,
-    pub transfer_characteristics: u8,
-    pub matrix_coefficients: u8,
-    pub has_mastering_display_color_volume: bool,
-    pub mastering_display_color_volume: MasteringDisplayColorVolume,
-    pub has_content_light_level_information: bool,
-    pub content_light_level_information: ContentLightLevelInformation,
-}
-
-impl FfiVideoColorMetadata {
-    fn metadata(&self) -> VideoColorMetadata {
-        VideoColorMetadata {
-            color_primaries: self.color_primaries,
-            transfer_characteristics: self.transfer_characteristics,
-            matrix_coefficients: self.matrix_coefficients,
-            mastering_display_color_volume: self
-                .has_mastering_display_color_volume
-                .then_some(self.mastering_display_color_volume),
-            content_light_level_information: self
-                .has_content_light_level_information
-                .then_some(self.content_light_level_information),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct FfiImageFrameContent {
@@ -147,8 +117,8 @@ pub struct FfiImageFrameContent {
     pub gain_map_headroom: f32,
 }
 
-/// The live content of a context as it is now: the canvases asked about, every video sink the context draws and every
-/// image frame its resources hold.
+/// The live content of a context as it is now: the canvases asked about that have a surface, every video sink the
+/// context draws and every image frame its resources hold.
 #[repr(C)]
 pub struct FfiLiveContent<'a> {
     pub canvases: ak::Span<'a, FfiCanvasContent>,
@@ -173,8 +143,8 @@ pub struct VideoSinkContent {
     pub frame: Option<Rc<VideoFrameForWindowServer>>,
 }
 
-/// The live content of a context as it is now: the canvases asked about by ID, every video sink the context draws by
-/// its handle, and the pixel generation of every image frame by ID.
+/// The live content of a context as it is now: the canvases asked about that have a surface by ID, every video sink the
+/// context draws by its handle, and the pixel generation of every image frame by ID.
 #[derive(Clone, Default, Debug)]
 pub struct LiveContent {
     pub canvases: HashMap<u64, CanvasContent>,
@@ -183,15 +153,16 @@ pub struct LiveContent {
 }
 
 /// What the display list and the visual context tree of a context draw, by their IDs: the fonts and the image frames,
-/// which the host keeps for the context, the video sinks, the SVG images, whose rasters the host keeps, the identities
-/// of the paths that the clips of the tree clip to, and the keys of the layers of the tree that hold a filter or a
-/// backdrop filter, whose clip paths and layer filters the host keeps. Lent for the call it is handed to.
+/// which the host keeps for the context, the video sinks, the identities of the paths that the clips of the tree clip
+/// to, and the keys of the layers of the tree that hold a filter or a backdrop filter, whose clip paths and layer
+/// filters the host keeps. Lent for the call it is handed to.
 #[repr(C)]
 pub struct FfiDrawnResources<'a> {
+    pub keep_described_fonts: bool,
     pub font_ids: ak::Span<'a, u64>,
     pub image_frame_ids: ak::Span<'a, u64>,
     pub video_sink_handles: ak::Span<'a, u64>,
-    pub vector_image_ids: ak::Span<'a, u64>,
+    pub previous_video_sink_handles: ak::Span<'a, u64>,
     pub clip_path_identities: ak::Span<'a, u64>,
     pub layer_filter_cache_keys: ak::Span<'a, u64>,
 }
@@ -209,9 +180,11 @@ pub struct FfiWindowServerGpuDevice {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FfiCanvas2DPainter {
-    pub player: *mut c_void,
-    /// Plays a command, whose payload is lent for the call.
-    pub play_command: unsafe extern "C" fn(*mut c_void, DisplayListCommandType, ak::Span<'_, u8>),
+    pub painter: FfiRasterPainter,
+    pub canvas_host: *mut c_void,
+    pub clear: unsafe extern "C" fn(*mut c_void, Color),
+    pub put_image_frame: unsafe extern "C" fn(*mut c_void, ImageFrameResourceId, IntPoint),
+    pub put_pixels: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u32>, IntPoint, IntSize, Canvas2DColorSpace),
 }
 
 #[cfg(unix)]
@@ -231,17 +204,14 @@ pub struct FfiRasterHost {
     /// LCD text for pixel-aligned copies.
     pub create_surface:
         unsafe extern "C" fn(*mut c_void, IntSize, *const PaintingSurface, bool, PixelRange) -> *const PaintingSurface,
-    pub surface_save: unsafe extern "C" fn(*const PaintingSurface) -> i32,
-    pub surface_restore_to_count: unsafe extern "C" fn(*const PaintingSurface, i32),
-    pub surface_translate: unsafe extern "C" fn(*const PaintingSurface, f32, f32),
-    pub surface_scale: unsafe extern "C" fn(*const PaintingSurface, f32, f32),
-    pub surface_clip_rect: unsafe extern "C" fn(*const PaintingSurface, IntRect),
-    pub surface_clear: unsafe extern "C" fn(*const PaintingSurface, Color),
-    /// Arguments: the target, the source, the rect of the source drawn, the rect of the target it is drawn into, how
-    /// it is blended, and how it is sampled. Answers false where no snapshot of the source could be taken, which then
-    /// draws nothing.
+    /// Clears what the clip of the state leaves of the surface.
+    pub surface_clear: unsafe extern "C" fn(*const PaintingSurface, *const TargetState, Color),
+    /// Arguments: the target, the state that the draw starts with, the source, the rect of the source drawn, the rect
+    /// it is drawn into, how it is blended, and how it is sampled. Answers false where no snapshot of the source could
+    /// be taken, which then draws nothing.
     pub surface_draw_surface: unsafe extern "C" fn(
         *const PaintingSurface,
+        *const TargetState,
         *const PaintingSurface,
         IntRect,
         IntRect,
@@ -250,12 +220,15 @@ pub struct FfiRasterHost {
     ) -> bool,
     pub flush_surface: unsafe extern "C" fn(*const PaintingSurface),
 
-    /// Arguments: the host, the context, the surface, whose resources it draws with, whether it allows LCD text,
-    /// the gain map headroom (1.0 where it is disabled), and where the painter is written. The painting lasts until `end_painting`, and paintings nest.
+    /// Arguments: the host, the context, the surface, the state that the painting starts with, whose resources it
+    /// draws with, whether it allows LCD text, the gain map headroom (1.0 where it is disabled), and where the painter
+    /// is written. The host makes the painter for this painting, which lasts until `end_painting` is handed the
+    /// `context` of the painter. Paintings nest.
     pub begin_painting: unsafe extern "C" fn(
         *mut c_void,
         u64,
         *const PaintingSurface,
+        *const TargetState,
         PaintingResources,
         bool,
         f32,
@@ -283,6 +256,7 @@ pub struct FfiRasterHost {
         *mut c_void,
         u64,
         ak::Span<'_, u64>,
+        ak::Span<'_, u64>,
         *mut c_void,
         unsafe extern "C" fn(*mut c_void, *const FfiLiveContent<'_>),
     ),
@@ -303,6 +277,10 @@ pub struct FfiRasterHost {
     pub flush_surface_for_presentation: unsafe extern "C" fn(*const PaintingSurface),
     /// Waits until the GPU is done with every work submitted to it.
     pub finish_gpu_work: unsafe extern "C" fn(*mut c_void),
+    /// Frees the GPU resources nothing uses once no GPU work was submitted for a while.
+    pub purge_unused_gpu_resources_once_idle: unsafe extern "C" fn(*mut c_void),
+    /// Drops the images the context made from its image frames, which it makes again when they are next drawn.
+    pub forget_images_of_image_frames: unsafe extern "C" fn(*mut c_void, u64),
     pub log_presented_frame: unsafe extern "C" fn(*mut c_void, u64, IntRect),
     /// Calls `compositor_core_presented_store_released` on a later turn.
     pub release_store_later: unsafe extern "C" fn(*mut c_void, u64, i32),
@@ -310,17 +288,15 @@ pub struct FfiRasterHost {
     /// Arguments: whether the display is known, the display, and its refresh rate.
     pub request_vsync: unsafe extern "C" fn(*mut c_void, bool, u64, f64),
     pub most_recent_tick_time: unsafe extern "C" fn(*mut c_void, bool, u64, i64, f64, *mut i64) -> bool,
+    /// Arguments: whether the display is known, and the display.
+    pub did_receive_input_that_next_frame_shows: unsafe extern "C" fn(*mut c_void, bool, u64),
     /// Updates every video sink, and hands the receiver the contexts that draw a sink with a new frame.
     pub update_video_sinks:
         unsafe extern "C" fn(*mut c_void, *mut c_void, unsafe extern "C" fn(*mut c_void, ak::Span<'_, u64>)),
     pub context_video_sinks_require_updates: unsafe extern "C" fn(*mut c_void, u64) -> bool,
     pub set_maximum_display_refresh_rate: unsafe extern "C" fn(*mut c_void, f64),
 
-    /// Maps the shared memory of the descriptor, which it takes over, answering a mapping that `unmap_shared_memory`
-    /// drops, or null where the descriptor does not hold that much. Writes where the memory is and its size.
-    pub map_shared_memory:
-        unsafe extern "C" fn(*mut c_void, NativeHandle, u64, *mut *mut u8, *mut usize) -> *mut c_void,
-    pub unmap_shared_memory: unsafe extern "C" fn(*mut c_void),
+    pub shared_memory_mapper: FfiSharedMemoryMapper,
     /// Arguments: the context, and the ids of the image frames that a display list or a visual context tree draws.
     /// Has the context hold those it lacks of the image frames its client registered, and answers whether it then
     /// holds all of them.
@@ -336,9 +312,10 @@ pub struct FfiRasterHost {
     /// frames, so the sinks are not asked about.
     pub staged_rasterization_has_resources:
         unsafe extern "C" fn(*mut c_void, u64, u64, ak::Span<'_, u64>, ak::Span<'_, u64>) -> bool,
-    /// Writes the painter that paints into the target of the staged rasterization, with its resources, until
-    /// `finish_staged_rasterization`. Answers false for a target that cannot be painted into.
-    pub begin_staged_rasterization: unsafe extern "C" fn(*mut c_void, u64, u64, *mut FfiRasterPainter) -> bool,
+    /// Writes the painter that paints into the snapshot, or else into the target bitmap of the staged rasterization,
+    /// with its resources, until `finish_staged_rasterization`. Answers false for a target that cannot be painted into.
+    pub begin_staged_rasterization:
+        unsafe extern "C" fn(*mut c_void, u64, u64, *const PaintingSurface, *mut FfiRasterPainter) -> bool,
     /// Ends the painting that began, flushes it into the target, and drops what was staged.
     pub finish_staged_rasterization: unsafe extern "C" fn(*mut c_void, u64, u64),
 
@@ -372,11 +349,16 @@ pub struct FfiRasterHost {
     /// Arguments: the client, the canvas of a context it made, and where the painter is written. The painting lasts
     /// until `end_canvas_2d_painting`.
     pub begin_canvas_2d_painting: unsafe extern "C" fn(*mut c_void, u64, CanvasId, *mut FfiCanvas2DPainter),
-    /// Answers whether the painting sampled a frame of a video on the GPU.
+    /// Answers whether the painting read pixels on the GPU that change outside Skia: a video frame or a WebGL canvas.
     pub end_canvas_2d_painting: unsafe extern "C" fn(*mut c_void) -> bool,
     /// Arguments: the client and the canvas. Makes what the context drew the content the canvas shows, and answers
     /// whether it could.
     pub present_canvas_2d_context: unsafe extern "C" fn(*mut c_void, u64, CanvasId) -> bool,
+    /// Arguments: the client and the canvas. Answers whether the canvas now shows the surface its context draws into
+    /// and holds no other.
+    pub stop_double_buffering_canvas_2d_context: unsafe extern "C" fn(*mut c_void, u64, CanvasId) -> bool,
+    /// Arguments: the client and the canvas. Answers whether the canvas presents from surfaces of its own again.
+    pub resume_double_buffering_canvas_2d_context: unsafe extern "C" fn(*mut c_void, u64, CanvasId) -> bool,
     /// Arguments: the client and canvases of its contexts. Submits the GPU work drawn into their surfaces.
     pub flush_canvas_2d_contexts: unsafe extern "C" fn(*mut c_void, u64, ak::Span<'_, CanvasId>),
 
@@ -388,6 +370,7 @@ pub struct FfiRasterHost {
     pub destroy_webgl_context: unsafe extern "C" fn(*mut c_void, u64, CanvasId),
     /// Makes the GL context of the client's canvas current, and writes its default framebuffer and renderbuffer.
     pub make_webgl_context_current: unsafe extern "C" fn(*mut c_void, u64, CanvasId, *mut DefaultBuffers),
+    pub resolve_webgl_drawing_buffer: unsafe extern "C" fn(*mut c_void, u64, CanvasId),
     pub set_webgl_drawing_buffer_size: unsafe extern "C" fn(*mut c_void, u64, CanvasId, IntSize),
     /// Arguments: the client, the canvas, whether the drawing buffer is preserved, and whether the frame presented last
     /// goes on being shown where there is one.
@@ -398,12 +381,14 @@ pub struct FfiRasterHost {
         unsafe extern "C" fn(*mut c_void, u64, CanvasId, bool, IntRect, *mut u8, usize, *mut IntSize) -> bool,
     pub webgl_can_copy_images_into_textures: unsafe extern "C" fn(*mut c_void, u64, CanvasId) -> bool,
     /// Arguments: the client, the sink of the video, the generation of its frame, and where the frame and its size are
-    /// written. Answers whether the client holds that frame.
-    pub held_video_frame: unsafe extern "C" fn(*mut c_void, u64, u64, u64, *mut FfiCppObject, *mut IntSize) -> bool,
+    /// written. Answers whether the client holds that frame, which it hands over with one reference.
+    pub held_video_frame:
+        unsafe extern "C" fn(*mut c_void, u64, u64, u64, *mut *const VideoFrame, *mut IntSize) -> bool,
     /// Writes an image of the frame on the GPU, which is null where there cannot be one.
-    pub video_frame_image: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut FfiCppObject),
-    pub copy_video_frame_image_into_bound_texture:
-        unsafe extern "C" fn(*mut c_void, u64, CanvasId, *mut c_void, VideoFrameCopy) -> bool,
+    /// Arguments: the client, and the canvas of a 2D context. Writes its content as an image, and its size.
+    pub canvas_2d_image: unsafe extern "C" fn(*mut c_void, u64, CanvasId, *mut FfiCppObject, *mut IntSize) -> bool,
+    pub video_frame_image: unsafe extern "C" fn(*mut c_void, *const VideoFrame, *mut FfiCppObject),
+    pub copy_image_into_bound_texture: unsafe extern "C" fn(*mut c_void, u64, CanvasId, *mut c_void, ImageCopy) -> bool,
     pub convert_image_source_for_webgl: unsafe extern "C" fn(
         *mut c_void,
         u64,
@@ -417,6 +402,7 @@ pub struct FfiRasterHost {
 #[derive(Clone, Copy)]
 pub struct FfiImageSource {
     pub is_held_video_frame: bool,
+    pub is_canvas_2d: bool,
     pub id: u64,
     pub generation: u64,
 }
@@ -459,6 +445,60 @@ impl AsRef<[u8]> for ConvertedPixels {
     fn as_ref(&self) -> &[u8] {
         // SAFETY: The owner keeps the bytes for as long as this lives, and nothing writes them.
         unsafe { ak::slice_from_raw_parts(self.data, self.size) }
+    }
+}
+
+/// Maps shared memory without the state of the compositor, so that any thread can. A mapping is used and dropped by the
+/// thread that made it.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct FfiSharedMemoryMapper {
+    /// Takes over the descriptor and writes where its mapping is and how many bytes it holds.
+    /// Returns a mapping that `unmap` drops, or null if the descriptor cannot be mapped as requested.
+    map: unsafe extern "C" fn(NativeHandle, u64, *mut *mut u8, *mut usize) -> *mut c_void,
+    unmap: unsafe extern "C" fn(*mut c_void),
+}
+
+impl FfiSharedMemoryMapper {
+    /// Copies the chunks packed in the shared memory they were sent in, whose sizes `sizes` lists, out, checks each copy
+    /// and names it by what it holds.
+    pub fn receive_display_list_chunks(
+        self,
+        buffer: Core_AnonymousBuffer,
+        sizes: &[PackedChunkSize],
+    ) -> Result<Vec<ListChunk>, &'static str> {
+        let memory = self.map(buffer)?;
+        let (data, len) = memory.as_ref().map_or((std::ptr::null(), 0), |memory| {
+            (memory.as_ptr().cast_const(), memory.len())
+        });
+        // SAFETY: A mapping holds as many readable bytes until it is dropped, after the chunks are copied out.
+        unsafe { receive_packed_chunks_from_shared_memory(data, len, sizes) }
+    }
+
+    fn map(self, buffer: Core_AnonymousBuffer) -> Result<Option<SharedMemory>, &'static str> {
+        let Some((size, file)) = buffer.shared_memory else {
+            return Ok(None);
+        };
+        #[cfg(unix)]
+        let descriptor = std::os::fd::IntoRawFd::into_raw_fd(file);
+        #[cfg(windows)]
+        let descriptor = std::os::windows::io::IntoRawHandle::into_raw_handle(file);
+        let mut data = std::ptr::null_mut();
+        let mut mapped_size = 0;
+        // SAFETY: The mapper takes the descriptor over and uses these out parameters only during the call.
+        let mapping = unsafe { (self.map)(descriptor, size, &raw mut data, &raw mut mapped_size) };
+        let mapping = NonNull::new(mapping).ok_or("Display list buffer is smaller than it claims")?;
+        let mut memory = SharedMemory {
+            mapping,
+            data,
+            len: mapped_size,
+            unmap: self.unmap,
+        };
+        memory.len = usize::try_from(size)
+            .ok()
+            .filter(|&size| size <= mapped_size)
+            .ok_or("Display list buffer is smaller than it claims")?;
+        Ok(Some(memory))
     }
 }
 
@@ -526,34 +566,9 @@ impl RasterHost {
         }
     }
 
-    pub fn save(&self, surface: &Rc<PaintingSurface>) -> i32 {
-        // SAFETY: The surface is live.
-        unsafe { (self.0.surface_save)(Rc::as_ptr(surface)) }
-    }
-
-    pub fn restore_to_count(&self, surface: &Rc<PaintingSurface>, count: i32) {
-        // SAFETY: The surface is live.
-        unsafe { (self.0.surface_restore_to_count)(Rc::as_ptr(surface), count) };
-    }
-
-    pub fn translate(&self, surface: &Rc<PaintingSurface>, x: f32, y: f32) {
-        // SAFETY: The surface is live.
-        unsafe { (self.0.surface_translate)(Rc::as_ptr(surface), x, y) };
-    }
-
-    pub fn scale(&self, surface: &Rc<PaintingSurface>, x: f32, y: f32) {
-        // SAFETY: The surface is live.
-        unsafe { (self.0.surface_scale)(Rc::as_ptr(surface), x, y) };
-    }
-
-    pub fn clip_rect(&self, surface: &Rc<PaintingSurface>, rect: IntRect) {
-        // SAFETY: The surface is live.
-        unsafe { (self.0.surface_clip_rect)(Rc::as_ptr(surface), rect) };
-    }
-
     pub fn clear(&self, surface: &Rc<PaintingSurface>, color: Color) {
-        // SAFETY: The surface is live.
-        unsafe { (self.0.surface_clear)(Rc::as_ptr(surface), color) };
+        // SAFETY: The surface is live and the state is lent during the call.
+        unsafe { (self.0.surface_clear)(Rc::as_ptr(surface), &surface.target_state(), color) };
     }
 
     pub fn draw_surface(
@@ -565,10 +580,11 @@ impl RasterHost {
         blend: SurfaceBlend,
         sampling: SurfaceSampling,
     ) -> bool {
-        // SAFETY: Both surfaces are live.
+        // SAFETY: Both surfaces are live and the state is lent during the call.
         unsafe {
             (self.0.surface_draw_surface)(
                 Rc::as_ptr(target),
+                &target.target_state(),
                 Rc::as_ptr(source),
                 source_rect,
                 target_rect,
@@ -600,6 +616,7 @@ impl RasterHost {
                 self.host(),
                 context_id.0,
                 Rc::as_ptr(surface),
+                &surface.target_state(),
                 resources,
                 allows_lcd_text,
                 gain_map_headroom.unwrap_or(1.0),
@@ -608,8 +625,8 @@ impl RasterHost {
             painter.assume_init()
         };
         paint(&mut painter);
-        // SAFETY: The host outlives this, and the painting began above.
-        unsafe { (self.0.end_painting)(self.host()) };
+        // SAFETY: The painting began above, and nothing draws through the painter after this.
+        unsafe { (self.0.end_painting)(painter.context) };
     }
 
     pub fn create_store(&self, context_id: CompositorContextId, kind: StoreKind, size: IntSize) -> Option<NewStore> {
@@ -681,7 +698,12 @@ impl RasterHost {
         let _ = (surface, headroom);
     }
 
-    pub fn live_content(&self, context_id: CompositorContextId, canvas_ids: &[u64]) -> LiveContent {
+    pub fn live_content(
+        &self,
+        context_id: CompositorContextId,
+        canvas_ids: &[u64],
+        video_sink_handles: &[u64],
+    ) -> LiveContent {
         unsafe extern "C" fn receive(receiver: *mut c_void, content: *const FfiLiveContent<'_>) {
             // SAFETY: The receiver is the content below, and the host lends what it found for the call.
             let (receiver, content) = unsafe { (&mut *receiver.cast::<LiveContent>(), &*content) };
@@ -705,24 +727,13 @@ impl RasterHost {
                 .as_slice()
                 .iter()
                 .map(|sink| {
-                    let frame = FfiCppObject {
-                        object: sink.frame.object,
-                        destroy: sink.frame.destroy,
-                    };
+                    // SAFETY: The host hands over a reference to the frame, which Arc::into_raw() made.
+                    let frame = (!sink.frame.is_null()).then(|| unsafe { Arc::from_raw(sink.frame) });
                     let content = VideoSinkContent {
                         handle: sink.handle,
-                        frame_id: sink.frame_id,
-                        frame_has_surface: sink.frame_has_surface,
-                        // SAFETY: The host hands the frame over, with the surface it is in, which lives as long as it does.
-                        frame: unsafe { CppObject::adopt(frame) }.map(|frame| unsafe {
-                            Rc::new(VideoFrameForWindowServer::new(
-                                frame,
-                                sink.frame_id,
-                                sink.frame_surface,
-                                sink.frame_visible_size,
-                                sink.frame_color.metadata(),
-                            ))
-                        }),
+                        frame_id: frame.as_ref().map_or(0, |frame| frame.id()),
+                        frame_has_surface: frame.as_ref().is_some_and(|frame| frame_has_surface(frame)),
+                        frame: frame.map(|frame| Rc::new(VideoFrameForWindowServer::new(frame))),
                     };
                     (sink.handle, content)
                 })
@@ -741,6 +752,7 @@ impl RasterHost {
                 self.host(),
                 context_id.0,
                 ak::Span::new(canvas_ids),
+                ak::Span::new(video_sink_handles),
                 (&raw mut content).cast(),
                 receive,
             );
@@ -766,6 +778,16 @@ impl RasterHost {
     pub fn hand_off_once_gpu_work_is_scheduled(&self, token: u64) {
         // SAFETY: The host outlives this.
         unsafe { (self.0.hand_off_once_gpu_work_is_scheduled)(self.host(), token) };
+    }
+
+    pub fn purge_unused_gpu_resources_once_idle(&self) {
+        // SAFETY: The host outlives this.
+        unsafe { (self.0.purge_unused_gpu_resources_once_idle)(self.host()) };
+    }
+
+    pub fn forget_images_of_image_frames(&self, context_id: CompositorContextId) {
+        // SAFETY: The host outlives this.
+        unsafe { (self.0.forget_images_of_image_frames)(self.host(), context_id.0) };
     }
 
     pub fn log_presented_frame(&self, page_id: u64, damage_rect: IntRect) {
@@ -811,6 +833,17 @@ impl RasterHost {
         has_tick.then(|| MonotonicTime::from_nanoseconds(tick_time))
     }
 
+    pub fn did_receive_input_that_next_frame_shows(&self, display_id: Option<u64>) {
+        // SAFETY: The host outlives this.
+        unsafe {
+            (self.0.did_receive_input_that_next_frame_shows)(
+                self.host(),
+                display_id.is_some(),
+                display_id.unwrap_or_default(),
+            );
+        }
+    }
+
     /// Answers the contexts that draw a video sink with a new frame.
     pub fn update_video_sinks(&self) -> Vec<CompositorContextId> {
         unsafe extern "C" fn receive(receiver: *mut c_void, context_ids: ak::Span<'_, u64>) {
@@ -834,47 +867,15 @@ impl RasterHost {
         unsafe { (self.0.set_maximum_display_refresh_rate)(self.host(), refresh_rate) };
     }
 
-    /// Copies the chunks packed in the shared memory they were sent in, whose sizes `sizes` lists, out, checks each copy
-    /// and names it by what it holds.
-    pub fn receive_display_list_chunks(
-        &self,
-        buffer: Core_AnonymousBuffer,
-        sizes: &[PackedChunkSize],
-    ) -> Result<Vec<ListChunk>, &'static str> {
-        let Some(memory) = self.map_shared_memory(buffer) else {
-            return Err("Display list buffer is smaller than it claims");
-        };
-        let Some(memory) = memory else {
-            // SAFETY: Nothing is read from an empty buffer.
-            return unsafe { receive_packed_chunks_from_shared_memory(std::ptr::null(), 0, sizes) };
-        };
-        // SAFETY: The mapping holds as many readable bytes until it is dropped, after the chunks are copied out.
-        unsafe { receive_packed_chunks_from_shared_memory(memory.as_ptr(), memory.len(), sizes) }
+    /// What maps the shared memory WebContent sends, which any thread can use.
+    pub fn shared_memory_mapper(&self) -> FfiSharedMemoryMapper {
+        self.0.shared_memory_mapper
     }
 
     /// Maps shared memory that WebContent sent, which is empty where the buffer holds nothing. None where the buffer
     /// does not hold as much memory as it claims.
     pub fn map_shared_memory(&self, buffer: Core_AnonymousBuffer) -> Option<Option<SharedMemory>> {
-        let Some((size, file)) = buffer.shared_memory else {
-            return Some(None);
-        };
-        #[cfg(unix)]
-        let descriptor = std::os::fd::IntoRawFd::into_raw_fd(file.0);
-        #[cfg(windows)]
-        let descriptor = std::os::windows::io::IntoRawHandle::into_raw_handle(std::fs::File::from(file.0));
-        let mut data = std::ptr::null_mut();
-        let mut mapped_size = 0;
-        // SAFETY: The host outlives this, and takes the descriptor over.
-        let mapping =
-            unsafe { (self.0.map_shared_memory)(self.host(), descriptor, size, &raw mut data, &raw mut mapped_size) };
-        let mut memory = SharedMemory {
-            mapping: NonNull::new(mapping)?,
-            data,
-            len: mapped_size,
-            unmap: self.0.unmap_shared_memory,
-        };
-        memory.len = usize::try_from(size).ok().filter(|&size| size <= mapped_size)?;
-        Some(Some(memory))
+        self.shared_memory_mapper().map(buffer).ok()
     }
 
     pub fn take_registered_image_frames(&self, context_id: CompositorContextId, image_frame_ids: &[u64]) -> bool {
@@ -917,12 +918,20 @@ impl RasterHost {
         unsafe { (self.0.finish_staged_rasterization)(self.host(), client, token) };
     }
 
-    /// Paints into the target of a staged rasterization through a painter, which `paint` drives, and drops what was
-    /// staged. Answers whether the target was painted.
-    pub fn rasterize_staged(&self, client: u64, token: u64, paint: impl FnOnce(&mut FfiRasterPainter)) -> bool {
+    /// Paints into `snapshot`, or else into the target bitmap of a staged rasterization, through a painter, which
+    /// `paint` drives, and drops what was staged. Answers whether the target was painted.
+    pub fn rasterize_staged(
+        &self,
+        client: u64,
+        token: u64,
+        snapshot: Option<&Rc<PaintingSurface>>,
+        paint: impl FnOnce(&mut FfiRasterPainter),
+    ) -> bool {
         let mut painter = std::mem::MaybeUninit::<FfiRasterPainter>::uninit();
-        // SAFETY: The host outlives this, and writes the painter where it answers true.
-        let began = unsafe { (self.0.begin_staged_rasterization)(self.host(), client, token, painter.as_mut_ptr()) };
+        let snapshot = snapshot.map_or(std::ptr::null(), Rc::as_ptr);
+        // SAFETY: The host outlives this, the snapshot is live, and the host writes the painter where it answers true.
+        let began =
+            unsafe { (self.0.begin_staged_rasterization)(self.host(), client, token, snapshot, painter.as_mut_ptr()) };
         if began {
             // SAFETY: The host wrote the painter.
             paint(unsafe { painter.assume_init_mut() });
@@ -1008,6 +1017,16 @@ impl RasterHost {
         unsafe { (self.0.present_canvas_2d_context)(self.host(), client, canvas_id) }
     }
 
+    pub fn try_stop_double_buffering_canvas_2d_context(&self, client: u64, canvas_id: CanvasId) -> bool {
+        // SAFETY: The host outlives this.
+        unsafe { (self.0.stop_double_buffering_canvas_2d_context)(self.host(), client, canvas_id) }
+    }
+
+    pub fn try_resume_double_buffering_canvas_2d_context(&self, client: u64, canvas_id: CanvasId) -> bool {
+        // SAFETY: The host outlives this.
+        unsafe { (self.0.resume_double_buffering_canvas_2d_context)(self.host(), client, canvas_id) }
+    }
+
     pub fn flush_canvas_2d_contexts(&self, client: u64, canvas_ids: &[CanvasId]) {
         // SAFETY: The host outlives this, and reads the IDs during the call.
         unsafe { (self.0.flush_canvas_2d_contexts)(self.host(), client, ak::Span::new(canvas_ids)) };
@@ -1016,8 +1035,8 @@ impl RasterHost {
 
 impl WebGLHost for RasterHost {
     type Pixels = ConvertedPixels;
-    type VideoFrame = CppObject;
-    type VideoFrameImage = CppObject;
+    type VideoFrame = Arc<VideoFrame>;
+    type Image = CppObject;
 
     fn gl_proc_address(&self, name: &CStr) -> *const c_void {
         // SAFETY: The host outlives this, and reads the name during the call.
@@ -1043,6 +1062,11 @@ impl WebGLHost for RasterHost {
         // SAFETY: The host outlives this, and writes the default buffers.
         unsafe { (self.0.make_webgl_context_current)(self.host(), client.0, canvas_id, &raw mut defaults) };
         defaults
+    }
+
+    fn resolve_webgl_drawing_buffer(&self, client: WebContentClientId, canvas_id: CanvasId) {
+        // SAFETY: The host outlives this.
+        unsafe { (self.0.resolve_webgl_drawing_buffer)(self.host(), client.0, canvas_id) };
     }
 
     fn set_webgl_drawing_buffer_size(&self, client: WebContentClientId, canvas_id: CanvasId, size: IntSize) {
@@ -1105,8 +1129,8 @@ impl WebGLHost for RasterHost {
         client: WebContentClientId,
         sink_handle: VideoSinkHandle,
         generation: u64,
-    ) -> Option<(CppObject, IntSize)> {
-        let mut frame = FfiCppObject::default();
+    ) -> Option<(Arc<VideoFrame>, IntSize)> {
+        let mut frame: *const VideoFrame = std::ptr::null();
         let mut size = IntSize::default();
         // SAFETY: The host outlives this, and writes the frame and its size where it answers true.
         let held = unsafe {
@@ -1119,32 +1143,43 @@ impl WebGLHost for RasterHost {
                 &raw mut size,
             )
         };
-        if !held {
+        if !held || frame.is_null() {
             return None;
         }
-        // SAFETY: The host handed the frame over.
-        unsafe { CppObject::adopt(frame) }.map(|frame| (frame, size))
+        // SAFETY: The host handed over a reference to the frame, which Arc::into_raw() made.
+        Some((unsafe { Arc::from_raw(frame) }, size))
     }
 
-    fn video_frame_image(&self, frame: &CppObject) -> Option<CppObject> {
+    fn canvas_2d_image(&self, client: WebContentClientId, canvas_id: CanvasId) -> Option<(CppObject, IntSize)> {
         let mut image = FfiCppObject::default();
-        // SAFETY: The host outlives this, the frame is one it made, and it writes an image or null.
-        unsafe { (self.0.video_frame_image)(self.host(), frame.as_ptr(), &raw mut image) };
+        let mut size = IntSize::default();
+        // SAFETY: The host outlives this, and writes the image and its size where it answers true.
+        let has_image =
+            unsafe { (self.0.canvas_2d_image)(self.host(), client.0, canvas_id, &raw mut image, &raw mut size) };
+        if !has_image {
+            return None;
+        }
+        // SAFETY: The host handed the image over.
+        unsafe { CppObject::adopt(image) }.map(|image| (image, size))
+    }
+
+    fn video_frame_image(&self, frame: &Arc<VideoFrame>) -> Option<CppObject> {
+        let mut image = FfiCppObject::default();
+        // SAFETY: The host outlives this, `frame` borrows an `Arc` of the frame, and the host writes an image or null.
+        unsafe { (self.0.video_frame_image)(self.host(), Arc::as_ptr(frame), &raw mut image) };
         // SAFETY: The host handed the image over, if there is one.
         unsafe { CppObject::adopt(image) }
     }
 
-    fn copy_video_frame_image_into_bound_texture(
+    fn copy_image_into_bound_texture(
         &self,
         client: WebContentClientId,
         canvas_id: CanvasId,
         image: &CppObject,
-        copy: VideoFrameCopy,
+        copy: ImageCopy,
     ) -> bool {
         // SAFETY: The host outlives this, and the image is one it made.
-        unsafe {
-            (self.0.copy_video_frame_image_into_bound_texture)(self.host(), client.0, canvas_id, image.as_ptr(), copy)
-        }
+        unsafe { (self.0.copy_image_into_bound_texture)(self.host(), client.0, canvas_id, image.as_ptr(), copy) }
     }
 
     fn convert_image_source(
@@ -1156,7 +1191,14 @@ impl WebGLHost for RasterHost {
         let source = match source {
             ImageSource::RegisteredImageFrame(id) => FfiImageSource {
                 is_held_video_frame: false,
+                is_canvas_2d: false,
                 id: id.0,
+                generation: 0,
+            },
+            ImageSource::Canvas2D(canvas_id) => FfiImageSource {
+                is_held_video_frame: false,
+                is_canvas_2d: true,
+                id: canvas_id.0,
                 generation: 0,
             },
             ImageSource::HeldVideoFrame {
@@ -1164,6 +1206,7 @@ impl WebGLHost for RasterHost {
                 generation,
             } => FfiImageSource {
                 is_held_video_frame: true,
+                is_canvas_2d: false,
                 id: sink_handle.0,
                 generation,
             },
@@ -1212,12 +1255,30 @@ pub struct Canvas2DPainting<'a> {
 }
 
 impl Canvas2DPainting<'_> {
-    pub fn play_command(&self, command_type: DisplayListCommandType, payload: &[u8]) {
-        // SAFETY: The painting has not ended, and the player reads the payload during the call.
-        unsafe { (self.painter.play_command)(self.painter.player, command_type, ak::Span::new(payload)) };
+    pub fn play_tape(&mut self, tape: &[u8], state: &mut Canvas2DState) {
+        let FfiCanvas2DPainter {
+            painter,
+            canvas_host,
+            clear,
+            put_image_frame,
+            put_pixels,
+        } = &mut self.painter;
+        // SAFETY: The painting has not ended, and the host reads the pixels during the call.
+        state.play_tape(tape, painter, |write| unsafe {
+            match write {
+                Canvas2DPixelWrite::Clear(color) => clear(*canvas_host, color),
+                Canvas2DPixelWrite::PutImageFrame(id, position) => put_image_frame(*canvas_host, id, position),
+                Canvas2DPixelWrite::PutPixels {
+                    pixels,
+                    position,
+                    size,
+                    color_space,
+                } => put_pixels(*canvas_host, ak::Span::new(pixels), position, size, color_space),
+            }
+        });
     }
 
-    pub fn end_reporting_whether_video_frames_were_sampled_on_the_gpu(self) -> bool {
+    pub fn end_reporting_whether_it_read_gpu_pixels_that_change_outside_skia(self) -> bool {
         // SAFETY: The host outlives this.
         unsafe { (self.raster.0.end_canvas_2d_painting)(self.raster.host()) }
     }

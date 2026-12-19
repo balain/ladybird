@@ -14,37 +14,29 @@ use core::ptr::NonNull;
 
 use ak::Utf16String;
 use libjs_rust::api::{
-    EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcWeak, MarkedVec, RawDescriptor, Realm, Trace, Value, Vm,
+    EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcWeak, MarkedVec, RawDescriptor, Realm, Trace, Vm,
 };
-use liburl_rust::FfiOrigin;
 use liburl_rust::origin::Origin;
 
-use crate::bindings::environment_settings_object::relevant_settings_object;
+use crate::bindings::environment_settings_object::{relevant_settings_object, settings_object_of_realm};
 use crate::bindings::event_target::{CppEventTarget, EventListenerListChanged, GetTheParent};
 use crate::bindings::global_object::{
     relevant_global_object, window_from_global_object, worker_global_scope_from_global_object,
 };
 use crate::bindings::interface::{Ref, Wrappable, Wrapped, allocate};
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::with_call_context;
+use crate::bindings::world::{self, BrandedCallContext};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::html::message_event::{MessageEvent, MessageEventInit};
 use crate::html::structured_serialize::message_record::MessageRecord;
 use crate::html::structured_serialize::{structured_deserialize_message, structured_serialize_for_message};
+use crate::html::window_or_worker_global_scope::global_scope_objects;
 use crate::storage_api::storage_key::{StorageKey, obtain_a_storage_key_for_non_storage_purposes};
 
 unsafe extern "C" {
-    fn web_html_broadcast_channel_relevant_settings_object_origin(
-        realm: *mut c_void,
-        ctx: *mut c_void,
-        on_origin: unsafe extern "C" fn(*mut c_void, *const FfiOrigin),
-    );
-    fn web_html_broadcast_channel_set_strongly_referenced(
-        realm: *mut c_void,
-        event_target: *mut c_void,
-        strongly_referenced: bool,
-    );
     fn web_html_broadcast_channel_post_message_to_other_processes(
-        realm: *mut c_void,
+        settings_object: *mut c_void,
         channel_name: usize,
         serialized_message: ak::Span<'_, u8>,
         shared_store_lifeline: RawDescriptor,
@@ -149,27 +141,9 @@ pub(crate) fn forget_broadcast_channels_of_agent() {
     });
 }
 
-fn relevant_settings_object_origin(realm: Gc<Realm>) -> Origin {
-    unsafe extern "C" fn on_origin(ctx: *mut c_void, ffi_origin: *const FfiOrigin) {
-        // SAFETY: ctx is the origin below, and LibWeb lends the origin for the call.
-        unsafe { *ctx.cast::<Option<Origin>>() = Some((*ffi_origin).to_origin()) };
-    }
-
-    let mut origin: Option<Origin> = None;
-    // SAFETY: The realm is live, and the origin outlives the call.
-    unsafe {
-        web_html_broadcast_channel_relevant_settings_object_origin(
-            realm.as_ptr().cast(),
-            (&raw mut origin).cast(),
-            on_origin,
-        );
-    }
-    origin.expect("LibWeb lends the origin")
-}
-
 impl BroadcastChannel {
     // https://html.spec.whatwg.org/multipage/web-messaging.html#dom-broadcastchannel
-    pub(crate) fn construct(cx: &mut CallContext, name: Utf16String) -> WebIdlResult<Ref<Self>> {
+    pub(crate) fn construct(cx: &BrandedCallContext<'_>, name: Utf16String) -> WebIdlResult<Ref<Self>> {
         let vm = cx.vm();
         let realm = cx.realm();
         let channel = allocate(vm, |_| Self {
@@ -179,7 +153,7 @@ impl BroadcastChannel {
             channel_name: name,
             // 2. Set this's closed flag to false.
             closed_flag: Cell::new(false),
-            origin: relevant_settings_object_origin(realm),
+            origin: settings_object_of_realm(vm, realm).origin(),
             storage_key: obtain_a_storage_key_for_non_storage_purposes(&relevant_settings_object(
                 realm.global_object(),
             )),
@@ -191,7 +165,7 @@ impl BroadcastChannel {
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#dom-broadcastchannel-name
-    pub(crate) fn name(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn name(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         // The name getter steps are to return this's channel name.
         Ok(self.channel_name.clone())
     }
@@ -223,18 +197,27 @@ impl BroadcastChannel {
         let strongly_referenced = !self.closed_flag.get()
             && (self.event_target.has_event_listener("message")
                 || self.event_target.has_event_listener("messageerror"));
-        // SAFETY: The realm and the EventTarget are live.
-        unsafe {
-            web_html_broadcast_channel_set_strongly_referenced(
-                self.realm.as_ptr().cast(),
-                self.event_target.as_ptr(),
-                strongly_referenced,
-            );
+        let vm = Vm::of_this_thread();
+        let objects = global_scope_objects(vm, settings_object_of_realm(vm, self.realm).realm());
+        let mut channels = objects.strongly_referenced_broadcast_channels.borrow_mut(vm);
+        let position = channels
+            .iter()
+            .position(|channel| channel.as_ptr() == self.event_target.as_ptr());
+        match (strongly_referenced, position) {
+            (true, None) => channels.push(self.event_target.clone()),
+            (false, Some(position)) => {
+                channels.swap_remove(position);
+            }
+            _ => {}
         }
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#dom-broadcastchannel-postmessage
-    pub(crate) fn post_message(this: &Ref<Self>, cx: &mut CallContext, message: Value) -> WebIdlResult<()> {
+    pub(crate) fn post_message<'w>(
+        this: &Ref<Self>,
+        cx: &mut BrandedCallContext<'w>,
+        message: world::Value<'w>,
+    ) -> WebIdlResult<()> {
         // 1. If this is not eligible for messaging, then return.
         if !this.is_eligible_for_messaging() {
             return Ok(());
@@ -251,7 +234,7 @@ impl BroadcastChannel {
         // 3. Let serialized be StructuredSerialize(message). Rethrow any exceptions.
         // AD-HOC: This message reaches agents through the browser process, also those in this process, which then reference
         //         the same [[ArrayBufferData]] rather than a copy.
-        let serialized = structured_serialize_for_message(cx.vm(), cx.realm(), message)?;
+        let serialized = structured_serialize_for_message(cx.vm(), cx.realm(), message.raw())?;
 
         // 4. Let sourceOrigin be this's relevant settings object's origin.
         let source_origin = this.origin.clone();
@@ -269,11 +252,12 @@ impl BroadcastChannel {
         // Steps 6-9.
         Self::deliver_message_locally(cx.vm(), message, Some(*this));
 
-        // SAFETY: The realm is live, the name and the bytes are lent for the call, and the call takes over the
+        let settings_object = settings_object_of_realm(cx.vm(), this.realm);
+        // SAFETY: The settings object is live, the name and the bytes are lent for the call, and the call takes over the
         //         duplicated descriptor.
         unsafe {
             web_html_broadcast_channel_post_message_to_other_processes(
-                this.realm.as_ptr().cast(),
+                settings_object.as_ptr(),
                 message.channel_name.raw_identity(),
                 ak::Span::new(&message.serialized.bytes),
                 message.serialized.duplicate_shared_store_lifeline(),
@@ -327,40 +311,40 @@ impl BroadcastChannel {
 
         // 2. Let targetRealm be destination's relevant realm.
         let target_realm = destination.realm;
-        let cx = CallContext::new(vm, target_realm);
+        with_call_context(vm, target_realm, |cx| {
+            // 3. Let data be StructuredDeserialize(serialized, targetRealm).
+            let data = structured_deserialize_message(cx, &message.serialized);
+            let Ok(data) = data else {
+                //    If this throws an exception, catch it, fire an event named messageerror at destination, using MessageEvent, with its
+                //    origin initialized to sourceOrigin, and then abort these steps.
+                let event = MessageEvent::create(
+                    vm,
+                    target_realm,
+                    &Utf16String::from_utf8("messageerror"),
+                    MessageEventInit::new(vm),
+                    Some(message.source_origin.clone()),
+                );
+                destination.event_target.dispatch_event(event);
+                return;
+            };
 
-        // 3. Let data be StructuredDeserialize(serialized, targetRealm).
-        let data = structured_deserialize_message(&cx, &message.serialized);
-        let Ok(data) = data else {
-            //    If this throws an exception, catch it, fire an event named messageerror at destination, using MessageEvent, with its
-            //    origin initialized to sourceOrigin, and then abort these steps.
+            // 4. Fire an event named message at destination, using MessageEvent, with the data attribute initialized to data and
+            //    its origin initialized to sourceOrigin.
+            let mut event_init = MessageEventInit::new(vm);
+            event_init.data = data.into();
             let event = MessageEvent::create(
                 vm,
                 target_realm,
-                &Utf16String::from_utf8("messageerror"),
-                MessageEventInit::new(vm),
+                &Utf16String::from_utf8("message"),
+                event_init,
                 Some(message.source_origin.clone()),
             );
-            destination.event_target.dispatch_event(event.event());
-            return;
-        };
-
-        // 4. Fire an event named message at destination, using MessageEvent, with the data attribute initialized to data and
-        //    its origin initialized to sourceOrigin.
-        let mut event_init = MessageEventInit::new(vm);
-        event_init.data = data;
-        let event = MessageEvent::create(
-            vm,
-            target_realm,
-            &Utf16String::from_utf8("message"),
-            event_init,
-            Some(message.source_origin.clone()),
-        );
-        destination.event_target.dispatch_event(event.event());
+            destination.event_target.dispatch_event(event);
+        });
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#dom-broadcastchannel-close
-    pub(crate) fn close(&self, _: &mut CallContext) -> WebIdlResult<()> {
+    pub(crate) fn close(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // The close() method steps are to set this's closed flag to true.
         self.closed_flag.set(true);
 

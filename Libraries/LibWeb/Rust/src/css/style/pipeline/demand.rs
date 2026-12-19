@@ -10,14 +10,13 @@
 //! read-only: the elements it inherits through that hold no current record are computed privately,
 //! into an overlay kept until the next record could move.
 
-use super::super::bridge::FfiRecordDemand;
-use super::super::container_queries::ContainerVerdict;
+use super::super::bridge::{FfiPseudoElementRecordDemand, FfiRecordDemand};
 use super::super::publication::{DemandedEngineRecord, RecordDemand, RecordDemandAnswer};
 use super::super::*;
 use super::live::Live;
 use super::records::{
     ChildImpact, MatchList, PseudoElementRecords, PseudoElementTarget, Record, RecordCells, Records, RetainedRecords,
-    highlights_moved,
+    RetainedSlot, highlights_moved,
 };
 use super::rule_changes::RuleIndexChanges;
 use super::rules::RuleIndex;
@@ -191,6 +190,8 @@ enum DerivedElement {
 /// What a demand for an element's style found.
 enum DemandedElement {
     Styled(Arc<Record>),
+    /// No rule inside `@starting-style` applies to the element, whose starting style is then its after-change style.
+    WithoutStartingStyle,
     /// Its style waits on the fonts and random base values it asks for.
     Waiting(
         Vec<font_resolution::FontRequest>,
@@ -283,22 +284,25 @@ impl Live {
         }
     }
 
+    pub(super) fn demanded_slot(&self, node: StyleNodeID) -> Option<&RetainedSlot> {
+        let records = match self.computed_on_demand(node) {
+            true => self.demand_records(),
+            false => &self.records,
+        };
+        records.slot(node.element_slot())
+    }
+
     /// The current record of `node`, where it has one: the one a pass computed where the elements
     /// it inherits through are displayed, or the one computed on demand.
     pub(super) fn demanded_record(&self, node: StyleNodeID) -> Option<&Arc<Record>> {
-        match self.computed_on_demand(node) {
-            true => self.demand_records().get(node),
-            false => self.records.get(node),
-        }
+        self.demanded_slot(node)?.record()
     }
 
     /// The records of the pseudo-elements of `node` that generate a box, by target, beside its
     /// current record.
     pub(super) fn demanded_pseudo_element_records(&self, node: StyleNodeID) -> &[(PseudoElementTarget, Arc<Record>)] {
-        match self.computed_on_demand(node) {
-            true => self.demand_records().pseudo_element_records(node),
-            false => self.records.pseudo_element_records(node),
-        }
+        self.demanded_slot(node)
+            .map_or(&[], RetainedSlot::pseudo_element_records)
     }
 
     /// The records of the highlight pseudo-elements of `node`, beside its current record.
@@ -308,14 +312,6 @@ impl Live {
             .filter(|(target, _)| super::super::publication::pseudo_kind::is_highlight(target.kind))
             .cloned()
             .collect()
-    }
-
-    /// What the container conditions of the current record of `node` read of its containers.
-    pub(super) fn demanded_container_reads(&self, node: StyleNodeID) -> Option<&Arc<ContainerVerdict>> {
-        match self.computed_on_demand(node) {
-            true => self.demand_records().container_reads(node),
-            false => self.records.container_reads(node),
-        }
     }
 
     /// The elements `node` inherits through, the topmost first, and the index of the first of them
@@ -355,8 +351,16 @@ impl Live {
     /// Compute the record of `node` where it holds no current one, with those of the elements it
     /// inherits through that hold none, keeping them for the generation. Where `fresh` asks, the
     /// record of `node` itself is computed anew whatever it holds, and kept by no one, as for a
-    /// read of a style its own declarations do not all take part in.
-    fn demand_element(&mut self, state: &RetainedState, node: StyleNodeID, fresh: bool) -> DemandedElement {
+    /// read of a style its own declarations do not all take part in. Where `starting_style` asks,
+    /// that record is the element's starting style, which the rules inside `@starting-style` apply
+    /// to as well, and which nothing it reuses from other elements can answer.
+    fn demand_element(
+        &mut self,
+        state: &RetainedState,
+        node: StyleNodeID,
+        fresh: bool,
+        starting_style: bool,
+    ) -> DemandedElement {
         let (chain, first_stale) = self.demand_chain(state, node);
         let first_stale = match (first_stale, fresh) {
             (Some(first_stale), _) => first_stale,
@@ -372,11 +376,22 @@ impl Live {
         let mut cells = RecordCells::default();
         cells.reserve(state.projection.element_slot_count());
         let records = Records::new(state, &cells, Some(&base));
+
+        // FIXME: The starting style resolves what it derives from inherited values, such as `em` lengths, against the
+        //        parent's after-change style, and the record it is compared with resolves them against the parent's
+        //        current style. Where a transition on an ancestor moves those, a property that no matched rule inside
+        //        `@starting-style` sets can transition as well.
+        let records = match starting_style {
+            true => records.inheriting_after_change_styles(),
+            false => records,
+        };
         let context = PassContext {
             cache_audit: self.cache_audit,
             // NB: What an element kept below one that is not displayed matched tells whether a change
             //     to the rules reaches it.
             keeps_matches: true,
+            uses_caches: !starting_style,
+            starting_style_of: starting_style.then_some((node, None)),
             ..PassContext::new(
                 state,
                 &self.index,
@@ -387,6 +402,9 @@ impl Live {
         };
         let statistics = traversal::style_chain(&context, &chain[first_stale..]);
         let demanded = records.get_shared(node).cloned();
+        let matched_starting_style_rule = context
+            .matched_starting_style_rule
+            .load(std::sync::atomic::Ordering::Relaxed);
         if !statistics.font_requests.is_empty() || !statistics.random_requests.is_empty() {
             return DemandedElement::Waiting(statistics.font_requests, statistics.random_requests);
         }
@@ -405,6 +423,9 @@ impl Live {
         records.absorb(&mut cells, &kept, None, &mut Default::default());
         overlay.records = Some(records);
         overlay.computed.extend(kept);
+        if starting_style && !matched_starting_style_rule {
+            return DemandedElement::WithoutStartingStyle;
+        }
         DemandedElement::Styled(demanded)
     }
 
@@ -424,7 +445,7 @@ impl Live {
         let records = Records::new(state, &cells, Some(self.demand_records()));
         if let Some(parent) = parent {
             let inheritance_parent = chain[chain.len() - 2];
-            records.insert(inheritance_parent, parent.clone(), inheritance_parent, None);
+            records.insert(inheritance_parent, parent.clone(), None);
         }
         let context = PassContext {
             cache_audit: self.cache_audit,
@@ -453,7 +474,8 @@ impl Live {
     }
 
     /// Style the pseudo-element of `kind` of `node`, whose current record was demanded before, as
-    /// `read` says.
+    /// `read` says. Where `starting_style` asks, that is its starting style, which the rules inside
+    /// `@starting-style` apply to as well: none where no such rule applies to it.
     fn demand_pseudo_element(
         &self,
         state: &RetainedState,
@@ -461,6 +483,7 @@ impl Live {
         target: PseudoElementTarget,
         read: PseudoElementRead,
         inheritance_parent: Option<StyleNodeID>,
+        starting_style: bool,
     ) -> DemandedPseudoElement {
         // https://drafts.csswg.org/css-pseudo-4/#highlight-cascade
         // A highlight pseudo-element inherits from the one of its kind of the nearest ancestor that
@@ -473,8 +496,15 @@ impl Live {
             cells.reserve(state.projection.element_slot_count());
         }
         let records = Records::new(state, &cells, Some(self.demand_records()));
+        // A starting style inherits its element's after-change style, as an element's does.
+        let records = match starting_style {
+            true => records.inheriting_after_change_styles(),
+            false => records,
+        };
         let context = PassContext {
             cache_audit: self.cache_audit,
+            uses_caches: !starting_style,
+            starting_style_of: starting_style.then_some((node, Some(target.kind))),
             ..PassContext::new(
                 state,
                 &self.index,
@@ -514,7 +544,17 @@ impl Live {
                 records.insert_pseudo_element_records(ancestor, held);
             }
         }
-        traversal::style_pseudo_element_inheriting_from(&context, node, target, read, inheritance_parent)
+        let demanded =
+            traversal::style_pseudo_element_inheriting_from(&context, node, target, read, inheritance_parent);
+        if starting_style
+            && matches!(demanded, DemandedPseudoElement::Styled(_))
+            && !context
+                .matched_starting_style_rule
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return DemandedPseudoElement::Unstyled;
+        }
+        demanded
     }
 }
 
@@ -527,7 +567,12 @@ impl StyleEngine {
         node: StyleNodeID,
         demand: RecordDemand,
     ) -> RecordDemandAnswer {
-        if let Some(pending) = self.retained.pending_input_of_record_demand(node, &self.host) {
+        // The starting style is read as the host installs the update's records, and it inherits
+        // the after-change styles the elements above hold. An input the host recorded for one of
+        // them as it installed its record is the next update's.
+        if let Some(pending) = self.retained.pending_input_of_record_demand(node, &self.host)
+            && !(demand.is_starting_style() && pending.is_ancestor_element_input())
+        {
             panic!(
                 "a read runs style updates until none is pending, so no input is pending as the engine answers it: \
                  {node:?} reads {pending}"
@@ -543,23 +588,30 @@ impl StyleEngine {
             true => self.retained.element_declarations.hide_inline_for_demand(node),
             false => None,
         };
-        let record = self.demand_element(node, without_inline_style);
+        let starting_style = matches!(demand, RecordDemand::Element(FfiRecordDemand::ElementStartingStyle));
+        let record = self.demand_element(node, without_inline_style || starting_style, starting_style);
         if let Some(hidden) = hidden_inline_declarations {
             self.retained
                 .element_declarations
                 .restore_inline_after_demand(node, hidden);
         }
+        let Some(record) = record else {
+            return RecordDemandAnswer::Absent {
+                custom_property_environment: 0,
+            };
+        };
         match demand {
             RecordDemand::Element(_) => {
                 let answered = self.install_demanded_element(node, &record);
                 RecordDemandAnswer::Record { record: answered }
             }
-            RecordDemand::PseudoElement(_, pseudo_element, highlight_name) => {
+            RecordDemand::PseudoElement(pseudo_demand, pseudo_element, name) => {
                 let target = PseudoElementTarget {
                     kind: pseudo_element as u8,
-                    highlight_name,
+                    name,
                 };
-                self.answer_pseudo_element_demand(node, &record, target, demand.is_read_only())
+                let starting_style = pseudo_demand == FfiPseudoElementRecordDemand::StartingStyle;
+                self.answer_pseudo_element_demand(node, &record, target, demand.is_read_only(), starting_style)
             }
         }
     }
@@ -667,7 +719,7 @@ impl StyleEngine {
         let Some(first_stale) = first_stale else {
             return Vec::new();
         };
-        self.demand_element(node, false);
+        self.demand_element(node, false, false);
         let live = self.retained.live_style.as_mut().expect("the engine owns the document");
         for &element in &chain[first_stale..] {
             let computation = live.demanded_record(element).and_then(|record| {
@@ -705,7 +757,9 @@ impl StyleEngine {
         if let Some(pending) = self.retained.pending_input_of_record_demand(node, &self.host) {
             return Err(pending);
         }
-        let demanded = self.demand_element(node, false);
+        let Some(demanded) = self.demand_element(node, false, false) else {
+            unreachable!("only a starting style is absent");
+        };
         let projection = &self.retained.projection;
         let root = std::iter::successors(Some(node), |&node| projection.inheritance_parent(node))
             .last()
@@ -749,14 +803,16 @@ impl StyleEngine {
         Ok(Some(installation))
     }
 
-    /// The current record of `node`, computed on demand where it holds none.
-    fn demand_element(&mut self, node: StyleNodeID, fresh: bool) -> Arc<Record> {
+    /// The current record of `node`, computed on demand where it holds none, or its starting style
+    /// where `starting_style` asks: none where no rule inside `@starting-style` applies to it.
+    fn demand_element(&mut self, node: StyleNodeID, fresh: bool, starting_style: bool) -> Option<Arc<Record>> {
         let demanded = self.until_resolved(node, |engine| {
             let mut live = engine.retained.live_style.take().expect("the engine owns the document");
-            let demanded = live.demand_element(&engine.retained, node, fresh);
+            let demanded = live.demand_element(&engine.retained, node, fresh, starting_style);
             engine.retained.live_style = Some(live);
             match demanded {
-                DemandedElement::Styled(record) => Ok(record),
+                DemandedElement::Styled(record) => Ok(Some(record)),
+                DemandedElement::WithoutStartingStyle => Ok(None),
                 DemandedElement::Waiting(fonts, random_bases) => Err(super::Waits { fonts, random_bases }),
             }
         });
@@ -919,17 +975,20 @@ impl StyleEngine {
     /// the record of a pseudo-element of a kind the passes style that generates a box, and for any other
     /// read the style the kind computes to from the element's rules for it, whether or not it
     /// generates a box. A `read_only` read styles any kind; another one a kind no rule styles not,
-    /// which is absent.
+    /// which is absent. A `starting_style` read is of the starting style of one that generates a
+    /// box, which is absent where no rule inside `@starting-style` applies to it.
     fn answer_pseudo_element_demand(
         &mut self,
         node: StyleNodeID,
         element: &Arc<Record>,
         target: PseudoElementTarget,
         read_only: bool,
+        starting_style: bool,
     ) -> RecordDemandAnswer {
         let live = self.retained.live_style.take().expect("the engine owns the document");
         // The passes keep the highlight pseudo-elements current only where the host shows them.
-        let generated = (super::PSEUDO_ELEMENT_KINDS.contains(&target.kind)
+        let generated = (!starting_style
+            && super::PSEUDO_ELEMENT_KINDS.contains(&target.kind)
             && !super::HIGHLIGHT_KINDS.contains(&target.kind))
         .then(|| {
             live.demanded_pseudo_element_records(node)
@@ -944,11 +1003,12 @@ impl StyleEngine {
         let demanded = match generated {
             Some(record) => DemandedPseudoElement::Styled(record),
             None => {
-                let read = match read_only {
-                    true => PseudoElementRead::Any,
-                    false => PseudoElementRead::Styled,
+                let read = match (starting_style, read_only) {
+                    (true, _) => PseudoElementRead::Generating,
+                    (false, true) => PseudoElementRead::Any,
+                    (false, false) => PseudoElementRead::Styled,
                 };
-                self.demand_pseudo_element(node, target, read, None)
+                self.demand_pseudo_element(node, target, read, None, starting_style)
             }
         };
         let record = match demanded {
@@ -989,7 +1049,7 @@ impl StyleEngine {
 
     fn selection_record_with(&mut self, live: &mut Live, element: StyleNodeID) -> Option<u64> {
         let kind = super::super::publication::pseudo_kind::SELECTION;
-        let DemandedElement::Styled(element_record) = live.demand_element(&self.retained, element, false) else {
+        let DemandedElement::Styled(element_record) = live.demand_element(&self.retained, element, false, false) else {
             return None;
         };
         let record = match live.demand_pseudo_element(
@@ -998,6 +1058,7 @@ impl StyleEngine {
             PseudoElementTarget::of_kind(kind),
             PseudoElementRead::Styled,
             None,
+            false,
         ) {
             DemandedPseudoElement::Styled(record) => record,
             DemandedPseudoElement::Unstyled => return Some(0),
@@ -1027,10 +1088,12 @@ impl StyleEngine {
         target: PseudoElementTarget,
         read: PseudoElementRead,
         inheritance_parent: Option<StyleNodeID>,
+        starting_style: bool,
     ) -> DemandedPseudoElement {
         self.until_resolved(node, |engine| {
             let live = engine.retained.live_style.take().expect("the engine owns the document");
-            let demanded = live.demand_pseudo_element(&engine.retained, node, target, read, inheritance_parent);
+            let demanded =
+                live.demand_pseudo_element(&engine.retained, node, target, read, inheritance_parent, starting_style);
             engine.retained.live_style = Some(live);
             match demanded {
                 DemandedPseudoElement::Waiting(fonts, random_bases) => Err(super::Waits { fonts, random_bases }),
@@ -1056,6 +1119,7 @@ impl StyleEngine {
             PseudoElementTarget::of_kind(kind),
             PseudoElementRead::Styled,
             Some(parent),
+            false,
         ) else {
             return None;
         };

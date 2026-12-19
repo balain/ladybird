@@ -7,11 +7,10 @@
 //! Cloning a node and its descendants.
 //! https://dom.spec.whatwg.org/#concept-node-clone
 //!
-//! Rust runs "clone a node": it walks the subtree, copies the attributes of each element, and appends each copy to the
-//! copy of its parent. It makes the copy of a node of a class whose objects it defines itself, see node_objects.rs. C++
-//! makes every other copy, which is "clone a single node" but for the attributes, runs the cloning steps of other
-//! specifications, and attaches a shadow root to the copy of a shadow host, through the clone hooks, which get the
-//! fallback registry, and put a thrown exception in the HookException slot of the caller of the clone.
+//! Rust runs "clone a node": it walks the subtree, clones each node, and appends each copy to the copy of its parent. C++
+//! makes the copy of a document and of a document fragment, runs the cloning steps of other specifications, and attaches
+//! a shadow root to the copy of a shadow host, through the clone hooks, which put a thrown exception in the
+//! HookException slot of the caller of the clone.
 //!
 //! The spec clones the descendants by recursing into each child, and into the children of each clonable shadow root.
 //! The walk here clones them in the same order, and runs the same steps for each, without recursing, so neither a deep
@@ -20,10 +19,11 @@
 //! recursion does when the call for it returns.
 
 use super::attributes::copy_attributes;
+use super::element_factory::ElementRegistry;
+use super::element_factory::create_an_element;
 use super::element_objects;
 use super::element_steps;
 use super::hooks;
-use super::hooks::FallbackRegistry;
 use super::hooks::HookException;
 use super::node::NodeCell;
 use super::node_core::NodeType;
@@ -35,15 +35,76 @@ use super::pre_insert::PreInsertValidity;
 use super::pre_insert::pre_insert;
 use super::rooted_nodes::RootedNodeListCore;
 use super::rooted_nodes::RootedNodes;
+use crate::html::custom_element_registry::CustomElementRegistry;
+use crate::html::custom_element_registry::RawCustomElementRegistry;
+use crate::html::custom_element_registry::is_a_global_custom_element_registry;
+use crate::html::custom_element_registry::is_value;
+use crate::html::custom_element_registry::keep_custom_element_registry_null;
+use crate::html::custom_element_registry::look_up_a_custom_element_registry;
+use crate::html::custom_element_registry::set_keep_custom_element_registry_null;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
+
+/// Whether the children of `node`, which is cloned with the fallback registry of the scope where
+/// `uses_fallback_registry` says so, are cloned with it too, as childFallbackRegistry of step 5 says.
+fn children_use_fallback_registry(node: NodeRef, uses_fallback_registry: bool) -> bool {
+    // 1. Let childFallbackRegistry be fallbackRegistry.
+    // 2. If node is an element, its custom element registry is null, and its keep custom element registry null is
+    //    true, then set childFallbackRegistry to null.
+    uses_fallback_registry
+        && !(node.is_element()
+            && keep_custom_element_registry_null(node)
+            && look_up_a_custom_element_registry(node).is_none())
+}
+
+/// Step 2 of cloning a single node `element`, with `document` and `fallback_registry`, but for step 2.6, which copies
+/// the attributes.
+/// https://dom.spec.whatwg.org/#clone-a-single-node
+///
+/// Runs no script, as it creates the element without the synchronous custom elements flag.
+fn clone_single_element(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    element: NodeRef,
+    fallback_registry: Option<CustomElementRegistry>,
+) -> NodeRef {
+    // 1. Let registry be node's custom element registry.
+    let mut registry = look_up_a_custom_element_registry(element);
+
+    // 2. If registry is null and node's keep custom element registry null is false, then set registry to
+    //    fallbackRegistry.
+    let keep_registry_null = keep_custom_element_registry_null(element);
+    if registry.is_none() && !keep_registry_null {
+        registry = fallback_registry;
+    }
+
+    // 3. If registry is a global custom element registry, then set registry to document's effective global custom
+    //    element registry.
+    let registry = match is_a_global_custom_element_registry(registry) {
+        true => ElementRegistry::of_effective_global_registry(document),
+        false => ElementRegistry::new(document, registry),
+    };
+
+    // 4. Set copy to the result of creating an element, given document, node's local name, node's namespace, node's
+    //    namespace prefix, node's is value, false, and registry.
+    let name = element.element_core().expect("the node is an element").qualified_name();
+    let is = is_value(element);
+    let copy = create_an_element(main_thread, document, name.parts(), is.as_ref(), false, registry);
+
+    // 5. Set copy's keep custom element registry null to node's keep custom element registry null.
+    // NB: It is false for a new element.
+    if keep_registry_null {
+        set_keep_custom_element_registry_null(main_thread, copy, true);
+    }
+    copy
+}
 
 /// What every step of one clone works with: the slot of the exception a step that C++ runs throws, the fallback
 /// registry, and the document it clones into.
 pub(crate) struct Cloning<'a> {
     pub(super) exception: &'a mut HookException,
-    pub(super) fallback_registry: FallbackRegistry,
+    pub(super) fallback_registry: RawCustomElementRegistry,
     pub(super) document: NodeRef,
 }
 
@@ -52,7 +113,7 @@ impl<'a> Cloning<'a> {
     pub(crate) fn new(exception: &'a mut HookException, document: NodeRef) -> Self {
         Self {
             exception,
-            fallback_registry: FallbackRegistry::null(),
+            fallback_registry: RawCustomElementRegistry::null(),
             document,
         }
     }
@@ -70,10 +131,12 @@ impl Cloning<'_> {
     }
 
     /// The fallback registry a copy is made with, which is null where `uses_fallback_registry` says so.
-    fn fallback_registry(&self, uses_fallback_registry: bool) -> FallbackRegistry {
-        match uses_fallback_registry {
-            true => self.fallback_registry,
-            false => FallbackRegistry::null(),
+    fn fallback_registry(&self, uses_fallback_registry: bool) -> Option<CustomElementRegistry> {
+        // SAFETY: The caller of the clone keeps the fallback registry alive.
+        if uses_fallback_registry {
+            unsafe { self.fallback_registry.get() }
+        } else {
+            None
         }
     }
 }
@@ -121,9 +184,12 @@ pub(crate) fn clone_a_node(
         copies,
     )?;
 
-    // 5. If subtree is true, then for each child of node's children, in tree order: clone a node given child with
-    //    document set to document, subtree set to subtree, parent set to copy, and fallbackRegistry set to
-    //    fallbackRegistry.
+    // 5. If subtree is true:
+    //    1. Let childFallbackRegistry be fallbackRegistry.
+    //    2. If node is an element, its custom element registry is null, and its keep custom element registry null is
+    //       true, then set childFallbackRegistry to null.
+    //    3. For each child of node's children, in tree order: clone a node given child with document set to document,
+    //       subtree set to subtree, parent set to copy, and fallbackRegistry set to childFallbackRegistry.
     // 6. If node is an element, node is a shadow host, and node's shadow root's clonable is true: ...
     clone_children_and_shadow_roots(
         main_thread,
@@ -151,33 +217,28 @@ fn clone_and_append(
     copies: &mut RootedNodes<'_>,
 ) -> Result<NodeRef, CloneError> {
     // 2. Let copy be the result of cloning a single node given node, document, and fallbackRegistry.
-    // NB: Rust makes the copy of a node of a class whose objects it defines, which has no cloning steps for step 3.
-    //     The callback makes any other copy, and runs step 3 too for a node that is no element, whose copy has no
-    //     attributes to copy first.
-    // NB: Rust also makes the copy of an element of such a class that holds nothing the cloning steps of other
-    //     specifications copy, and they then have nothing to do.
+    // NB: A node of a class whose objects Rust defines that is no element has no cloning steps for step 3. The callback
+    //     makes the copy of a document and of a document fragment, and runs step 3 for it too, as it has no attributes to
+    //     copy first.
+    // OPTIMIZATION: The copy of an element that holds nothing the cloning steps of other specifications copy is made in
+    //               one go, and they then have nothing to do.
+    let fallback_registry = cloning.fallback_registry(uses_fallback_registry);
     let mut runs_cloning_steps = true;
     let copy = match node_objects::clone_single_node(main_thread, cloning.document, node) {
         Some(copy) => copy,
-        None => match element_objects::clone_element(main_thread, cloning.document, node, uses_fallback_registry) {
+        None => match element_objects::clone_element(main_thread, cloning.document, node, fallback_registry) {
             Some(copy) => {
                 runs_cloning_steps = false;
                 copy
             }
-            None => hooks::clone_single_node(
-                main_thread,
-                cloning.exception,
-                cloning.document,
-                node,
-                cloning.fallback_registry(uses_fallback_registry),
-                subtree,
-            )
-            .ok_or(CloneError::Threw)?,
+            None if node.is_element() => clone_single_element(main_thread, cloning.document, node, fallback_registry),
+            None => hooks::clone_single_node(main_thread, cloning.exception, cloning.document, node, subtree)
+                .ok_or(CloneError::Threw)?,
         },
     };
     if node.is_element() {
         // https://dom.spec.whatwg.org/#clone-a-single-node
-        // 2.5. For each attribute of node's attribute list:
+        // 2.6. For each attribute of node's attribute list:
         //      1. Let copyAttribute be the result of cloning a single node given attribute, document, and null.
         //      2. Append copyAttribute to copy.
         copy_attributes(main_thread, node, copy);
@@ -250,7 +311,7 @@ fn clone_children_and_shadow_roots(
     let base = copies.len();
     let mut frames = vec![CloneFrame {
         step: CloneStep::Children,
-        uses_fallback_registry,
+        uses_fallback_registry: children_use_fallback_registry(node, uses_fallback_registry),
     }];
     copies.push(node);
     copies.push(copy);
@@ -278,7 +339,7 @@ fn clone_children_and_shadow_roots(
             copies.push(current_copy);
             frames.push(CloneFrame {
                 step: CloneStep::Children,
-                uses_fallback_registry: frame.uses_fallback_registry,
+                uses_fallback_registry: children_use_fallback_registry(current, frame.uses_fallback_registry),
             });
             child = current.first_child();
             continue;
@@ -347,14 +408,12 @@ pub unsafe extern "C" fn rust_dom_clone_a_node(
     subtree: bool,
     parent: RawNullableNodeRef,
     exception: &mut HookException,
-    fallback_registry: FallbackRegistry,
+    fallback_registry: RawCustomElementRegistry,
     copies: &RootedNodeListCore,
     copy: &mut NullableNodeRef,
 ) -> PreInsertValidity {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (mut main_thread, node) = unsafe { main_thread_and_node(node) };
     // SAFETY: The document is live.
     let document = unsafe { NodeRef::from_cell(document, &main_thread) };
     // SAFETY: The list lives for the call, and only this code uses it.

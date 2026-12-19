@@ -1,9 +1,9 @@
 # NB: This is vcpkg's own mimalloc 2.2.7 port with the padding after each block turned off in release builds. The secure
 #     build pads every block to check for overflows when it is freed, which pushes many allocations into the next size
 #     class. Debug builds keep the check.
-#     medium-pages.diff makes the pages of medium blocks (8 KiB to 64 KiB) 128 KiB instead of 512 KiB, which holds as
-#     few as 2 blocks. One live block keeps its whole page, so smaller pages leave less memory stranded between live
-#     blocks. Blocks up to 64 KiB still come from these pages rather than from pages of their own.
+#     medium-pages.diff lets a medium page hold as few as 2 blocks instead of 8. Bigger blocks get pages of their own.
+#     reseed-heaps.diff adds mi_thread_reseed_heaps(), for a process that was made with fork(): it gives the heaps of
+#     the calling thread new random state, so that the process does not give its new pages the keys of its siblings.
 vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH
     REPO microsoft/mimalloc
@@ -13,6 +13,7 @@ vcpkg_from_github(
     PATCHES
         pkgconfig-cxx.diff
         medium-pages.diff
+        reseed-heaps.diff
 )
 
 vcpkg_check_features(OUT_FEATURE_OPTIONS FEATURE_OPTIONS
@@ -20,6 +21,23 @@ vcpkg_check_features(OUT_FEATURE_OPTIONS FEATURE_OPTIONS
         override    MI_OVERRIDE
         secure      MI_SECURE
 )
+# mimalloc compiles itself for ARMv8.1 on arm64 unless MI_NO_OPT_ARCH is set, so on Linux it would be the one library
+# that ARMv8.0 CPUs such as the Cortex-A53 and Cortex-A72 cannot run. Without it, mimalloc gets the compiler's default
+# target like every other port, and its atomic operations call small helpers that use the large system extensions (LSE)
+# when the CPU has them.
+if(VCPKG_TARGET_IS_LINUX)
+    list(APPEND FEATURE_OPTIONS -DMI_NO_OPT_ARCH=ON)
+endif()
+# One live block keeps its whole page, so use smaller pages than the default 64 KiB for small blocks and 512 KiB for
+# medium blocks. The secure build needs small pages to be at least as big as OS pages.
+if(VCPKG_TARGET_IS_LINUX AND VCPKG_TARGET_ARCHITECTURE STREQUAL "arm64")
+    # OS pages can be 64 KiB, so only medium pages are smaller, at 128 KiB.
+    set(PAGE_SIZES "MI_MEDIUM_PAGE_SHIFT=17")
+else()
+    # 16 KiB small pages and 64 KiB medium pages.
+    set(PAGE_SIZES "MI_SEGMENT_SLICE_SHIFT=14;MI_MEDIUM_PAGE_SHIFT=16")
+endif()
+
 string(COMPARE EQUAL "${VCPKG_LIBRARY_LINKAGE}" "static" MI_BUILD_STATIC)
 string(COMPARE EQUAL "${VCPKG_LIBRARY_LINKAGE}" "dynamic" MI_BUILD_SHARED)
 
@@ -27,6 +45,7 @@ vcpkg_cmake_configure(
     SOURCE_PATH "${SOURCE_PATH}"
     OPTIONS
         ${FEATURE_OPTIONS}
+        "-DMI_EXTRA_CPPDEFS=${PAGE_SIZES}"
         -DMI_USE_CXX=ON
         -DMI_BUILD_OBJECT=OFF
         -DMI_BUILD_TESTS=OFF

@@ -89,7 +89,7 @@ TEST_CASE(auxiliary_browsing_context_joins_the_openers_group)
     WebView::CanonicalTraversable opener { {}, initial_history_entry() };
     opener.set_active_session_history_entry(WebView::CanonicalSessionHistoryEntry::create(WebView::CanonicalDocumentState::create({}, WebView::CanonicalBrowsingContext::create_a_new_top_level_browsing_context_and_document({}).document)));
 
-    auto popup_browsing_context = WebView::CanonicalBrowsingContext::create_a_new_auxiliary_browsing_context_and_document(opener, {}).browsing_context;
+    auto popup_browsing_context = WebView::CanonicalBrowsingContext::create_a_new_auxiliary_browsing_context_and_document(opener, {}, {}).browsing_context;
 
     EXPECT_EQ(popup_browsing_context->group(), opener.active_browsing_context().group());
     EXPECT_EQ(popup_browsing_context->group()->id(), opener.active_browsing_context().group()->id());
@@ -97,6 +97,29 @@ TEST_CASE(auxiliary_browsing_context_joins_the_openers_group)
     EXPECT_EQ(popup_browsing_context->group()->browsing_context_set().size(), 2u);
     EXPECT(popup_browsing_context->is_auxiliary());
     EXPECT_EQ(popup_browsing_context->opener_browsing_context().ptr(), &opener.active_browsing_context());
+}
+
+TEST_CASE(initial_document_of_a_popup_takes_the_popup_sandboxing_flags)
+{
+    auto opener_origin = URL::Origin::create_opaque();
+    WebView::CanonicalTraversable opener { {}, initial_history_entry() };
+    opener.set_active_session_history_entry(WebView::CanonicalSessionHistoryEntry::create(WebView::CanonicalDocumentState::create({}, WebView::CanonicalBrowsingContext::create_a_new_top_level_browsing_context_and_document({}, opener_origin).document)));
+    EXPECT_EQ(opener.active_document().origin(), opener_origin);
+
+    auto flags = Web::HTML::SandboxingFlagSet::SandboxedScripts | Web::HTML::SandboxingFlagSet::SandboxPropagatesToAuxiliaryBrowsingContexts;
+    auto popup = WebView::CanonicalBrowsingContext::create_a_new_auxiliary_browsing_context_and_document(opener, {}, flags);
+    EXPECT(popup.browsing_context->popup_sandboxing_flag_set() == flags);
+    EXPECT(popup.document->active_sandboxing_flag_set() == flags);
+    EXPECT_EQ(popup.document->origin(), opener_origin);
+
+    auto flags_with_origin = flags | Web::HTML::SandboxingFlagSet::SandboxedOrigin;
+    auto popup_with_sandboxed_origin = WebView::CanonicalBrowsingContext::create_a_new_auxiliary_browsing_context_and_document(opener, {}, flags_with_origin);
+    EXPECT(popup_with_sandboxed_origin.document->active_sandboxing_flag_set() == flags_with_origin);
+    EXPECT(popup_with_sandboxed_origin.document->origin().is_opaque());
+    EXPECT_NE(popup_with_sandboxed_origin.document->origin(), opener_origin);
+
+    auto noopener_popup = WebView::CanonicalBrowsingContext::create_a_new_top_level_browsing_context_and_document({}, {}, {}, flags);
+    EXPECT(noopener_popup.document->active_sandboxing_flag_set() == flags);
 }
 
 TEST_CASE(child_browsing_context_is_not_in_the_group)
@@ -194,6 +217,44 @@ TEST_CASE(initial_documents_take_the_container_policy_that_the_container_holder_
     EXPECT(is_enabled(Web::PermissionsPolicy::PolicyControlledFeature::Camera));
 }
 
+TEST_CASE(browsing_context_group_switch_keeps_the_popup_sandboxing_flags)
+{
+    auto popup_flags = Web::HTML::SandboxingFlagSet::SandboxedNavigation | Web::HTML::SandboxingFlagSet::SandboxPropagatesToAuxiliaryBrowsingContexts;
+    auto flags_of_the_response = Web::HTML::SandboxingFlagSet::SandboxedForms;
+
+    for (auto flags : { popup_flags, Web::HTML::SandboxingFlagSet {} }) {
+        WebView::CanonicalTraversable traversable { {}, initial_history_entry() };
+        traversable.set_active_session_history_entry(WebView::CanonicalSessionHistoryEntry::create(WebView::CanonicalDocumentState::create({}, WebView::CanonicalBrowsingContext::create_a_new_top_level_browsing_context_and_document({}, {}, {}, flags).document)));
+
+        auto url = URL::Parser::basic_parse("https://ladybird.org/"sv).release_value();
+        auto response = Web::Fetch::Infrastructure::Response::create();
+        response->set_url_list({ url });
+        WebView::NavigationParams navigation_params {
+            .request = {},
+            .response = move(response),
+            .fetch_timing_info = {},
+            .coop_enforcement_result = {
+                .needs_a_browsing_context_group_switch = true,
+                .url = url,
+                .origin = url.origin(),
+                .opener_policy = {},
+            },
+            .reserved_environment = {},
+            .origin = url.origin(),
+            .policy_container = Web::HTML::PolicyContainer::create(),
+            .final_sandboxing_flag_set = flags | flags_of_the_response,
+            .opener_policy = {},
+            .about_base_url = {},
+        };
+        auto [document, initialization] = traversable.create_and_initialize_a_document(navigation_params, {});
+
+        EXPECT_NE(&document->browsing_context(), &traversable.active_browsing_context());
+        EXPECT(document->active_sandboxing_flag_set() == (flags | flags_of_the_response));
+        EXPECT(document->browsing_context().popup_sandboxing_flag_set() == flags);
+        EXPECT(initialization.popup_sandboxing_flags == flags);
+    }
+}
+
 TEST_CASE(response_browsing_context_is_activated_only_at_commit)
 {
     WebView::CanonicalTraversable traversable { {}, initial_history_entry() };
@@ -246,7 +307,7 @@ TEST_CASE(response_browsing_context_is_activated_only_at_commit)
         .delays_the_load_event_of_its_container = false,
         .compositor_context_id = {},
     };
-    traversable.did_commit_navigation(*committed_entry, move(committed_state), 1, navigation_id, {});
+    traversable.did_commit_navigation(*committed_entry, {}, move(committed_state), 1, navigation_id, {});
     EXPECT_EQ(&traversable.active_browsing_context(), destination_context);
     EXPECT(initial_group->browsing_context_set().is_empty());
     EXPECT(!traversable.ongoing_navigation_id().has_value());
@@ -294,7 +355,7 @@ TEST_CASE(child_navigation_under_a_document_that_switched_groups_uses_its_group)
         .delays_the_load_event_of_its_container = false,
         .compositor_context_id = {},
     };
-    traversable.did_commit_navigation(*WebView::CanonicalSessionHistoryEntry::create(destination_document_state), move(committed_state), 1, navigation_id, {});
+    traversable.did_commit_navigation(*WebView::CanonicalSessionHistoryEntry::create(destination_document_state), {}, move(committed_state), 1, navigation_id, {});
 
     Web::HTML::ReplicatedContainerState embedder {};
     auto frame_document = WebView::CanonicalBrowsingContext::create_a_new_browsing_context_and_document(destination_document.ptr(), embedder, *destination_group, {}, {}).document;
@@ -378,7 +439,7 @@ TEST_CASE(document_claimed_by_a_history_job_outlives_a_newer_navigation)
         .delays_the_load_event_of_its_container = false,
         .compositor_context_id = {},
     };
-    traversable.did_commit_navigation(*WebView::CanonicalSessionHistoryEntry::create(claimed_document_state), move(committed_state), 1, claimed_navigation_id, {});
+    traversable.did_commit_navigation(*WebView::CanonicalSessionHistoryEntry::create(claimed_document_state), {}, move(committed_state), 1, claimed_navigation_id, {});
     EXPECT_EQ(&traversable.active_document(), claimed_document.ptr());
     EXPECT(!claimed_document_state->populated_document);
     EXPECT_EQ(newer_document_state->populated_document.ptr(), newer_document.ptr());
@@ -403,7 +464,7 @@ TEST_CASE(populated_document_replaces_tracked_load_when_document_state_is_reused
         .delays_the_load_event_of_its_container = false,
         .compositor_context_id = {},
     };
-    traversable.did_commit_navigation(*entry, move(committed_state), 1, navigation_id, {});
+    traversable.did_commit_navigation(*entry, {}, move(committed_state), 1, navigation_id, {});
 
     EXPECT_EQ(traversable.active_document_load().navigation_id, navigation_id);
 }
@@ -425,11 +486,11 @@ TEST_CASE(same_document_traversal_commits_only_navigations_admitted_before_it)
 
     // A navigation admitted after the traversal was requested goes on past the traversal's activation.
     traversable.set_ongoing_navigation(navigation_for_testing(Utf16String::from_utf8("newer"sv), 2));
-    traversable.did_commit_navigation(*entry, committed_state(), 1, {}, {});
+    traversable.did_commit_navigation(*entry, {}, committed_state(), 1, {}, {});
     EXPECT(traversable.ongoing_navigation_id().has_value());
 
     // One admitted before it does not.
-    traversable.did_commit_navigation(*entry, committed_state(), 3, {}, {});
+    traversable.did_commit_navigation(*entry, {}, committed_state(), 3, {}, {});
     EXPECT(!traversable.ongoing_navigation_id().has_value());
 }
 

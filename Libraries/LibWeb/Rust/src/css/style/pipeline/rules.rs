@@ -20,11 +20,12 @@
 //!     join the buckets the index has, and nothing else is indexed again.
 
 use super::super::index::dispatch_bloom_bit;
-use super::super::selector_analysis::{EntryFacts, collect_tested_ids, state_dispatch_key, subject_dispatch_keys};
+use super::super::selector_analysis::{EntryFacts, collect_tested_names, state_dispatch_key, subject_dispatch_keys};
 use super::super::weak_pool::WeakPool;
 use super::super::*;
-use super::bloom::AncestorHashes;
+use super::bloom::{AncestorHashes, SiblingKey};
 use super::extent_map::{Extent, ExtentMap, FrozenExtentMap, KeyHash, PagedExtentMap};
+use super::invalidation::{MAX_SEGMENT_PARTS, Trigger, name_key_of};
 use super::rule_changes::{Regrouped, RuleIndexChanges, StayedEntry};
 use super::rule_store::UserAgentVariant;
 use super::shared_pages::{PagePool, SharedPages};
@@ -37,6 +38,14 @@ use std::sync::Arc;
 /// The container conditions a rule applies under, in the rule index's gates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ContainerGateID(std::num::NonZeroU32);
+
+/// What a gated rule applies under: the container conditions it is inside, innermost first, and whether it is inside
+/// `@starting-style`, which only a starting style computation applies.
+#[derive(Clone)]
+pub(super) struct RuleGate {
+    pub(super) containers: Box<[Arc<ContainerConditionsData>]>,
+    pub(super) in_starting_style: bool,
+}
 
 /// The number of a document's first entry of its own. The numbers below it are those of the user
 /// agent index the document shares, so a document's own entries keep their numbers whichever user
@@ -95,6 +104,7 @@ pub(super) struct PlacementID(u32);
 ///     order to its placement, which every entry of the sheet and layer shares.
 #[derive(Clone, Copy)]
 pub(super) struct EntryPlacement {
+    pub(super) native_appearance_only: bool,
     pub(super) origin: CascadeOrigin,
     pub(super) group: ScopeGroupID,
     pub(super) layer_rank: u64,
@@ -448,11 +458,9 @@ pub(super) struct BucketEntry {
     entry: u32,
     /// The entry's selector, in the space of the buckets' part.
     selector: SelectorRef,
-    /// The key every earlier sibling of a subject right of `~` carries one of, where
-    /// [`Self::HAS_SIBLING_KEY`] says the entry has one.
+    /// The packed sibling requirement, where [`Self::HAS_SIBLING_KEY`] says the entry has one.
     sibling_key: u32,
-    /// The dispatch bloom bits of the ids and classes the subject compound tests, which an element
-    /// lacking any of cannot match.
+    /// The Bloom bits an element has to carry to match the subject compound.
     subject_bloom: u64,
 }
 
@@ -486,7 +494,6 @@ impl BucketEntry {
     /// The slot of the entry `entry` of `selector`, inside `@scope` where `scoped`.
     fn new(selector: crate::css::selector::Selector<'_>, entry: u32, selector_ref: SelectorRef, scoped: bool) -> Self {
         assert!(entry & Self::FLAGS == 0, "rule entry space exhausted");
-        let sibling_key = super::bloom::earlier_sibling_key(selector);
         let mut flags = 0;
         if scoped {
             flags |= Self::SCOPED;
@@ -503,17 +510,20 @@ impl BucketEntry {
             Covered::Always => flags |= Self::SUBJECT_COVERED,
             Covered::ForALowercaseTag => flags |= Self::SUBJECT_COVERED_FOR_A_LOWERCASE_TAG,
         }
+        // A transparent pseudo-element's originating element carries the keys we dispatch on.
+        // Use the same compound for its own required keys and those of its ancestors and siblings.
+        let subject = super::super::selector_analysis::subject_compound(selector);
+        let sibling_key = SiblingKey::required_left_of(subject);
         if sibling_key.is_some() {
             flags |= Self::HAS_SIBLING_KEY;
         }
         Self {
-            ancestor_hashes: AncestorHashes::required_left_of(super::super::selector_analysis::subject_compound(
-                selector,
-            )),
+            ancestor_hashes: AncestorHashes::required_left_of(subject),
             entry: entry | flags,
             selector: selector_ref,
-            sibling_key: sibling_key.unwrap_or(0),
-            subject_bloom: selector.required_dispatch_bloom(),
+            sibling_key: sibling_key.map_or(0, SiblingKey::packed),
+            subject_bloom: subject.required_dispatch_bloom()
+                | super::super::component_matching::subject_namespace(selector).map_or(0, super::bloom::namespace_bit),
         }
     }
 }
@@ -713,8 +723,7 @@ pub(super) struct BucketSlot<'a> {
 }
 
 impl BucketSlot<'_> {
-    /// The dispatch bloom bits of the ids and classes the subject compound tests, which an element
-    /// lacking any of cannot match.
+    /// The Bloom bits an element has to carry to match the subject compound.
     #[inline(always)]
     pub(super) fn subject_bloom(&self) -> u64 {
         u64::from(self.words[BUCKET_SLOT_BLOOM_LOW]) | u64::from(self.words[BUCKET_SLOT_BLOOM_HIGH]) << 32
@@ -768,10 +777,11 @@ impl BucketSlot<'_> {
             || (tag_is_lowercase && self.entry & BucketEntry::SUBJECT_COVERED_FOR_A_LOWERCASE_TAG != 0)
     }
 
-    /// The key an earlier sibling of a matching subject carries, where the entry has one.
+    /// The sibling requirement of this entry, if any.
     #[inline(always)]
-    pub(super) fn sibling_key(&self) -> Option<u32> {
-        (self.entry & BucketEntry::HAS_SIBLING_KEY != 0).then_some(self.words[BUCKET_SLOT_SIBLING_KEY])
+    pub(super) fn sibling_key(&self) -> Option<SiblingKey> {
+        (self.entry & BucketEntry::HAS_SIBLING_KEY != 0)
+            .then(|| SiblingKey::from_packed(self.words[BUCKET_SLOT_SIBLING_KEY]))
     }
 
     /// The entry as [`Buckets`] takes it.
@@ -1010,9 +1020,9 @@ pub(super) struct RuleIndex {
     groups_by_sheets: HashMap<Box<[SheetID]>, SmallVec<[ScopeGroupID; 1]>>,
     /// The number of the next group.
     next_group: u32,
-    /// The ids an entry that does not revalidate tests for. No such entry tells an element with any
-    /// other id from one with none.
-    pub(super) tested_ids: HashSet<StyleAtomID>,
+    /// The ids and classes tested by entries that do not revalidate. Other names do not affect
+    /// whether two elements can share a style.
+    tested_names: HashSet<DispatchKey>,
     /// The selector entries this build or update analyzed for its buckets, those of a user agent
     /// index it built among them.
     pub(super) compiled_selectors: u64,
@@ -1021,8 +1031,8 @@ pub(super) struct RuleIndex {
     /// Whether this build or update built the user agent index it shares, which no document of the
     /// process had built before.
     pub(super) built_user_agent_index: bool,
-    /// The container conditions of the gated rules, each rule's once, innermost first.
-    gates: Vec<Box<[Arc<ContainerConditionsData>]>>,
+    /// What the gated rules apply under, each rule's once.
+    gates: Vec<RuleGate>,
     /// Whether one of the gates asks a `style()` question, which reads the custom properties of
     /// any element above its subject.
     pub(super) gates_ask_container_style: bool,
@@ -1418,8 +1428,6 @@ pub(in crate::css::style) struct SheetSegment {
     selector_space: SelectorSpace,
     /// The entries, numbered from zero, bucketed as the document's entries of a scope are.
     index: ScopeIndex,
-    /// The ids an entry that does not revalidate tests for.
-    tested_ids: HashSet<StyleAtomID>,
     /// The invalidation map of the entries, numbered from zero, which the maps of the documents
     /// binding the segment share.
     pub(super) invalidation: super::invalidation::InvalidationPart,
@@ -1433,7 +1441,6 @@ impl SheetSegment {
 
     fn build(held: Vec<HeldEntry>) -> Self {
         let mut index = ScopeIndex::default();
-        let mut tested_ids = HashSet::default();
         let mut selector_space = SelectorSpace::default();
         let mut entries = Vec::with_capacity(held.len());
         let mut scopes = Vec::new();
@@ -1445,18 +1452,12 @@ impl SheetSegment {
             let slot = BucketEntry::new(entry_selector.selector, number, selector, held.scope.is_some());
             let (keys, families) = placement_in_buckets(entry_selector.selector, facts);
             index.insert(slot, &keys, families);
-            if !facts.never_matches && !facts.revalidates {
-                let mut ids = Vec::new();
-                collect_tested_ids(entry_selector.selector, &mut ids);
-                tested_ids.extend(ids);
-            }
             entries.push(SegmentEntry { selector, ..held.entry });
             if let Some(scope) = &held.scope {
                 scopes.push((number, Arc::clone(scope)));
             }
         }
         index.shrink_to_fit();
-        tested_ids.shrink_to_fit();
         selector_space.shrink_to_fit();
         let mut invalidation = super::invalidation::InvalidationPart::default();
         for buckets in [
@@ -1482,7 +1483,6 @@ impl SheetSegment {
             scopes: scopes.into(),
             selector_space,
             index,
-            tested_ids,
             invalidation,
         }
     }
@@ -1543,7 +1543,6 @@ impl SheetSegment {
 
     /// The bytes of the segment, which the documents binding it reach through it.
     fn heap_size(&self) -> usize {
-        use crate::heap_size::set_bytes;
         let buckets = |buckets: &Buckets| buckets.heap_size();
         size_of_val::<[SegmentEntry]>(&self.entries)
             + size_of_val::<[(u32, Arc<super::super::bridge::BoundScopeChain>)]>(&self.scopes)
@@ -1557,7 +1556,6 @@ impl SheetSegment {
             .into_iter()
             .map(buckets)
             .sum::<usize>()
-            + set_bytes(&self.tested_ids)
             + self.selector_space.heap_size()
             + self.invalidation.heap_size()
             + self.invalidation.shared_heap_size()
@@ -1815,10 +1813,11 @@ fn indexed_selectors(program: &RuleStore, rule: RuleID) -> Option<crate::css::se
     program.rule_selectors(rule)
 }
 
-/// Whether the rules of `sheet` decide through the user agent index: those of a user agent sheet of
-/// the document.
+/// Whether the rules of `sheet` decide through the user agent index: those of a sheet of the process's
+/// user agent rules. A sheet of the user agent origin that is the document's own, as its dynamic view
+/// transition sheet is, decides through the document's index.
 fn is_user_agent_sheet(program: &RuleStore, sheet: SheetID) -> bool {
-    program.sheet_origin(sheet) == CascadeOrigin::UserAgent
+    program.stands_for_user_agent_sheet(sheet)
 }
 
 /// What a rule index indexed, by the identities of the rules and sheets in the rule store, which a
@@ -1835,9 +1834,10 @@ struct Indexed {
     rule_order_relabels: HashMap<SheetID, u64>,
     /// The gate of each rule under container conditions.
     gate_of_rule: HashMap<RuleID, ContainerGateID>,
-    /// The gate of each list of container conditions, by the addresses of the conditions: the
-    /// rules of one container rule share its gate.
-    gate_of_conditions: HashMap<Box<[usize]>, ContainerGateID>,
+    /// The gate of each list of container conditions, by the addresses of the conditions and
+    /// whether the rules are inside `@starting-style`: the rules of one container rule share its
+    /// gate.
+    gate_of_conditions: HashMap<(Box<[usize]>, bool), ContainerGateID>,
 }
 
 /// What a change to the rules names: the rules and sheets that moved, and the scopes whose sheet
@@ -1930,7 +1930,7 @@ impl RuleIndex {
             + indexed
                 .gate_of_conditions
                 .keys()
-                .map(|key| size_of_val::<[usize]>(key))
+                .map(|(key, _)| size_of_val::<[usize]>(key))
                 .sum::<usize>();
         entries
             + self.selectors.heap_size()
@@ -1963,12 +1963,12 @@ impl RuleIndex {
                 .iter()
                 .map(|(sheets, groups)| size_of_val::<[SheetID]>(sheets) + crate::heap_size::small_vec_bytes(groups))
                 .sum::<usize>()
-            + set_bytes(&self.tested_ids)
+            + set_bytes(&self.tested_names)
             + vec_bytes(&self.gates)
             + self
                 .gates
                 .iter()
-                .map(|gate| size_of_val::<[Arc<ContainerConditionsData>]>(gate))
+                .map(|gate| size_of_val::<[Arc<ContainerConditionsData>]>(&gate.containers))
                 .sum::<usize>()
             + indexed_bytes
     }
@@ -2251,19 +2251,21 @@ impl RuleIndex {
         })
     }
 
-    /// Whether an entry that does not revalidate tests for the id `id`.
-    pub(super) fn tests_id(&self, id: StyleAtomID) -> bool {
-        self.tested_ids.contains(&id)
+    /// Whether an entry that does not revalidate might test an id or class.
+    pub(super) fn tests_name(&self, name: Trigger) -> bool {
+        let key = name_key_of(name).expect("an id or class has a dispatch key");
+        self.tested_names.contains(&key)
             || self
                 .entries
                 .user_agent
                 .as_ref()
-                .is_some_and(|user_agent| user_agent.index.tested_ids.contains(&id))
-            || self
-                .entries
-                .segments
-                .iter()
-                .any(|bound| bound.segment.tested_ids.contains(&id))
+                .is_some_and(|user_agent| user_agent.index.tested_names.contains(&key))
+            // The invalidation map already records every name that can affect a match.
+            // A segment leaves lone names to the buckets. Counting a name tested only
+            // by revalidating entries can only make us decline to share.
+            || self.entries.segments.iter().any(|bound| {
+                bound.segment.buckets_hold(key) || bound.segment.invalidation.by_trigger.contains_key(&name)
+            })
     }
 
     /// The buckets of the user agent's entries, which decide in every tree.
@@ -2410,6 +2412,10 @@ impl RuleIndex {
         self.selector_of_entry(entry).targets_custom_highlight(name)
     }
 
+    pub(super) fn entry_styles_view_transition(&self, entry: u32, name: StyleAtomID, classes: &[StyleAtomID]) -> bool {
+        self.selector_of_entry(entry).targets_view_transition(name, classes)
+    }
+
     /// The arena holding the selector of entry `entry`.
     pub(super) fn arena_of_entry(&self, entry: u32) -> &crate::css::selector::SelectorListRef {
         let space = self.space_of_entry(entry);
@@ -2457,12 +2463,12 @@ impl RuleIndex {
         self.dead_entries > 256 && self.dead_entries * 2 > self.entries.own.len()
     }
 
-    /// The container conditions of `gate`.
-    pub(super) fn gate(&self, gate: ContainerGateID) -> &[Arc<ContainerConditionsData>] {
+    /// What the rules of `gate` apply under.
+    pub(super) fn gate(&self, gate: ContainerGateID) -> &RuleGate {
         &self.gates[gate.0.get() as usize - 1]
     }
 
-    /// Whether a rule indexed applies under container conditions.
+    /// Whether a rule indexed applies under container conditions or inside `@starting-style`.
     pub(super) fn has_gates(&self) -> bool {
         !self.gates.is_empty()
     }
@@ -2517,7 +2523,7 @@ impl RuleIndex {
         self.groups.shrink_to_fit();
         self.group_of_scope.shrink_to_fit();
         self.groups_by_sheets.shrink_to_fit();
-        self.tested_ids.shrink_to_fit();
+        self.tested_names.shrink_to_fit();
         self.gates.shrink_to_fit();
         self.selectors.shrink_to_fit();
         self.entry_scopes.shrink_to_fit();
@@ -2596,14 +2602,16 @@ impl RuleIndex {
             .insert(sheet, program.rule_order_relabels(sheet));
         let rules = program.rules_in_sheet(sheet);
         // NB: Whether the sheet's entries are kept in a segment is decided before they are numbered,
-        //     so that the segment's numbers start a page of the document's entries.
+        //     so that the segment's numbers start a page of the document's entries. Once the index
+        //     binds as many segments as the invalidation map numbers parts for, they stay its own.
         let process_indexes = process_indexes.filter(|_| {
-            rules
-                .iter()
-                .filter_map(|&rule| indexed_selectors(program, rule))
-                .map(|selectors| selectors.len())
-                .sum::<usize>()
-                >= SEGMENT_MIN_ENTRIES
+            self.entries.segments.len() < MAX_SEGMENT_PARTS
+                && rules
+                    .iter()
+                    .filter_map(|&rule| indexed_selectors(program, rule))
+                    .map(|selectors| selectors.len())
+                    .sum::<usize>()
+                    >= SEGMENT_MIN_ENTRIES
         });
         if process_indexes.is_some() {
             self.entries.pad_to_page();
@@ -2723,9 +2731,7 @@ impl RuleIndex {
         let (keys, families) = placement_in_buckets(entry_selector.selector, facts);
         insert_entry(self, group, origin, slot, &keys, families);
         if !facts.never_matches && !facts.revalidates {
-            let mut tested_ids = Vec::new();
-            collect_tested_ids(entry_selector.selector, &mut tested_ids);
-            self.tested_ids.extend(tested_ids);
+            collect_tested_names(entry_selector.selector, &mut self.tested_names);
         }
     }
 
@@ -2789,22 +2795,26 @@ impl RuleIndex {
             return;
         };
         let version = program.rule_version(rule);
-        // The conditions of the container rules around the rule are what it applies under,
-        // whatever else says it is gated. A rule attached to several scopes, or with several
-        // entries, has its gate once.
+
+        // The conditions of the container rules around the rule, and whether it is inside
+        // `@starting-style`, are what it applies under, whatever else says it is gated. A rule
+        // attached to several scopes, or with several entries, has its gate once.
         let gate = match self.indexed.gate_of_rule.get(&rule) {
             Some(&gate) => Some(gate),
             None => program
                 .native
                 .targets
                 .get(&rule)
-                .map(|target| target.containers())
-                .filter(|containers| !containers.is_empty())
-                .map(|containers| {
-                    let key: Box<[usize]> = containers
-                        .iter()
-                        .map(|container| Arc::as_ptr(container).addr())
-                        .collect();
+                .map(|target| (target.containers(), target.in_starting_style()))
+                .filter(|(containers, in_starting_style)| !containers.is_empty() || *in_starting_style)
+                .map(|(containers, in_starting_style)| {
+                    let key: (Box<[usize]>, bool) = (
+                        containers
+                            .iter()
+                            .map(|container| Arc::as_ptr(container).addr())
+                            .collect(),
+                        in_starting_style,
+                    );
                     let id = match self.indexed.gate_of_conditions.get(&key) {
                         Some(&id) => id,
                         None => {
@@ -2816,12 +2826,16 @@ impl RuleIndex {
                                     .and_then(std::num::NonZeroU32::new)
                                     .expect("container gate space exhausted"),
                             );
-                            self.gates.push(containers.into());
+                            self.gates.push(RuleGate {
+                                containers: containers.into(),
+                                in_starting_style,
+                            });
                             self.indexed.gate_of_conditions.insert(key, id);
                             id
                         }
                     };
-                    // NB: Only the rules under container conditions are noted, which most rules are
+
+                    // NB: Only the gated rules are noted, which most rules are
                     //     not: one with none finds that again as cheaply as it would be looked up.
                     self.indexed.gate_of_rule.insert(rule, id);
                     id
@@ -2830,6 +2844,14 @@ impl RuleIndex {
         let layer_scope = self.layer_scope_of(group);
         let sheet = program.rule_sheet(rule);
         let placement = self.entries.place(sheet, group, version.layer, || EntryPlacement {
+            native_appearance_only: placement.origin == CascadeOrigin::UserAgent
+                && program.native_target(rule).is_some_and(|target| {
+                    target
+                        .layer_name()
+                        .iter()
+                        .copied()
+                        .eq("-internal-native-appearance".encode_utf16())
+                }),
             origin: placement.origin,
             group,
             layer_rank: program.layer_rank(layer_scope, version.layer),
@@ -3379,8 +3401,7 @@ fn stays_in_user_agent_index<'a>(previous: &'a RuleIndex, current: &'a RuleIndex
     }
 }
 
-/// The keys an entry's subject can be reached by, and the families of its scope's buckets it is
-/// in besides its own elements'.
+/// The keys an entry's subject can be reached by and the families of its scope's buckets it is in.
 fn placement_in_buckets(
     selector: crate::css::selector::Selector<'_>,
     compiled: EntryFacts,
@@ -3392,6 +3413,7 @@ fn placement_in_buckets(
         keys.push(key);
     }
     let families = Families {
+        own: !compiled.host_only,
         revalidates: compiled.revalidates,
         host: compiled.host,
         slotted: compiled.slotted,
@@ -3431,9 +3453,10 @@ fn insert_entry(
     }
 }
 
-/// The families of a scope's buckets an entry is in besides its own elements'.
+/// The families of a scope's buckets an entry is in.
 #[derive(Clone, Copy)]
 struct Families {
+    own: bool,
     revalidates: bool,
     host: bool,
     slotted: bool,
@@ -3456,8 +3479,8 @@ impl ScopeIndex {
 
     fn families_mut(&mut self, families: Families) -> [(bool, &mut Buckets); 5] {
         [
-            (true, &mut self.own),
-            (families.revalidates, &mut self.own_revalidation),
+            (families.own, &mut self.own),
+            (families.own && families.revalidates, &mut self.own_revalidation),
             (families.host, &mut self.host),
             (families.slotted, &mut self.slotted),
             (families.part, &mut self.part),
@@ -3634,7 +3657,8 @@ mod tests {
         assert_eq!(count(&user_agent.buckets.part), 0);
 
         let first = index.scope_index(first_scope).expect("the first scope has sheets");
-        assert_eq!(count(&first.own), 3);
+        // Only the host of this tree can match :host, so never try it on the tree's own elements.
+        assert_eq!(count(&first.own), 2);
         assert_eq!(count(&first.host), 1);
         assert_eq!(count(&first.slotted), 1);
         assert_eq!(count(&first.part), 0);

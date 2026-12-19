@@ -207,6 +207,10 @@ impl RetainedState {
                 };
             let request = bridge::FfiFontResolutionRequest {
                 font_family: bridge::FfiHostHandle::from_pointer(parent_font_family),
+                generic_font_language: parent_font.map_or(bridge::GenericFontLanguage::Default, |font| {
+                    self.generic_font_language(views[index - 1].0)
+                        .for_family(font.font_family.data())
+                }),
                 font_feature_values: [bridge::FfiHostHandle::default(); bridge::FONT_RESOLUTION_FEATURE_INPUT_COUNT],
                 font_size_raw: CssPixels::nearest_value_for(inherited_size).raw_value(),
                 font_slope: parent_font_slope,
@@ -337,6 +341,7 @@ impl RetainedState {
         parent: Option<StyleNodeID>,
     ) -> crate::css::style_compute::FfiBoxTypeTransformationInput {
         let mut parent_display = None;
+        let mut parent_inlinifies = false;
         let mut parent_writing_mode = crate::css::css_enums::writing_mode::HORIZONTAL_TB;
         let mut ancestor = parent;
         while let Some(current) = ancestor {
@@ -348,18 +353,25 @@ impl RetainedState {
             let writing_mode = longhands.effective_writing_mode(view.animated_overlay);
             if !display.is_contents() {
                 parent_display = Some(display);
+                parent_inlinifies = display.is_ruby_inside()
+                    || display.is_internal_ruby()
+                    || (display.is_inline_outside()
+                        && display.is_flow_inside()
+                        && view.record.facts().in_ruby_context());
                 parent_writing_mode = writing_mode;
                 break;
             }
             ancestor = self.projection.inheritance_parent(current);
         }
-        crate::css::style_compute::rust_box_type_transformation_input(
+        let mut input = crate::css::style_compute::rust_box_type_transformation_input(
             facts,
             target,
             parent_display.is_some(),
             parent_display.unwrap_or_else(crate::css::display::FfiDisplay::block),
             parent_writing_mode,
-        )
+        );
+        input.parent_inlinifies = parent_inlinifies;
+        input
     }
 
     /// The box-type transformation input of the composition the host samples over the record of
@@ -408,7 +420,7 @@ impl RetainedState {
             .expect("a random function's base values are drawn before the row is driven");
         let resource_contexts = store.drive_resource_contexts(self);
         // NB: Include the originating element when selecting a pseudo-element's query containers.
-        let container_unit_bases = (store.container_unit_mask(self) != 0)
+        let container_unit_bases = (store.container_unit_mask != 0)
             .then(|| self.container_unit_bases_with(records, subject.target.node(), subject.target.is_pseudo()));
         let document_base_url = &self.document_resource_contexts.document_base_url;
         let store = store.view(self);
@@ -423,7 +435,12 @@ impl RetainedState {
         use crate::css::table_group_builder::group_index;
         use bridge::element_adjustment_fact as fact;
 
-        let DriveSubject { target, parent, facts } = subject;
+        let DriveSubject {
+            target,
+            parent,
+            facts,
+            font_language,
+        } = subject;
         let has = |bit: u32| facts & bit != 0;
         let is_document_element = has(fact::IS_DOCUMENT_ELEMENT);
         // HACK: Where an element's font-family is just `monospace`, a keyword font size means 13px
@@ -702,6 +719,7 @@ impl RetainedState {
         let request = engine_sample::font_resolution_request(
             |property| Some(writer.effective_value(property)),
             inputs,
+            font_language,
             || self.font_feature_values_scope(target.node()),
         );
         let font_size = request.font_size_for_lengths(writer.get(prop::FONT_SIZE).map(|value| value.data()));
@@ -723,16 +741,32 @@ impl RetainedState {
             line_height,
         };
 
+        // https://drafts.csswg.org/css-viewport/#zoom-property
+        // NB: The line height an lh resolves against is the parent's, which the element's own zoom applies to, as it
+        //     does to the font metrics, which are zoomed already.
+        let parent_effective_zoom = parent_view
+            .as_ref()
+            .map_or(1.0, |parent_view| f64::from(parent_view.longhands().effective_zoom()));
+        // NB: Zoom does not apply to the lengths of SVG elements.
+        let applies_zoom =
+            self.projection.adjustment_facts(target.node()) & bridge::element_adjustment_fact::IS_SVG_ELEMENT == 0;
+        let own_zoom = if applies_zoom {
+            f64::from(writer.effective_zoom()) / parent_effective_zoom
+        } else {
+            1.0
+        };
+        let zoomed_parent_line_height_used = parent_line_height_used * own_zoom;
         let line_height_length = if is_document_element {
+            // NB: DriveZoom zooms the root font metrics itself, so the root's basis for rlh stays unzoomed here.
             length_context(
-                own_metrics(parent_line_height_used),
+                own_metrics(zoomed_parent_line_height_used),
                 results.font_metrics_depend_on_viewport_metrics,
                 own_metrics(parent_line_height_used),
                 results.font_metrics_depend_on_viewport_metrics,
             )
         } else {
             length_context(
-                own_metrics(parent_line_height_used),
+                own_metrics(zoomed_parent_line_height_used),
                 results.font_metrics_depend_on_viewport_metrics,
                 document_root_font_metrics,
                 inputs.root_font_metrics_depend_on_viewport_metrics,

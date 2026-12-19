@@ -9,11 +9,7 @@
 #include <AK/ScopeGuard.h>
 #include <LibCore/System.h>
 #include <LibIPC/Limits.h>
-#include <LibJS/Runtime/AbstractOperations.h>
-#include <LibJS/Runtime/Array.h>
-#include <LibJS/Runtime/ArrayBuffer.h>
-#include <LibJS/Runtime/TypedArray.h>
-#include <LibWeb/Bindings/Intrinsics.h>
+#include <LibWeb/Bindings/ImageData.h>
 #include <LibWeb/Bindings/Module.h>
 #include <LibWeb/Crypto/CryptoKeySerializationTags.h>
 #include <LibWeb/FileAPI/File.h>
@@ -23,12 +19,8 @@
 #include <LibWeb/Geometry/DOMRect.h>
 #include <LibWeb/Geometry/DOMRectReadOnly.h>
 #include <LibWeb/HTML/ImageBitmap.h>
-#include <LibWeb/HTML/ImageData.h>
 #include <LibWeb/HTML/MessagePort.h>
 #include <LibWeb/WebIDL/DOMException.h>
-#include <LibWeb/WebIDL/ExceptionOrUtils.h>
-#include <LibWeb/WebIDL/QuotaExceededError.h>
-#include <LibWeb/WebRTC/RTCEncodedAudioFrame.h>
 
 #if !defined(AK_OS_WINDOWS)
 #    include <fcntl.h>
@@ -71,34 +63,31 @@ static_assert(to_underlying(ValueTag::EndObject) == 0xFF);
 
 TEST_CASE(storage_writer_stores_int32_range_numbers_as_a_signed_varint_tag)
 {
-    // NB: Serializing uses the VM of the thread, which setting up the test realm creates.
-    (void)test_realm();
-
     // Strip the 6-byte "LBSC" + varint version + varint flags header, leaving [ValueTag][body].
-    auto value_bytes = [&](JS::Value value) {
-        auto record = MUST(Web::HTML::structured_serialize_for_storage(value));
+    auto value_bytes = [&](StringView source) {
+        auto record = MUST(structured_serialize_for_storage(test_settings(), source));
         return MUST(ByteBuffer::copy(record.data.bytes().slice(6)));
     };
 
     {
         Array<u8, 2> expected { to_underlying(ValueTag::Int32Primitive), 0x01 };
-        EXPECT_EQ(value_bytes(JS::Value(1.0)).span(), expected);
+        EXPECT_EQ(value_bytes("1"sv).span(), expected);
     }
     {
         Array<u8, 2> expected { to_underlying(ValueTag::Int32Primitive), 0x7e };
-        EXPECT_EQ(value_bytes(JS::Value(-2.0)).span(), expected);
+        EXPECT_EQ(value_bytes("-2"sv).span(), expected);
     }
 
     // The int32 extremes keep the compact tag (the varint widens; the tag does not).
-    EXPECT_EQ(value_bytes(JS::Value(static_cast<double>(NumericLimits<i32>::max())))[0], to_underlying(ValueTag::Int32Primitive));
-    EXPECT_EQ(value_bytes(JS::Value(static_cast<double>(NumericLimits<i32>::min())))[0], to_underlying(ValueTag::Int32Primitive));
+    EXPECT_EQ(value_bytes(ByteString::number(NumericLimits<i32>::max()))[0], to_underlying(ValueTag::Int32Primitive));
+    EXPECT_EQ(value_bytes(ByteString::number(NumericLimits<i32>::min()))[0], to_underlying(ValueTag::Int32Primitive));
 
-    EXPECT_EQ(value_bytes(JS::Value(NumericLimits<i32>::max() + 1.0))[0], to_underlying(ValueTag::NumberPrimitive));
-    EXPECT_EQ(value_bytes(JS::Value(NumericLimits<i32>::min() - 1.0))[0], to_underlying(ValueTag::NumberPrimitive));
-    EXPECT_EQ(value_bytes(JS::Value(13.5))[0], to_underlying(ValueTag::NumberPrimitive));
+    EXPECT_EQ(value_bytes(ByteString::number(static_cast<i64>(NumericLimits<i32>::max()) + 1))[0], to_underlying(ValueTag::NumberPrimitive));
+    EXPECT_EQ(value_bytes(ByteString::number(static_cast<i64>(NumericLimits<i32>::min()) - 1))[0], to_underlying(ValueTag::NumberPrimitive));
+    EXPECT_EQ(value_bytes("13.5"sv)[0], to_underlying(ValueTag::NumberPrimitive));
 
     // Negative zero stays a double: an int32 cannot carry its sign.
-    EXPECT_EQ(value_bytes(JS::Value(-0.0))[0], to_underlying(ValueTag::NumberPrimitive));
+    EXPECT_EQ(value_bytes("-0"sv)[0], to_underlying(ValueTag::NumberPrimitive));
 }
 
 // A storage record names the value of an enumeration by a stable identifier, which deserializing the record reads and
@@ -106,7 +95,7 @@ TEST_CASE(storage_writer_stores_int32_range_numbers_as_a_signed_varint_tag)
 static void expect_identifiers_round_trip(Web::HTML::StorageSerializationRecord const& record, bool needs_principal_realm = false)
 {
     auto value = MUST(needs_principal_realm ? principal_storage_deserialize(record) : storage_deserialize(record));
-    EXPECT_EQ(storage_serialize(GC::Ref { value.as_object() }).data.span(), record.data.span());
+    EXPECT_EQ(storage_serialize(value).data.span(), record.data.span());
 }
 
 TEST_CASE(storage_writer_encodes_enum_like_values_as_stable_identifiers)
@@ -128,15 +117,8 @@ TEST_CASE(storage_writer_encodes_enum_like_values_as_stable_identifiers)
 
 TEST_CASE(storage_writer_encodes_js_strings_as_utf16_code_units)
 {
-    auto& vm = test_realm().vm();
-    Array<char16_t, 3> code_units {
-        u'A',
-        static_cast<char16_t>(0xd800),
-        u'B',
-    };
-    auto value = JS::PrimitiveString::create(vm, Utf16String::from_utf16({ code_units.data(), code_units.size() }));
-
-    auto record = MUST(Web::HTML::structured_serialize_for_storage(value));
+    // "A", U+D800, "B".
+    auto record = MUST(structured_serialize_for_storage(test_settings(), "\"A\\uD800B\""sv));
 
     Array<u8, 14> expected {
         'L',
@@ -156,7 +138,7 @@ TEST_CASE(storage_writer_encodes_js_strings_as_utf16_code_units)
     };
     EXPECT_EQ(record.data.span(), expected);
 
-    auto decoded = MUST(storage_deserialize(record)).as_string().utf16_string();
+    auto decoded = MUST(storage_deserialize(record)).as_string();
     auto view = decoded.utf16_view();
     EXPECT_EQ(view.length_in_code_units(), 3u);
     EXPECT_EQ(view.code_unit_at(0), u'A');
@@ -166,11 +148,10 @@ TEST_CASE(storage_writer_encodes_js_strings_as_utf16_code_units)
 
 TEST_CASE(storage_writer_encodes_ascii_strings_as_one_byte_per_code_unit)
 {
-    auto& vm = test_realm().vm();
     auto value = Utf16String::from_utf8("AB"sv);
     EXPECT(value.utf16_view().has_ascii_storage());
 
-    auto record = MUST(Web::HTML::structured_serialize_for_storage(JS::PrimitiveString::create(vm, value)));
+    auto record = MUST(structured_serialize_for_storage(test_settings(), "\"AB\""sv));
 
     Array<u8, 10> expected {
         'L',
@@ -186,49 +167,43 @@ TEST_CASE(storage_writer_encodes_ascii_strings_as_one_byte_per_code_unit)
     };
     EXPECT_EQ(record.data.span(), expected);
 
-    auto decoded = MUST(storage_deserialize(record)).as_string().utf16_string();
+    auto decoded = MUST(storage_deserialize(record)).as_string();
     EXPECT_EQ(decoded, value);
     EXPECT(decoded.utf16_view().has_ascii_storage());
 }
 
 TEST_CASE(storage_writer_encodes_the_string_length_as_a_leb128_varint)
 {
-    auto& vm = test_realm().vm();
-
     // Pin both sides of the folded-header LEB128 width boundary. The string header follows the 6-byte record header
     // and the value tag.
     {
         auto value = Utf16String::repeated('a', 63);
-        auto record = MUST(Web::HTML::structured_serialize_for_storage(JS::PrimitiveString::create(vm, value)));
+        auto record = MUST(structured_serialize_for_storage(test_settings(), "\"a\".repeat(63)"sv));
 
         Array<u8, 1> expected_framing { 0x7F };
         EXPECT_EQ(record.data.span().slice(7, expected_framing.size()), expected_framing);
 
-        EXPECT_EQ(MUST(storage_deserialize(record)).as_string().utf16_string(), value);
+        EXPECT_EQ(MUST(storage_deserialize(record)).as_string(), value);
     }
 
     {
         auto value = Utf16String::repeated('a', 64);
-        auto record = MUST(Web::HTML::structured_serialize_for_storage(JS::PrimitiveString::create(vm, value)));
+        auto record = MUST(structured_serialize_for_storage(test_settings(), "\"a\".repeat(64)"sv));
 
         Array<u8, 2> expected_framing { 0x81, 0x01 };
         EXPECT_EQ(record.data.span().slice(7, expected_framing.size()), expected_framing);
 
-        EXPECT_EQ(MUST(storage_deserialize(record)).as_string().utf16_string(), value);
+        EXPECT_EQ(MUST(storage_deserialize(record)).as_string(), value);
     }
 }
 
 TEST_CASE(empty_strings_round_trip)
 {
-    auto& realm = test_realm();
-    auto& vm = realm.vm();
-    auto value = JS::PrimitiveString::create(vm, Utf16String {});
+    auto ipc_clone = MUST(structured_deserialize(MUST(structured_serialize(test_settings(), "\"\""sv)), test_settings()));
+    EXPECT(ipc_clone.as_string().is_empty());
 
-    auto ipc_clone = MUST(Web::HTML::structured_deserialize(MUST(Web::HTML::structured_serialize(value)), realm));
-    EXPECT(ipc_clone.as_string().utf16_string().is_empty());
-
-    auto storage_clone = MUST(storage_deserialize(MUST(Web::HTML::structured_serialize_for_storage(value))));
-    EXPECT(storage_clone.as_string().utf16_string().is_empty());
+    auto storage_clone = MUST(storage_deserialize(MUST(structured_serialize_for_storage(test_settings(), "\"\""sv))));
+    EXPECT(storage_clone.as_string().is_empty());
 }
 
 TEST_CASE(record_wrappers_round_trip_through_ipc)
@@ -262,7 +237,7 @@ TEST_CASE(record_wrappers_round_trip_through_ipc)
 
 TEST_CASE(storage_serializable_object_is_framed_with_interface_then_version)
 {
-    (void)test_realm();
+    (void)test_settings();
     auto point = Web::Geometry::DOMPoint::create(1.0, 2.0, 3.0, 4.0);
 
     auto record = storage_serialize(point);
@@ -305,19 +280,8 @@ TEST_CASE(webassembly_module_encodes_to_frozen_ipc_bytes)
 {
     static constexpr auto module_bytes = to_array<u8>({ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
 
-    auto& realm = principal_test_realm();
-    auto& vm = realm.vm();
-    auto& settings = Web::Bindings::principal_host_defined_environment_settings_object(realm);
-    auto depth = vm.execution_context_stack().size();
-    vm.push_execution_context(settings.realm_execution_context());
-
-    auto bytes = JS::ArrayBuffer::create(realm, MUST(ByteBuffer::copy(module_bytes.span())));
-    auto& module_constructor = Web::Bindings::ensure_web_constructor<Web::Bindings::ModulePrototype>(realm, "WebAssembly.Module"_utf16_fly_string);
-    auto module = MUST(JS::construct(vm, module_constructor, bytes.ptr()));
-    auto record = MUST(Web::HTML::structured_serialize(JS::Value(module.ptr())));
-
-    while (vm.execution_context_stack().size() > depth)
-        vm.pop_execution_context();
+    auto& settings = principal_test_settings();
+    auto record = MUST(structured_serialize(settings, "new WebAssembly.Module(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]))"sv));
 
     Vector<u8> expected;
     expected.append(to_underlying(ValueTag::SerializableObject));
@@ -330,48 +294,47 @@ TEST_CASE(webassembly_module_encodes_to_frozen_ipc_bytes)
         append_little_endian_u64(expected, *agent_cluster_id);
     append_little_endian_u64(expected, 0);
     expected.append(0);
-    EXPECT_EQ(record.data.span(), expected.span());
+
+    // NB: The record ends with the id that agents of this process share the compiled module by. It depends on which
+    //     modules the process serialized before, but is never 0.
+    EXPECT_EQ(record.data.size(), expected.size() + sizeof(u64));
+    EXPECT_EQ(record.data.span().trim(expected.size()), expected.span());
+    u64 shared_module_id = 0;
+    for (size_t i = 0; i < sizeof(u64); ++i)
+        shared_module_id |= static_cast<u64>(record.data[expected.size() + i]) << (i * 8);
+    EXPECT_NE(shared_module_id, 0u);
 }
 
-TEST_CASE(realm_helpers_share_vm_initialization)
+TEST_CASE(test_windows_share_vm_initialization)
 {
-    auto& vm = test_realm().vm();
-    auto depth = vm.execution_context_stack().size();
+    auto& settings = test_settings();
 
-    auto principal = Web::Bindings::create_a_principal_javascript_realm();
-    EXPECT_EQ(&principal->vm(), &vm);
-
-    auto simple = Web::Bindings::create_a_simple_javascript_realm();
-    EXPECT_EQ(&simple->vm(), &vm);
-
-    // The simple realm hands its execution context to the stack, so it's freed once popped.
-    delete vm.pop_execution_context();
-    while (vm.execution_context_stack().size() > depth)
-        vm.pop_execution_context();
+    // A second window runs script in the same agent, in a realm of its own.
+    // NB: The window stays alive, as its realm execution context stays on the execution context stack.
+    static auto& principal = *new TestWindow { create_test_window() };
+    EXPECT(&principal.settings() != &settings);
+    auto name = "realmNameForTesting"_utf16_fly_string;
+    (void)Web::Bindings::evaluate_script_into_global_for_testing(settings, "\"first\""_utf16, name);
+    (void)Web::Bindings::evaluate_script_into_global_for_testing(principal.settings(), "\"second\""_utf16, name);
+    EXPECT_EQ(evaluate_for_testing(settings, "realmNameForTesting"sv).string, "first"_utf16);
+    EXPECT_EQ(evaluate_for_testing(principal.settings(), "realmNameForTesting"sv).string, "second"_utf16);
 }
 
 TEST_CASE(duplicate_typed_array_reference_resolves_back_to_the_view)
 {
     // A held view must resolve back to the view, not its earlier-serialized buffer.
-    auto& realm = test_realm();
-
-    auto view = MUST(JS::Uint8Array::create(realm, 4));
-    JS::Value view_value { view };
-    JS::Value elements[] { view_value, view_value };
-    auto array = JS::Array::create_from(realm, elements);
+    auto array = create_test_value("(view => [view, view])(new Uint8Array(4))"sv);
 
     auto decoded = MUST(storage_deserialize(storage_serialize(array)));
     EXPECT(decoded.is_object());
-    auto& decoded_array = as<JS::Array>(decoded.as_object());
+    EXPECT(decoded.boolean("v => Array.isArray(v)"sv));
 
-    auto first = MUST(decoded_array.get(0u));
-    auto second = MUST(decoded_array.get(1u));
-    EXPECT(first.is_object());
-    EXPECT(second.is_object());
+    EXPECT(decoded.boolean("v => typeof v[0] === \"object\" && v[0] !== null"sv));
+    EXPECT(decoded.boolean("v => typeof v[1] === \"object\" && v[1] !== null"sv));
 
-    EXPECT(is<JS::Uint8Array>(first.as_object()));
-    EXPECT(is<JS::Uint8Array>(second.as_object()));
-    EXPECT_EQ(&first.as_object(), &second.as_object());
+    EXPECT(decoded.boolean("v => v[0] instanceof Uint8Array"sv));
+    EXPECT(decoded.boolean("v => v[1] instanceof Uint8Array"sv));
+    EXPECT(decoded.boolean("v => v[0] === v[1]"sv));
 }
 
 // Changing a storage golden is a wire-layout change.
@@ -384,9 +347,15 @@ static void expect_storage_encoding(GC::Ref<T> object, Web::HTML::StorageSeriali
     EXPECT_EQ(record.data.span(), expected.data.span());
 }
 
+static void expect_storage_encoding(TestValue const& value, Web::HTML::StorageSerializationRecord const& expected)
+{
+    auto record = storage_serialize(value);
+    EXPECT_EQ(record.data.span(), expected.data.span());
+}
+
 TEST_CASE(geometry_serializables_encode_to_frozen_bytes)
 {
-    (void)test_realm();
+    (void)test_settings();
     {
         auto point = Web::Geometry::DOMPoint::create(1.5, -2.5, 3.5, -4.5);
         Vector<u8> body;
@@ -416,10 +385,10 @@ TEST_CASE(geometry_serializables_encode_to_frozen_bytes)
         for (double element : { 1.0, 0.0, 0.0, 1.0, 0.0, 0.0 })
             append_little_endian_double(body, element);
         auto record = serializable_storage_record("DOMMatrixReadOnly"sv, 1, body);
-        expect_storage_encoding(GC::Ref { MUST(storage_deserialize(record)).as_object() }, record);
+        expect_storage_encoding(MUST(storage_deserialize(record)), record);
 
-        auto mutable_matrix = Web::Geometry::DOMMatrix::create();
-        expect_storage_encoding(mutable_matrix, serializable_storage_record("DOMMatrix"sv, 1, body));
+        auto mutable_record = serializable_storage_record("DOMMatrix"sv, 1, body);
+        expect_storage_encoding(MUST(storage_deserialize(mutable_record)), mutable_record);
     }
 
     {
@@ -432,18 +401,16 @@ TEST_CASE(geometry_serializables_encode_to_frozen_bytes)
             frozen_serializable_value(body, "DOMPoint"sv, 1, point_body);
         }
         auto record = serializable_storage_record("DOMQuad"sv, 1, body);
-        expect_storage_encoding(GC::Ref { MUST(storage_deserialize(record)).as_object() }, record);
+        expect_storage_encoding(MUST(storage_deserialize(record)), record);
     }
 }
 
 TEST_CASE(image_serializables_encode_to_frozen_bytes)
 {
-    auto& realm = test_realm();
-
     {
-        auto image = MUST(Web::HTML::ImageData::create(realm, 1, 1));
-        auto image_wrapper = Web::Bindings::wrap(Web::Bindings::host_defined_wrapper_world(realm), realm, image);
-        auto pixels = GC::Ref { MUST(image_wrapper->get("data"_utf16_fly_string)).as_object() };
+        // NB: The global object of a principal realm has the interface objects.
+        auto image_wrapper = create_test_value(principal_test_settings(), "new ImageData(1, 1)"sv);
+        auto pixels = property_of(image_wrapper, "data"sv);
 
         // Build the data sub-value from the live typed array.
         auto data_body = serialized_object_body(pixels);
@@ -452,7 +419,7 @@ TEST_CASE(image_serializables_encode_to_frozen_bytes)
         append_storage_signed_leb128(body, 1); // width
         append_storage_signed_leb128(body, 1); // height
         append_storage_string(body, "srgb"sv);
-        expect_storage_encoding(image, serializable_storage_record("ImageData"sv, 1, body));
+        expect_storage_encoding(image_wrapper, serializable_storage_record("ImageData"sv, 1, body));
     }
 
     {
@@ -477,11 +444,6 @@ TEST_CASE(image_serializables_encode_to_frozen_bytes)
     }
 }
 
-static GC::Ref<JS::Object> wrap_image_bitmap(JS::Realm& realm, GC::Ref<Web::HTML::ImageBitmap> image_bitmap)
-{
-    return Web::Bindings::wrap(Web::Bindings::host_defined_wrapper_world(realm), realm, image_bitmap);
-}
-
 static GC::Ref<Web::HTML::ImageBitmap> create_image_bitmap(NonnullRefPtr<Gfx::Bitmap> bitmap)
 {
     return Web::HTML::ImageBitmap::create(move(bitmap));
@@ -491,24 +453,45 @@ static GC::Ref<Web::HTML::ImageBitmap> create_image_bitmap(NonnullRefPtr<Gfx::Bi
 static constexpr u8 message_port_transfer_type = 1;
 static constexpr u8 image_bitmap_transfer_type = 7;
 
-static GC::RootVector<JS::Value> deserialize_transferred_values(JS::Realm& realm, Web::HTML::SerializedTransferRecord& record)
+// StructuredDeserializeWithTransfer of the record in the realm, whose [[TransferredValues]] the global
+// "transferredForTesting" holds, and transferred_image_bitmap() reads. Returns how many there are.
+static size_t deserialize_transferred_values(Web::HTML::EnvironmentSettingsObject& settings, Web::HTML::SerializedTransferRecord& record)
 {
-    GC::RootVector<JS::Value> values;
-    for (auto& value : MUST(Web::HTML::structured_deserialize_with_transfer(record, realm)).transferred_values)
-        values.append(value.ptr());
-    return values;
+    return MUST(Web::Bindings::structured_deserialize_with_transfer_for_testing(settings, record, "transferredForTesting"_utf16_fly_string));
+}
+
+// The image bitmap that the transferred value at the index is.
+static Web::HTML::ImageBitmap& transferred_image_bitmap(Web::HTML::EnvironmentSettingsObject& settings, size_t index)
+{
+    auto result = Web::Bindings::evaluate_script_for_testing(settings, Utf16String::formatted("transferredForTesting[{}]", index));
+    VERIFY(result.type == Web::Bindings::ScriptResultForTesting::Type::Object && result.string == "[object ImageBitmap]"sv);
+    return static_cast<Web::HTML::ImageBitmap&>(*result.rust_interface_cell);
+}
+
+// Defines the global of the name, whose value is the wrapper of the image bitmap in the realm.
+static void define_image_bitmap_global(Web::HTML::EnvironmentSettingsObject& settings, Utf16FlyString const& name, GC::Ref<Web::HTML::ImageBitmap> image_bitmap)
+{
+    Web::Bindings::define_global_for_testing(settings, name, *image_bitmap);
+}
+
+// StructuredSerializeWithTransfer in the realm of what the source text completes with, with the transfer list of the
+// elements of the array that the other source text completes with.
+static Web::WebIDL::ExceptionOr<Web::HTML::SerializedTransferRecord> serialize_with_transfer(Web::HTML::EnvironmentSettingsObject& settings, Utf16String const& value_source, Utf16String const& transfer_source)
+{
+    return Web::Bindings::structured_serialize_with_transfer_for_testing(settings, value_source, transfer_source);
 }
 
 struct TransferredThroughIPC {
     size_t payload_size { 0 };
     size_t attachment_count { 0 };
-    GC::RootVector<JS::Value> transferred_values;
+    size_t transferred_value_count { 0 };
 };
 
-// Sends a transfer record through IPC encoding the way postMessage() does, and deserializes what arrives.
-static TransferredThroughIPC transfer_through_ipc(JS::Realm& realm, JS::Value value, ReadonlySpan<GC::Ref<JS::Object>> transfer)
+// Sends a transfer record through IPC encoding the way postMessage() does, and deserializes what arrives, see
+// deserialize_transferred_values().
+static TransferredThroughIPC transfer_through_ipc(Web::HTML::EnvironmentSettingsObject& settings, Utf16String const& value_source, Utf16String const& transfer_source)
 {
-    auto record = MUST(Web::HTML::structured_serialize_with_transfer(realm, value, transfer));
+    auto record = MUST(serialize_with_transfer(settings, value_source, transfer_source));
     IPC::MessageBuffer message;
     IPC::Encoder encoder { message };
     MUST(encoder.encode(record));
@@ -523,31 +506,28 @@ static TransferredThroughIPC transfer_through_ipc(JS::Realm& realm, JS::Value va
         attachments.enqueue(move(attachment));
     IPC::Decoder decoder { stream, attachments };
     auto received_record = MUST(decoder.decode<Web::HTML::SerializedTransferRecord>());
-    auto deserialized = MUST(Web::HTML::structured_deserialize_with_transfer(received_record, realm));
+    result.transferred_value_count = deserialize_transferred_values(settings, received_record);
     // The record can outlive its delivery, so it must not keep shared memory alive for the values.
     EXPECT(received_record.shared_buffers.is_empty());
-    for (auto& value : deserialized.transferred_values)
-        result.transferred_values.append(value.ptr());
     return result;
 }
 
 TEST_CASE(image_bitmap_transfer_keeps_pixels_out_of_the_message_payload)
 {
-    auto& realm = test_realm();
+    auto& settings = test_settings();
     auto bitmap = MUST(Gfx::Bitmap::create(Gfx::BitmapFormat::RGBA8888, Gfx::AlphaType::Unpremultiplied, { 1024, 768 }));
     bitmap->set_pixel(0, 0, Gfx::Color::Red);
     bitmap->set_pixel(1023, 767, Gfx::Color::Blue);
     auto source = create_image_bitmap(bitmap);
-    auto wrapper = wrap_image_bitmap(realm, source);
-    Array<GC::Ref<JS::Object>, 1> transfer { wrapper };
+    define_image_bitmap_global(settings, "bitmap"_utf16_fly_string, source);
 
-    auto result = transfer_through_ipc(realm, wrapper, transfer);
+    auto result = transfer_through_ipc(settings, "bitmap"_utf16, "[bitmap]"_utf16);
     EXPECT(source->is_detached());
     EXPECT_EQ(source->frame(), nullptr);
     EXPECT(result.payload_size < 4096);
     EXPECT_EQ(result.attachment_count, 1u);
 
-    auto& received = unwrap_wrappable<Web::HTML::ImageBitmap>(result.transferred_values[0]);
+    auto& received = transferred_image_bitmap(settings, 0);
     EXPECT_EQ(received.width(), 1024u);
     EXPECT_EQ(received.height(), 768u);
     EXPECT_EQ(received.frame()->format(), Gfx::BitmapFormat::RGBA8888);
@@ -560,22 +540,18 @@ TEST_CASE(image_bitmap_transfer_keeps_pixels_out_of_the_message_payload)
 
 TEST_CASE(any_number_of_transferred_image_bitmaps_share_one_attachment)
 {
-    auto& realm = test_realm();
+    auto& settings = test_settings();
     static constexpr size_t count = IPC::MAX_MESSAGE_FD_COUNT + 1;
-    GC::RootVector<GC::Ref<JS::Object>> transfer;
-    GC::RootVector<JS::Value> values;
+    (void)Web::Bindings::evaluate_script_for_testing(settings, "var values = [];"_utf16);
     auto shared_memory_of_every_source_frame = MUST(Core::AnonymousBuffer::create_with_size(count * sizeof(Gfx::RawPixel)));
     for (size_t i = 0; i < count; ++i) {
         shared_memory_of_every_source_frame.data<Gfx::RawPixel>()[i] = Gfx::Color(i % 256, i / 256, 0).value();
         auto frame = MUST(Gfx::DecodedImageFrame::create_over_shared_memory(shared_memory_of_every_source_frame, i * sizeof(Gfx::RawPixel), { 1, 1 }, Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied));
-        auto wrapper = wrap_image_bitmap(realm, Web::HTML::ImageBitmap::create(move(frame)));
-        transfer.append(wrapper);
-        values.append(wrapper);
+        define_image_bitmap_global(settings, "bitmap"_utf16_fly_string, Web::HTML::ImageBitmap::create(move(frame)));
+        (void)Web::Bindings::evaluate_script_for_testing(settings, "values.push(bitmap);"_utf16);
     }
-    auto buffer = MUST(JS::ArrayBuffer::create(realm, 1));
-    auto port = Web::HTML::MessagePort::create(realm);
-    transfer.append(buffer);
-    transfer.append(Web::Bindings::wrap(Web::Bindings::host_defined_wrapper_world(realm), realm, port));
+    auto port = Web::HTML::MessagePort::create(settings);
+    Web::Bindings::define_global_for_testing(settings, "port"_utf16_fly_string, *port);
 
 #if !defined(AK_OS_WINDOWS)
     // Receiving the batch must not retain one descriptor per bitmap, even with a small descriptor limit.
@@ -587,11 +563,11 @@ TEST_CASE(any_number_of_transferred_image_bitmaps_share_one_attachment)
     ScopeGuard restore_limit = [&] { VERIFY(setrlimit(RLIMIT_NOFILE, &original_limit) == 0); };
 #endif
 
-    auto result = transfer_through_ipc(realm, JS::Array::create_from(realm, values), transfer);
+    auto result = transfer_through_ipc(settings, "values"_utf16, "[...values, new ArrayBuffer(1), port]"_utf16);
     EXPECT_EQ(result.attachment_count, 1u);
-    EXPECT_EQ(result.transferred_values.size(), count + 2);
+    EXPECT_EQ(result.transferred_value_count, count + 2);
     for (size_t i = 0; i < count; ++i) {
-        auto& received = unwrap_wrappable<Web::HTML::ImageBitmap>(result.transferred_values[i]);
+        auto& received = transferred_image_bitmap(settings, i);
         EXPECT_EQ(received.frame()->bitmap_sharing_pixels()->get_pixel(0, 0), Gfx::Color(i % 256, i / 256, 0));
         received.close();
     }
@@ -599,14 +575,14 @@ TEST_CASE(any_number_of_transferred_image_bitmaps_share_one_attachment)
 
 TEST_CASE(image_bitmap_with_padded_rows_transfers_its_pixels)
 {
-    auto& realm = test_realm();
+    auto& settings = test_settings();
     Array<u32, 6> pixels { 0xffff0000, 0xff00ff00, 0, 0xff0000ff, 0xffffffff, 0 };
     auto bitmap = MUST(Gfx::Bitmap::create_wrapper(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, { 2, 2 }, 3 * sizeof(u32), pixels.data()));
-    auto wrapper = wrap_image_bitmap(realm, create_image_bitmap(bitmap));
-    Array<GC::Ref<JS::Object>, 1> transfer { wrapper };
+    define_image_bitmap_global(settings, "bitmap"_utf16_fly_string, create_image_bitmap(bitmap));
 
-    auto result = transfer_through_ipc(realm, wrapper, transfer);
-    auto& received = unwrap_wrappable<Web::HTML::ImageBitmap>(result.transferred_values[0]);
+    auto result = transfer_through_ipc(settings, "bitmap"_utf16, "[bitmap]"_utf16);
+    EXPECT_EQ(result.transferred_value_count, 1u);
+    auto& received = transferred_image_bitmap(settings, 0);
     EXPECT_EQ(received.frame()->bitmap_sharing_pixels()->get_pixel(0, 0), Gfx::Color::Red);
     EXPECT_EQ(received.frame()->bitmap_sharing_pixels()->get_pixel(1, 0), Gfx::Color::Green);
     EXPECT_EQ(received.frame()->bitmap_sharing_pixels()->get_pixel(0, 1), Gfx::Color::Blue);
@@ -630,28 +606,35 @@ static Web::HTML::SerializedTransferRecord decode_queued_message(IPC::Decoder& d
     }
 
     auto shared_buffers = MUST(decoder.decode<Vector<Core::AnonymousBuffer>>());
+    Vector<Core::ImmutableBytes> shared_blob_bytes;
+    for (auto count = MUST(decoder.decode_size()); count > 0; --count)
+        shared_blob_bytes.append(Core::ImmutableBytes::adopt(MUST(decoder.decode<ByteBuffer>())));
     auto shared_store_lifeline = MUST(decoder.decode<Web::HTML::SharedStoreLifeline>());
-    return { move(serialized), move(data_holders), move(shared_buffers), move(shared_store_lifeline) };
+    return { move(serialized), move(data_holders), move(shared_buffers), move(shared_blob_bytes), move(shared_store_lifeline) };
 }
 
 TEST_CASE(image_bitmaps_queued_on_a_transferred_message_port_keep_their_pixels)
 {
-    auto& realm = test_realm();
-    auto port = Web::HTML::MessagePort::create(realm);
+    auto& settings = test_settings();
+    auto port = Web::HTML::MessagePort::create(settings);
     static constexpr size_t count = IPC::MAX_MESSAGE_FD_COUNT + 1;
     auto bitmap = MUST(Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, { 1, 1 }));
     bitmap->set_pixel(0, 0, Gfx::Color::Blue);
-    GC::RootVector<JS::Value> values;
-    for (size_t i = 0; i < count; ++i)
-        values.append(wrap_image_bitmap(realm, create_image_bitmap(bitmap)));
-    auto port_wrapper = Web::Bindings::wrap(Web::Bindings::host_defined_wrapper_world(realm), realm, port);
-    auto post_message = MUST(port_wrapper->get(JS::PropertyKey { "postMessage"_utf16_fly_string }));
-    MUST(JS::call(realm.vm(), post_message.as_function(), port_wrapper, JS::Array::create_from(realm, values), JS::Array::create_from(realm, values)));
+    (void)Web::Bindings::evaluate_script_for_testing(settings, "var values = [];"_utf16);
+    for (size_t i = 0; i < count; ++i) {
+        define_image_bitmap_global(settings, "bitmap"_utf16_fly_string, create_image_bitmap(bitmap));
+        (void)Web::Bindings::evaluate_script_for_testing(settings, "values.push(bitmap);"_utf16);
+    }
+    Web::Bindings::define_global_for_testing(settings, "port"_utf16_fly_string, *port);
+    auto post_message = Web::Bindings::evaluate_script_for_testing(settings, "port.postMessage(values, values);"_utf16);
+    EXPECT(post_message.type != Web::Bindings::ScriptResultForTesting::Type::Throw);
     EXPECT_EQ(port->pending_outgoing_message_count(), 1u);
 
-    Array<GC::Ref<JS::Object>, 1> port_transfer { port_wrapper };
-    auto record = MUST(Web::HTML::structured_serialize_with_transfer(realm, port_wrapper, port_transfer));
-    EXPECT(Web::HTML::structured_serialize_with_transfer(realm, port_wrapper, port_transfer).is_error());
+    auto record = MUST(serialize_with_transfer(settings, "port"_utf16, "[port]"_utf16));
+    auto second_record = serialize_with_transfer(settings, "port"_utf16, "[port]"_utf16);
+    EXPECT(second_record.is_error());
+    if (second_record.is_error())
+        Web::WebIDL::discard_exception(second_record.exception());
     EXPECT_EQ(record.transfer_data_holders[0].buffer().attachments().size(), 1u);
 
     TransferDataHolderReader port_holder { record.transfer_data_holders[0] };
@@ -659,10 +642,10 @@ TEST_CASE(image_bitmaps_queued_on_a_transferred_message_port_keep_their_pixels)
     EXPECT_EQ(MUST(port_holder.decoder.decode_size()), 0u);
     EXPECT_EQ(MUST(port_holder.decoder.decode_size()), 1u);
     auto queued_message = decode_queued_message(port_holder.decoder);
-    auto received_values = deserialize_transferred_values(realm, queued_message);
-    EXPECT_EQ(received_values.size(), count);
-    for (auto value : received_values) {
-        auto& received = unwrap_wrappable<Web::HTML::ImageBitmap>(value);
+    auto received_value_count = deserialize_transferred_values(settings, queued_message);
+    EXPECT_EQ(received_value_count, count);
+    for (size_t i = 0; i < received_value_count; ++i) {
+        auto& received = transferred_image_bitmap(settings, i);
         EXPECT_EQ(received.frame()->bitmap_sharing_pixels()->get_pixel(0, 0), Gfx::Color::Blue);
         received.close();
     }
@@ -671,11 +654,10 @@ TEST_CASE(image_bitmaps_queued_on_a_transferred_message_port_keep_their_pixels)
 #if !defined(AK_OS_WINDOWS)
 TEST_CASE(image_bitmap_transfer_inlines_pixels_without_shared_memory)
 {
-    auto& realm = test_realm();
+    auto& settings = test_settings();
     auto bitmap = MUST(Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, { 1, 1 }));
     bitmap->set_pixel(0, 0, Gfx::Color::Green);
-    auto wrapper = wrap_image_bitmap(realm, create_image_bitmap(bitmap));
-    Array<GC::Ref<JS::Object>, 1> transfer { wrapper };
+    define_image_bitmap_global(settings, "bitmap"_utf16_fly_string, create_image_bitmap(bitmap));
 
     // Use up every descriptor, so that no shared memory can be created.
     rlimit original_limit {};
@@ -698,7 +680,7 @@ TEST_CASE(image_bitmap_transfer_inlines_pixels_without_shared_memory)
         descriptors.append(descriptor);
     }
     VERIFY(errno == EMFILE);
-    auto record = Web::HTML::structured_serialize_with_transfer(realm, wrapper, transfer);
+    auto record = serialize_with_transfer(settings, "bitmap"_utf16, "[bitmap]"_utf16);
     restore_guard.disarm();
     restore_descriptors_and_limit();
 
@@ -706,8 +688,8 @@ TEST_CASE(image_bitmap_transfer_inlines_pixels_without_shared_memory)
     auto& transfer_record = record.value();
     EXPECT(transfer_record.shared_buffers.is_empty());
     EXPECT(transfer_record.transfer_data_holders[0].buffer().attachments().is_empty());
-    auto received_values = deserialize_transferred_values(realm, transfer_record);
-    auto& received = unwrap_wrappable<Web::HTML::ImageBitmap>(received_values[0]);
+    EXPECT_EQ(deserialize_transferred_values(settings, transfer_record), 1u);
+    auto& received = transferred_image_bitmap(settings, 0);
     EXPECT_EQ(received.frame()->bitmap_sharing_pixels()->get_pixel(0, 0), Gfx::Color::Green);
     received.close();
 }
@@ -715,7 +697,7 @@ TEST_CASE(image_bitmap_transfer_inlines_pixels_without_shared_memory)
 
 TEST_CASE(image_bitmap_transfer_rejects_invalid_shared_pixels)
 {
-    (void)test_realm();
+    (void)test_settings();
     Vector<Core::AnonymousBuffer> shared_buffers;
     shared_buffers.append(MUST(Core::AnonymousBuffer::create_with_size(64)));
     auto receive = [&](Vector<Core::AnonymousBuffer> const* buffers, u32 buffer_index, u64 offset, Gfx::BitmapFormat format, int width) {
@@ -728,7 +710,7 @@ TEST_CASE(image_bitmap_transfer_rejects_invalid_shared_pixels)
         MUST(encoder.encode(width));
         MUST(encoder.encode(1));
         MUST(encoder.encode(format));
-        MUST(encoder.encode(Gfx::AlphaType::Premultiplied));
+        MUST(encoder.encode(static_cast<i32>(Gfx::AlphaType::Premultiplied)));
         MUST(encoder.encode(static_cast<u8>(0))); // sRGB
         return receive_transfer_data_holder(move(holder), buffers ? *buffers : Vector<Core::AnonymousBuffer> {});
     };
@@ -744,13 +726,12 @@ TEST_CASE(image_bitmap_transfer_rejects_invalid_shared_pixels)
 #if !defined(AK_OS_WINDOWS)
 TEST_CASE(image_bitmap_transfer_protects_against_backing_truncation)
 {
-    auto& realm = test_realm();
+    auto& settings = test_settings();
     auto bitmap = MUST(Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, { 16, 1 }));
     bitmap->set_pixel(0, 0, Gfx::Color::Red);
     auto source = create_image_bitmap(bitmap);
-    auto wrapper = wrap_image_bitmap(realm, source);
-    Array<GC::Ref<JS::Object>, 1> transfer { wrapper };
-    auto record = MUST(Web::HTML::structured_serialize_with_transfer(realm, wrapper, transfer));
+    define_image_bitmap_global(settings, "bitmap"_utf16_fly_string, source);
+    auto record = MUST(serialize_with_transfer(settings, "bitmap"_utf16, "[bitmap]"_utf16));
     EXPECT_EQ(record.shared_buffers.size(), 1u);
 #    if !defined(AK_OS_LINUX)
     // Use a resizable file to model a hostile sender rather than relying on platform shm resize behavior.
@@ -762,10 +743,18 @@ TEST_CASE(image_bitmap_transfer_protects_against_backing_truncation)
     record.shared_buffers[0].bytes().copy_to({ backing.data<u8>(), backing.size() });
     record.shared_buffers[0] = move(backing);
 #    endif
+#    if defined(AK_OS_MACOS)
+    // macOS refuses a regular file as an anonymous buffer.
+    auto deserialized = Web::Bindings::structured_deserialize_with_transfer_for_testing(settings, record, "transferredForTesting"_utf16_fly_string);
+    EXPECT(deserialized.is_error());
+    if (deserialized.is_error())
+        Web::WebIDL::discard_exception(deserialized.release_error());
+    return;
+#    endif
     auto buffer = record.shared_buffers[0];
     EXPECT_EQ(transfer_data_holder_bytes(record.transfer_data_holders[0].buffer())[0], image_bitmap_transfer_type);
-    auto received_values = deserialize_transferred_values(realm, record);
-    auto& receiver = unwrap_wrappable<Web::HTML::ImageBitmap>(received_values[0]);
+    EXPECT_EQ(deserialize_transferred_values(settings, record), 1u);
+    auto& receiver = transferred_image_bitmap(settings, 0);
 #    if defined(AK_OS_LINUX)
     auto const seals = fcntl(buffer.fd(), F_GET_SEALS);
     EXPECT(seals >= 0);
@@ -785,7 +774,7 @@ TEST_CASE(image_bitmap_transfer_protects_against_backing_truncation)
 #if defined(AK_OS_LINUX)
 TEST_CASE(image_bitmap_transfer_rejects_unsealed_backing)
 {
-    (void)test_realm();
+    (void)test_settings();
     // Even a correctly sized descriptor with sealing permanently disabled must be rejected.
     auto unsealable_fd = MUST(Core::System::anon_create(64, O_CLOEXEC, Core::System::AllowSealing::No));
     auto shared_buffer = MUST(Core::AnonymousBuffer::create_from_anon_fd(unsealable_fd, 64));
@@ -798,7 +787,7 @@ TEST_CASE(image_bitmap_transfer_rejects_unsealed_backing)
     MUST(encoder.encode(16));
     MUST(encoder.encode(1));
     MUST(encoder.encode(Gfx::BitmapFormat::BGRA8888));
-    MUST(encoder.encode(Gfx::AlphaType::Premultiplied));
+    MUST(encoder.encode(static_cast<i32>(Gfx::AlphaType::Premultiplied)));
     MUST(encoder.encode(static_cast<u8>(0))); // sRGB
     EXPECT(receive_transfer_data_holder(move(holder), { shared_buffer }).is_error());
     EXPECT_EQ(ftruncate(shared_buffer.fd(), 0), 0);
@@ -807,7 +796,7 @@ TEST_CASE(image_bitmap_transfer_rejects_unsealed_backing)
 
 TEST_CASE(image_bitmap_transfer_rejects_invalid_inline_pixels)
 {
-    (void)test_realm();
+    (void)test_settings();
     auto receive = [](Gfx::BitmapFormat format, size_t pitch, ReadonlyBytes pixels) {
         IPC::MessageBuffer holder;
         IPC::Encoder encoder { holder };
@@ -818,7 +807,7 @@ TEST_CASE(image_bitmap_transfer_rejects_invalid_inline_pixels)
         MUST(encoder.encode(1));
         MUST(encoder.encode(static_cast<u64>(pitch)));
         MUST(encoder.encode(format));
-        MUST(encoder.encode(Gfx::AlphaType::Premultiplied));
+        MUST(encoder.encode(static_cast<i32>(Gfx::AlphaType::Premultiplied)));
         MUST(encoder.encode(pixels));
         return receive_transfer_data_holder(move(holder));
     };
@@ -832,7 +821,7 @@ TEST_CASE(image_bitmap_transfer_rejects_invalid_inline_pixels)
 
 TEST_CASE(file_api_serializables_encode_to_frozen_bytes)
 {
-    (void)test_realm();
+    (void)test_settings();
     {
         auto blob = Web::FileAPI::Blob::create(MUST(ByteBuffer::copy("hello"sv.bytes())), "text/plain"_utf16);
         Vector<u8> body;
@@ -841,26 +830,27 @@ TEST_CASE(file_api_serializables_encode_to_frozen_bytes)
         expect_storage_encoding(blob, serializable_storage_record("Blob"sv, 1, body));
     }
 
-    auto file = Web::FileAPI::File::create("data"sv.bytes(), "f.txt"_utf16, {});
     {
+        // NB: The global object of a principal realm has the interface objects.
+        auto file = create_test_value(principal_test_settings(), "new File(['data'], 'f.txt', { lastModified: 1234 })"sv);
         Vector<u8> body;
         append_storage_string(body, ""sv); // default type
         append_storage_bytes(body, "data"sv.bytes());
         append_storage_string(body, "f.txt"sv);
-        append_storage_signed_leb128(body, file->last_modified());
+        append_storage_signed_leb128(body, 1234);
         expect_storage_encoding(file, serializable_storage_record("File"sv, 1, body));
     }
 
     {
         auto list = Web::FileAPI::FileList::create();
-        list->add_file(file);
+        list->add_file(Web::FileAPI::File::create("data"sv.bytes(), "f.txt"_utf16, {}, 1234));
         Vector<u8> body;
         append_storage_leb128(body, 1);
         Vector<u8> file_body;
         append_storage_string(file_body, ""sv);
         append_storage_bytes(file_body, "data"sv.bytes());
         append_storage_string(file_body, "f.txt"sv);
-        append_storage_signed_leb128(file_body, file->last_modified());
+        append_storage_signed_leb128(file_body, 1234);
         frozen_serializable_value(body, "File"sv, 1, file_body);
         expect_storage_encoding(list, serializable_storage_record("FileList"sv, 1, body));
     }
@@ -868,7 +858,7 @@ TEST_CASE(file_api_serializables_encode_to_frozen_bytes)
 
 TEST_CASE(webidl_serializables_encode_to_frozen_bytes)
 {
-    (void)test_realm();
+    (void)test_settings();
     {
         auto exception = Web::WebIDL::DOMException::create("AbortError"_utf16_fly_string, "stop"_utf16);
         Vector<u8> body;
@@ -878,7 +868,7 @@ TEST_CASE(webidl_serializables_encode_to_frozen_bytes)
     }
 
     {
-        auto error = Web::WebIDL::QuotaExceededError::create("over"_utf16);
+        auto error = create_test_value(test_settings(), "new QuotaExceededError(\"over\")"sv);
         Vector<u8> body;
         append_storage_string(body, "QuotaExceededError"sv);
         append_storage_string(body, "over"sv);
@@ -910,7 +900,7 @@ TEST_CASE(crypto_key_variants_encode_to_frozen_bytes)
 TEST_CASE(file_system_handles_encode_to_frozen_bytes)
 {
     for (auto const& golden : file_system_handle_goldens())
-        expect_storage_encoding(GC::Ref { MUST(principal_storage_deserialize(golden.record)).as_object() }, golden.record);
+        expect_storage_encoding(MUST(principal_storage_deserialize(golden.record)), golden.record);
 }
 
 TEST_CASE(serializable_encode_completeness)
@@ -960,139 +950,126 @@ TEST_CASE(serializable_payload_version_bumps_require_migration_support)
 }
 
 // The wrapper of a frame as it enters a script transform, with the payload and the fields of an RTP packet.
-static GC::Ref<JS::Object> rtc_encoded_audio_frame_of_packet(JS::Realm& realm, ReadonlyBytes payload)
+static TestValue rtc_encoded_audio_frame_of_packet(Web::HTML::EnvironmentSettingsObject& settings, ReadonlyBytes payload)
 {
-    return Web::WebRTC::RTCEncodedAudioFrame::create_from_encoded_frame(realm, Web::WebRTC::EncodedFrame { .payload = MUST(ByteBuffer::copy(payload)), .ssrc = 1, .payload_type = 2, .rtp_timestamp = 3, .sequence_number = 4, .video = {} });
+    auto name = next_test_value_name();
+    Web::Bindings::define_rtc_encoded_audio_frame_global_for_testing(settings, Utf16FlyString { name }, payload, 1, 2, 3, 4);
+    auto result = evaluate_for_testing(settings, name.to_byte_string());
+    return { &settings, move(name), move(result) };
 }
 
-// A copy of the frame, constructed as script constructs one, with the fields of its metadata that are named
+// A copy of the frame, constructed as script constructs one, with the fields of its metadata of the object literal
 // overridden.
-static GC::Ref<JS::Object> construct_rtc_encoded_audio_frame(JS::Realm& realm, GC::Ref<JS::Object> frame, Vector<Utf16FlyString> const& names, Vector<JS::Value> const& values)
+static TestValue construct_rtc_encoded_audio_frame(TestValue const& frame, StringView metadata_literal)
 {
-    auto metadata = JS::Object::create(realm, realm.intrinsics().object_prototype());
-    for (size_t i = 0; i < names.size(); ++i)
-        MUST(metadata->create_data_property_or_throw(names[i], values[i]));
-    auto options = JS::Object::create(realm, realm.intrinsics().object_prototype());
-    MUST(options->create_data_property_or_throw("metadata"_utf16_fly_string, metadata));
-    auto constructor = MUST(frame->get("constructor"_utf16_fly_string));
-    return MUST(JS::construct(realm.vm(), constructor.as_function(), frame, options));
-}
-
-static JS::Object& rtc_encoded_audio_frame_metadata(JS::VM& vm, JS::Value frame)
-{
-    auto get_metadata = MUST(frame.as_object().get("getMetadata"_utf16_fly_string));
-    return MUST(JS::call(vm, get_metadata, frame)).as_object();
+    return frame.derived(ByteString::formatted("frame => new frame.constructor(frame, {{ metadata: {} }})", metadata_literal));
 }
 
 TEST_CASE(rtc_encoded_audio_frame_serialization_preserves_metadata_and_buffer_identity)
 {
-    auto& realm = test_realm();
-    auto& vm = realm.vm();
+    auto& settings = test_settings();
     Array<u8, 4> payload { 0x12, 0x34, 0x56, 0x78 };
-    auto contributing_sources = MUST(JS::Array::create(realm, 0));
-    MUST(contributing_sources->create_data_property_or_throw(0, JS::Value(0)));
-    MUST(contributing_sources->create_data_property_or_throw(1, JS::Value(0xffffffffu)));
-    Vector<Utf16FlyString> names {
-        "synchronizationSource"_utf16_fly_string,
-        "payloadType"_utf16_fly_string,
-        "contributingSources"_utf16_fly_string,
-        "rtpTimestamp"_utf16_fly_string,
-        "receiveTime"_utf16_fly_string,
-        "captureTime"_utf16_fly_string,
-        "senderCaptureTimeOffset"_utf16_fly_string,
-        "mimeType"_utf16_fly_string,
-        "sequenceNumber"_utf16_fly_string,
-        "audioLevel"_utf16_fly_string,
+    // NB: Each value of the metadata, and how a test reads it back as a string.
+    Array<StringView, 10> names {
+        "synchronizationSource"sv,
+        "payloadType"sv,
+        "contributingSources"sv,
+        "rtpTimestamp"sv,
+        "receiveTime"sv,
+        "captureTime"sv,
+        "senderCaptureTimeOffset"sv,
+        "mimeType"sv,
+        "sequenceNumber"sv,
+        "audioLevel"sv,
     };
-    GC::RootVector<JS::Value> values {
-        JS::Value(0xfedcba98u),
-        JS::Value(111),
-        contributing_sources,
-        JS::Value(0x87654321u),
-        JS::Value(1234.5),
-        JS::Value(1200.25),
-        JS::Value(-34.25),
-        JS::PrimitiveString::create(vm, "audio/opus; test=🎵"_utf16),
-        JS::Value(-1234),
-        JS::Value(0.5),
+    Array<StringView, 10> values {
+        "0xfedcba98"sv,
+        "111"sv,
+        "[0, 0xffffffff]"sv,
+        "0x87654321"sv,
+        "1234.5"sv,
+        "1200.25"sv,
+        "-34.25"sv,
+        "\"audio/opus; test=\\u{1F3B5}\""sv,
+        "-1234"sv,
+        "0.5"sv,
     };
-    auto frame = construct_rtc_encoded_audio_frame(realm, rtc_encoded_audio_frame_of_packet(realm, payload), names, values);
-    auto data = MUST(frame->get("data"_utf16_fly_string));
+    StringBuilder metadata;
+    metadata.append('{');
+    for (size_t i = 0; i < names.size(); ++i)
+        metadata.appendff("{}: {}, ", names[i], values[i]);
+    metadata.append('}');
+    auto frame = construct_rtc_encoded_audio_frame(rtc_encoded_audio_frame_of_packet(settings, payload), metadata.string_view());
 
-    auto array = MUST(JS::Array::create(realm, 0));
-    MUST(array->create_data_property_or_throw(0, frame));
-    MUST(array->create_data_property_or_throw(1, data));
-    MUST(array->create_data_property_or_throw(2, frame));
+    auto array = frame.derived("frame => [frame, frame.data, frame]"sv);
+    auto record = MUST(structured_serialize(array));
+    auto clone = MUST(structured_deserialize(ipc_round_trip(record), settings));
+    EXPECT(clone.boolean(ByteString::formatted("v => v[0] !== {}[0]", array.name)));
+    EXPECT(clone.boolean(ByteString::formatted("v => v[0].data !== {}[1]", array.name)));
+    EXPECT(clone.boolean("v => v[0].data instanceof ArrayBuffer"sv));
+    EXPECT_EQ(clone.string("v => Array.from(new Uint8Array(v[0].data), byte => byte.toString(16)).join()"sv), "12,34,56,78"_utf16);
+    EXPECT(clone.boolean("v => v[0].data === v[1]"sv));
+    EXPECT(clone.boolean("v => v[0] === v[2]"sv));
 
-    auto record = MUST(Web::HTML::structured_serialize(array));
-    auto clone = MUST(Web::HTML::structured_deserialize(ipc_round_trip(record), realm));
-    auto cloned_frame = MUST(clone.as_object().get(0));
-    EXPECT(&cloned_frame.as_object() != frame.ptr());
-    auto cloned_data = MUST(cloned_frame.as_object().get("data"_utf16_fly_string));
-    EXPECT(&cloned_data.as_object() != &data.as_object());
-    auto cloned_payload = MUST(as<JS::ArrayBuffer>(cloned_data.as_object()).copy_to_byte_buffer());
-    EXPECT_EQ(cloned_payload.bytes(), payload.span());
-    EXPECT_EQ(cloned_data, MUST(clone.as_object().get(1)));
-    EXPECT_EQ(cloned_frame, MUST(clone.as_object().get(2)));
-
-    auto& cloned_metadata = rtc_encoded_audio_frame_metadata(vm, cloned_frame);
     for (size_t i = 0; i < names.size(); ++i) {
-        auto value = MUST(cloned_metadata.get(names[i]));
-        if (values[i].is_object()) {
-            EXPECT_EQ(MUST(value.as_object().get(0)), JS::Value(0));
-            EXPECT_EQ(MUST(value.as_object().get(1)), JS::Value(0xffffffffu));
+        if (names[i] == "contributingSources"sv) {
+            EXPECT(clone.boolean("v => v[0].getMetadata().contributingSources[0] === 0"sv));
+            EXPECT(clone.boolean("v => v[0].getMetadata().contributingSources[1] === 0xffffffff"sv));
         } else {
-            EXPECT(JS::same_value(value, values[i]));
+            EXPECT(clone.boolean(ByteString::formatted("v => Object.is(v[0].getMetadata().{}, {})", names[i], values[i])));
         }
     }
 }
 
 TEST_CASE(rtc_encoded_audio_frame_serialization_preserves_missing_and_empty_metadata)
 {
-    auto& realm = test_realm();
-    auto& vm = realm.vm();
+    auto& settings = test_settings();
     for (bool present : { false, true }) {
-        auto frame = rtc_encoded_audio_frame_of_packet(realm, {});
+        auto frame = rtc_encoded_audio_frame_of_packet(settings, {});
+        if (present)
+            frame = construct_rtc_encoded_audio_frame(frame, "{ contributingSources: [], mimeType: \"\", sequenceNumber: 0 }"sv);
+        auto record = MUST(structured_serialize(frame));
+        auto clone = MUST(structured_deserialize(record, settings));
+        auto cloned_metadata = clone.derived("frame => frame.getMetadata()"sv);
         if (present) {
-            frame = construct_rtc_encoded_audio_frame(realm, frame,
-                { "contributingSources"_utf16_fly_string, "mimeType"_utf16_fly_string, "sequenceNumber"_utf16_fly_string },
-                { MUST(JS::Array::create(realm, 0)), JS::PrimitiveString::create(vm, Utf16String {}), JS::Value(0) });
-        }
-        auto record = MUST(Web::HTML::structured_serialize(JS::Value(frame)));
-        auto clone = MUST(Web::HTML::structured_deserialize(record, realm));
-        auto& cloned_metadata = rtc_encoded_audio_frame_metadata(vm, clone);
-        auto contributing_sources = MUST(cloned_metadata.get("contributingSources"_utf16_fly_string));
-        if (present) {
-            EXPECT_EQ(MUST(JS::length_of_array_like(vm, contributing_sources.as_object())), 0u);
-            EXPECT(JS::same_value(MUST(cloned_metadata.get("mimeType"_utf16_fly_string)), JS::PrimitiveString::create(vm, Utf16String {})));
-            EXPECT_EQ(MUST(cloned_metadata.get("sequenceNumber"_utf16_fly_string)), JS::Value(0));
+            EXPECT_EQ(cloned_metadata.number("metadata => metadata.contributingSources.length"sv), 0);
+            EXPECT(cloned_metadata.boolean("metadata => Object.is(metadata.mimeType, \"\")"sv));
+            EXPECT(cloned_metadata.boolean("metadata => Object.is(metadata.sequenceNumber, 0)"sv));
         } else {
-            EXPECT(contributing_sources.is_undefined());
-            EXPECT(JS::same_value(MUST(cloned_metadata.get("mimeType"_utf16_fly_string)), JS::PrimitiveString::create(vm, "audio/opus"_utf16)));
-            EXPECT_EQ(MUST(cloned_metadata.get("sequenceNumber"_utf16_fly_string)), JS::Value(4));
+            EXPECT(cloned_metadata.boolean("metadata => metadata.contributingSources === undefined"sv));
+            EXPECT(cloned_metadata.boolean("metadata => Object.is(metadata.mimeType, \"audio/opus\")"sv));
+            EXPECT(cloned_metadata.boolean("metadata => Object.is(metadata.sequenceNumber, 4)"sv));
         }
-        EXPECT_EQ(MUST(cloned_metadata.get("synchronizationSource"_utf16_fly_string)), JS::Value(1));
-        EXPECT_EQ(MUST(cloned_metadata.get("payloadType"_utf16_fly_string)), JS::Value(2));
-        EXPECT_EQ(MUST(cloned_metadata.get("rtpTimestamp"_utf16_fly_string)), JS::Value(3));
-        EXPECT(MUST(cloned_metadata.get("receiveTime"_utf16_fly_string)).is_undefined());
-        EXPECT(MUST(cloned_metadata.get("captureTime"_utf16_fly_string)).is_undefined());
-        EXPECT(MUST(cloned_metadata.get("senderCaptureTimeOffset"_utf16_fly_string)).is_undefined());
-        EXPECT(MUST(cloned_metadata.get("audioLevel"_utf16_fly_string)).is_undefined());
-        auto cloned_data = MUST(clone.as_object().get("data"_utf16_fly_string));
-        EXPECT_EQ(as<JS::ArrayBuffer>(cloned_data.as_object()).byte_length(), 0u);
+        EXPECT(cloned_metadata.boolean("metadata => Object.is(metadata.synchronizationSource, 1)"sv));
+        EXPECT(cloned_metadata.boolean("metadata => Object.is(metadata.payloadType, 2)"sv));
+        EXPECT(cloned_metadata.boolean("metadata => Object.is(metadata.rtpTimestamp, 3)"sv));
+        EXPECT(cloned_metadata.boolean("metadata => metadata.receiveTime === undefined"sv));
+        EXPECT(cloned_metadata.boolean("metadata => metadata.captureTime === undefined"sv));
+        EXPECT(cloned_metadata.boolean("metadata => metadata.senderCaptureTimeOffset === undefined"sv));
+        EXPECT(cloned_metadata.boolean("metadata => metadata.audioLevel === undefined"sv));
+        EXPECT_EQ(clone.number("frame => frame.data.byteLength"sv), 0);
     }
 }
 
 TEST_CASE(rtc_encoded_audio_frame_cannot_be_serialized_for_storage)
 {
-    auto& realm = test_realm();
-    auto wrapper = rtc_encoded_audio_frame_of_packet(realm, {});
-    auto result = Web::WebIDL::throw_dom_exception_if_needed(realm.vm(), realm, [&] {
-        return Web::HTML::structured_serialize_for_storage(wrapper);
-    });
+    auto& settings = test_settings();
+    auto wrapper = rtc_encoded_audio_frame_of_packet(settings, {});
+    auto result = structured_serialize_for_storage(wrapper);
     EXPECT(result.is_error());
-    if (result.is_error()) {
-        auto& exception = unwrap_wrappable<Web::WebIDL::DOMException>(result.error_value());
-        EXPECT_EQ(exception.name(), "DataCloneError"_utf16);
-    }
+    if (result.is_error())
+        EXPECT_EQ(unwrap_wrappable<Web::WebIDL::DOMException>(result.error()).name(), "DataCloneError"_utf16);
+}
+
+// The records that processes without a JS VM use for undefined and null are those that StructuredSerializeForStorage
+// produces.
+TEST_CASE(undefined_and_null_storage_records_match_those_of_processes_without_a_vm)
+{
+    auto undefined_record = structured_serialize_for_storage(test_settings(), "undefined"sv);
+    EXPECT(!undefined_record.is_error());
+    EXPECT(Web::HTML::storage_serialization_record_for_undefined() == undefined_record.value());
+
+    auto null_record = structured_serialize_for_storage(test_settings(), "null"sv);
+    EXPECT(!null_record.is_error());
+    EXPECT(Web::HTML::storage_serialization_record_for_null() == null_record.value());
 }

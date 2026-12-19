@@ -41,18 +41,11 @@ public:
 
     // https://w3c.github.io/FileAPI/#slice-blob
     GC::Ref<Blob> slice_blob(Optional<i64> start, Optional<i64> end, Optional<Utf16String> content_type) const;
-
-    GC::Ref<Streams::ReadableStream> get_stream(JS::Realm&) const;
-
-    template<typename T>
-    bool fast_is() const
-    requires(IsSame<T, File>)
-    {
-        return is_file();
-    }
-
-private:
-    bool is_file() const;
 };
+
+// The immutable bytes of a Blob in a message, which Bindings/Rust/src/file_api/blob.rs holds through an owner. These
+// take an owner over from it and hand one over to it.
+WEB_API Core::ImmutableBytes take_shared_blob_bytes(void* owner);
+WEB_API void* hand_over_shared_blob_bytes(Core::ImmutableBytes);
 
 }

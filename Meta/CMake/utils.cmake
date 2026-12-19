@@ -22,23 +22,6 @@ function(ladybird_codesign_command output name)
     )
 endfunction()
 
-function(ladybird_testjs_test test_src sub_dir)
-    cmake_parse_arguments(PARSE_ARGV 2 LADYBIRD_TEST "NO_TEST" "CUSTOM_MAIN;NAME" "LIBS")
-    if ("${LADYBIRD_TEST_CUSTOM_MAIN}" STREQUAL "")
-        set(LADYBIRD_TEST_CUSTOM_MAIN "$<TARGET_OBJECTS:JavaScriptTestRunnerMain>")
-    endif()
-    list(APPEND LADYBIRD_TEST_LIBS LibJSStandalone LibCore LibFileSystem)
-    set(test_options)
-    if (LADYBIRD_TEST_NO_TEST)
-        list(APPEND test_options NO_TEST)
-    endif()
-    ladybird_test(${test_src} ${sub_dir}
-        ${test_options}
-        NAME "${LADYBIRD_TEST_NAME}"
-        CUSTOM_MAIN "${LADYBIRD_TEST_CUSTOM_MAIN}"
-        LIBS ${LADYBIRD_TEST_LIBS})
-endfunction()
-
 function(remove_path_if_version_changed version version_file cache_path)
     set(version_differs YES)
 
@@ -194,9 +177,7 @@ endfunction()
 function(download_file_multisource urls path)
     cmake_parse_arguments(DOWNLOAD "" "SHA256" "" ${ARGN})
 
-    if (NOT "${DOWNLOAD_SHA256}" STREQUAL "")
-        set(DOWNLOAD_SHA256 EXPECTED_HASH "SHA256=${DOWNLOAD_SHA256}")
-    endif()
+    string(TOLOWER "${DOWNLOAD_SHA256}" expected_sha256)
 
     if (NOT EXISTS "${path}")
         if (NOT ENABLE_NETWORK_DOWNLOADS)
@@ -211,9 +192,17 @@ function(download_file_multisource urls path)
             foreach(url ${urls})
                 message(STATUS "Downloading file ${file} from ${url} (attempt ${attempt}/${download_attempts})")
 
-                file(DOWNLOAD "${url}" "${tmp_path}" INACTIVITY_TIMEOUT 10 STATUS download_result ${DOWNLOAD_SHA256})
+                file(DOWNLOAD "${url}" "${tmp_path}" INACTIVITY_TIMEOUT 10 STATUS download_result)
                 list(GET download_result 0 status_code)
                 list(GET download_result 1 error_message)
+
+                if (status_code EQUAL 0 AND NOT "${expected_sha256}" STREQUAL "")
+                    file(SHA256 "${tmp_path}" actual_sha256)
+                    if (NOT actual_sha256 STREQUAL expected_sha256)
+                        set(status_code 1)
+                        set(error_message "SHA256 mismatch: expected ${expected_sha256}, got ${actual_sha256}")
+                    endif()
+                endif()
 
                 if (status_code EQUAL 0)
                     file(RENAME "${tmp_path}" "${path}")

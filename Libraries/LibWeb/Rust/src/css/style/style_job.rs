@@ -257,6 +257,11 @@ impl StyleJobAnswer {
     /// styles in `arena`, the layout arena the host installs the records into.
     pub(crate) fn note_host_styled_boxes(&mut self, arena: &crate::layout::LayoutNodeArena) {
         for row in &mut self.installation_for_host.effects {
+            // On the first style note_styled asks the host to install it in any box
+            // there is, so we need not check what kind of box that is here.
+            if !row.moves_from_a_record() {
+                continue;
+            }
             let slot = arena.bound_row(row.node());
             if !slot.is_invalid() && arena.box_is_styled_by_host(slot) {
                 row.effects |= super::bridge::MainEffects::HOST_BOX_FACTS;
@@ -308,13 +313,11 @@ impl StyleJobAnswer {
             "the render side installs a transaction once"
         );
         use super::bridge::MainEffects;
-        let below_first_styles = self.installation_for_host.take_first_styles_below_first_styles();
-        let mut below_first_styles = below_first_styles.into_iter().peekable();
-        for (index, row) in self.installation_for_host.effects.iter_mut().enumerate() {
+        for row in &mut self.installation_for_host.effects {
             let node = row.node();
             // The boxes of an element with no box are built with its children's, which have none to replace: the build
             // reaches them from the first of them to have a parent with a box, whatever they are marked with.
-            if let Some((_, parent)) = below_first_styles.next_if(|&(below, _)| below as usize == index)
+            if let Some(parent) = StyleNodeID::from_raw(row.first_style_parent)
                 && arena.bound_row(node).is_invalid()
                 && arena.bound_row(parent).is_invalid()
             {
@@ -327,11 +330,12 @@ impl StyleJobAnswer {
             }
             // The host installs the records in the boxes of the elements the render side left to it, and of those the
             // main thread held no style for.
-            let installed = styled
-                .elements
-                .binary_search_by_key(&node, |element| element.node)
-                .is_ok();
-            if !installed || !row.moves_from_a_record() {
+            if !row.moves_from_a_record()
+                || styled
+                    .elements
+                    .binary_search_by_key(&node, |element| element.node)
+                    .is_err()
+            {
                 row.effects |= MainEffects::HOST_BOX_FACTS;
             }
         }
@@ -387,17 +391,28 @@ impl StyleJob {
         engine.defer_atom_sweep(false);
         // The host reads the record each row replaces as well, as it compares a box's old style with its new one. Only a
         // live base record comes along: the host asks about a replaced overlay record itself.
-        let mut records: Vec<u64> = output
-            .answers()
-            .iter()
-            .flat_map(|row| {
-                let old = Some(row.old_style_record)
-                    .filter(|&old| engine.computed_group_sets.final_style_record_is_live(old));
-                [old, Some(row.new_style_record)]
-            })
-            .flatten()
-            .filter(|&record| record != 0)
-            .collect();
+        // A list often installs the same few records many times. Drop repeats
+        // before sorting. The low bits name the slot, but compare the whole
+        // identity and leave any collisions to the final deduplication.
+        let mut recent = [0; 64];
+        let mut records = Vec::new();
+        let mut note = |record: u64| {
+            let last = &mut recent[record as usize % 64];
+            if record != 0 && *last != record {
+                *last = record;
+                records.push(record);
+            }
+        };
+        for row in output.answers() {
+            if row.old_style_record != 0
+                && engine
+                    .computed_group_sets
+                    .final_style_record_is_live(row.old_style_record)
+            {
+                note(row.old_style_record);
+            }
+            note(row.new_style_record);
+        }
         records.sort_unstable();
         records.dedup();
         let records = records
@@ -409,10 +424,20 @@ impl StyleJob {
         let mut decided_transition_steps: Vec<_> = output
             .answers()
             .iter()
+            .filter(|row| row.owes_a_transition_step)
             .filter_map(|row| crate::css::transition::DecidedTransitionStep::of_row(&mut *engine, row))
             .collect();
-        decided_transition_steps.sort_unstable_by_key(crate::css::transition::DecidedTransitionStep::node);
         let mut installation_for_host = engine.take_installation();
+        // Before sorting the decisions for lookup, both lists are in the order of the style rows.
+        // Mark the corresponding effects so the host can collect independent samples in one pass.
+        let mut effects = installation_for_host.effects.iter_mut();
+        for step in &decided_transition_steps {
+            let Some(row) = effects.find(|row| row.node().raw() == step.node()) else {
+                break;
+            };
+            row.effects |= super::bridge::MainEffects::DECIDED_TRANSITION_STEP;
+        }
+        decided_transition_steps.sort_unstable_by_key(crate::css::transition::DecidedTransitionStep::node);
         // The render side knows what it publishes: the host swaps the installation's records in without echoing them.
         installation_for_host.note_held_by_the_host(engine);
         let installed_styles = engine.computed_group_sets.publish_installed_styles();
@@ -428,23 +453,27 @@ impl StyleJob {
             installed_styles,
         };
         if engine.process_style.verifies_reads {
-            verify_installed_styles(answer.installed_styles(), answer.rows());
+            verify_installed_styles(answer.installed_styles(), &engine.computed_group_sets, answer.rows());
         }
         answer
     }
 }
 
 /// Checks that `styles` install what `rows` do.
-fn verify_installed_styles(styles: &super::computed::InstalledStyles, rows: &[super::bridge::FfiStyleDelta]) {
+fn verify_installed_styles(
+    styles: &super::computed::InstalledStyles,
+    sets: &super::computed::ComputedGroupSets,
+    rows: &[super::bridge::FfiStyleDelta],
+) {
     for row in rows {
         let Some(node) = StyleNodeID::from_raw(row.style_node) else {
             continue;
         };
         let installed = match row.pseudo_kind {
-            u8::MAX => styles.element(node),
-            kind => styles.pseudo_element(node, kind),
+            u8::MAX => styles.element(node).map(|style| style.final_style_record()),
+            kind => sets.installed_pseudo_style_record(node, kind),
         };
-        let installed = installed.map_or(0, |style| style.final_style_record().raw());
+        let installed = installed.map_or(0, |record| record.raw());
         if installed != row.new_style_record {
             ak::warnln!(
                 "the installed styles hold record {installed} for node {} (pseudo-element {}), the row installs {}",

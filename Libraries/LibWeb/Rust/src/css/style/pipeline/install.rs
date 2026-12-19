@@ -12,7 +12,7 @@ use super::super::*;
 use super::install_scratch::InstallScratch;
 use super::live::Live;
 use super::main_effects::InstalledElementEffects;
-use super::records::Record;
+use super::records::{BoxlessPseudoReads, Record};
 use std::sync::Arc;
 
 /// Which style of an element a swap installs: the element's own, or that of its synthetic pseudo-element of
@@ -93,9 +93,6 @@ pub(crate) struct StyleInstallation {
     /// The records the elements and their pseudo-elements move away from, which their moves and effects read, pinned
     /// until the host ends the transaction.
     pub(crate) pinned_records: Vec<u64>,
-    /// The elements taking their first style whose parent, its layout tree parent as well, takes its first style in
-    /// this installation too, in the order of their effects, each with the index of those and that parent.
-    first_styles_below_first_styles: Vec<(u32, StyleNodeID)>,
     /// The descendants whose styles the effects of hidden elements clear, in the order of those effects, which name
     /// theirs. The host clears just these, rather than those its own tree has below each hidden element: a transaction
     /// that flew decided them from the tree as it was sealed, which the writes made beside it may have moved since.
@@ -138,7 +135,7 @@ impl StyleInstallation {
                     PseudoSlot(kind) => {
                         let target = super::PseudoElementTarget {
                             kind,
-                            highlight_name: StyleAtomID(swap.highlight_name),
+                            name: StyleAtomID(swap.highlight_name),
                         };
                         state.set_held_pseudo_style_record(node, target, swap.style_record());
                     }
@@ -149,17 +146,20 @@ impl StyleInstallation {
             |cleared: usize| u32::try_from(cleared).expect("an installation's cleared descendants fit their index");
         self.cleared_descendants.clear();
         let mut next_swap = 0;
+        // Only clearing a subtree depends on which swaps have taken place already.
+        // Apply the swaps between two such effects together.
         for effects in &mut self.effects {
+            if !effects
+                .effects
+                .intersects(bridge::MainEffects::CLEAR_HIDDEN_DESCENDANTS)
+            {
+                continue;
+            }
             let swaps_end = effects.swaps_end as usize;
             note_swaps(state, &self.swaps[next_swap..swaps_end.max(next_swap)]);
             next_swap = next_swap.max(swaps_end);
             effects.cleared_descendants_begin = index(self.cleared_descendants.len());
-            if effects
-                .effects
-                .intersects(bridge::MainEffects::CLEAR_HIDDEN_DESCENDANTS)
-            {
-                state.clear_hidden_descendants(effects.node(), &mut self.cleared_descendants);
-            }
+            state.clear_hidden_descendants(effects.node(), &mut self.cleared_descendants);
             effects.cleared_descendants_end = index(self.cleared_descendants.len());
         }
         note_swaps(state, &self.swaps[next_swap..]);
@@ -181,18 +181,6 @@ impl StyleInstallation {
         self.keep_effects_with_host_work();
     }
 
-    /// Notes that the element whose effects the installation noted last takes its first style below `parent`, which
-    /// takes its first style too.
-    fn note_first_style_below_first_style(&mut self, parent: StyleNodeID) {
-        let index = u32::try_from(self.effects.len() - 1).expect("an installation's effects fit their index");
-        self.first_styles_below_first_styles.push((index, parent));
-    }
-
-    /// Takes the elements `note_first_style_below_first_style` noted.
-    pub(crate) fn take_first_styles_below_first_styles(&mut self) -> Vec<(u32, StyleNodeID)> {
-        std::mem::take(&mut self.first_styles_below_first_styles)
-    }
-
     /// Keeps the effects of only the elements the main thread has anything to do for beside swapping in their styles.
     pub(crate) fn keep_effects_with_host_work(&mut self) {
         self.effects.retain(InstalledElementEffects::has_host_work);
@@ -207,6 +195,14 @@ impl StyleInstallation {
             "every element with a style to swap in has effects"
         );
     }
+}
+
+/// An element moving from a previous record, in installation order. Only those elements need a damage comparison.
+struct ElementMove<'a> {
+    index: usize,
+    old: computed::FinalStyleRecordID,
+    new: &'a Arc<Record>,
+    damage: u32,
 }
 
 impl RetainedState {
@@ -236,40 +232,50 @@ impl RetainedState {
         id
     }
 
-    /// What moving each of `elements` from the record assigned it to the one `live` holds for it damages, on the threads
-    /// of the pool where many move. Installing an element reads only its own records, which none of this changes.
-    fn element_move_damages(&self, live: &Live, elements: &[StyleNodeID]) -> Vec<u32> {
+    /// Collect the elements that already have a record and compute the damage of their moves. Installing an
+    /// element reads only its own previous assignment. None of the installations before it changes that assignment.
+    fn element_moves<'a>(
+        &self,
+        live: &'a Live,
+        elements: &[(StyleNodeID, Option<StyleNodeID>)],
+    ) -> Vec<ElementMove<'a>> {
         const ELEMENTS_PER_TASK: usize = 64;
-        let moves = |&(index, new): &(usize, &Arc<Record>)| {
-            let node = elements[index];
-            let old = self.computed_group_sets.assigned_style_record(node);
-            old.map_or(0, |old| self.element_record_damage_to(node, old.raw(), new))
-        };
-        // NB: An element's first style moves from nothing, which is every element of a page arriving.
-        let moving: Vec<(usize, &Arc<Record>)> = elements
+        let mut moving: Vec<_> = elements
             .iter()
             .enumerate()
-            .filter(|&(_, &node)| self.computed_group_sets.assigned_style_record(node).is_some())
-            .filter_map(|(index, &node)| Some((index, live.demanded_record(node)?)))
-            .collect();
-        let pool = self.style_layout_pool.as_ref().and_then(|pool| pool.started());
-        let answers: Vec<u32> = match pool.as_deref() {
-            Some(pool) if moving.len() > ELEMENTS_PER_TASK => {
-                use rayon::prelude::*;
-                pool.install(|| {
-                    moving
-                        .par_chunks(ELEMENTS_PER_TASK)
-                        .flat_map_iter(|chunk| chunk.iter().map(moves))
-                        .collect()
+            .filter_map(|(index, &(node, _))| {
+                Some(ElementMove {
+                    index,
+                    old: self.computed_group_sets.assigned_style_record(node)?,
+                    new: live.demanded_record(node)?,
+                    damage: 0,
                 })
+            })
+            .collect();
+        // Restyling a list often moves many elements between the same two records. Compare each pair
+        // once per task, keeping elements whose boxes react differently to the same change apart.
+        let compare = |chunk: &mut [ElementMove<'_>]| {
+            #[expect(
+                clippy::mutable_key_type,
+                reason = "only the address of the new record enters the key"
+            )]
+            let mut damages = HashMap::default();
+            for entry in chunk {
+                let facts = self.element_damage_facts(elements[entry.index].0, false);
+                entry.damage = *damages
+                    .entry(PointerKey::new(entry.new, (entry.old, facts)))
+                    .or_insert_with(|| self.element_record_damage_to(facts, entry.old, entry.new));
             }
-            _ => moving.iter().map(moves).collect(),
         };
-        let mut damages = vec![0; elements.len()];
-        for (&(index, _), answer) in moving.iter().zip(answers) {
-            damages[index] = answer;
+        if moving.len() > ELEMENTS_PER_TASK
+            && let Some(pool) = self.style_layout_pool.as_ref().and_then(|pool| pool.started())
+        {
+            use rayon::prelude::*;
+            pool.install(|| moving.par_chunks_mut(ELEMENTS_PER_TASK).for_each(compare));
+        } else {
+            moving.chunks_mut(ELEMENTS_PER_TASK).for_each(compare);
         }
-        damages
+        moving
     }
 
     /// The rows installing the records `live` holds for the elements of `changed`, in tree order,
@@ -292,38 +298,52 @@ impl RetainedState {
         scratch.start(&self.projection);
         scratch.order(&self.projection, root, changed);
         let ordered = std::mem::take(&mut scratch.ordered);
-        let element_damages = self.element_move_damages(live, &ordered);
+        let mut moves = self.element_moves(live, &ordered).into_iter().peekable();
         let mut rows = Vec::with_capacity(ordered.len());
-        for (index, (&node, &element_damage)) in ordered.iter().zip(&element_damages).enumerate() {
+        let mut recent_effects = [(0, bridge::MainEffects::NONE); 32];
+        for (index, &(node, parent)) in ordered.iter().enumerate() {
             if let Some(ahead) = ordered
                 .get(index + super::records::RECORDS_AHEAD)
-                .and_then(|&ahead| live.demanded_record(ahead))
+                .and_then(|&(ahead, _)| live.demanded_record(ahead))
             {
                 ahead.prefetch();
             }
-            let Some(record) = live.demanded_record(node) else {
+            let Some(slot) = live.demanded_slot(node) else {
+                continue;
+            };
+            let Some(record) = slot.record() else {
                 continue;
             };
             let first_swap = installation.swaps.len();
             let records = &self.computed_group_sets;
-            let old_record = records
-                .assigned_style_record(node)
-                .unwrap_or(computed::FinalStyleRecordID::NONE);
+            let (old_record, element_damage) = moves
+                .next_if(|entry| entry.index == index)
+                .map_or((computed::FinalStyleRecordID::NONE, 0), |entry| {
+                    (entry.old, entry.damage)
+                });
+            debug_assert_eq!(
+                old_record,
+                records
+                    .assigned_style_record(node)
+                    .unwrap_or(computed::FinalStyleRecordID::NONE)
+            );
             let old = old_record.raw();
-            // The record of the parent an element inherits from is installed before its own.
-            let parent = self.projection.inheritance_parent(node);
+            // The parent is installed first. Its animation overlay shares the base record's environment.
+            debug_assert_eq!(parent, self.projection.inheritance_parent(node));
             let parent_environment = parent
-                .and_then(|parent| records.assigned_style_record(parent))
-                .and_then(|record| records.style_record_custom_property_environment(record.raw()))
+                .and_then(|parent| records.custom_property_environment_identity(parent))
                 .unwrap_or(0);
-            let parent_record = parent
+            // Only a store of the element's own needs comparison with the one its parent hands down.
+            let parent_record = record
+                .custom_properties()
+                .and(parent)
                 .and_then(|parent| live.demanded_record(parent))
                 .map(|record| &**record);
             let environment =
                 self.record_environment(node, record, parent_record, parent_environment, &mut scratch.minted);
             let computed_record = record;
             let record: &Arc<Record> = &self.record_in_environment(record, environment);
-            let pseudo_element_records = live.demanded_pseudo_element_records(node);
+            let pseudo_element_records = slot.pseudo_element_records();
             assert_eq!(
                 record.pseudo_element_styles(),
                 super::records::PseudoElementStyles::of(pseudo_element_records),
@@ -332,24 +352,17 @@ impl RetainedState {
             // The host clears the styles of the descendants of a display:none element, so an element
             // below one may hold no style on the main thread, as may one below an element that left
             // display:none in an earlier transaction of the style update.
-            let below_display_none = !self.held_style_records.contains(node)
-                || parent.is_some_and(|parent| self.hidden_before(parent, scratch));
+            let has_held_style = self.held_style_records.contains(node);
+            let below_display_none =
+                !has_held_style || parent.is_some_and(|parent| self.hidden_before(parent, scratch));
             scratch.note_hidden_before(node, below_display_none || self.record_is_display_none(old));
             let new_record = self.install_record(record, &mut scratch.installed);
-            // NB: Where the element installs a copy of the record, as in another custom property environment, the element
-            //     keeps what it installed, and its own goes: the composition of its animations lies over what it holds.
-            if let Some(installed) = self.computed_group_sets.installed_record(new_record)
-                && !Arc::ptr_eq(installed, computed_record)
-            {
-                scratch
-                    .adopted
-                    .push((node, Arc::as_ptr(computed_record) as usize, installed.clone()));
-            }
             // NB: Installing the record lets go of the element's animation overlay, which the host
             //     composes again over it. Where the overlay lies over this very record, the pass
             //     computed the element's children and pseudo-elements from the overlay, not from
             //     the record: what the host's composition moves is told from the overlay.
-            if self.computed_group_sets.composition_over_record(node, record).is_some()
+            if old_record.is_animation_overlay()
+                && self.computed_group_sets.composition_over_record(node, record).is_some()
                 && let Some(held) = self.hold_composition(node)
             {
                 scratch.released_compositions.push((node, held));
@@ -363,24 +376,50 @@ impl RetainedState {
             }
             // The installation is final: the main thread installs what the render side did, and nothing takes
             // it back.
-            self.assign_element_record(node, record, new_record);
+            let host_facts = self.projection.host_facts(node);
+            // A copy in another environment or fork replaces the computed record. The
+            // element composes its animations over the record it actually installed.
+            let adopted = self
+                .computed_group_sets
+                .assign_installed_record_and_read(node, new_record, |installed| {
+                    (!Arc::ptr_eq(installed, computed_record)).then(|| installed.clone())
+                });
+            let installed = adopted.as_ref().unwrap_or(computed_record);
+            self.note_element_record(node, record, new_record, host_facts.adjustment_facts);
+            let reads = slot.boxless_pseudo_read_flags();
+            let boxless_reads = |mask| reads & mask != 0;
+            if boxless_reads(BoxlessPseudoReads::HOST_EFFECTS) {
+                let width = boxless_reads(BoxlessPseudoReads::CONTAINER_WIDTH);
+                let height = boxless_reads(BoxlessPseudoReads::CONTAINER_HEIGHT);
+                self.note_length_reads_for_host(
+                    node,
+                    (width, height),
+                    true,
+                    boxless_reads(BoxlessPseudoReads::VIEWPORT),
+                );
+            }
             // What the container conditions of the rules it and its pseudo-elements matched read
             // of the containers above it is the host's to record, which restyles it when they move.
-            if let Some(reads) = live.demanded_container_reads(node) {
+            if let Some(reads) = slot.container_reads() {
                 self.note_container_effects_for_host(node, reads);
             }
             let new = new_record.raw();
             // The main thread swaps in the record where it holds another one, or none, as below an element that was
             // display:none.
-            let main_holds_new = self.held_style_record(node) == Some(new) && !self.cleared_by_ancestor(node, scratch);
+            let main_holds_new =
+                has_held_style && self.held_style_record(node) == Some(new) && !self.cleared_by_ancestor(node, scratch);
             if !main_holds_new {
-                installation.swaps.push(StyleSwap::new(
-                    self,
-                    node,
-                    PseudoSlot::ELEMENT,
-                    StyleAtomID::NONE,
-                    new_record,
-                ));
+                // The element assignment holds this record until the host takes the swap.
+                debug_assert_eq!(
+                    self.computed_group_sets.host_record(new).map(Arc::as_ptr),
+                    Some(Arc::as_ptr(installed))
+                );
+                installation.swaps.push(StyleSwap {
+                    style_node: node.raw(),
+                    slot: PseudoSlot::ELEMENT,
+                    highlight_name: StyleAtomID::NONE.0,
+                    record: Arc::as_ptr(installed),
+                });
             }
             let record_damage = match old != 0 && old != new {
                 true => element_damage | bridge::FfiStyleInvalidationField::EngineComputed as u32,
@@ -399,7 +438,7 @@ impl RetainedState {
             let composed_by_the_host = owes_an_animation_plan
                 || owes_a_transition_step
                 || old_record.is_animation_overlay()
-                || self.projection.adjustment_facts(node) & bridge::element_adjustment_fact::HAS_ANIMATIONS != 0;
+                || host_facts.adjustment_facts & bridge::element_adjustment_fact::HAS_ANIMATIONS != 0;
             let mut pseudo_elements = super::main_effects::PseudoElementFacts::default();
             rows.push(PublishedStyleDeltaRecord {
                 style_node: node.raw(),
@@ -416,215 +455,235 @@ impl RetainedState {
             });
             // The pseudo-elements follow their element, the ones that no longer generate a box
             // with no record.
-            let main_holds_pseudo = |state: &Self, target: super::PseudoElementTarget| {
-                state
-                    .held_pseudo_style_records
-                    .get(&node)
-                    .and_then(|held| held.iter().find(|&&(held_target, _)| held_target == target))
-                    .map_or(0, |&(_, record)| record)
-            };
-            for kind in super::PSEUDO_ELEMENT_KINDS {
-                let old_pseudo_record = self
-                    .computed_group_sets
-                    .pseudo_style_record(node, kind)
-                    .unwrap_or(computed::FinalStyleRecordID::NONE);
-                let old_pseudo = old_pseudo_record.raw();
-                let new_pseudo_record = match pseudo_element_records
-                    .iter()
-                    .find(|(held, _)| *held == super::PseudoElementTarget::of_kind(kind))
-                {
-                    Some((_, pseudo_record)) => {
-                        // A pseudo-element's containers are its originating element's.
-                        self.note_container_unit_reads(node, pseudo_record, true);
-                        let pseudo_environment = self.pseudo_element_environment(
-                            node,
-                            pseudo_record,
-                            record,
-                            environment,
-                            &mut scratch.minted,
-                        );
-                        let pseudo_record: &Arc<Record> =
-                            &self.record_in_environment(pseudo_record, pseudo_environment);
-                        let new_pseudo_record = self.install_record(pseudo_record, &mut scratch.installed);
-                        // The pseudo-element's move reads the record it moves from, which the assignment lets go
-                        // of, as the element's does.
-                        if old_pseudo != 0 && old_pseudo != new_pseudo_record.raw() {
-                            self.computed_group_sets.pin_style_record(old_pseudo);
-                            installation.pinned_records.push(old_pseudo);
-                        }
-                        self.computed_group_sets
-                            .assign_installed_pseudo_record(node, kind, new_pseudo_record);
-                        new_pseudo_record
-                    }
-                    // The main thread may hold a record a read demanded for a pseudo-element that generates no
-                    // box, which goes as the element's styles move.
-                    None if old_pseudo == 0
-                        && main_holds_pseudo(self, super::PseudoElementTarget::of_kind(kind)) == 0 =>
-                    {
+            // A style read may have left the host holding a pseudo-element that generates no box.
+            // Check all three sources before skipping the per-kind lookups.
+            let had_pseudo_elements = !self.computed_group_sets.has_no_pseudo_rows(node)
+                || self.held_pseudo_style_records.contains_key(&node);
+            if !pseudo_element_records.is_empty() || had_pseudo_elements {
+                let main_holds_pseudo = |state: &Self, target: super::PseudoElementTarget| {
+                    state
+                        .held_pseudo_style_records
+                        .get(&node)
+                        .and_then(|held| held.iter().find(|&&(held_target, _)| held_target == target))
+                        .map_or(0, |&(_, record)| record)
+                };
+                // On the first installation only the incoming kinds can have work. A later
+                // installation must also handle old or host-held styles that went away.
+                let incoming = record.pseudo_element_styles().bits();
+                for kind in super::PSEUDO_ELEMENT_KINDS {
+                    if !had_pseudo_elements && incoming & (1 << kind) == 0 {
                         continue;
                     }
-                    None => computed::FinalStyleRecordID::NONE,
-                };
-                let new_pseudo = new_pseudo_record.raw();
-                let main_holds_new_pseudo =
-                    main_holds_pseudo(self, super::PseudoElementTarget::of_kind(kind)) == new_pseudo;
-                if !main_holds_new_pseudo {
-                    installation.swaps.push(StyleSwap::new(
-                        self,
-                        node,
-                        PseudoSlot::pseudo_element(kind),
-                        StyleAtomID::NONE,
-                        new_pseudo_record,
-                    ));
-                }
-                if old_pseudo == new_pseudo {
-                    // A pseudo-element whose record stays plans the animations it names again where
-                    // their `@keyframes` may have moved, as for a first record.
-                    if plan_owed && main_holds_new_pseudo && new_pseudo != 0 {
-                        self.note_pseudo_element_composition(
-                            &mut pseudo_elements,
-                            node,
-                            kind,
-                            computed::FinalStyleRecordID::NONE,
-                            new_pseudo_record,
-                        );
-                    }
-                    // The main thread cleared the style of a pseudo-element whose record stays, as below an element
-                    // that was display:none: it takes the record again, with what it installs beside it, and the
-                    // animations it names start as for a first record.
+                    let old_pseudo_record = self
+                        .computed_group_sets
+                        .pseudo_style_record(node, kind)
+                        .unwrap_or(computed::FinalStyleRecordID::NONE);
+                    let old_pseudo = old_pseudo_record.raw();
+                    let new_pseudo_record = match pseudo_element_records
+                        .iter()
+                        .find(|(held, _)| *held == super::PseudoElementTarget::of_kind(kind))
+                    {
+                        Some((_, pseudo_record)) => {
+                            // A pseudo-element's containers are its originating element's.
+                            self.note_container_unit_reads(node, pseudo_record, true);
+                            let pseudo_environment = self.pseudo_element_environment(
+                                node,
+                                pseudo_record,
+                                record,
+                                environment,
+                                &mut scratch.minted,
+                            );
+                            let pseudo_record: &Arc<Record> =
+                                &self.record_in_environment(pseudo_record, pseudo_environment);
+                            let new_pseudo_record = self.install_record(pseudo_record, &mut scratch.installed);
+                            // The pseudo-element's move reads the record it moves from, which the assignment lets go
+                            // of, as the element's does.
+                            if old_pseudo != 0 && old_pseudo != new_pseudo_record.raw() {
+                                self.computed_group_sets.pin_style_record(old_pseudo);
+                                installation.pinned_records.push(old_pseudo);
+                            }
+                            self.computed_group_sets
+                                .assign_installed_pseudo_record(node, kind, new_pseudo_record);
+                            new_pseudo_record
+                        }
+                        // The main thread may hold a record a read demanded for a pseudo-element that generates no
+                        // box, which goes as the element's styles move.
+                        None if old_pseudo == 0
+                            && main_holds_pseudo(self, super::PseudoElementTarget::of_kind(kind)) == 0 =>
+                        {
+                            continue;
+                        }
+                        None => computed::FinalStyleRecordID::NONE,
+                    };
+                    let new_pseudo = new_pseudo_record.raw();
+                    let main_holds_new_pseudo =
+                        main_holds_pseudo(self, super::PseudoElementTarget::of_kind(kind)) == new_pseudo;
                     if !main_holds_new_pseudo {
-                        self.note_pseudo_element_reinstall(&mut pseudo_elements, new_pseudo);
-                        if new_pseudo != 0 {
+                        installation.swaps.push(StyleSwap::new(
+                            self,
+                            node,
+                            PseudoSlot::pseudo_element(kind),
+                            StyleAtomID::NONE,
+                            new_pseudo_record,
+                        ));
+                    }
+                    if old_pseudo == new_pseudo {
+                        // A pseudo-element whose record stays plans the animations it names again where
+                        // their `@keyframes` may have moved, as for a first record.
+                        if main_holds_new_pseudo
+                            && new_pseudo != 0
+                            && (plan_owed || self.rechecks_starting_style(node, kind, new_pseudo_record))
+                        {
                             self.note_pseudo_element_composition(
                                 &mut pseudo_elements,
                                 node,
                                 kind,
-                                computed::FinalStyleRecordID::NONE,
+                                if plan_owed {
+                                    computed::FinalStyleRecordID::NONE
+                                } else {
+                                    old_pseudo_record
+                                },
                                 new_pseudo_record,
                             );
                         }
+                        // The main thread cleared the style of a pseudo-element whose record stays, as below an element
+                        // that was display:none: it takes the record again, with what it installs beside it, and the
+                        // animations it names start as for a first record.
+                        if !main_holds_new_pseudo {
+                            self.note_pseudo_element_reinstall(&mut pseudo_elements, new_pseudo);
+                            if new_pseudo != 0 {
+                                self.note_pseudo_element_composition(
+                                    &mut pseudo_elements,
+                                    node,
+                                    kind,
+                                    computed::FinalStyleRecordID::NONE,
+                                    new_pseudo_record,
+                                );
+                            }
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                let record_damage = self.pseudo_element_record_damage(node, kind, old_pseudo, new_pseudo, new, false)
-                    | bridge::FfiStyleInvalidationField::EngineComputed as u32;
-                // Below an element that was display:none, the main thread holds no record the pseudo-element moves
-                // from.
-                let composition = match new_pseudo {
-                    0 => Default::default(),
-                    _ => self.note_pseudo_element_composition(
+                    let record_damage = self
+                        .pseudo_element_record_damage(node, kind, old_pseudo, new_pseudo, new, false)
+                        | bridge::FfiStyleInvalidationField::EngineComputed as u32;
+                    // Below an element that was display:none, the main thread holds no record the pseudo-element moves
+                    // from.
+                    let composition = match new_pseudo {
+                        0 => Default::default(),
+                        _ => self.note_pseudo_element_composition(
+                            &mut pseudo_elements,
+                            node,
+                            kind,
+                            match below_display_none {
+                                true => computed::FinalStyleRecordID::NONE,
+                                false => old_pseudo_record,
+                            },
+                            new_pseudo_record,
+                        ),
+                    };
+                    self.note_pseudo_element_move(
                         &mut pseudo_elements,
                         node,
                         kind,
-                        match below_display_none {
-                            true => computed::FinalStyleRecordID::NONE,
-                            false => old_pseudo_record,
-                        },
-                        new_pseudo_record,
-                    ),
-                };
-                self.note_pseudo_element_move(
-                    &mut pseudo_elements,
-                    node,
-                    kind,
-                    (old_pseudo, new_pseudo, new),
-                    record_damage,
-                    below_display_none,
-                );
-                // A pseudo-element that no longer generates a box goes now; the main thread holds the record it
-                // had until it clears the pseudo-element's style.
-                if new_pseudo_record == computed::FinalStyleRecordID::NONE {
-                    self.remove_computed_pseudo(node, kind);
-                }
-                rows.push(PublishedStyleDeltaRecord {
-                    style_node: node.raw(),
-                    old_style_record: old_pseudo,
-                    new_style_record: new_pseudo,
-                    reaction: input_types::STYLE_REACTION_PUBLISHED_STYLE,
-                    inherited_style_groups: 0,
-                    pseudo_kind: kind,
-                    explicitly_inherited_groups: 0,
-                    record_damage,
-                    owes_an_animation_plan: composition.owes_an_animation_plan,
-                    owes_a_transition_step: composition.owes_a_transition_step,
-                    composed_by_the_host: composition.composed_by_the_host,
-                });
-            }
-            let custom_highlights = self
-                .computed_group_sets
-                .custom_highlight_records(node)
-                .map(|(name, _)| super::PseudoElementTarget::custom_highlight(name))
-                .chain(
-                    pseudo_element_records
-                        .iter()
-                        .map(|&(target, _)| target)
-                        .filter(|target| target.is_custom_highlight()),
-                )
-                .fold(
-                    SmallVec::<[super::PseudoElementTarget; 2]>::new(),
-                    |mut targets, target| {
-                        if !targets.contains(&target) {
-                            targets.push(target);
-                        }
-                        targets
-                    },
-                );
-            for target in custom_highlights {
-                let old_pseudo_record = self
-                    .computed_group_sets
-                    .pseudo_style_record_of(node, target)
-                    .unwrap_or(computed::FinalStyleRecordID::NONE);
-                let old_pseudo = old_pseudo_record.raw();
-                let new_pseudo_record = match pseudo_element_records.iter().find(|(held, _)| *held == target) {
-                    Some((_, pseudo_record)) => {
-                        self.note_container_unit_reads(node, pseudo_record, true);
-                        let pseudo_environment = self.pseudo_element_environment(
-                            node,
-                            pseudo_record,
-                            record,
-                            environment,
-                            &mut scratch.minted,
-                        );
-                        let pseudo_record: &Arc<Record> =
-                            &self.record_in_environment(pseudo_record, pseudo_environment);
-                        let new_pseudo_record = self.install_record(pseudo_record, &mut scratch.installed);
-                        if old_pseudo != 0 && old_pseudo != new_pseudo_record.raw() {
-                            self.computed_group_sets.pin_style_record(old_pseudo);
-                            installation.pinned_records.push(old_pseudo);
-                        }
-                        self.computed_group_sets
-                            .assign_installed_pseudo_record_of(node, target, new_pseudo_record);
-                        new_pseudo_record
+                        (old_pseudo, new_pseudo, new),
+                        record_damage,
+                        below_display_none,
+                    );
+                    // A pseudo-element that no longer generates a box goes now; the main thread holds the record it
+                    // had until it clears the pseudo-element's style.
+                    if new_pseudo_record == computed::FinalStyleRecordID::NONE {
+                        self.remove_computed_pseudo(node, kind);
                     }
-                    None if old_pseudo == 0 && main_holds_pseudo(self, target) == 0 => continue,
-                    None => computed::FinalStyleRecordID::NONE,
-                };
-                let new_pseudo = new_pseudo_record.raw();
-                if main_holds_pseudo(self, target) != new_pseudo {
-                    installation.swaps.push(StyleSwap::new(
-                        self,
+                    rows.push(PublishedStyleDeltaRecord {
+                        style_node: node.raw(),
+                        old_style_record: old_pseudo,
+                        new_style_record: new_pseudo,
+                        reaction: input_types::STYLE_REACTION_PUBLISHED_STYLE,
+                        inherited_style_groups: 0,
+                        pseudo_kind: kind,
+                        explicitly_inherited_groups: 0,
+                        record_damage,
+                        owes_an_animation_plan: composition.owes_an_animation_plan,
+                        owes_a_transition_step: composition.owes_a_transition_step,
+                        composed_by_the_host: composition.composed_by_the_host,
+                    });
+                }
+                let custom_highlights = self
+                    .computed_group_sets
+                    .custom_highlight_records(node)
+                    .map(|(name, _)| super::PseudoElementTarget::custom_highlight(name))
+                    .chain(
+                        pseudo_element_records
+                            .iter()
+                            .map(|&(target, _)| target)
+                            .filter(|target| target.is_custom_highlight()),
+                    )
+                    .fold(
+                        SmallVec::<[super::PseudoElementTarget; 2]>::new(),
+                        |mut targets, target| {
+                            if !targets.contains(&target) {
+                                targets.push(target);
+                            }
+                            targets
+                        },
+                    );
+                for target in custom_highlights {
+                    let old_pseudo_record = self
+                        .computed_group_sets
+                        .pseudo_style_record_of(node, target)
+                        .unwrap_or(computed::FinalStyleRecordID::NONE);
+                    let old_pseudo = old_pseudo_record.raw();
+                    let new_pseudo_record = match pseudo_element_records.iter().find(|(held, _)| *held == target) {
+                        Some((_, pseudo_record)) => {
+                            self.note_container_unit_reads(node, pseudo_record, true);
+                            let pseudo_environment = self.pseudo_element_environment(
+                                node,
+                                pseudo_record,
+                                record,
+                                environment,
+                                &mut scratch.minted,
+                            );
+                            let pseudo_record: &Arc<Record> =
+                                &self.record_in_environment(pseudo_record, pseudo_environment);
+                            let new_pseudo_record = self.install_record(pseudo_record, &mut scratch.installed);
+                            if old_pseudo != 0 && old_pseudo != new_pseudo_record.raw() {
+                                self.computed_group_sets.pin_style_record(old_pseudo);
+                                installation.pinned_records.push(old_pseudo);
+                            }
+                            self.computed_group_sets
+                                .assign_installed_pseudo_record_of(node, target, new_pseudo_record);
+                            new_pseudo_record
+                        }
+                        None if old_pseudo == 0 && main_holds_pseudo(self, target) == 0 => continue,
+                        None => computed::FinalStyleRecordID::NONE,
+                    };
+                    let new_pseudo = new_pseudo_record.raw();
+                    if main_holds_pseudo(self, target) != new_pseudo {
+                        installation.swaps.push(StyleSwap::new(
+                            self,
+                            node,
+                            PseudoSlot::pseudo_element(target.kind),
+                            target.name,
+                            new_pseudo_record,
+                        ));
+                    }
+                    if old_pseudo == new_pseudo {
+                        continue;
+                    }
+                    let record_damage =
+                        self.pseudo_element_record_damage(node, target.kind, old_pseudo, new_pseudo, new, false)
+                            | bridge::FfiStyleInvalidationField::EngineComputed as u32;
+                    self.note_pseudo_element_move(
+                        &mut pseudo_elements,
                         node,
-                        PseudoSlot::pseudo_element(target.kind),
-                        target.highlight_name,
-                        new_pseudo_record,
-                    ));
-                }
-                if old_pseudo == new_pseudo {
-                    continue;
-                }
-                let record_damage =
-                    self.pseudo_element_record_damage(node, target.kind, old_pseudo, new_pseudo, new, false)
-                        | bridge::FfiStyleInvalidationField::EngineComputed as u32;
-                self.note_pseudo_element_move(
-                    &mut pseudo_elements,
-                    node,
-                    target.kind,
-                    (old_pseudo, new_pseudo, new),
-                    record_damage,
-                    below_display_none,
-                );
-                if new_pseudo_record == computed::FinalStyleRecordID::NONE {
-                    self.remove_computed_pseudo_of(node, target);
+                        target.kind,
+                        (old_pseudo, new_pseudo, new),
+                        record_damage,
+                        below_display_none,
+                    );
+                    if new_pseudo_record == computed::FinalStyleRecordID::NONE {
+                        self.remove_computed_pseudo_of(node, target);
+                    }
                 }
             }
             if old != new
@@ -635,9 +694,20 @@ impl RetainedState {
                 || self.container_effects_for_host.get(&node).is_some()
             {
                 let sets = &self.computed_group_sets;
-                let old_view = sets.style_record_view(old).filter(|_| !below_display_none);
-                let new_view = sets.style_record_view(new).expect("an installed record is live");
+                let old_view = match old == 0 || below_display_none {
+                    true => None,
+                    false => sets.style_record_view(old),
+                };
+                let new_view = computed::StyleRecordView::of_host_record(installed);
+                // Elements sharing a record share its effects. Index by slot, but compare the
+                // entire identity including its generation. Only this installation reuses them.
+                let recent = &mut recent_effects[new as usize % 32];
+                if recent.0 != new {
+                    *recent = (new, super::main_effects::record_effects(new_view));
+                }
                 let facts = super::main_effects::InstallationFacts {
+                    host_facts,
+                    new_record_effects: recent.1,
                     composed_by_the_host,
                     owes_an_animation_plan,
                     owes_a_transition_step,
@@ -651,69 +721,127 @@ impl RetainedState {
                     pseudo_elements,
                 };
                 let first_style = facts.element_damage.is_none();
-                let effects = self.main_effects(node, old_view, new_view, facts);
+                let mut effects = self.main_effects(node, old_view, new_view, facts);
                 if effects
                     .effects
                     .intersects(bridge::MainEffects::CLEAR_HIDDEN_DESCENDANTS)
                 {
                     scratch.note_effects_clear_hidden_descendants(node);
                 }
-                scratch.document_damage.push(effects.damage());
-                installation.note_element_effects(effects, first_swap);
                 if first_style {
                     scratch.note_first_style(node);
                     if let Some(parent) = parent.filter(|&parent| {
                         scratch.takes_first_style(parent) && self.projection.parent(node) == Some(parent)
                     }) {
-                        installation.note_first_style_below_first_style(parent);
+                        effects.first_style_parent = parent.raw();
                     }
                 }
+                installation.note_element_effects(effects, first_swap);
             }
             installation.end_element(node, first_swap);
+            if let Some(adopted) = adopted {
+                scratch
+                    .adopted
+                    .push((node, Arc::as_ptr(computed_record) as usize, adopted));
+            }
+        }
+        let pending = &mut self.size_container_queries.invalidated_starting_styles;
+        if !pending.is_empty() {
+            for row in rows.iter().filter(|row| row.pseudo_kind == u8::MAX) {
+                let node = StyleNodeID::from_raw(row.style_node).expect("an installed row names an element");
+                pending.remove(&node);
+                if pending.is_empty() {
+                    break;
+                }
+            }
         }
         scratch.ordered = ordered;
-        installation.document_damage =
-            super::super::style_invalidation::merged_damage(Some(0), scratch.document_damage.iter().copied());
+        installation.document_damage = super::super::style_invalidation::document_damage(
+            installation.effects.iter().map(InstalledElementEffects::damage),
+        );
         rows
+    }
+
+    pub(super) fn rechecks_starting_style(
+        &self,
+        node: StyleNodeID,
+        kind: u8,
+        new: computed::FinalStyleRecordID,
+    ) -> bool {
+        if !self.size_container_queries.invalidated_starting_styles.contains(&node)
+            || !self.record_declares_transitions(new)
+        {
+            return false;
+        }
+        match self.transition_baseline(node, kind) {
+            None => false,
+            Some(None) => true,
+            Some(Some(record)) => {
+                let before = computed::StyleRecordView::of_host_record(record);
+                before.dependency_flags & computed::IN_DISPLAY_NONE_SUBTREE != 0
+            }
+        }
     }
 
     /// Whether a row moving `node` from the record the host holds, `old`, to the installed `new`
     /// one owes the host the transition step: the record beneath any composition moves, the host
     /// holds a style to start transitions from, and the record it moves from declares transitions
-    /// or the move changes their declarations.
+    /// or the move changes their declarations. Where the document has `@starting-style` rules, an
+    /// element the host holds no style for, or none it renders, owes the step too where `new`
+    /// declares transitions and is rendered, or has animations that may render it, as it starts
+    /// them from its starting style.
+    /// https://drafts.csswg.org/css-transitions-2/#starting-style
     fn row_owes_a_transition_step(
         &self,
         node: StyleNodeID,
         old: computed::FinalStyleRecordID,
         new: computed::FinalStyleRecordID,
     ) -> bool {
-        if old == computed::FinalStyleRecordID::NONE {
-            return false;
+        let underlying = match old {
+            computed::FinalStyleRecordID::NONE => None,
+            old => self.computed_group_sets.underlying_style_record(old),
+        };
+        let is_rendered = |record: computed::FinalStyleRecordID| !self.record_is_in_display_none_subtree(record.raw());
+
+        // NB: The host decides whether animations render the element only once it samples them over the record.
+        let may_be_rendered = |record: computed::FinalStyleRecordID| {
+            is_rendered(record)
+                || self.projection.adjustment_facts(node) & bridge::element_adjustment_fact::HAS_ANIMATIONS != 0
+        };
+
+        // NB: The host holds no style for an element revealed below an ancestor, even where the engine kept its record.
+        if self.document_style_computation_inputs.has_starting_style_rules
+            && !underlying.is_some_and(|underlying| self.held_style_records.contains(node) && is_rendered(underlying))
+            && may_be_rendered(new)
+            && self.record_declares_transitions(new)
+        {
+            return true;
         }
-        let Some(underlying) = self.computed_group_sets.underlying_style_record(old) else {
+        if underlying == Some(new) {
+            return self.rechecks_starting_style(node, u8::MAX, new) && may_be_rendered(new);
+        }
+        let Some(underlying) = underlying else {
             return false;
         };
-        if underlying == new {
-            return false;
-        }
         let moves_transition_declarations = self.transition_declarations_moved(underlying.raw(), new.raw());
         self.decide_transition_step(node, underlying, moves_transition_declarations)
     }
 
-    /// Assign `node` the record `new_record` installs `record` as, which the main thread installs.
-    pub(super) fn assign_element_record(
+    /// Note the inputs of the record just assigned to `node`.
+    fn note_element_record(
         &mut self,
         node: StyleNodeID,
         record: &Record,
         new_record: computed::FinalStyleRecordID,
+        adjustment_facts: u32,
     ) {
-        self.computed_group_sets.assign_installed_record(node, new_record);
         // The containers the element's descendants ask about are the ones its new record describes.
-        self.set_element_container_query_inputs(node, new_record.raw());
+        let available = self.record_supports_size_queries(node, record);
+        self.size_container_queries.set_availability(node, available);
         // What its container-relative lengths read of the containers above it is the host's to
         // record, which restyles it when they resize.
         self.note_container_unit_reads(node, record, false);
-        if self.projection.adjustment_facts(node) & bridge::element_adjustment_fact::IS_DOCUMENT_ELEMENT != 0 {
+        if adjustment_facts & bridge::element_adjustment_fact::IS_DOCUMENT_ELEMENT != 0 {
             self.prepare_root_font_metrics_from_record(new_record);
         }
     }
@@ -727,12 +855,11 @@ impl RetainedState {
         }
         let values = crate::css::computed_value_views::ComputedValuesView::of(&record.payloads);
         let inline_axis_is_horizontal = values.writing_mode() == crate::css::css_enums::writing_mode::HORIZONTAL_TB;
-        self.note_container_unit_reads_for_host(
-            node,
+        let axes = crate::css::style_compute::container_relative_axes_read(
             record.rare().reads.container_units,
             inline_axis_is_horizontal,
-            pseudo,
         );
+        self.note_length_reads_for_host(node, axes, pseudo, false);
     }
 
     /// Whether `node`, or an ancestor of it, was display:none before this installation, noting the
@@ -1014,6 +1141,117 @@ mod tests {
     use super::super::super::custom_property_environments::environment_identity;
     use super::super::test_support::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn only_a_fieldset_rebuilds_its_content_box_for_the_same_alignment_change() {
+        use super::super::super::bridge::{ElementBoxKind, MainEffects};
+        use super::super::super::style_invalidation::main_effects_of_damage;
+
+        let (mut engine, nodes) = linear_document();
+        let sheet = add_sheet(&mut engine, TreeScopeID::DOCUMENT);
+        add_rules(
+            &mut engine,
+            sheet,
+            "div { display: flex } .center { justify-content: center }",
+        );
+        add_class(&mut engine, nodes[1], "center");
+        add_class(&mut engine, nodes[2], "center");
+        start_live(&mut engine, nodes[0]);
+
+        // Both boxes move from the third child's style to the same centered style.
+        assert!(std::sync::Arc::ptr_eq(
+            &live_record(&engine, nodes[1]),
+            &live_record(&engine, nodes[2])
+        ));
+        engine.set_element_box_kind(nodes[2], ElementBoxKind::FieldSet);
+        let old = live_record(&engine, nodes[3]);
+        let state = &mut engine.retained;
+        let installed = state.install_record(&old, &mut Default::default());
+        let children = &nodes[1..=2];
+        for &node in children {
+            state.computed_group_sets.assign_installed_record(node, installed);
+        }
+        let ordered = [nodes[1], nodes[2]].map(|node| (node, state.projection.inheritance_parent(node)));
+        let moves = state.element_moves(state.live_style.as_ref().unwrap(), &ordered);
+        let rebuilds = |damage| {
+            main_effects_of_damage(Some(damage), [])
+                .0
+                .intersects(MainEffects::REBUILD)
+        };
+        assert!(!rebuilds(moves[0].damage));
+        assert!(rebuilds(moves[1].damage));
+    }
+
+    #[test]
+    fn empty_transition_baselines_keep_the_first_style_of_each_target() {
+        use crate::css::style::TransitionBaselines;
+
+        let (mut engine, nodes) = document_with_children(2);
+        let (root, child) = (nodes[0], nodes[1]);
+        start_live(&mut engine, root);
+        let record = live_record(&engine, root);
+        let key = |node: crate::css::style::tree::StyleNodeID, kind: u8| u64::from(node.raw()) << 8 | u64::from(kind);
+        let first = TransitionBaselines::for_targets_without_style(&[
+            key(root, u8::MAX),
+            key(child, 0),
+            key(child, u8::MAX),
+            key(child, 0),
+        ]);
+
+        engine.record_transition_baseline(root, u8::MAX, Some(record.clone()));
+        engine.record_empty_transition_baselines(&first);
+        engine.record_transition_baseline(child, u8::MAX, Some(record));
+        assert!(engine.transition_baseline(root, u8::MAX).unwrap().is_some());
+        assert!(engine.transition_baseline(child, u8::MAX).unwrap().is_none());
+        assert!(engine.transition_baseline(child, 0).unwrap().is_none());
+        assert!(engine.transition_baseline(child, 1).is_none());
+
+        engine.release_transition_baselines();
+        engine.record_empty_transition_baselines(&first);
+        assert!(engine.transition_baseline(root, u8::MAX).unwrap().is_none());
+        engine.release_transition_baselines();
+        assert!(engine.transition_baseline(child, 0).is_none());
+        assert!(first.get(child, 0).is_some());
+    }
+
+    #[test]
+    fn an_unrelated_style_read_preserves_the_starting_style_recheck_after_a_resize() {
+        use crate::css::css_tokenizer::TokenizerInput;
+        use crate::css::parser::syntax_parser::parse_shared_stylesheet;
+        use crate::css::rule::{NativeRuleList, read::RuleRef};
+
+        let (mut engine, nodes) = document_with_children(3);
+        let (container, unrelated, target) = (nodes[0], nodes[1], nodes[2]);
+        let sheet = add_sheet(&mut engine, TreeScopeID::DOCUMENT);
+        let rules = add_rules(
+            &mut engine,
+            sheet,
+            ".container { container-type: inline-size; } .target { transition: opacity 1s; } .target { opacity: 0; }",
+        );
+        let source = TokenizerInput::Latin1(b"@container (width > 200px) {}");
+        let query = NativeRuleList::from_parsed(parse_shared_stylesheet(source, None)).rule_at(0);
+        let conditions = RuleRef::Materialized(&query).container().unwrap().clone();
+        engine.set_rule_gated_by_container_query(rules[2]);
+        engine.register_native_rule(rules[2], 1, 1, Default::default(), Box::new([conditions]), true);
+        add_class(&mut engine, container, "container");
+        add_class(&mut engine, target, "target");
+        engine.document_style_computation_inputs.has_starting_style_rules = true;
+        start_live(&mut engine, container);
+        engine.take_installation().note_held_by_the_host(&mut engine.retained);
+        engine.record_transition_baseline(target, u8::MAX, None);
+        engine.set_element_size_container_query_facts(container, true, false);
+        engine.set_element_size_container_query_facts(target, false, true);
+
+        engine.record_size_container_query_dependents(container);
+        let record = engine.computed_group_sets.assigned_style_record(target).unwrap();
+        assert!(engine.rechecks_starting_style(target, u8::MAX, record));
+        engine.demand_installation(unrelated).unwrap().unwrap();
+        let rows = engine.run_style_update(container);
+        let row = rows.iter().find(|row| row.style_node == target.raw()).unwrap();
+        assert_eq!(row.old_style_record, row.new_style_record);
+        assert!(row.owes_a_transition_step);
+        assert!(engine.size_container_queries.invalidated_starting_styles.is_empty());
+    }
 
     #[test]
     fn a_store_holding_what_the_record_of_an_element_holds_resolves_to_its_environment() {

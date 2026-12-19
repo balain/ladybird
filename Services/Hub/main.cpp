@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AnyOf.h>
 #include <Hub/Application.h>
 #include <Hub/ConnectionFromUI.h>
 #include <Hub/Proxies.h>
@@ -21,16 +22,21 @@
 #    include <poll.h>
 #    include <sys/syscall.h>
 #endif
-#if !defined(AK_OS_WINDOWS)
+#if defined(AK_OS_WINDOWS)
+#    include <AK/Windows.h>
+#    include <LibCore/InheritedHandles.h>
+#    include <LibIPC/HandleBrokerServer.h>
+#    include <LibIPC/Transport.h>
+#else
 #    include <errno.h>
 #    include <signal.h>
 #    include <unistd.h>
 #endif
 
-#if !defined(AK_OS_WINDOWS)
 // How long the Hub may take to end by itself once the UI is gone.
 static constexpr u32 seconds_to_outlive_the_ui = 10;
 
+#if !defined(AK_OS_WINDOWS)
 static void wait_for_process_to_exit(pid_t pid)
 {
 #    if defined(AK_OS_MACOS) || defined(AK_OS_BSD_GENERIC)
@@ -74,33 +80,68 @@ static void wait_for_process_to_exit(pid_t pid)
 }
 #endif
 
-// The Hub ends when the UI does, which it learns from its connection to the UI. It does not learn that while it has
-// not taken that connection yet, or while its main thread waits for something else. A Hub that the UI left behind has
-// no window to tell the user of it, yet it keeps its helpers running and the profile to itself. So this watches the UI
-// from a thread of its own, and ends a Hub that does not end by itself.
-static void end_with_ui_process([[maybe_unused]] Main::Arguments const& arguments)
+static Optional<pid_t> ui_pid_from(Main::Arguments const& arguments)
 {
-    // FIXME: Do this on Windows as well.
-#if !defined(AK_OS_WINDOWS)
-    // NB: This starts before the arguments are parsed, as that is where the Hub may begin to wait.
     Optional<pid_t> ui_pid;
     for (auto argument : arguments.strings) {
         if (argument.starts_with("--ui-pid="sv))
             ui_pid = argument.substring_view("--ui-pid="sv.length()).to_number<pid_t>();
     }
     if (!ui_pid.has_value() || *ui_pid <= 0)
+        return {};
+    return ui_pid;
+}
+
+// The Hub ends when the UI does, which it learns from its connection to the UI. It does not learn that while it has
+// not taken that connection yet, or while its main thread waits for something else. A Hub that the UI left behind has
+// no window to tell the user of it, yet it keeps its helpers running and the profile to itself. So this watches the UI
+// from a thread of its own, and ends a Hub that does not end by itself.
+static void end_with_ui_process(Main::Arguments const& arguments)
+{
+    // NB: This starts before the arguments are parsed, as that is where the Hub may begin to wait.
+    auto ui_pid = ui_pid_from(arguments);
+    if (!ui_pid.has_value())
         return;
 
+#if defined(AK_OS_WINDOWS)
+    HANDLE ui_process = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(*ui_pid));
+    if (!ui_process && GetLastError() != ERROR_INVALID_PARAMETER)
+        return;
+
+    auto is_headless = any_of(arguments.strings, [](auto argument) { return argument.starts_with("--headless"sv); });
+    DWORD milliseconds_to_outlive_the_ui = is_headless ? 0 : seconds_to_outlive_the_ui * 1000;
+    auto watcher = Threading::Thread::construct("UIExitWatcher"sv, [ui_process, milliseconds_to_outlive_the_ui]() -> intptr_t {
+        if (ui_process)
+            WaitForSingleObject(ui_process, INFINITE);
+        Sleep(milliseconds_to_outlive_the_ui);
+        Core::Process::terminate_immediately(1);
+    });
+#else
     auto watcher = Threading::Thread::construct("UIExitWatcher"sv, [pid = *ui_pid]() -> intptr_t {
         wait_for_process_to_exit(pid);
         sleep(seconds_to_outlive_the_ui);
         // NB: Nothing is logged here, as a Hub that is stuck writing to its output would keep us from ending it.
         Core::Process::terminate_immediately(1);
     });
+#endif
     watcher->start();
     watcher->detach();
-#endif
 }
+
+#if defined(AK_OS_WINDOWS)
+static ErrorOr<NonnullOwnPtr<IPC::Transport>> take_over_connection_to_ui(Optional<pid_t> ui_pid)
+{
+    if (!ui_pid.has_value())
+        return Error::from_string_literal("The UI did not tell the Hub its process");
+    HANDLE ui_process = OpenProcess(PROCESS_DUP_HANDLE, FALSE, static_cast<DWORD>(*ui_pid));
+    if (!ui_process)
+        return Error::from_windows_error();
+    auto ui_process_handle = Core::Handle::adopt(ui_process);
+
+    WebView::Application::handle_broker_server().add_child(ui_process_handle, TRY(Core::take_inherited_handle("ui-handle-broker"sv)));
+    return IPC::Transport::adopt_pipe(TRY(Core::take_inherited_handle("ipc"sv)));
+}
+#endif
 
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
@@ -112,7 +153,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 
     end_with_ui_process(arguments);
 
-    auto application = TRY(Hub::Application::create(arguments, nullptr));
+    auto application = TRY(Hub::Application::create(arguments));
     if (application->browser_is_unresponsive()) {
         warnln("Ladybird is already running with this profile, but it is not responding");
         return WebView::BrowserProcess::unresponsive_browser_exit_status;
@@ -125,7 +166,11 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     // Headless mode runs on its own, with no UI to serve.
     RefPtr<Hub::ConnectionFromUI> connection;
     if (!Hub::Application::browser_options().headless_mode.has_value()) {
+#if defined(AK_OS_WINDOWS)
+        auto transport = TRY(take_over_connection_to_ui(ui_pid_from(arguments)));
+#else
         auto transport = TRY(IPC::take_over_startup_transport(application->ui_mach_server_name()));
+#endif
         connection = Hub::ConnectionFromUI::construct(move(transport));
 
         // NB: Translating and finding the location need a run loop on macOS, and the UI is the process that has one.

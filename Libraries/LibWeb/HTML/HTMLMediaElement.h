@@ -16,14 +16,11 @@
 #include <AK/Utf16View.h>
 #include <AK/Variant.h>
 #include <LibCompositing/Video/VideoFrameHold.h>
+#include <LibCompositing/Video/VideoSinkHandle.h>
 #include <LibCore/Forward.h>
 #include <LibGC/Function.h>
 #include <LibGC/RootVector.h>
 #include <LibGfx/Rect.h>
-#include <LibMedia/Forward.h>
-#include <LibMedia/SeekMode.h>
-#include <LibMedia/VideoSinkHandle.h>
-#include <LibMediaClient/Forward.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentLoadEventDelayer.h>
 #include <LibWeb/FileAPI/Blob.h>
@@ -32,6 +29,7 @@
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/MediaControls.h>
 #include <LibWeb/HTML/TextTrack.h>
+#include <LibWeb/MediaClient/Forward.h>
 #include <LibWeb/Page/ScreenWakeLockHandle.h>
 #include <LibWeb/WebIDL/DOMException.h>
 #include <LibWebCommon/PixelUnits.h>
@@ -66,6 +64,8 @@ class HTMLMediaElement : public HTMLElement {
         .default_playback_rate = 1.0,
         .playback_rate = 1.0,
         .volume = 1.0,
+        .timeline_offset = NAN,
+        .playback_manager = {},
         .flags = DOM::RustFFI::MEDIA_INITIAL_FLAGS,
         .source_selection_wait_count = 0,
         .source_candidate = {},
@@ -78,10 +78,9 @@ class HTMLMediaElement : public HTMLElement {
 
 public:
     static bool rust_media_step(DOM::Node*, DOM::RustFFI::MediaStep, double argument);
-    static double rust_media_position(DOM::Node*, DOM::RustFFI::MediaPosition);
     static void rust_queue_media_element_task(DOM::Node*, DOM::RustFFI::MediaTask, u64 argument);
-    static DOM::RustFFI::MediaBufferedAhead rust_media_buffered_ahead(DOM::Node*);
     static void rust_set_media_error(DOM::Node*, u8 code, size_t message);
+    static void rust_media_playback_manager_error(DOM::Node*, size_t message, bool has_generation, u64 generation);
 
     // NB: A move runs no children changed steps, so the move algorithm reports these instead.
     void child_moved_out(DOM::Node const& child, GC::Ptr<DOM::Node> old_previous_sibling);
@@ -144,7 +143,6 @@ public:
 
     double current_playback_position() const;
     void set_official_playback_position(double);
-    double earliest_possible_position() const;
 
     // FIXME: Handle unbounded media resources.
     double duration() const { return m_media_core.duration; }
@@ -169,6 +167,11 @@ public:
 
     bool muted() const { return has_media_flag(DOM::RustFFI::MEDIA_MUTED); }
     void set_muted(bool);
+
+    // When a media element is created by an HTML or XML parser, and when it is popped off the stack of open elements of
+    // one: https://html.spec.whatwg.org/multipage/media.html#blocked-on-parser
+    void set_blocked_on_parser();
+    void did_pop_off_parser_stack_of_open_elements();
 
     void toggle_fullscreen();
 
@@ -211,11 +214,8 @@ public:
     void media_source_duration_changed(double duration, double playback_position_before_the_change) { set_duration(duration, playback_position_before_the_change); }
     void media_source_metadata_available() { on_metadata_parsed(SourceType::Local); }
 
-    MediaClient::RemotePlaybackManager& playback_manager()
-    {
-        VERIFY(m_playback_manager);
-        return *m_playback_manager;
-    }
+    bool has_playback_manager() const { return m_media_core.playback_manager.playback_manager() != nullptr; }
+    MediaClient::RemotePlaybackManager playback_manager() const;
 
     bool should_expose_user_interface() const;
     void update_controls();
@@ -230,10 +230,11 @@ public:
     // Picture-in-Picture player's controls rather than this element's own.
     void add_playback_debug_info_listener(MediaControls&);
     void remove_playback_debug_info_listener(MediaControls&);
+    void clear_playback_debug_info() { DOM::RustFFI::rust_html_media_clear_playback_debug_info(&m_media_core); }
 
     CORSSettingAttribute crossorigin() const { return m_crossorigin; }
 
-    Optional<Media::VideoSinkHandle> video_sink_handle() const;
+    Optional<Compositing::VideoSinkHandle> video_sink_handle() const;
     Optional<Compositing::CapturedVideoFrame> capture_current_video_frame() const;
     bool media_data_is_cors_cross_origin() const;
 
@@ -268,7 +269,6 @@ protected:
     virtual void finalize() override;
     virtual void visit_edges(Cell::Visitor&) override;
 
-    virtual WebIDL::ExceptionOr<void> cloned(DOM::Node&, bool) const override;
     virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
     virtual void removed_from(IsSubtreeRoot, DOM::Node* old_ancestor, DOM::Node& old_root) override;
     virtual void adopted_from(DOM::Document&) override;
@@ -277,6 +277,7 @@ protected:
 private:
     bool has_playback_debug_info_listener() const;
     void install_playback_debug_info_reporter();
+    void playback_debug_info_reported();
 
     bool has_media_flag(u32 flag) const { return m_media_core.flags & flag; }
     void set_media_flag(u32 flag, bool value) const
@@ -293,12 +294,6 @@ private:
     class ActiveVideoSink;
     struct RemoteFetchData;
 
-    struct EntireResource { };
-    struct UntilEnd {
-        u64 first;
-    };
-    using ByteRange = Variant<EntireResource, UntilEnd>;
-
     WebIDL::ExceptionOr<void> load_element();
     void load_assigned_media_provider_object();
     void load_src_attribute();
@@ -306,17 +301,18 @@ private:
     void end_source_selection();
 
     void load_url_resource(URL::URL const&, GC::Ref<GC::Function<void(Utf16String)>> failure_callback);
-    void load_remote_resource(ByteRange const&);
+    void load_remote_resource(u64 first_byte);
     void load_local_resource(MediaProvider const&, GC::Ref<GC::Function<void(Utf16String)>> failure_callback);
     void update_download_suspension();
     void stop_suspending_the_download_after_first_frame();
     void stop_suspending_the_download_after_a_track_change();
-    void run_remote_mode_resource_fetch_steps(ByteRange, u32 fetch_generation);
+    void run_remote_mode_resource_fetch_steps(u64 first_byte, u32 fetch_generation);
+    void process_end_of_remote_media(u64 first_byte, bool response_is_partial);
 
-    void add_current_video_sink(Media::VideoSinkHandle);
+    void add_current_video_sink(Compositing::VideoSinkHandle);
     void release_active_video_sink();
 
-    Optional<Utf16String> verify_response_or_get_failure_reason(GC::Ref<Fetch::Infrastructure::ResponseView>, ByteRange const&);
+    Optional<Utf16String> verify_response_or_get_failure_reason(GC::Ref<Fetch::Infrastructure::ResponseView>, u64 first_byte);
     bool should_hold_screen_wake_lock() const;
 
     void handle_data_request(Optional<u64> offset);
@@ -324,7 +320,7 @@ private:
     void set_up_playback_manager_for_remote();
     void set_up_playback_manager_for_local(GC::Ref<GC::Function<void(Utf16String)>> failure_callback);
     void listen_for_playback_manager_errors();
-    void handle_playback_manager_error(Media::DecoderError&&);
+    void handle_playback_manager_error(Utf16String error_description, Optional<u64> playback_manager_generation);
     void process_media_data(DOM::RustFFI::MediaFetchingStatus);
     void maybe_complete_remote_fetch();
     void queue_interrupted_fetch_steps();
@@ -339,15 +335,13 @@ private:
     void detach_attached_media_source();
     void set_ready_state(ReadyState);
 
-    void on_audio_track_added(Media::Track const&);
-    void on_video_track_added(Media::Track const&);
-    void on_media_stream_track_added(Media::Track const&, Utf16String const& media_stream_track_id);
+    void on_audio_track_added(MediaClient::Track const&);
+    void on_video_track_added(MediaClient::Track const&);
+    void on_media_stream_track_added(MediaClient::Track const&, Utf16String const& media_stream_track_id);
     void on_media_stream_track_removed(u64 track_identifier);
     void on_media_stream_active_change(bool active);
     void update_media_stream_ready_state();
     void on_metadata_parsed(SourceType);
-    void on_playback_manager_state_change();
-    void on_playback_manager_seek_decided(Media::SeekDecision);
     void upon_current_playback_position_possibly_changed();
     void start_or_stop_playback_position_update_timer();
     void play_element();
@@ -362,7 +356,7 @@ private:
     void update_ended_attribute();
 
     void update_volume();
-    void attach_selected_video_track_sink(Media::Track const&);
+    void attach_selected_video_track_sink(u64 track_identifier);
     void update_playback_of_audio_track(AudioTrack const&, bool enabled);
     void select_video_track(GC::Ptr<VideoTrack>);
 
@@ -397,9 +391,7 @@ private:
     template<typename ErrorType>
     void reject_pending_play_promises(ReadonlySpan<GC::Ref<WebIDL::Promise>> promises, Utf16String message)
     {
-        auto& realm = document().relevant_settings_object().realm();
-
-        auto error = ErrorType::create(realm, move(message));
+        auto error = ErrorType::create(move(message));
         reject_pending_play_promises(promises, error);
     }
 
@@ -426,9 +418,6 @@ private:
     // The current playback position as of the last possible-change check; empty until the first check
     // for each media resource.
     Optional<double> m_last_known_current_playback_position;
-
-    // https://html.spec.whatwg.org/multipage/media.html#timeline-offset
-    Optional<AK::UnixDateTime> m_timeline_offset;
 
     // https://html.spec.whatwg.org/multipage/media.html#list-of-pending-play-promises
     Vector<GC::Ref<WebIDL::Promise>> m_pending_play_promises;
@@ -462,7 +451,6 @@ private:
 
     bool m_is_showing_statistics { false };
 
-    OwnPtr<MediaClient::RemotePlaybackManager> m_playback_manager;
     OwnPtr<MediaStreamPlayback> m_media_stream_playback;
     GC::Ptr<GC::Function<void(Utf16String)>> m_playback_manager_failure_callback;
 
@@ -478,7 +466,3 @@ private:
 };
 
 }
-
-GC_UNTRACED_CAPTURE(Web::HTML::HTMLMediaElement::EntireResource);
-
-GC_UNTRACED_CAPTURE(Web::HTML::HTMLMediaElement::UntilEnd);

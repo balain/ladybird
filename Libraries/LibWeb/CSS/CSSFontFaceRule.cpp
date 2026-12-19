@@ -17,41 +17,20 @@
 
 namespace Web::CSS {
 
-GC::Ref<CSSDescriptors> CSSFontFaceRule::descriptors() const
-{
-    return static_cast<CSSDescriptors&>(*declarations());
-}
-
 bool CSSFontFaceRule::is_valid() const
 {
     // @font-face rules require a font-family and src descriptor; if either of these are missing, the @font-face rule
     // must not be considered when performing the font matching algorithm.
     // https://drafts.csswg.org/css-fonts-4/#font-face-rule
     RustDescriptorBlock descriptors { Parser::ValueParserFFI::rust_descriptor_block_retain(native_rule().payload().descriptors) };
-    return !descriptors.descriptor(DescriptorNameAndID::from_id(DescriptorID::FontFamily)).is_null()
-        && !descriptors.descriptor(DescriptorNameAndID::from_id(DescriptorID::Src)).is_null();
+    return !descriptors.descriptor(DescriptorID::FontFamily).is_null()
+        && !descriptors.descriptor(DescriptorID::Src).is_null();
 }
 
 RefPtr<FontFaceState> CSSFontFaceRule::css_connected_font_face() const
 {
     auto* sheet = parent_style_sheet();
     return sheet ? sheet->css_connected_font_face(native_rule().identity()) : nullptr;
-}
-
-void CSSFontFaceRule::handle_descriptor_change(Utf16FlyString const& property)
-{
-    auto descriptor_affects_font_matching = property.equals_ignoring_ascii_case("font-family"_utf16_fly_string)
-        || property.equals_ignoring_ascii_case("font-weight"_utf16_fly_string)
-        || property.equals_ignoring_ascii_case("font-style"_utf16_fly_string)
-        || property.equals_ignoring_ascii_case("font-width"_utf16_fly_string)
-        || property.equals_ignoring_ascii_case("font-stretch"_utf16_fly_string);
-
-    handle_descriptor_change(property.equals_ignoring_ascii_case("src"_utf16_fly_string), descriptor_affects_font_matching);
-}
-
-void CSSFontFaceRule::handle_descriptor_block_change(bool src_changed)
-{
-    handle_descriptor_change(src_changed, true);
 }
 
 void CSSFontFaceRule::handle_descriptor_change(bool src_changed, bool affects_font_matching)
@@ -119,7 +98,7 @@ void CSSFontFaceRule::handle_src_descriptor_change()
     if (!document)
         return;
 
-    auto new_font_face = FontFaceState::create_css_connected(HTML::relevant_realm(*document), native_rule().identity(), *style_sheet);
+    auto new_font_face = FontFaceState::create_css_connected(document->relevant_settings_object(), native_rule().identity(), *style_sheet);
     document->fonts()->add_css_connected_font(new_font_face);
 }
 

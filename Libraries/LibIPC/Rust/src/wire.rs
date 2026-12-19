@@ -20,6 +20,8 @@ use crate::attachment::Attachment;
 
 pub use libipc_rust_macros::{Decode, Encode};
 
+mod time;
+
 #[derive(Debug)]
 pub enum EncodeError {
     SizeTooLarge(usize),
@@ -92,6 +94,15 @@ pub struct Encoder {
 impl Encoder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An encoder that writes into `bytes` from the start, keeping their allocation.
+    pub fn with_bytes(mut bytes: Vec<u8>) -> Self {
+        bytes.clear();
+        Self {
+            bytes,
+            attachments: Vec::new(),
+        }
     }
 
     pub fn encode<T: Encode + ?Sized>(&mut self, value: &T) -> Result<(), EncodeError> {
@@ -477,6 +488,9 @@ impl Decode for Utf16String {
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         let is_latin1 = decoder.decode::<bool>()?;
         let length = decoder.decode_size()?;
+        if length > ak::MAX_LENGTH_IN_CODE_UNITS {
+            return Err(DecodeError::SizeTooLarge(length));
+        }
         if is_latin1 {
             let bytes = decoder.read_bytes(length)?;
             return Ok(Self(bytes.iter().map(|&byte| u16::from(byte)).collect()));
@@ -677,6 +691,8 @@ impl Decode for File {
 pub trait EndpointMessage: Encode {
     const ENDPOINT_MAGIC: u32;
     const MESSAGE_ID: i32;
+    /// The type of the endpoint that the message belongs to.
+    type Endpoint;
 
     fn encode_message(self) -> Result<(Vec<u8>, Vec<Attachment>), EncodeError>
     where
@@ -693,6 +709,21 @@ pub trait EndpointMessage: Encode {
 /// A synchronous message, and the message that answers it.
 pub trait SyncMessage: EndpointMessage {
     type Response: EndpointMessage + Decode;
+}
+
+/// An endpoint that Rust alone speaks: the messages it receives, and what handles them.
+pub trait Endpoint: 'static {
+    const MAGIC: u32;
+    type Message;
+    type Handler: ?Sized;
+
+    /// Decodes a message of this endpoint, allowing unused bytes and attachments as C++ does.
+    fn decode(bytes: &[u8], attachments: Vec<Attachment>) -> Result<Self::Message, DecodeError>;
+
+    /// Answers with the encoded response of a synchronous message.
+    fn handle(handler: &mut Self::Handler, message: Self::Message) -> Result<Option<EncodedMessage>, DispatchError>;
+
+    fn peer_disconnected(handler: &mut Self::Handler);
 }
 
 /// Reads the endpoint magic number and message ID that a message starts with.

@@ -234,6 +234,16 @@ describe("holes", () => {
         expect(result[4]).toBe(5);
     });
 
+    test("packed arrays shadow inherited indices and empty arrays contribute nothing", () => {
+        Object.prototype[0] = "inherited";
+        try {
+            expect(["first"].concat([], ["second"])).toEqual(["first", "second"]);
+            expect([].concat(["first"], [])).toEqual(["first"]);
+        } finally {
+            delete Object.prototype[0];
+        }
+    });
+
     test("holes read through to indexed properties on the prototype", () => {
         Array.prototype[1] = "from prototype";
         try {
@@ -289,6 +299,46 @@ describe("Symbol.isConcatSpreadable on prototypes", () => {
 });
 
 describe("species", () => {
+    test("a spreadability getter sees earlier copies and can change the next array", () => {
+        const result = [];
+        const source = [1, 2];
+        source.constructor = {
+            [Symbol.species]: function () {
+                return result;
+            },
+        };
+        const last = [3, 4];
+        const item = {
+            get [Symbol.isConcatSpreadable]() {
+                expect(result).toEqual([1, 2]);
+                source[0] = 9;
+                last[1] = 5;
+                return false;
+            },
+        };
+        expect(source.concat(item, last)).toBe(result);
+        expect(result).toEqual([1, 2, item, 3, 5]);
+    });
+
+    test("a spreadability getter can prevent further writes to the result", () => {
+        const result = [];
+        const source = [1, 2];
+        source.constructor = {
+            [Symbol.species]: function () {
+                return result;
+            },
+        };
+        const last = [3, 4];
+        Object.defineProperty(last, Symbol.isConcatSpreadable, {
+            get() {
+                Object.preventExtensions(result);
+                return true;
+            },
+        });
+        expect(() => source.concat(last)).toThrow(TypeError);
+        expect(result).toEqual([1, 2]);
+    });
+
     test("species result that already has elements is overwritten", () => {
         var array = [7, 8];
         array.constructor = {

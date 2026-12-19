@@ -9,7 +9,6 @@
 #include <AK/Optional.h>
 #include <AK/StdLibExtras.h>
 #include <LibGC/Cell.h>
-#include <LibWeb/Animations/KeyframeSetHandle.h>
 #include <LibWeb/Animations/RustFFI.h>
 #include <LibWeb/CSS/EasingFunction.h>
 #include <LibWeb/Forward.h>
@@ -125,11 +124,8 @@ public:
     DOM::Element* target() const { return static_cast<DOM::Element*>(RustFFI::animations_effect_target(&record()).element); }
     Optional<CSS::PseudoElement> pseudo_element_type() const;
 
-    // The keyframes the effect runs, which the view borrows until they change.
-    KeyframeSetView keyframe_set() const { return KeyframeSetView { RustFFI::animations_effect_keyframe_set(&record()) }; }
-    // https://www.w3.org/TR/web-animations-1/#target-property
-    // The properties the effect's keyframes animate, borrowed until its keyframes change.
-    TargetProperties target_properties() const { return keyframe_set().target_properties(); }
+    // The keyframes the effect runs, which the effect holds until they change.
+    RustFFI::KeyframeSet const* keyframe_set() const { return RustFFI::animations_effect_keyframe_set(&record()); }
     bool has_flag(RustFFI::EffectFlag flag) const { return RustFFI::animations_effect_has_flag(&record(), flag); }
     bool is_compositor_driven() const { return has_flag(RustFFI::EffectFlag::CompositorDriven); }
     bool is_compositor_replaced() const { return has_flag(RustFFI::EffectFlag::CompositorReplaced); }
@@ -165,17 +161,14 @@ void keep_animation_alive_in(void* root_vector, RustFFI::AnimationCell const*);
 // Runs `run` with `run_context` in an execution context of the relevant realm of `animation`.
 void in_execution_context_of_animation(void*, RustFFI::AnimationCell const* animation, void (*run)(void*), void* run_context);
 
-// The relevant global object of an animation: that of its object, or, for an animation that has none, that of the
+// The relevant settings object of an animation: that of its object, or, for an animation that has none, that of the
 // node document of the element that owns it or whose animation element it is.
-JS::Object& relevant_global_object_of(AnimationRef const&);
+HTML::EnvironmentSettingsObject& relevant_settings_object_of(AnimationRef const&);
 
 // Performs what a procedure of an animation asked the host to do, which the host hands to the procedures to run. Only
 // settling the promises of the animation and queueing its playback events need its object, and an animation that has
 // none has nothing to settle them for or to dispatch them at. Bindings/Rust/src/animations calls it too.
 extern "C" void web_animation_perform_host_effect(RustFFI::FfiHostEffect const*);
-
-// Compares two DOM::Elements in tree order, as the composite order of their animations does.
-i32 compare_elements_in_tree_order_for_composite_order(void* first, void* second);
 
 // A view of the record of a timeline associated with a document, which the document keeps alive for as long as it
 // lives.
@@ -202,7 +195,6 @@ public:
         auto kind = read().kind;
         return kind == RustFFI::FfiTimelineKind::Scroll || kind == RustFFI::FfiTimelineKind::View;
     }
-    bool is_view_timeline() const { return read().kind == RustFFI::FfiTimelineKind::View; }
 
     bool operator==(TimelineView const& other) const { return m_record == other.m_record; }
 

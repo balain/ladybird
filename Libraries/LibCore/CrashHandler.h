@@ -24,6 +24,15 @@ CORE_API ErrorOr<void> initialize(Handle const&);
 CORE_API ErrorOr<void> initialize(int fd);
 #endif
 
+#if defined(AK_OS_LINUX) || defined(AK_OS_MACOS)
+CORE_API void record_vulkan_device(StringView);
+CORE_API void record_webgl_device(StringView render_node, StringView renderer);
+#endif
+
+// Says more about an error that main is about to return than the error itself can, such as names known only at runtime.
+// The report gives it after the error. Only the last detail is kept, and only for an error returned from main.
+CORE_API void set_main_error_detail(StringView);
+
 // Call after loading libraries late, such as drivers and dlopen'd codecs, so that their frames are attributed to them.
 CORE_API void refresh_loaded_images();
 

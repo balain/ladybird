@@ -16,7 +16,11 @@ endpoint RequestServer
     // Test if a specific protocol is supported, e.g "http"
     get_client_id() => (int client_id)
 
-    start_request(u64 request_id, ByteString method, URL::URL url, Vector<HTTP::Header> request_headers, ByteBuffer request_body, HTTP::CacheMode cache_mode, Optional<HTTP::NetworkIsolationKey> network_isolation_key, HTTP::Cookie::IncludeCredentials include_credentials, bool create_transfer_lease, Optional<u32> address_selection_hint, bool notify_on_cache_miss, u64 originating_page_id, HTTP::Cookie::SameSiteContext same_site_context) =|
+    // web_request_type: the type of the request as the webRequest API of extensions names it, such as "script", or
+    // nothing for a request that extensions do not see. web_request_document_url: the URL of the document that the
+    // request is for, if any. web_request_document_namespace_id and web_request_document_local_id: the ID of the
+    // document that asks, if any. web_request_chain_id: the random ID that the request keeps across its redirects, or 0.
+    start_request(u64 request_id, ByteString method, URL::URL url, Vector<HTTP::Header> request_headers, ByteBuffer request_body, HTTP::CacheMode cache_mode, Optional<HTTP::NetworkIsolationKey> network_isolation_key, HTTP::Cookie::IncludeCredentials include_credentials, bool create_transfer_lease, Optional<u32> address_selection_hint, bool notify_on_cache_miss, u64 originating_page_id, HTTP::Cookie::SameSiteContext same_site_context, ByteString web_request_type, Optional<URL::URL> web_request_document_url, Optional<u64> web_request_document_namespace_id, Optional<u64> web_request_document_local_id, u64 web_request_chain_id, bool allows_http_authentication) =|
     // A request that carries a secret of the browser's own, such as a sync token. It trusts no certificate exception
     // the user made, shares no connection or TLS session, uses no cache, cookies or proxy for plain HTTP, and is never
     // traced.
@@ -24,7 +28,8 @@ endpoint RequestServer
     // owner_client_id: the client a UI process client expects to hold the lease
     adopt_request(int source_client_id, u64 source_request_id, u64 target_request_id, bool preserve_transfer_lease, Optional<int> owner_client_id) =|
     release_request_transfer_lease(int source_client_id, u64 source_request_id) =|
-    stop_request(u64 request_id) => (bool success)
+    // follows_redirect: whether the client stops the request as it follows the redirect that is its response.
+    stop_request(u64 request_id, bool follows_redirect) => (bool success)
 
     // Only the UI process's own clients move responses between RequestServers: a response fetched by one site's
     // RequestServer is exported from it and imported into the RequestServer of the site that navigates to it.
@@ -35,12 +40,12 @@ endpoint RequestServer
 
     // Looks up a host that something other than a request connects to, such as a WebRTC ICE server, so that the
     // browser's DNS settings apply to it too.
-    resolve_host(u64 lookup_id, ByteString host) =|
+    resolve_host(u64 lookup_id, ByteString host, bool cache_only, bool bypass_cache) =|
 
     look_up_known_hsts_host(u64 lookup_id, String host) =|
 
     // Websocket Connection API
-    websocket_connect(u64 websocket_id, URL::URL url, Optional<HTTP::NetworkIsolationKey> network_isolation_key, ByteString origin, Vector<ByteString> protocols, Vector<ByteString> extensions, Vector<HTTP::Header> additional_request_headers, u64 originating_page_id, HTTP::Cookie::SameSiteContext same_site_context, HTTP::Cookie::IncludeCredentials include_credentials) =|
+    websocket_connect(u64 websocket_id, URL::URL url, Optional<HTTP::NetworkIsolationKey> network_isolation_key, ByteString origin, Vector<ByteString> protocols, Vector<ByteString> extensions, Vector<HTTP::Header> additional_request_headers, u64 originating_page_id, HTTP::Cookie::SameSiteContext same_site_context, HTTP::Cookie::IncludeCredentials include_credentials, ByteString web_request_type, Optional<URL::URL> web_request_document_url, Optional<u64> web_request_document_namespace_id, Optional<u64> web_request_document_local_id) =|
     websocket_send(u64 websocket_id, bool is_text, ByteBuffer data) =|
     websocket_send_shared(u64 websocket_id, bool is_text, Core::AnonymousBuffer data) =|
     websocket_close(u64 websocket_id, u16 code, ByteString reason) =|

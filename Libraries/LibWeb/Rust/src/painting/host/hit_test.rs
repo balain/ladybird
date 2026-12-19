@@ -8,6 +8,11 @@ use crate::layout::node_data::NodeSlotId;
 use crate::layout::used_values;
 use std::ffi::c_void;
 
+pub const CHROME_WIDGET_NONE: u8 = 0;
+pub const CHROME_WIDGET_RESIZE_HANDLE: u8 = 1;
+pub const CHROME_WIDGET_HORIZONTAL_SCROLLBAR: u8 = 2;
+pub const CHROME_WIDGET_VERTICAL_SCROLLBAR: u8 = 3;
+
 /// What the host gives a query of its document's hit test list. The query finds the document scrolled where the scroll
 /// state the host keeps has it.
 #[derive(Clone, Copy)]
@@ -18,6 +23,8 @@ pub struct FfiHitTestQuery {
     /// Where set, the query reads the compositor's animations at this time, as a frame of the compositor's shows them.
     pub has_visual_animation_sample_time: bool,
     pub visual_animation_sample_time_ns: i64,
+    /// The StyleNodeID of the document's root element, or 0, which a hit on the viewport names instead of the document.
+    pub root_element: u32,
 }
 
 /// What a query of a hit test list reads besides the list, as an entry point put it together.
@@ -133,10 +140,16 @@ impl FfiHitTestQueryCallbacks {
 pub struct FfiPointHit {
     pub paintable: NodeSlotId,
     pub hit_node: NodeSlotId,
+    /// The node the hit names: the root element for a hit on the viewport, an area of the image map of an image, or
+    /// the node it dispatches its events to.
+    pub node: FfiNodeIdentity,
     pub chrome_widget_kind: u8,
     /// The point in the space of what was hit.
     pub local: used_values::FfiCssPixelPoint,
     pub resolved: FfiResolvedHit,
+    /// Whether the hit may name an area of an image map, which its consumer looks up, and which takes the place of
+    /// `node` where there is one.
+    pub image_map_area_is_unresolved: bool,
 }
 
 pub use crate::layout::node_data::FfiNodeIdentity;
@@ -173,6 +186,44 @@ pub struct FfiResolvedCaret {
     pub affinity_is_upstream: bool,
     pub has_debug_rect: bool,
     pub debug_rect: used_values::FfiCssPixelRect,
+}
+
+/// A boundary point that names its node by its identity, as Painting::BoundaryIdentity does.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub struct FfiBoundaryIdentity {
+    pub node: crate::layout::node_data::FfiNodeIdentity,
+    pub offset: u32,
+}
+
+/// The caret position a hit test gives a point, as Painting::CaretPosition has it: the paintable of the item it resolved
+/// on, its boundary, the boundary on the other side of a node it resolved before or after, and its debug rect.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct FfiHitCaretPosition {
+    pub has_position: bool,
+    pub paintable: NodeSlotId,
+    pub boundary: FfiBoundaryIdentity,
+    pub affinity_is_upstream: bool,
+    pub has_secondary_boundary: bool,
+    pub secondary_boundary: FfiBoundaryIdentity,
+    pub has_debug_rect: bool,
+    pub debug_rect: used_values::FfiCssPixelRect,
+}
+
+impl FfiHitCaretPosition {
+    pub(crate) fn none() -> Self {
+        Self {
+            has_position: false,
+            paintable: NodeSlotId::INVALID,
+            boundary: FfiBoundaryIdentity::default(),
+            affinity_is_upstream: false,
+            has_secondary_boundary: false,
+            secondary_boundary: FfiBoundaryIdentity::default(),
+            has_debug_rect: false,
+            debug_rect: used_values::FfiCssPixelRect::default(),
+        }
+    }
 }
 
 /// A caret position a query resolved, and the paintable of the item it resolved on.

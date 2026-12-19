@@ -9,8 +9,7 @@
 //! `PutById` probe the cache of the instruction, `GetLength` branches on
 //! arrays, other objects (through the cache) and strings, and
 //! `IteratorClose` probes the cache for the return method of the iterator.
-//! What the probes do not handle, like accessors, takes the instruction's
-//! slow path.
+//! Accessors without a matching direct getter take the instruction's slow path.
 
 use super::Flow;
 use super::GraphBuilder;
@@ -22,8 +21,10 @@ use crate::code::Dependency;
 use crate::code::Repr;
 use crate::ir::BranchCondition;
 use crate::ir::Comparison;
+use crate::ir::FrameField;
 use crate::ir::NodeId;
 use crate::ir::Op;
+use ak::ZoneVec;
 
 impl<'a> GraphBuilder<'a, '_> {
     /// Builds `GetById` (`Handling::Expanded`): the property the cache has
@@ -68,6 +69,7 @@ impl<'a> GraphBuilder<'a, '_> {
         let stored = self.emit(
             Op::ProbePropertyStore {
                 executable,
+                pc: self.function.pc,
                 cache,
                 property,
             },
@@ -79,10 +81,46 @@ impl<'a> GraphBuilder<'a, '_> {
         Ok(Flow::Continue)
     }
 
+    /// Builds `DefineField` (`Handling::Expanded`): additions the cache has
+    /// for objects.
+    pub(super) fn build_define_field(&mut self, instruction: &Instruction) -> Result<Flow, CompileFailure> {
+        let Instruction::DefineField {
+            object,
+            value,
+            has_fixed_name,
+            cache,
+            ..
+        } = *instruction
+        else {
+            unreachable!("only DefineField is built here");
+        };
+        let mut slow_paths = self.start_slow_paths(None)?;
+        let object = self.read(object)?;
+        let value = self.read(value)?;
+        let executable = self.function.index;
+        let defined = if has_fixed_name {
+            let pc = self.function.pc;
+            let op = Op::ProbePropertyStore {
+                executable,
+                pc,
+                cache,
+                property: u32::MAX,
+            };
+            self.emit(op, &[object, value], Some(Repr::Bool))
+        } else {
+            let constructor = self.frame_field(FrameField::Function)?;
+            let constructor = self.emit(Op::BoxCell, &[constructor], Some(Repr::Tagged));
+            let op = Op::ProbeFieldDefinition { executable, cache };
+            self.emit(op, &[object, constructor, value], Some(Repr::Bool))
+        };
+        self.branch_to_slow_path(&mut slow_paths, BranchCondition::Bool, &[defined], true);
+        self.join_slow_paths(slow_paths, None);
+        Ok(Flow::Continue)
+    }
+
     /// Builds `IteratorClose` (`Handling::Expanded`): an iterator without a
-    /// return method closes without doing anything, for every completion
-    /// type, since the instruction after a close for a throw completion
-    /// throws it again.
+    /// return method closes without doing anything. After a close for an
+    /// exception, the next instruction throws it.
     pub(super) fn build_iterator_close(&mut self, instruction: &Instruction) -> Result<Flow, CompileFailure> {
         let Instruction::IteratorClose {
             iterator_object, cache, ..
@@ -134,12 +172,31 @@ impl<'a> GraphBuilder<'a, '_> {
         for prototype in prototypes.into_iter().flatten() {
             self.embed(prototype);
         }
+        // OPTIMIZATION: Dispatch once per distinct getter, even when many shapes share one.
+        //               The receiver check also covers shapes the probe has yet to see.
+        let snapshot = self.snapshot;
+        let caches = &snapshot[self.function.executable.property_caches];
+        let mut direct_getters = ZoneVec::new_in(self.graph.zone);
+        if let Some(cache) = caches.get(cache as usize) {
+            for entry in &snapshot[cache.entries] {
+                let Some(target) = entry.accessor_function.and_then(|accessor| accessor.native) else {
+                    continue;
+                };
+                if let Some(descriptor) = target.direct_getter
+                    && !direct_getters.iter().any(|&(getter, _)| getter == target.function)
+                {
+                    self.embed(target.function);
+                    direct_getters.push((target.function, descriptor));
+                }
+            }
+        }
         let executable = self.function.index;
         let property = self.emit(
             Op::ProbePropertyCache {
                 executable,
                 cache,
                 property,
+                direct_getters: direct_getters.into_slice(),
             },
             &[object],
             Some(Repr::Tagged),

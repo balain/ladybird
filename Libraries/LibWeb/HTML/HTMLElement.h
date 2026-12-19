@@ -35,9 +35,8 @@ enum class ContentEditableState : u8 {
 
 // NB: libweb_rust defines, allocates and destroys every element whose class is HTMLElement, see
 //     Rust/src/dom/element_objects.rs. Its subclasses with members of their own C++ allocates.
-class WEB_API HTMLElement
+class WEB_API AK_COMPACT_EMPTY_BASES HTMLElement
     : public DOM::Element
-    , public HTML::GlobalEventHandlers
     , public HTML::HTMLOrSVGOrMathMLElement<HTMLElement>
     , public FormAssociatedElement {
     WEB_WRAPPABLE(HTMLElement, DOM::Element);
@@ -48,16 +47,10 @@ public:
     virtual bool is_focusable() const override;
     // https://html.spec.whatwg.org/multipage/interaction.html#dom-iscontenteditable
     bool is_content_editable() const { return is_editable_or_editing_host(); }
-    ContentEditableState content_editable_state() const { return m_content_editable_state; }
+    ContentEditableState content_editable_state() const { return static_cast<ContentEditableState>(m_html_element_state & DOM::RustFFI::HTML_ELEMENT_STATE_CONTENT_EDITABLE_MASK); }
 
     Utf16String inner_text();
-    void set_inner_text(Utf16View const&);
 
-    int offset_top() const;
-    int offset_left() const;
-    int offset_width() const;
-    int offset_height() const;
-    GC::Ptr<Element> offset_parent() const;
     GC::Ptr<Element> scroll_parent() const;
 
     // https://html.spec.whatwg.org/multipage/interaction.html#dom-click
@@ -69,7 +62,6 @@ public:
     // https://html.spec.whatwg.org/multipage/interaction.html#dom-spellcheck
     bool spellcheck() const;
     // https://html.spec.whatwg.org/multipage/interaction.html#dom-writingsuggestions
-    bool writing_suggestions_are_false() const;
 
     using AutocorrectionState = DOM::RustFFI::AutocorrectionState;
     // https://html.spec.whatwg.org/multipage/interaction.html#used-autocorrection-state
@@ -92,12 +84,6 @@ public:
     // https://html.spec.whatwg.org/multipage/forms.html#category-submit
     bool is_submittable() const { return has_class_category(DOM::RustFFI::HTML_ELEMENT_IS_SUBMITTABLE) || is_form_associated_custom_element(); }
 
-    // https://html.spec.whatwg.org/multipage/forms.html#category-reset
-    bool is_resettable() const { return has_class_category(DOM::RustFFI::HTML_ELEMENT_IS_RESETTABLE) || is_form_associated_custom_element(); }
-
-    // https://html.spec.whatwg.org/multipage/forms.html#category-autocapitalize
-    bool is_autocapitalize_and_autocorrect_inheriting() const { return has_class_category(DOM::RustFFI::HTML_ELEMENT_IS_AUTOCAPITALIZE_AND_AUTOCORRECT_INHERITING); }
-
     // https://html.spec.whatwg.org/multipage/forms.html#category-label
     bool is_labelable() const
     {
@@ -113,15 +99,23 @@ public:
     // Has the painted output of this form-associated element follow its disabled state, which may have changed.
     void disabled_state_may_have_changed();
 
-    virtual Optional<ARIA::Role> default_role() const override;
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-optional-value
+    // NB: libweb_rust works out the value of the elements of a class whose C++ class does not override these, see
+    //     form_value in Rust/src/dom/element_steps.rs.
+    virtual Utf16String form_value() const { return optional_value_from_rust().value_or({}); }
+
+    virtual void clear_algorithm();
+
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#mutability
+    virtual bool is_mutable() const { return true; }
+
     virtual Optional<Utf16String> default_aria_state_or_property_value(Utf16FlyString const&) const override;
     Optional<GC::RootVector<GC::Ref<DOM::Element>>> default_aria_state_or_property_elements(Utf16FlyString const&) const;
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#internal-content-attribute-map
-    OrderedHashMap<Utf16FlyString, Utf16String>& internal_content_attribute_map();
     Optional<Utf16String> internal_content_attribute(Utf16FlyString const&) const;
-
-    WebIDL::ExceptionOr<GC::Ref<ElementInternals>> attach_internals();
+    void set_internal_content_attribute(Utf16FlyString const&, Optional<Utf16String>);
 
     virtual void removed_from(IsSubtreeRoot, Node* old_ancestor, Node& old_root) override;
     virtual void moved_from(IsSubtreeRoot, GC::Ptr<DOM::Node> old_ancestor) override;
@@ -131,13 +125,9 @@ public:
         Showing,
     };
     // NB: libweb_rust writes the popover visibility state, see Rust/src/html/popover.rs.
-    PopoverVisibilityState popover_visibility_state() const { return m_popover_visibility_state; }
+    PopoverVisibilityState popover_visibility_state() const { return (m_html_element_state & DOM::RustFFI::HTML_ELEMENT_STATE_POPOVER_SHOWING) ? PopoverVisibilityState::Showing : PopoverVisibilityState::Hidden; }
 
     bool is_inert() const { return has_element_core_flag(DOM::RustFFI::ELEMENT_IS_INERT); }
-
-    // https://html.spec.whatwg.org/multipage/dnd.html#dom-draggable
-    // NB: libweb_rust works this out, see Rust/src/html/html_element.rs.
-    bool draggable() const;
 
     // An autonomous custom element is called a form-associated custom element if the element is associated with a
     // custom element definition whose form-associated field is set to true.
@@ -151,7 +141,7 @@ public:
     bool is_devolvable_widget() const
     {
         if (has_class_category(DOM::RustFFI::HTML_ELEMENT_IS_DEVOLVABLE_WIDGET))
-            return true;
+            return !is_html_button_element() || associated_shadow_host_pseudo_element() != CSS::PseudoElement::WebkitSearchCancelButton;
         return has_class_category(DOM::RustFFI::HTML_ELEMENT_CATEGORIES_DEPEND_ON_INPUT_TYPE) && input_element_is_devolvable_widget();
     }
 
@@ -163,7 +153,12 @@ public:
     static u8 rust_aria_step(DOM::Node*, DOM::RustFFI::AriaStep);
     static bool rust_offset_parent_step(void const* read, DOM::Node*, DOM::RustFFI::OffsetParentStep);
 
+    static HTMLElement const* blocking_modal_dialog(DOM::Document const&);
+    static void rust_inertness_step(DOM::Node*, DOM::RustFFI::InertnessStep);
+
 protected:
+    virtual void did_lose_focus() override;
+
     explicit HTMLElement(DOM::VtableProbe);
     explicit HTMLElement(DOM::RustMadePrefix);
     virtual ~HTMLElement() override;
@@ -172,14 +167,13 @@ protected:
     virtual WebIDL::ExceptionOr<void> cloned(DOM::Node&, bool) const override;
     virtual void inserted() override;
 
-    void set_inert(bool inert) { set_element_core_flag(DOM::RustFFI::ELEMENT_IS_INERT, inert); }
-    void set_subtree_inertness(bool is_inert);
-
     [[nodiscard]] Utf16String get_the_text_steps();
 
     static void set_own_inline_style(DOM::Element&, CSS::CSSStyleProperties const& defaults);
 
     virtual void computed_properties_changed() override;
+    virtual bool needs_preparation_for_style_computation() const override;
+    virtual void prepare_for_style_computation() override;
 
 private:
     // Gives the slider track of a progress or meter element the style of the element's appearance.
@@ -197,32 +191,7 @@ private:
     RareData* html_element_rare_data();
     RareData const* html_element_rare_data() const;
 
-    virtual FormAssociatedElement::RareData* form_associated_rare_data() override;
-    virtual FormAssociatedElement::RareData const* form_associated_rare_data() const override;
-    virtual FormAssociatedElement::RareData& ensure_form_associated_rare_data() override;
-
-    // ^FormAssociatedElement
-    virtual HTMLElement& form_associated_element_to_html_element() override { return *this; }
-
-    // ^HTML::GlobalEventHandlers
-    virtual GC::Ptr<DOM::EventTarget> global_event_handlers_to_event_target(Utf16FlyString const& event_name) override;
     virtual void did_receive_focus() override;
-    virtual void did_lose_focus() override;
-
-    // https://html.spec.whatwg.org/multipage/interaction.html#attr-contenteditable
-    ContentEditableState m_content_editable_state { ContentEditableState::Inherit };
-
-    // https://html.spec.whatwg.org/multipage/interaction.html#click-in-progress-flag
-    // NB: Only libweb_rust reads and writes this.
-    bool m_click_in_progress { false };
-
-    // Popover API
-
-    // https://html.spec.whatwg.org/multipage/popover.html#popover-visibility-state
-    PopoverVisibilityState m_popover_visibility_state { PopoverVisibilityState::Hidden };
-
-    // https://html.spec.whatwg.org/multipage/popover.html#popover-showing-or-hiding
-    bool m_popover_showing_or_hiding { false };
 };
 
 // https://html.spec.whatwg.org/multipage/scripting.html#template-contents, which libweb_rust keeps, see

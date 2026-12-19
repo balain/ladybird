@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/HTML/BrowsingContext.h>
@@ -19,7 +18,7 @@ namespace Web::HTML {
 
 static GC::Ref<DOM::Event> create_event_for_element(HTMLElement& element, Utf16FlyString const& event_name)
 {
-    return DOM::Event::create(event_name, HighResolutionTime::current_high_resolution_time(relevant_global_object(element)));
+    return DOM::Event::create(event_name, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(element)));
 }
 
 HTMLFrameElement::HTMLFrameElement(DOM::RustMadePrefix prefix)
@@ -69,13 +68,6 @@ void HTMLFrameElement::attribute_changed(Utf16FlyString const& name, Optional<Ut
         if (auto* frameset = as_if<HTMLFrameSetElement>(parent()))
             DOM::RustFFI::rust_html_frameset_element_layout_data_changed(frameset);
     }
-}
-
-// https://html.spec.whatwg.org/multipage/interaction.html#dom-tabindex
-i32 HTMLFrameElement::default_tab_index_value() const
-{
-    // See the base function for the spec comments.
-    return 0;
 }
 
 // https://html.spec.whatwg.org/multipage/obsolete.html#process-the-frame-attributes

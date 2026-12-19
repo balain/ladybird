@@ -11,11 +11,12 @@
 
 use crate::css::calc;
 use crate::css::computed_value_types::{
-    AlignmentValues, AnchorValues, BackgroundValues, BorderLayoutFacts, BorderValues, BoxValues, ComputedAspectRatio,
-    ComputedGap, ComputedLengthPercentageOrAuto, ComputedSize, ComputedSizeKind, ComputedStyleValueHandle,
-    ContentValues, EffectsValues, FontValues, GridValues, InheritedListTableValues, InheritedSVGValues,
-    InheritedTextLayoutFacts, InheritedTextValues, InheritedUIValues, MaskValues, MiscInteractionValues,
-    MiscLayoutValues, SVGResetValues, SizingValues, SurroundValues, TextResetValues, TransformValues,
+    AlignmentValues, AnchorValues, AnimationValues, BackgroundValues, BorderLayoutFacts, BorderValues, BoxValues,
+    ComputedAspectRatio, ComputedGap, ComputedLengthPercentageOrAuto, ComputedSize, ComputedSizeKind,
+    ComputedStyleValueHandle, ContentValues, EffectsValues, FontValues, GridValues, InheritedListTableValues,
+    InheritedSVGValues, InheritedTextLayoutFacts, InheritedTextValues, InheritedUIValues, MaskValues,
+    MiscInteractionValues, MiscLayoutValues, SVGResetValues, SizingValues, SurroundValues, TextResetValues,
+    TransformValues,
 };
 use crate::css::computed_values::StyleBitField;
 use crate::css::css_enums::{direction, writing_mode};
@@ -138,6 +139,23 @@ impl LengthPercentageRef<'_> {
 
     pub(crate) fn contains_anchor_function(self) -> bool {
         matches!(self.value, StyleValueData::Calculated(calculated) if calculated.rust_calculation.node().contains_anchor_function())
+    }
+
+    /// The value in CSS pixels, without rounding it to the precision of CssPixels, for geometry that is scaled after
+    /// it resolves, as SVG content in objectBoundingBox units is.
+    pub(crate) fn to_px_without_rounding(self, reference: CssPixels) -> f64 {
+        match self.value {
+            StyleValueData::Length { value, unit } => {
+                let ratio = crate::css::style_compute::LENGTH_UNIT_CANONICAL_PX_RATIOS[*unit as usize];
+                assert!(ratio.is_finite(), "computed length is not absolute");
+                *value * ratio
+            }
+            StyleValueData::Percentage { .. } => reference.to_double() * self.as_fraction(),
+            StyleValueData::Calculated { .. } => {
+                resolve_calc_to_px_without_rounding(self.calculated_pointer(), reference)
+            }
+            _ => self.to_px(reference).to_double(),
+        }
     }
 
     pub(crate) fn to_px(self, reference: CssPixels) -> CssPixels {
@@ -486,7 +504,7 @@ fn counter_definitions(handle: &ComputedStyleValueHandle) -> &[crate::css::style
 }
 
 // https://drafts.csswg.org/css-contain-2/#containment-types
-fn containment_applies_to_principal_box(display: FfiDisplay) -> bool {
+pub(crate) fn containment_applies_to_principal_box(display: FfiDisplay) -> bool {
     if display.is_internal_table() && !display.is_table_cell() {
         return false;
     }
@@ -611,6 +629,7 @@ scalar_accessors! {
         display_before_box_type_transformation: FfiDisplay => display_before_box_type_transformation,
         field_sizing: u8 => field_sizing,
         baseline_source: u8 => baseline_source,
+        text_box_trim: u8 => text_box_trim,
         text_overflow: u8 => text_overflow,
         grid_auto_flow_row: bool => grid_auto_flow_row,
         grid_auto_flow_dense: bool => grid_auto_flow_dense,
@@ -653,6 +672,8 @@ scalar_accessors! {
     inherited_text: {
         orphans: u64 => orphans,
         widows: u64 => widows,
+        text_box_edge_over: u8 => text_box_edge.over,
+        text_box_edge_under: u8 => text_box_edge.under,
     }
     inherited_text_facts: {
         text_justify: u8 => text_justify,
@@ -687,6 +708,8 @@ scalar_accessors! {
         align_items_is_last_baseline: bool => align_items_is_last_baseline,
         align_self_is_last_baseline: bool => align_self_is_last_baseline,
         align_content_is_last_baseline: bool => align_content_is_last_baseline,
+        justify_items_is_last_baseline: bool => justify_items_is_last_baseline,
+        justify_self_is_last_baseline: bool => justify_self_is_last_baseline,
         align_content: u8 => align_content,
         justify_content: u8 => justify_content,
         justify_items: u8 => justify_items,
@@ -960,7 +983,7 @@ impl<'a> ComputedValuesView<'a> {
     }
 
     #[inline]
-    fn sizing(self) -> &'a SizingValues {
+    pub(crate) fn sizing(self) -> &'a SizingValues {
         self.native_group(group_index::SIZING)
     }
 
@@ -1001,7 +1024,7 @@ impl<'a> ComputedValuesView<'a> {
     }
 
     #[inline]
-    fn inherited_table(self) -> &'a InheritedListTableValues {
+    fn inherited_list_table(self) -> &'a InheritedListTableValues {
         self.native_group(group_index::INHERITED_LIST_TABLE)
     }
 
@@ -1286,6 +1309,11 @@ impl<'a> ComputedValuesView<'a> {
     }
 
     #[inline]
+    pub(crate) fn animation(self) -> &'a AnimationValues {
+        self.native_group(group_index::ANIMATION)
+    }
+
+    #[inline]
     fn inherited_text_facts(self) -> &'a InheritedTextLayoutFacts {
         self.native_group(group_index::INHERITED_TEXT)
     }
@@ -1477,6 +1505,14 @@ impl<'a> ComputedValuesView<'a> {
         self.inherited_text().overflow_wrap
     }
 
+    pub(crate) fn ruby_align(self) -> u8 {
+        self.inherited_list_table().ruby_align
+    }
+
+    pub(crate) fn ruby_position(self) -> u8 {
+        self.inherited_list_table().ruby_position
+    }
+
     pub(crate) fn text_wrap_style(self) -> u8 {
         self.inherited_text().text_wrap_style
     }
@@ -1566,11 +1602,11 @@ impl<'a> ComputedValuesView<'a> {
     }
 
     pub(crate) fn border_spacing_horizontal(self) -> CssPixels {
-        CssPixels::from_raw(self.inherited_table().border_spacing_horizontal)
+        CssPixels::from_raw(self.inherited_list_table().border_spacing_horizontal)
     }
 
     pub(crate) fn border_spacing_vertical(self) -> CssPixels {
-        CssPixels::from_raw(self.inherited_table().border_spacing_vertical)
+        CssPixels::from_raw(self.inherited_list_table().border_spacing_vertical)
     }
 
     pub(crate) fn flex_basis(self) -> &'a ComputedSize {

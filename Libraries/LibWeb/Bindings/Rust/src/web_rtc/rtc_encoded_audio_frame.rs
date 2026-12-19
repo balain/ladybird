@@ -7,16 +7,19 @@
 //! RTCEncodedAudioFrame, https://w3c.github.io/webrtc-encoded-transform/#rtcencodedaudioframe
 
 use core::cell::Cell;
-use core::ffi::c_void;
-use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{ArrayBuffer, Gc, Object, Trace, Value};
+use libjs_rust::api::{ArrayBuffer, ArrayBufferShared, Gc, Object, Realm, Trace, Value, Vm};
 
-use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, realm_arguments, wrap};
+use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate};
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
-use crate::web_rtc::rtc_encoded_video_frame::{RTCEncodedFrameMetadata, clone_frame_data, override_present_field};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
+use crate::web_rtc::rtc_encoded_video_frame::{
+    FrameData, RTCEncodedFrameMetadata, clone_frame_data, frame_data_bytes, frame_data_for_world_of_call,
+    override_present_field,
+};
+use crate::web_rtc::rtc_rtp_script_transformer::RTCRtpScriptTransformer;
 
 // https://w3c.github.io/webrtc-encoded-transform/#dictdef-rtcencodedaudioframemetadata
 #[derive(Clone, Default)]
@@ -35,7 +38,7 @@ pub(crate) struct RTCEncodedAudioFrameOptions {
 #[derive(Trace)]
 pub(crate) struct RTCEncodedAudioFrame {
     // [[data]]
-    data: Cell<Gc<ArrayBuffer>>,
+    data: Cell<FrameData>,
     // [[metadata]]
     #[gc(untraced)]
     metadata: RTCEncodedAudioFrameMetadata,
@@ -50,13 +53,13 @@ fn data_clone_error(message: &[u8]) -> Exception {
 impl RTCEncodedAudioFrame {
     // https://w3c.github.io/webrtc-encoded-transform/#dom-rtcencodedaudioframe-rtcencodedaudioframe
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         original_frame: Ref<RTCEncodedAudioFrame>,
         options: RTCEncodedAudioFrameOptions,
     ) -> WebIdlResult<Self> {
         // 1. Let this.[[data]] be the result of CloneArrayBuffer(originalFrame.[[data]], 0,
         //    originalFrame.[[data]].[[ArrayBufferByteLength]]).
-        let data = clone_frame_data(cx, original_frame.data.get())?;
+        let data = clone_frame_data(cx, original_frame.data.get().buffer())?;
 
         // 2. Let [[metadata]] represent the metadata associated with this newly constructed frame.
         //    2.1. Copy each field of originalFrame's [[metadata]] into this.[[metadata]].
@@ -69,21 +72,21 @@ impl RTCEncodedAudioFrame {
         }
 
         Ok(Self {
-            data: Cell::new(data),
+            data: Cell::new(FrameData::new(data)),
             metadata,
         })
     }
 
-    pub(crate) fn data(&self, _: &mut CallContext) -> WebIdlResult<Gc<ArrayBuffer>> {
-        Ok(self.data.get())
+    pub(crate) fn data(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Gc<ArrayBuffer>> {
+        Ok(frame_data_for_world_of_call(cx, self.data.get()))
     }
 
-    pub(crate) fn set_data(&self, _: &mut CallContext, value: Gc<ArrayBuffer>) -> WebIdlResult<()> {
-        self.data.set(value);
+    pub(crate) fn set_data(&self, _: &BrandedCallContext<'_>, value: Gc<ArrayBuffer>) -> WebIdlResult<()> {
+        self.data.set(FrameData::new(value));
         Ok(())
     }
 
-    pub(crate) fn get_metadata(&self, _: &mut CallContext) -> WebIdlResult<RTCEncodedAudioFrameMetadata> {
+    pub(crate) fn get_metadata(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<RTCEncodedAudioFrameMetadata> {
         Ok(self.metadata.clone())
     }
 }
@@ -99,9 +102,9 @@ fn write_optional<'a, 'memory, T: Copy>(
     }
 }
 
-fn read_optional<'a, 'memory, T>(
-    serialized: &mut SerializationReader<'a, 'memory>,
-    read: impl FnOnce(&mut SerializationReader<'a, 'memory>) -> WebIdlResult<T>,
+fn read_optional<'a, 'vm, 'memory, T>(
+    serialized: &mut SerializationReader<'a, 'vm, 'memory>,
+    read: impl FnOnce(&mut SerializationReader<'a, 'vm, 'memory>) -> WebIdlResult<T>,
 ) -> WebIdlResult<Option<T>> {
     if serialized.read_bool()? {
         Ok(Some(read(serialized)?))
@@ -114,7 +117,7 @@ impl Serializable for RTCEncodedAudioFrame {
     // https://w3c.github.io/webrtc-encoded-transform/#RTCEncodedAudioFrame-serialization
     fn serialization_steps(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         serialized: &mut SerializationWriter,
         for_storage: bool,
     ) -> WebIdlResult<()> {
@@ -157,11 +160,11 @@ impl Serializable for RTCEncodedAudioFrame {
         write_optional(serialized, metadata.audio_level, SerializationWriter::write_f64);
 
         // 3. Set serialized.[[data]] to the sub-serialization of value.[[data]].
-        serialized.write_value(Value::from_object(self.data.get().upcast::<Object>()))
+        serialized.write_value(Value::from_object(self.data.get().buffer().upcast::<Object>()))
     }
 
     // https://w3c.github.io/webrtc-encoded-transform/#RTCEncodedAudioFrame-serialization
-    fn deserialization_steps(_: &mut CallContext, serialized: &mut SerializationReader) -> WebIdlResult<Self> {
+    fn deserialization_steps(_: &BrandedCallContext<'_>, serialized: &mut SerializationReader) -> WebIdlResult<Self> {
         // 1. Set value's metadata to the platform object representation of serialized.[[metadata]].
         let synchronization_source = read_optional(serialized, SerializationReader::read_u32)?;
         let payload_type = read_optional(serialized, SerializationReader::read_u8)?;
@@ -207,7 +210,7 @@ impl Serializable for RTCEncodedAudioFrame {
             .ok_or_else(|| data_clone_error(b"RTCEncodedAudioFrame.[[data]] did not deserialize to an ArrayBuffer"))?;
 
         Ok(Self {
-            data: Cell::new(data),
+            data: Cell::new(FrameData::new(data)),
             metadata,
         })
     }
@@ -217,31 +220,21 @@ impl Serializable for RTCEncodedAudioFrame {
 /// has it: the fields of an RTP packet.
 #[repr(C)]
 pub struct RTCEncodedAudioFramePacket {
-    ssrc: u32,
-    payload_type: u8,
-    rtp_timestamp: u32,
-    sequence_number: u16,
+    pub(crate) ssrc: u32,
+    pub(crate) payload_type: u8,
+    pub(crate) rtp_timestamp: u32,
+    pub(crate) sequence_number: u16,
 }
 
-/// The wrapper in the realm of a new RTCEncodedAudioFrame of the payload of an RTP packet, which the ArrayBuffer holds,
-/// as the frame enters a script transform.
-///
-/// # Safety
-///
-/// The pointers must be the VM, a live realm and a live ArrayBuffer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_rtc_encoded_audio_frame_create(
-    vm: *mut c_void,
-    realm: *mut c_void,
-    data: *mut c_void,
+/// A new RTCEncodedAudioFrame of the payload of an RTP packet, whose data is a new ArrayBuffer of the bytes in the
+/// realm, as the frame enters a script transform.
+pub(crate) fn create_frame(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    payload: ak::Span<'_, u8>,
     packet: &RTCEncodedAudioFramePacket,
-) -> *mut c_void {
-    // SAFETY: The caller passes the VM and a live realm.
-    let (vm, realm) = unsafe { realm_arguments(vm, realm) };
-    // SAFETY: The caller passes a live ArrayBuffer.
-    let data = unsafe { Gc::<Object>::from_non_null(NonNull::new(data.cast()).expect("LibWeb passes the data")) }
-        .downcast::<ArrayBuffer>()
-        .expect("LibWeb passes an ArrayBuffer");
+) -> Ref<RTCEncodedAudioFrame> {
+    let data = ArrayBuffer::create_from_bytes(vm, realm, payload.as_slice(), ArrayBufferShared::No);
     let metadata = RTCEncodedAudioFrameMetadata {
         parent: RTCEncodedFrameMetadata {
             synchronization_source: Some(packet.ssrc),
@@ -254,20 +247,44 @@ pub unsafe extern "C" fn web_rust_rtc_encoded_audio_frame_create(
         sequence_number: Some(packet.sequence_number.cast_signed()),
         ..RTCEncodedAudioFrameMetadata::default()
     };
-    let frame = allocate(vm, |_| RTCEncodedAudioFrame {
-        data: Cell::new(data),
+    allocate(vm, |_| RTCEncodedAudioFrame {
+        data: Cell::new(FrameData::new(data)),
         metadata,
-    });
-    wrap(&CallContext::new(vm, realm), frame).as_ptr().cast()
+    })
 }
 
-/// The data of the RTCEncodedAudioFrame as it leaves a script transform, and the fields of its RTP packet, which are
-/// zero where its metadata has none.
+/// A new RTCEncodedAudioFrame whose data is a new ArrayBuffer of the bytes in the realm and whose metadata is empty, for
+/// tests.
+pub(crate) fn create_frame_of_bytes(vm: &Vm, realm: Gc<Realm>, bytes: &[u8]) -> Ref<RTCEncodedAudioFrame> {
+    let data = ArrayBuffer::create_from_bytes(vm, realm, bytes, ArrayBufferShared::No);
+    allocate(vm, |_| RTCEncodedAudioFrame {
+        data: Cell::new(FrameData::new(data)),
+        metadata: RTCEncodedAudioFrameMetadata::default(),
+    })
+}
+
+/// Enqueues a new RTCEncodedAudioFrame of the payload of an RTP packet, whose data is a new ArrayBuffer of the bytes in
+/// the realm of the transformer, into the readable of the transformer, as the frame enters a script transform. Returns
+/// whether that did not throw.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_rtc_encoded_audio_frame_enqueue(
+    transformer: &InterfaceCell,
+    payload: ak::Span<'_, u8>,
+    packet: &RTCEncodedAudioFramePacket,
+) -> bool {
+    let vm = transformer.vm();
+    let transformer = transformer.implementation::<RTCRtpScriptTransformer>();
+    transformer.enqueue_encoded_frame(vm, create_frame(vm, transformer.realm(), payload, packet))
+}
+
+/// The fields of the RTP packet of the RTCEncodedAudioFrame as it leaves a script transform, which are zero where its
+/// metadata has none, and the bytes of its data, which stay valid until script runs or the garbage collector does.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_rtc_encoded_audio_frame_packet(
     frame: &InterfaceCell,
     packet: &mut RTCEncodedAudioFramePacket,
-) -> *mut c_void {
+    data: &mut ak::Span<'static, u8>,
+) {
     let frame = frame.implementation::<RTCEncodedAudioFrame>();
     let metadata = &frame.metadata;
     *packet = RTCEncodedAudioFramePacket {
@@ -276,5 +293,5 @@ pub extern "C" fn web_rust_rtc_encoded_audio_frame_packet(
         rtp_timestamp: metadata.parent.rtp_timestamp.unwrap_or(0),
         sequence_number: metadata.sequence_number.unwrap_or(0).cast_unsigned(),
     };
-    frame.data.get().upcast::<Object>().as_ptr().cast()
+    *data = frame_data_bytes(frame.data.get().buffer());
 }

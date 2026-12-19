@@ -12,7 +12,7 @@ use super::Codegen;
 use super::InputValue;
 use crate::asm::Condition;
 use crate::asm::Gpr;
-use crate::asm::NegativeZero;
+use crate::asm::Label;
 use crate::asm::PortableMacroAssembler;
 use crate::code::Repr;
 use crate::ir::BinaryOp;
@@ -49,13 +49,19 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     pub(super) fn emit_check_float64_int32(&mut self, node: NodeId) {
         let exit = self.exit_site(node);
         let (input, output) = (self.float_input(node, 0), self.output(node));
-        self.masm
-            .branch_convert_double_to_int32(output, input, exit, NegativeZero::Fail);
+        self.masm.branch_convert_double_to_int32(output, input, exit);
     }
 
     pub(super) fn emit_check_identity_comparable(&mut self, node: NodeId) {
         let exit = self.exit_site(node);
         let ok = self.masm.new_label();
+        self.branch_if_identity_comparable(node, ok);
+        self.masm.jump(exit);
+        self.masm.bind(ok);
+    }
+
+    /// Branches to `target` if either input of `node` is strictly equal to a value exactly when their bits are.
+    pub(super) fn branch_if_identity_comparable(&mut self, node: NodeId, target: Label) {
         let (scratch, temp) = (self.pinned.scratch, self.temp(node, 0));
         for input in 0..2 {
             let value = self.input(node, input);
@@ -64,15 +70,13 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             // undefined and null in the lowest.
             self.masm.or32_imm(temp, scratch, 2);
             self.masm
-                .branch32_imm(Condition::Equal, temp, i32::from(value::OBJECT_TAG | 2), ok);
+                .branch32_imm(Condition::Equal, temp, i32::from(value::OBJECT_TAG | 2), target);
             self.masm
-                .branch32_imm(Condition::Equal, scratch, i32::from(value::BOOLEAN_TAG), ok);
+                .branch32_imm(Condition::Equal, scratch, i32::from(value::BOOLEAN_TAG), target);
             self.masm.or32_imm(temp, scratch, 1);
             self.masm
-                .branch32_imm(Condition::Equal, temp, i32::from(value::NULL_TAG), ok);
+                .branch32_imm(Condition::Equal, temp, i32::from(value::NULL_TAG), target);
         }
-        self.masm.jump(exit);
-        self.masm.bind(ok);
     }
 
     /// `dst` = the tagged value of the int32 in `int32`.

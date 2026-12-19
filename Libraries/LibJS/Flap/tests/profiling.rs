@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use flapc::{Architecture, CompilationUnit, CompileOptions, Compiler, ObjectFormat, SourceInput, Target};
+use flapc::{
+    Architecture, CompilationUnit, CompileOptions, Compiler, ObjectFormat, ParsedCompilationUnit, SourceInput, Target,
+};
 
 const PROGRAM: &str = "
 inline fn count_check() @profiling {
@@ -18,22 +20,13 @@ handler Check() {
     count_check();
     dispatch_next;
 }
+
+handler Jump(target: BytecodeOffset) @terminator = jump(target);
+loop_variants(Jump) { count_check(); }
 ";
 
-fn compile(architecture: Architecture, profiling: bool) -> String {
-    Compiler::new(CompileOptions {
-        target: Target {
-            architecture,
-            object_format: ObjectFormat::Elf,
-        },
-        has_jscvt: false,
-        has_lzcnt: false,
-        has_bmi1: false,
-        enable_assertions: true,
-        profiling,
-        profile: flapc::Profile::JavaScript,
-    })
-    .compile(CompilationUnit {
+fn parse() -> ParsedCompilationUnit<'static> {
+    CompilationUnit {
         source: SourceInput {
             name: "profiling.flap",
             contents: PROGRAM,
@@ -42,42 +35,67 @@ fn compile(architecture: Architecture, profiling: bool) -> String {
             name: "layout.conf",
             contents: include_str!("interpreter-layout.conf"),
         }),
-    })
+    }
+    .parse()
     .unwrap()
-    .as_str()
-    .to_owned()
 }
 
-/// The hot code of the Check handler.
-fn check_handler(assembly: &str) -> &str {
-    let start = assembly.find("asm_handler_Check:").expect("the handler is emitted");
-    let end = assembly.find("asm_handler_Check_hot_end:").expect("the handler ends");
+fn compile(unit: &ParsedCompilationUnit<'_>, architecture: Architecture, profiling: bool) -> String {
+    let compiler = Compiler::new(CompileOptions {
+        target: Target {
+            architecture,
+            object_format: ObjectFormat::Elf,
+        },
+        has_jscvt: false,
+        has_lzcnt: false,
+        has_bmi1: false,
+        has_lse: false,
+        enable_assertions: true,
+        profiling,
+        profile: flapc::Profile::JavaScript,
+    });
+    let prepared = compiler.prepare_parsed(unit).unwrap();
+    compiler.compile_prepared(&prepared).unwrap().as_str().to_owned()
+}
+
+/// The hot code of a handler.
+fn handler<'a>(assembly: &'a str, name: &str) -> &'a str {
+    let start = assembly
+        .find(&format!("asm_handler_{name}:"))
+        .expect("the handler is emitted");
+    let end = assembly
+        .find(&format!("asm_handler_{name}_hot_end:"))
+        .expect("the handler ends");
     &assembly[start..end]
 }
 
 #[test]
 fn compiles_profiling_code_only_into_the_profiling_variant() {
+    let unit = parse();
     for architecture in [Architecture::X86_64, Architecture::Aarch64] {
-        let plain = compile(architecture, false);
+        let plain = compile(&unit, architecture, false);
         assert!(plain.contains("CSYM(js_interpreter):"), "{plain}");
         assert!(!plain.contains("_profiling"), "{plain}");
-        assert!(!check_handler(&plain).contains("56]"), "{plain}");
+        assert!(!handler(&plain, "Check").contains("56]"), "{plain}");
 
-        let profiling = compile(architecture, true);
+        let profiling = compile(&unit, architecture, true);
         assert!(profiling.contains("CSYM(js_interpreter_profiling):"), "{profiling}");
         assert!(
             profiling.contains("CSYM(js_interpreter_handler_ranges_profiling):"),
             "{profiling}"
         );
         assert!(!profiling.contains("CSYM(js_interpreter):"), "{profiling}");
-        assert!(check_handler(&profiling).contains("56]"), "{profiling}");
+        assert!(handler(&profiling, "Check").contains("56]"), "{profiling}");
+        assert!(!handler(&plain, "JumpLoop").contains("56]"), "{plain}");
+        assert!(!handler(&profiling, "Jump").contains("56]"), "{profiling}");
+        assert!(handler(&profiling, "JumpLoop").contains("56]"), "{profiling}");
     }
 }
 
 #[test]
 fn updates_memory_with_one_instruction_on_x86_64() {
-    let assembly = compile(Architecture::X86_64, true);
-    let handler = check_handler(&assembly);
+    let assembly = compile(&parse(), Architecture::X86_64, true);
+    let handler = handler(&assembly, "Check");
     for instruction in ["or BYTE PTR [", "or DWORD PTR [", "sub DWORD PTR ["] {
         assert_eq!(handler.matches(instruction).count(), 1, "{instruction}\n{handler}");
     }
@@ -85,8 +103,8 @@ fn updates_memory_with_one_instruction_on_x86_64() {
 
 #[test]
 fn updates_memory_through_scratch_registers_on_aarch64() {
-    let assembly = compile(Architecture::Aarch64, true);
-    let handler = check_handler(&assembly);
+    let assembly = compile(&parse(), Architecture::Aarch64, true);
+    let handler = handler(&assembly, "Check");
     for (instruction, count) in [
         ("ldrb w9, [x0, #56]", 1),
         ("orr w9, w9, #0x2", 1),

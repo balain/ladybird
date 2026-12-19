@@ -1,5 +1,6 @@
 #include <AK/ByteBuffer.h>
 #include <LibHTTP/Cookie/Cookie.h>
+#include <LibHTTP/Cookie/ParsedCookie.h>
 #include <LibHTTP/HSTS/ParsedHSTSPolicy.h>
 #include <LibIPC/File.h>
 #include <LibIPC/TransportHandle.h>
@@ -9,7 +10,10 @@
 #include <LibWebCommon/HTML/BroadcastChannelMessage.h>
 #include <LibWebCommon/HTML/WorkerAgentForward.h>
 #include <LibWebCommon/HTML/WorkerAgentTypes.h>
+#include <LibWebCommon/HTML/SerializationRecords.h>
 #include <LibWebCommon/Permissions/Permissions.h>
+#include <LibWebCommon/ServiceWorker/CacheStorageTypes.h>
+#include <LibWebCommon/ServiceWorker/ServiceWorkerTypes.h>
 
 endpoint WebWorkerClient {
     did_add_blob_url_entry(Web::HTML::EnvironmentId environment_id, Utf16String url, Web::FileAPI::SerializedBlobURLEntry entry) => (URL::BlobURLEntry::Token token)
@@ -19,13 +23,17 @@ endpoint WebWorkerClient {
 
     did_close_worker() =|
     did_close_shared_worker() => ()
-    did_finish_loading_worker_script(bool worker_is_secure_context) =|
+    did_finish_loading_worker_script(bool worker_is_secure_context, Optional<URL::URL> creation_url) =|
     did_fail_loading_worker_script() =|
     did_report_outside_settings_content_security_policy_violation(u64 policy_index, String effective_directive, URL::URL resource) =|
     did_request_cookie(URL::URL url, HTTP::Cookie::Source source) => (HTTP::Cookie::VersionedCookie cookie)
+    did_request_all_cookies_cookiestore(Web::HTML::EnvironmentId environment_id, URL::URL url) => (Vector<HTTP::Cookie::Cookie> cookies)
+    did_set_cookie(Web::HTML::EnvironmentId environment_id, URL::URL url, HTTP::Cookie::ParsedCookie cookie) => ()
     did_request_file(ByteString path, i32 request_id) =|
+    did_request_extension_resource(URL::URL url, ByteString method, Optional<URL::URL> url_that_redirected, ByteString web_request_type, i32 request_id) =|
     did_request_permission_snapshot(URL::Origin top_level_origin) => (Web::Permissions::PermissionSnapshot snapshot)
-    request_media_server_connection() => (Optional<IPC::TransportHandle> handle)
+    // Answered with media_server_connection_ready() once the Browser knows what the system lets a MediaServer use.
+    request_media_server_connection() =|
     request_image_decoder_connection() => (Optional<IPC::TransportHandle> handle)
     request_compositor_connection() => (Optional<IPC::TransportHandle> handle, u64 compositor_generation)
     did_release_image_decoder() =|
@@ -34,4 +42,28 @@ endpoint WebWorkerClient {
     connect_to_indexed_db(Web::HTML::EnvironmentId environment_id) => (Optional<u64> client_id)
     indexed_db_request(u64 client_id, ByteBuffer request) =|
     disconnect_from_indexed_db(u64 client_id) =|
+    did_schedule_service_worker_job(Web::ServiceWorker::ServiceWorkerJobRequest request) =|
+    did_request_service_worker_registration(Web::HTML::EnvironmentId environment_id, u64 request_id, URL::URL client_url) =|
+    did_request_service_worker_registrations(Web::HTML::EnvironmentId environment_id, u64 request_id) =|
+    did_request_service_worker_ready(Web::HTML::EnvironmentId environment_id, u64 request_id, URL::URL creation_url) =|
+    did_import_service_worker_script(Web::ServiceWorker::ServiceWorkerScriptResource script) =|
+    did_use_service_worker_script(URL::URL url) =|
+    did_fetch_imported_service_worker_script_from_network() =|
+    did_run_service_worker(Web::ServiceWorker::RunServiceWorkerResult result, Vector<String> event_types_to_handle) =|
+    did_finish_service_worker_lifecycle_event(Web::ServiceWorker::ServiceWorkerLifecycleEvent event, bool succeeded) =|
+    did_call_service_worker_skip_waiting(u64 request_id) =|
+    did_post_message_to_service_worker(Web::ServiceWorker::ServiceWorkerClientSnapshot source, u64 service_worker_id, Web::HTML::SerializedTransferRecord message) =|
+    did_post_message_to_service_worker_client(String client_id, Web::HTML::SerializedTransferRecord message) =|
+    did_change_service_worker_pending_events(bool has_pending_events) =|
+    did_respond_to_service_worker_heartbeat(u64 heartbeat_id) =|
+    did_request_navigation_preload(Web::HTML::EnvironmentId environment_id, u64 request_id, u64 registration_id, Web::ServiceWorker::ServiceWorkerNavigationPreloadOperation operation, ByteString header_value) =|
+    did_request_cache_storage_operation(Web::HTML::EnvironmentId environment_id, u64 request_id, Web::ServiceWorker::CacheStorageRequest request) =|
+    did_release_cache_objects(Web::HTML::EnvironmentId environment_id, Vector<u64> cache_ids) =|
+    did_request_service_worker_clients(u64 request_id, String client_id, bool is_get, bool include_uncontrolled, Web::Bindings::ClientType type) =|
+    did_provide_service_worker_client_snapshots(u64 gather_id, Vector<Web::ServiceWorker::ServiceWorkerClientSnapshot> snapshots) =|
+    did_request_service_worker_match(u64 request_id, Web::HTML::EnvironmentId reserved_client, URL::URL url) =|
+    did_request_service_worker_claim(u64 request_id) =|
+    did_request_service_worker_client_navigation(u64 request_id, String client_id, URL::URL url) =|
+    did_request_service_worker_fetch_channel(u64 request_id, Web::HTML::EnvironmentId client_id, u64 service_worker_id) =|
+    did_fetch_subresource_with_service_worker(Web::HTML::EnvironmentId client_id, u64 service_worker_id) =|
 }

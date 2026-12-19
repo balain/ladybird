@@ -14,10 +14,11 @@ use crate::css::css_enums::{
 use crate::css::css_string::CssString;
 use crate::css::descriptor_block::{DescriptorBlockData, FfiDescriptorBlock};
 use crate::css::descriptor_metadata::descriptor_metadata;
-use crate::css::ffi_support::{FfiUtf16View, OwnedBox, ascii_lowercase};
+use crate::css::ffi_support::{FfiUtf16View, ascii_lowercase};
 use crate::css::parser::descriptor_parser::resolve_descriptor_integer;
 use crate::css::parser::value_parser::equals_ascii_case_insensitive;
 use crate::css::rule::{FfiRuleTraversalOrder, NativeRuleType};
+use crate::css::static_data::StaticArc;
 use crate::css::style::rule_cache::layer_precedences;
 use crate::css::style::tree::TreeScopeID;
 use crate::css::style_compute::FfiLengthResolutionContext;
@@ -28,13 +29,12 @@ use crate::css::style_value_arc::StyleValueArc;
 use crate::render_state::{BegunRead, DocumentHost};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct CounterStyleData {
-    pub(crate) name: CssString,
-    pub(crate) descriptors: Arc<DescriptorBlockData>,
+    pub name: CssString,
+    pub descriptors: StaticArc<DescriptorBlockData>,
 }
 
 const _: () = {
@@ -55,7 +55,7 @@ impl FfiCounterStyle {
         self.name.borrow().clone()
     }
 
-    pub(crate) fn descriptors(&self) -> Arc<DescriptorBlockData> {
+    pub(crate) fn descriptors(&self) -> StaticArc<DescriptorBlockData> {
         self.descriptors.data()
     }
 
@@ -107,7 +107,7 @@ impl FfiCounterStyle {
         self.descriptors.set_value(id, name, value);
     }
 
-    pub(crate) fn new(data: Arc<CounterStyleData>) -> Self {
+    pub(crate) fn new(data: StaticArc<CounterStyleData>) -> Self {
         Self {
             name: RefCell::new(data.name.clone()),
             descriptors: FfiDescriptorBlock::new(data.descriptors.clone()),
@@ -507,78 +507,60 @@ pub struct CounterStyleRules(Vec<CounterStyleRule>);
 
 struct CounterStyleRule {
     name: Symbol,
-    descriptors: Arc<DescriptorBlockData>,
+    descriptors: StaticArc<DescriptorBlockData>,
     /// The precedence of the rule's cascade origin: 0 user agent, 1 user, 2 author.
     origin: u8,
     qualified_layer_name: Box<[u16]>,
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_counter_style_rules_create() -> *mut CounterStyleRules {
-    Box::into_raw(Box::default())
-}
+impl CounterStyleRules {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_counter_style_rules_release(rules: OwnedBox<CounterStyleRules>) {
-    drop(rules);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_counter_style_rules_is_empty(rules: &CounterStyleRules) -> bool {
-    rules.0.is_empty()
-}
-
-/// Adds the effective `@counter-style` rules of a later sheet, whose cascade origin has the precedence `origin`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_counter_style_rules_add_rules_from_sheet(
-    rules: &mut CounterStyleRules,
-    sheet: &NativeStyleSheet,
-    origin: u8,
-) {
-    let preorder = FfiRuleTraversalOrder::Preorder;
-    sheet.visit_effective_rule_data(preorder, &[], &mut |rule, layer_prefix, _| {
-        if rule.rule_type() == NativeRuleType::CounterStyle {
-            rules.0.push(CounterStyleRule {
-                name: rule.definition_name().expect("the rule has a name").units().into(),
-                descriptors: rule.descriptors().expect("the rule has descriptors"),
-                origin,
-                qualified_layer_name: layer_prefix.into(),
-            });
+    /// Adds the effective `@counter-style` rules of a later sheet, whose cascade origin has the precedence `origin`.
+    pub(crate) fn add_rules_from_sheet(&mut self, sheet: &NativeStyleSheet, origin: u8) {
+        // A constructed sheet can be adopted into many shadow trees. Skip the walk in each
+        // scope if the unmodified parse rules out counter styles, including through imports.
+        let sheet = sheet.rule_sheet();
+        if sheet
+            .rules()
+            .shared_contents()
+            .is_some_and(|parsed| !parsed.has_counter_style_rules && !parsed.has_layer_or_import_rules)
+        {
+            return;
         }
-    });
+        let preorder = FfiRuleTraversalOrder::Preorder;
+        sheet.visit_effective_rule_data(preorder, &[], &mut |rule, layer_prefix, _| {
+            if rule.rule_type() == NativeRuleType::CounterStyle {
+                self.0.push(CounterStyleRule {
+                    name: rule.definition_name().expect("the rule has a name").units().into(),
+                    descriptors: rule.descriptors().expect("the rule has descriptors"),
+                    origin,
+                    qualified_layer_name: layer_prefix.into(),
+                });
+            }
+        });
+    }
 }
 
 /// Resolves the counter styles the tree scope `tree_scope` registers from `rules`, the
 /// `@counter-style` rules in effect in it, and the complex predefined styles when
 /// `registers_predefined_styles`. A name the scope does not register is looked up in
-/// `outer_scopes`, nearest first. Null stands for a scope that registers none, and a scope that
-/// registers the styles `previous` holds gets a new reference to it.
-///
-/// # Safety
-///
-/// `outer_scopes` must address its stated number of live elements, `previous` must be null or a
-/// live reference from this function, and `length_resolution_context` null or a live
-/// `FfiLengthResolutionContext`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_counter_styles_resolve(
+/// `outer_scopes`, nearest first. None stands for a scope that registers none, and a scope that
+/// registers the styles `previous` holds gets `previous` again.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_counter_styles(
     rules: &CounterStyleRules,
     host: &DocumentHost,
     read: &BegunRead,
     tree_scope: u32,
     registers_predefined_styles: bool,
-    outer_scopes: *const &RegisteredCounterStyles,
-    outer_scope_count: usize,
-    previous: *const RegisteredCounterStyles,
-    length_resolution_context: *const c_void,
-) -> *const RegisteredCounterStyles {
+    outer_scopes: &[&RegisteredCounterStyles],
+    previous: Option<&Arc<RegisteredCounterStyles>>,
+    length_context: Option<&FfiLengthResolutionContext>,
+) -> Option<Arc<RegisteredCounterStyles>> {
     let CounterStyleRules(rules) = rules;
-    // SAFETY: Guaranteed by the caller.
-    let (outer_scopes, length_context) = unsafe {
-        (
-            ak::slice_from_raw_parts(outer_scopes, outer_scope_count),
-            length_resolution_context.cast::<FfiLengthResolutionContext>().as_ref(),
-        )
-    };
     // NB: Asking the style engine waits on it, and the predefined counter styles alone are over a hundred rules in one
     //     layer, so it is asked once, for the layers of every rule.
     let layers = layer_precedences(
@@ -612,16 +594,13 @@ pub unsafe extern "C" fn rust_counter_styles_resolve(
         register(name, &definitions, outer_scopes, &mut registered);
     }
     if registered.is_empty() {
-        return std::ptr::null();
+        return None;
     }
     let registered = RegisteredCounterStyles(registered);
-    // SAFETY: Guaranteed by the caller.
-    if unsafe { previous.as_ref() }.is_some_and(|previous| *previous == registered) {
-        // SAFETY: The caller holds a reference to the previous styles.
-        unsafe { Arc::increment_strong_count(previous) };
-        return previous;
+    if let Some(previous) = previous.filter(|previous| ***previous == registered) {
+        return Some(previous.clone());
     }
-    Arc::into_raw(Arc::new(registered))
+    Some(Arc::new(registered))
 }
 
 // https://drafts.csswg.org/css-counter-styles-3/#the-csscounterstylerule-interface

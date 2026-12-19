@@ -9,8 +9,7 @@ use crate::painting::record::trace::Observer;
 use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::css_pixels::CssPixelRect;
 use crate::css::css_pixels::CssPixels;
-use crate::layout::node_data::{NodeKind, NodeSlotId};
-use crate::layout::node_facts::NodeShape;
+use crate::layout::node_data::NodeSlotId;
 use crate::painting::display_list::builder::PendingInlineClip;
 use crate::painting::display_list::device_pixels::DevicePixelConverter;
 use crate::painting::force_dark::ForceDarkRole;
@@ -22,12 +21,8 @@ use crate::painting::record::paint::border::{BorderDataDevicePixels, BordersData
 use libgfx_rust::{Color, IntRect};
 
 pub(crate) fn legend_paintable(arena: &impl PaintRead, fieldset: NodeSlotId) -> Option<NodeSlotId> {
-    let legend = arena.children(fieldset).find(|&node| {
-        arena
-            .node(node)
-            .is_some_and(|row| row.kind() == NodeKind::LegendBox && !row.is_out_of_flow())
-    })?;
-    arena.paintable_row_is_populated(legend).then_some(legend)
+    let legend = arena.node_first_child_if_live(fieldset)?;
+    (arena.node(legend)?.is_rendered_legend() && arena.paintable_row_is_populated(legend)).then_some(legend)
 }
 
 fn css_border_top_width(arena: &impl PaintRead, fieldset: NodeSlotId) -> CssPixels {
@@ -68,7 +63,7 @@ pub(crate) fn fieldset_borders_data(
     let side = |color: u32, line_style: u8, width: CssPixels| BorderDataDevicePixels {
         color: Color(color),
         line_style,
-        width: converter.enclosing_device_pixels(width),
+        width: converter.border_width_device_pixels(width),
     };
     BordersDataDevicePixels {
         force_dark_role: ForceDarkRole::Border,
@@ -121,7 +116,7 @@ pub(crate) fn paint_border<O: Observer>(recorder: &mut PaintRecorder<'_, O>, fie
     // The top border is not expected to be painted behind the border box of the legend.
     // NB: The cutout only covers the top border band, so all the borders are painted together and their corners join
     //     as they would without a legend.
-    let top_border = converter.enclosing_device_pixels(css_border_top_width(recorder.source, fieldset));
+    let top_border = converter.border_width_device_pixels(css_border_top_width(recorder.source, fieldset));
     let legend_border_rect = converter.rounded_device_rect(absolute_border_box_rect(recorder.source, legend));
     let legend_cutout = IntRect::new(
         legend_border_rect.x,

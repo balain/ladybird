@@ -12,6 +12,9 @@ pub(crate) struct StaticPositionRect {
     pub(crate) inline_alignment: AxisEdge,
     pub(crate) block_alignment: AxisEdge,
     pub(crate) alignment_derives_from_own_computed_values: bool,
+    /// The edges a safe alignment falls back to where the box overflows the rect, if its alignment is safe.
+    pub(crate) inline_safe_fallback: Option<AxisEdge>,
+    pub(crate) block_safe_fallback: Option<AxisEdge>,
 }
 
 impl StaticPositionRect {
@@ -53,22 +56,40 @@ impl StaticPositionRect {
             };
             if reversed { alignment.reversed() } else { alignment }
         };
-        let (physical_horizontal, physical_vertical) = {
-            let horizontal = along_physical_axis(from, self.inline_alignment, true);
-            let vertical = along_physical_axis(from, self.block_alignment, false);
-            if from.is_transposed() {
-                (vertical, horizontal)
+        let convert = |inline: AxisEdge, block: AxisEdge| {
+            let (physical_horizontal, physical_vertical) = {
+                let horizontal = along_physical_axis(from, inline, true);
+                let vertical = along_physical_axis(from, block, false);
+                if from.is_transposed() {
+                    (vertical, horizontal)
+                } else {
+                    (horizontal, vertical)
+                }
+            };
+            let (frame_horizontal, frame_vertical) = if to.is_transposed() {
+                (physical_vertical, physical_horizontal)
             } else {
-                (horizontal, vertical)
-            }
+                (physical_horizontal, physical_vertical)
+            };
+            (
+                along_physical_axis(to, frame_horizontal, true),
+                along_physical_axis(to, frame_vertical, false),
+            )
         };
-        let (frame_horizontal, frame_vertical) = if to.is_transposed() {
-            (physical_vertical, physical_horizontal)
+        let transposes = from.is_transposed() != to.is_transposed();
+        (self.inline_alignment, self.block_alignment) = convert(self.inline_alignment, self.block_alignment);
+        // NB: A missing fallback converts as any edge does, and is dropped again afterwards.
+        let (inline_fallback, block_fallback) = convert(
+            self.inline_safe_fallback.unwrap_or(AxisEdge::Start),
+            self.block_safe_fallback.unwrap_or(AxisEdge::Start),
+        );
+        let (inline_present, block_present) = if transposes {
+            (self.block_safe_fallback.is_some(), self.inline_safe_fallback.is_some())
         } else {
-            (physical_horizontal, physical_vertical)
+            (self.inline_safe_fallback.is_some(), self.block_safe_fallback.is_some())
         };
-        self.inline_alignment = along_physical_axis(to, frame_horizontal, true);
-        self.block_alignment = along_physical_axis(to, frame_vertical, false);
+        self.inline_safe_fallback = inline_present.then_some(inline_fallback);
+        self.block_safe_fallback = block_present.then_some(block_fallback);
         self
     }
 }
@@ -85,6 +106,7 @@ pub(crate) enum AbsposAxisAlignment {
     /// baseline alignment.
     Stretch,
     Edge(AxisEdge),
+    Grid(box_alignment::SelfAlignment),
     /// https://drafts.csswg.org/css-anchor-position-1/#anchor-center
     /// Centers the box over its default anchor box, which starts at `anchor_start` in the containing block rect.
     AnchorCenter {
@@ -128,8 +150,11 @@ pub(crate) struct AbsposContainingBlockInfo {
     pub(crate) rect: geometry::LogicalRect,
     pub(crate) inline_placement: AxisPlacement,
     pub(crate) block_placement: AxisPlacement,
-    /// Whether a position area made this the box's containing block.
-    pub(crate) is_position_area: bool,
+    /// The original containing block of the box, if a position area made `rect` its containing block.
+    pub(crate) position_area_original_rect: Option<geometry::LogicalRect>,
+    /// The original containing block of the box, the padding box of its grid container, if a grid area made `rect` its
+    /// containing block.
+    pub(crate) grid_area_original_rect: Option<geometry::LogicalRect>,
 }
 
 impl AbsposContainingBlockInfo {
@@ -139,7 +164,8 @@ impl AbsposContainingBlockInfo {
             rect,
             inline_placement: AxisPlacement::of_own_insets(style.inset_left(), style.inset_right()),
             block_placement: AxisPlacement::of_own_insets(style.inset_top(), style.inset_bottom()),
-            is_position_area: false,
+            position_area_original_rect: None,
+            grid_area_original_rect: None,
         }
     }
 
@@ -162,8 +188,8 @@ impl AbsposContainingBlockInfo {
     /// https://drafts.csswg.org/css-anchor-position-1/#anchor-center
     pub(crate) fn anchor_aligned_axes(&self) -> (bool, bool) {
         (
-            self.is_position_area || self.inline_placement.is_anchor_centered(),
-            self.is_position_area || self.block_placement.is_anchor_centered(),
+            self.position_area_original_rect.is_some() || self.inline_placement.is_anchor_centered(),
+            self.position_area_original_rect.is_some() || self.block_placement.is_anchor_centered(),
         )
     }
 }

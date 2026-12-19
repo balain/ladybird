@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
-use libweb_rust::{NativeRule, NativeRuleList, NativeRuleType, NativeStyleSheetFlag};
+use libweb_rust::{NativeRule, NativeRuleList, NativeRuleType, NativeStyleSheet, NativeStyleSheetFlag};
 
 use super::css_grouping_rule::{insertion_error, validate_rule_removal};
 use super::css_rule::{AnyCSSRule, RuleText};
@@ -22,10 +22,11 @@ use super::media_list::MediaList;
 use super::style_sheet::StyleSheet;
 use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::CppCell;
+use crate::bindings::global_object::realm_window_associated_document;
 use crate::bindings::interface::{Inherits, InterfaceCell, Ref, Wrappable, allocate, cell_from_abi};
-use crate::bindings::promise::{WebIdlPromise, promise_from_abi};
-use crate::bindings::services::web_css_realm_document;
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::StoredPromise;
+use crate::bindings::{Exception, WebIdlResult};
 
 unsafe extern "C" {
     fn web_css_style_sheet_construct(
@@ -36,13 +37,11 @@ unsafe extern "C" {
         media_text: usize,
         disabled: bool,
     ) -> *mut c_void;
-    fn web_css_sheet_state_native_rules(state: *mut c_void) -> *const c_void;
     fn web_css_sheet_state_owner_rule(state: *mut c_void) -> *mut c_void;
     fn web_css_sheet_state_rule_list(state: *mut c_void) -> *mut c_void;
     fn web_css_sheet_state_parse_rule(state: *mut c_void, rule: usize) -> *const c_void;
-    fn web_css_sheet_state_rule_inserted(state: *mut c_void, rule: *const c_void);
     fn web_css_sheet_state_remove_rule(state: *mut c_void, index: u32);
-    fn web_css_sheet_state_replace(state: *mut c_void, text: usize) -> *mut c_void;
+    fn web_css_sheet_state_replace(state: *mut c_void, text: usize, promise: *mut c_void);
     fn web_css_sheet_state_replace_rules(state: *mut c_void, text: usize);
 }
 
@@ -80,9 +79,16 @@ impl Inherits<StyleSheet> for CSSStyleSheet {
 }
 
 impl CSSStyleSheet {
-    pub(crate) fn create(vm: &Vm, state: CppCell) -> Ref<Self> {
+    #[cfg_attr(
+        ladybird_gc_lints,
+        expect(
+            gc_container_on_stack,
+            reason = "the CSS::StyleSheetState of the sheet traces the nodes it holds"
+        )
+    )]
+    pub(crate) fn create(vm: &Vm, state: CppCell, native: Rc<NativeStyleSheet>) -> Ref<Self> {
         allocate(vm, |_| Self {
-            style_sheet: StyleSheet::new(state),
+            style_sheet: StyleSheet::new(state, native),
         })
     }
 
@@ -94,17 +100,17 @@ impl CSSStyleSheet {
         self.style_sheet.state()
     }
 
-    fn native_rules(&self) -> Rc<NativeRuleList> {
-        // SAFETY: The cell is live.
-        let rules = unsafe { web_css_sheet_state_native_rules(self.state()) };
-        // SAFETY: LibWeb returns the live list of the sheet.
-        unsafe { NativeRuleList::retained_from_raw(rules.cast()) }
+    pub(crate) fn native_rules(&self) -> Rc<NativeRuleList> {
+        self.style_sheet.native_rules()
+    }
+
+    pub(crate) fn native(&self) -> &NativeStyleSheet {
+        self.style_sheet.native()
     }
 
     // https://drafts.csswg.org/cssom/#dom-cssstylesheet-cssstylesheet
-    pub(crate) fn construct(cx: &mut CallContext, options: CSSStyleSheetInit) -> WebIdlResult<Ref<Self>> {
-        // SAFETY: The realm is live.
-        let document = unsafe { web_css_realm_document(cx.realm().as_ptr().cast()) };
+    pub(crate) fn construct(cx: &BrandedCallContext<'_>, options: CSSStyleSheetInit) -> WebIdlResult<Ref<Self>> {
+        let document = realm_window_associated_document(cx.realm());
         let has_base_url = options.base_url.is_some();
         let base_url = options
             .base_url
@@ -133,7 +139,7 @@ impl CSSStyleSheet {
     }
 
     // https://drafts.csswg.org/cssom/#dom-cssstylesheet-ownerrule
-    pub(crate) fn owner_rule(&self, _: &mut CallContext) -> WebIdlResult<Option<AnyCSSRule>> {
+    pub(crate) fn owner_rule(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<AnyCSSRule>> {
         // The ownerRule attribute must return the owner CSS rule.
         // SAFETY: The cell is live.
         let rule = unsafe { web_css_sheet_state_owner_rule(self.state()) };
@@ -142,7 +148,7 @@ impl CSSStyleSheet {
     }
 
     // https://drafts.csswg.org/cssom/#dom-cssstylesheet-cssrules
-    pub(crate) fn css_rules(&self, _: &mut CallContext) -> WebIdlResult<Ref<CSSRuleList>> {
+    pub(crate) fn css_rules(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<CSSRuleList>> {
         // 1. If the origin-clean flag is unset, throw a SecurityError exception.
         if !self.style_sheet.flag(NativeStyleSheetFlag::OriginClean) {
             return Err(security_error("Can't access the rules of cross-origin stylesheets."));
@@ -154,13 +160,13 @@ impl CSSStyleSheet {
     }
 
     // https://drafts.csswg.org/cssom/#dom-cssstylesheet-rules
-    pub(crate) fn rules(&self, cx: &mut CallContext) -> WebIdlResult<Ref<CSSRuleList>> {
+    pub(crate) fn rules(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<CSSRuleList>> {
         // The rules attribute must follow the same steps as cssRules, and return the same object cssRules would return.
         self.css_rules(cx)
     }
 
     // https://drafts.csswg.org/cssom/#dom-cssstylesheet-insertrule
-    pub(crate) fn insert_rule(&self, _: &mut CallContext, rule: Utf16String, index: u32) -> WebIdlResult<u32> {
+    pub(crate) fn insert_rule(&self, cx: &BrandedCallContext<'_>, rule: Utf16String, index: u32) -> WebIdlResult<u32> {
         // 1. If the origin-clean flag is unset, throw a SecurityError exception.
         if !self.style_sheet.flag(NativeStyleSheetFlag::OriginClean) {
             return Err(security_error("Can't call insert_rule() on cross-origin stylesheets."));
@@ -201,13 +207,12 @@ impl CSSStyleSheet {
                 .cssom_insert_rule(index as usize, Rc::clone(&parsed_rule), false),
         )?;
 
-        // SAFETY: The cell is live, and so is the rule.
-        unsafe { web_css_sheet_state_rule_inserted(self.state(), Rc::as_ptr(&parsed_rule).cast()) };
+        libweb_rust::sheet_input::rule_inserted(cx, self.native(), &parsed_rule);
         Ok(index)
     }
 
     // https://drafts.csswg.org/cssom/#dom-cssstylesheet-deleterule
-    pub(crate) fn delete_rule(&self, _: &mut CallContext, index: u32) -> WebIdlResult<()> {
+    pub(crate) fn delete_rule(&self, _: &BrandedCallContext<'_>, index: u32) -> WebIdlResult<()> {
         // 1. If the origin-clean flag is unset, throw a SecurityError exception.
         if !self.style_sheet.flag(NativeStyleSheetFlag::OriginClean) {
             return Err(security_error("Can't call delete_rule() on cross-origin stylesheets."));
@@ -228,8 +233,14 @@ impl CSSStyleSheet {
     }
 
     // https://drafts.csswg.org/cssom/#dom-cssstylesheet-replace
-    pub(crate) fn replace(&self, _: &mut CallContext, text: UsvString) -> WebIdlResult<WebIdlPromise> {
+    pub(crate) fn replace(
+        &self,
+        _: &BrandedCallContext<'_>,
+        promise: StoredPromise,
+        text: UsvString,
+    ) -> WebIdlResult<()> {
         // 1. Let promise be a promise.
+        // NB: The bindings create it in the realm of the call, which is that of the world of the caller.
         // 2. If the constructed flag is not set, or the disallow modification flag is set, reject promise with a
         //    NotAllowedError DOMException and return promise.
         // NB: The bindings reject a new promise with what this returns, as a sheet that is not constructed may have no
@@ -242,12 +253,13 @@ impl CSSStyleSheet {
         }
 
         let text = text.into_utf16_string().into_raw();
-        // SAFETY: The cell is live, the text is handed over, and LibWeb returns a live promise.
-        Ok(unsafe { promise_from_abi(web_css_sheet_state_replace(self.state(), text)) })
+        // SAFETY: The cell is live, the text is handed over, and the promise is live.
+        unsafe { web_css_sheet_state_replace(self.state(), text, promise.as_ptr().cast()) };
+        Ok(())
     }
 
     // https://drafts.csswg.org/cssom/#dom-cssstylesheet-replacesync
-    pub(crate) fn replace_sync(&self, _: &mut CallContext, text: UsvString) -> WebIdlResult<()> {
+    pub(crate) fn replace_sync(&self, _: &BrandedCallContext<'_>, text: UsvString) -> WebIdlResult<()> {
         // https://drafts.csswg.org/cssom/#synchronously-replace-the-rules-of-a-cssstylesheet
         // 1. If the constructed flag is not set, or the disallow modification flag is set, throw a NotAllowedError
         //    DOMException.
@@ -271,7 +283,7 @@ impl CSSStyleSheet {
     // https://drafts.csswg.org/cssom/#dom-cssstylesheet-addrule
     pub(crate) fn add_rule(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         selector: Utf16String,
         style: Utf16String,
         index: Option<u32>,
@@ -306,7 +318,7 @@ impl CSSStyleSheet {
     }
 
     // https://drafts.csswg.org/cssom/#dom-cssstylesheet-removerule
-    pub(crate) fn remove_rule(&self, cx: &mut CallContext, index: Option<u32>) -> WebIdlResult<()> {
+    pub(crate) fn remove_rule(&self, cx: &BrandedCallContext<'_>, index: Option<u32>) -> WebIdlResult<()> {
         // The removeRule(index) method must run the same steps as deleteRule().
         self.delete_rule(cx, index.unwrap_or(0))
     }

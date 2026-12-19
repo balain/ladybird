@@ -12,7 +12,7 @@ use core::ptr::NonNull;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Object, Realm, Trace, Value, Vm};
+use libjs_rust::api::{Gc, Realm, Trace, Value, Vm};
 use liburl_rust::origin::Host;
 use liburl_rust::url::{ExcludeFragment, UrlInput, parse_host};
 use liburl_rust::{BasicParseOptions, RustUrl, Url, basic_parse};
@@ -23,11 +23,10 @@ use crate::bindings::conversions::{ToJs, sequence_to_js};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{Ref, Wrappable, allocate, with_temporary_execution_context};
-use crate::bindings::promise::{
-    TaskSource, WebIdlPromise, create_promise, create_rejected_promise_from_exception, deferred_invoke, promise_realm,
-    queue_a_global_task, reject_promise_with_exception, resolve_promise,
-};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::promise::{TaskSource, deferred_invoke, queue_a_global_task};
+use crate::bindings::world::with_call_context;
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::cookie_store::cookie_change_event::{CookieChangeEvent, CookieChangeEventInit};
 use crate::dom::document::is_a_registrable_domain_suffix_of_or_is_equal_to;
 use crate::dom::event::EventInit;
@@ -131,8 +130,7 @@ struct CookieListRequest {
     #[gc(untraced)]
     url: Url,
     name: Option<String>,
-    global: Gc<Object>,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
     #[gc(untraced)]
     first_item_only: FirstItemOnly,
 }
@@ -152,8 +150,7 @@ struct CookieMutation {
     same_site: CookieSameSite,
     partitioned: bool,
     max_age: Option<i64>,
-    global: Gc<Object>,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
     failure_message: &'static str,
 }
 
@@ -166,12 +163,11 @@ struct CookieDeletion {
     domain: Option<String>,
     path: String,
     partitioned: bool,
-    global: Gc<Object>,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
     failure_message: &'static str,
 }
 
-fn cookie_list_item_to_js(cx: &CallContext, item: CookieListItem) -> Value {
+fn cookie_list_item_to_js(cx: &BrandedCallContext<'_>, item: CookieListItem) -> Value {
     // NB: The generated bindings convert the dictionary, which a build of the crate on its own leaves out.
     #[cfg(web_idl_bindings)]
     return ToJs::to_js(item, cx).expect("a cookie list item converts to a JS value");
@@ -182,7 +178,7 @@ fn cookie_list_item_to_js(cx: &CallContext, item: CookieListItem) -> Value {
     }
 }
 
-fn cookie_list_to_js(cx: &CallContext, cookie_list: Vec<CookieListItem>) -> Value {
+fn cookie_list_to_js(cx: &BrandedCallContext<'_>, cookie_list: Vec<CookieListItem>) -> Value {
     #[cfg(web_idl_bindings)]
     return sequence_to_js(cx, cookie_list, |item| ToJs::to_js(item, cx))
         .expect("a cookie list converts to a JS value");
@@ -193,19 +189,19 @@ fn cookie_list_to_js(cx: &CallContext, cookie_list: Vec<CookieListItem>) -> Valu
     }
 }
 
-fn resolve_cookie_list_item_or_null_promise(vm: &Vm, promise: WebIdlPromise, cookie_list: Vec<CookieListItem>) {
+fn resolve_cookie_list_item_or_null_promise(vm: &Vm, promise: StoredPromise, cookie_list: Vec<CookieListItem>) {
     let Some(first_item) = cookie_list.into_iter().next() else {
-        resolve_promise(vm, promise, Value::NULL);
+        promise.resolve(vm, Value::NULL);
         return;
     };
 
-    let value = cookie_list_item_to_js(&CallContext::new(vm, promise_realm(promise)), first_item);
-    resolve_promise(vm, promise, value);
+    let value = with_call_context(vm, promise.realm(), |cx| cookie_list_item_to_js(cx, first_item));
+    promise.resolve(vm, value);
 }
 
-fn resolve_cookie_list_promise(vm: &Vm, promise: WebIdlPromise, cookie_list: Vec<CookieListItem>) {
-    let result = cookie_list_to_js(&CallContext::new(vm, promise_realm(promise)), cookie_list);
-    resolve_promise(vm, promise, result);
+fn resolve_cookie_list_promise(vm: &Vm, promise: StoredPromise, cookie_list: Vec<CookieListItem>) {
+    let result = with_call_context(vm, promise.realm(), |cx| cookie_list_to_js(cx, cookie_list));
+    promise.resolve(vm, result);
 }
 
 fn validate_cookie_store_get_options(
@@ -292,7 +288,7 @@ fn complete_cookie_list_request(vm: &Vm, request: CookieListRequest, cookie_list
     // Spec issue: https://github.com/whatwg/cookiestore/issues/239
     queue_a_global_task(
         vm,
-        request.global,
+        request.environment.global_object(),
         TaskSource::Unspecified,
         (
             request.promise,
@@ -300,7 +296,7 @@ fn complete_cookie_list_request(vm: &Vm, request: CookieListRequest, cookie_list
             request.first_item_only == FirstItemOnly::Yes,
         ),
         |vm, (promise, cookie_list, first_item_only)| {
-            with_temporary_execution_context(promise_realm(promise), || {
+            with_temporary_execution_context(promise.realm(), || {
                 if first_item_only {
                     resolve_cookie_list_item_or_null_promise(vm, promise, cookie_list.list);
                 } else {
@@ -319,8 +315,8 @@ struct CookieListResult {
 
 fn complete_cookie_mutation(
     vm: &Vm,
-    global: Gc<Object>,
-    promise: WebIdlPromise,
+    environment: CppEnvironmentSettingsObject,
+    promise: StoredPromise,
     failure_message: &'static str,
     result: bool,
 ) {
@@ -328,23 +324,23 @@ fn complete_cookie_mutation(
     //     waiting for its reply. Queue the task below after that, so the change event is fired first.
     deferred_invoke(
         vm,
-        (global, promise, result, failure_message),
-        |vm, (global, promise, result, failure_message)| {
+        (environment, promise, result, failure_message),
+        |vm, (environment, promise, result, failure_message)| {
             // AD-HOC: Queue a global task to perform the next steps
             // Spec issue: https://github.com/whatwg/cookiestore/issues/239
             queue_a_global_task(
                 vm,
-                global,
+                environment.global_object(),
                 TaskSource::Unspecified,
                 (promise, result, failure_message),
                 |vm, (promise, result, failure_message)| {
-                    with_temporary_execution_context(promise_realm(promise), || {
+                    with_temporary_execution_context(promise.realm(), || {
                         if !result {
-                            reject_promise_with_exception(vm, promise, Exception::type_error(failure_message));
+                            promise.reject_with_exception(vm, Exception::type_error(failure_message));
                             return;
                         }
 
-                        resolve_promise(vm, promise, Value::UNDEFINED);
+                        promise.resolve(vm, Value::UNDEFINED);
                     });
                 },
             );
@@ -843,20 +839,20 @@ impl CookieStore {
         empty_options_allowed: EmptyOptionsAllowed,
         first_item_only: FirstItemOnly,
         in_parallel: fn(&Vm, CookieListRequest),
-    ) -> WebIdlPromise {
+        promise_realm: Gc<Realm>,
+    ) -> StoredPromise {
         let url = match validate_cookie_store_get_options(self.realm, options, empty_options_allowed) {
             Ok(url) => url,
-            Err(exception) => return create_rejected_promise_from_exception(vm, self.realm, exception),
+            Err(exception) => return StoredPromise::create_rejected_with_exception(vm, promise_realm, exception),
         };
 
-        let promise = create_promise(vm, self.realm);
+        let promise = StoredPromise::create(vm, promise_realm);
         in_parallel(
             vm,
             CookieListRequest {
                 environment: relevant_settings_object(self.realm.global_object()),
                 url,
                 name: options.name.as_ref().map(UsvString::to_utf8),
-                global: self.realm.global_object(),
                 promise,
                 first_item_only,
             },
@@ -864,29 +860,41 @@ impl CookieStore {
         promise
     }
 
-    pub(crate) fn get_with_name(&self, cx: &mut CallContext, name: UsvString) -> WebIdlResult<WebIdlPromise> {
+    pub(crate) fn get_with_name<'w>(
+        &self,
+        cx: &mut BrandedCallContext<'w>,
+        name: UsvString,
+    ) -> WebIdlResult<world::Promise<'w>> {
         let options = CookieStoreGetOptions {
             name: Some(name),
             url: None,
         };
-        Ok(self.request_cookie_list(
+        let promise = self.request_cookie_list(
             cx.vm(),
             &options,
             EmptyOptionsAllowed::No,
             FirstItemOnly::Yes,
             Self::get_in_parallel,
-        ))
+            cx.realm(),
+        );
+        Ok(promise.load(cx))
     }
 
     // https://cookiestore.spec.whatwg.org/#dom-cookiestore-get-options
-    pub(crate) fn get(&self, cx: &mut CallContext, options: CookieStoreGetOptions) -> WebIdlResult<WebIdlPromise> {
-        Ok(self.request_cookie_list(
+    pub(crate) fn get<'w>(
+        &self,
+        cx: &mut BrandedCallContext<'w>,
+        options: CookieStoreGetOptions,
+    ) -> WebIdlResult<world::Promise<'w>> {
+        let promise = self.request_cookie_list(
             cx.vm(),
             &options,
             EmptyOptionsAllowed::No,
             FirstItemOnly::Yes,
             Self::get_in_parallel,
-        ))
+            cx.realm(),
+        );
+        Ok(promise.load(cx))
     }
 
     fn get_in_parallel(vm: &Vm, request: CookieListRequest) {
@@ -898,29 +906,41 @@ impl CookieStore {
         });
     }
 
-    pub(crate) fn get_all_with_name(&self, cx: &mut CallContext, name: UsvString) -> WebIdlResult<WebIdlPromise> {
+    pub(crate) fn get_all_with_name<'w>(
+        &self,
+        cx: &mut BrandedCallContext<'w>,
+        name: UsvString,
+    ) -> WebIdlResult<world::Promise<'w>> {
         let options = CookieStoreGetOptions {
             name: Some(name),
             url: None,
         };
-        Ok(self.request_cookie_list(
+        let promise = self.request_cookie_list(
             cx.vm(),
             &options,
             EmptyOptionsAllowed::Yes,
             FirstItemOnly::No,
             Self::get_all_in_parallel,
-        ))
+            cx.realm(),
+        );
+        Ok(promise.load(cx))
     }
 
     // https://cookiestore.spec.whatwg.org/#dom-cookiestore-getall-options
-    pub(crate) fn get_all(&self, cx: &mut CallContext, options: CookieStoreGetOptions) -> WebIdlResult<WebIdlPromise> {
-        Ok(self.request_cookie_list(
+    pub(crate) fn get_all<'w>(
+        &self,
+        cx: &mut BrandedCallContext<'w>,
+        options: CookieStoreGetOptions,
+    ) -> WebIdlResult<world::Promise<'w>> {
+        let promise = self.request_cookie_list(
             cx.vm(),
             &options,
             EmptyOptionsAllowed::Yes,
             FirstItemOnly::No,
             Self::get_all_in_parallel,
-        ))
+            cx.realm(),
+        );
+        Ok(promise.load(cx))
     }
 
     fn get_all_in_parallel(vm: &Vm, request: CookieListRequest) {
@@ -932,13 +952,19 @@ impl CookieStore {
         });
     }
 
-    fn request_cookie_mutation(&self, vm: &Vm, options: &CookieInit, failure_message: &'static str) -> WebIdlPromise {
+    fn request_cookie_mutation(
+        &self,
+        vm: &Vm,
+        options: &CookieInit,
+        failure_message: &'static str,
+        promise_realm: Gc<Realm>,
+    ) -> StoredPromise {
         let url = match validate_cookie_store_mutation(self.realm) {
             Ok(url) => url,
-            Err(exception) => return create_rejected_promise_from_exception(vm, self.realm, exception),
+            Err(exception) => return StoredPromise::create_rejected_with_exception(vm, promise_realm, exception),
         };
 
-        let promise = create_promise(vm, self.realm);
+        let promise = StoredPromise::create(vm, promise_realm);
         let mutation = CookieMutation {
             environment: relevant_settings_object(self.realm.global_object()),
             url,
@@ -950,7 +976,6 @@ impl CookieStore {
             same_site: options.same_site,
             partitioned: options.partitioned,
             max_age: options.max_age,
-            global: self.realm.global_object(),
             promise,
             failure_message,
         };
@@ -971,17 +996,23 @@ impl CookieStore {
                 mutation.partitioned,
                 mutation.max_age,
             );
-            complete_cookie_mutation(vm, mutation.global, mutation.promise, mutation.failure_message, result);
+            complete_cookie_mutation(
+                vm,
+                mutation.environment,
+                mutation.promise,
+                mutation.failure_message,
+                result,
+            );
         });
         promise
     }
 
-    pub(crate) fn set_with_name_and_value(
+    pub(crate) fn set_with_name_and_value<'w>(
         &self,
-        cx: &mut CallContext,
+        cx: &mut BrandedCallContext<'w>,
         name: UsvString,
         value: UsvString,
-    ) -> WebIdlResult<WebIdlPromise> {
+    ) -> WebIdlResult<world::Promise<'w>> {
         let options = CookieInit {
             name,
             value,
@@ -992,21 +1023,37 @@ impl CookieStore {
             partitioned: false,
             max_age: None,
         };
-        Ok(self.request_cookie_mutation(cx.vm(), &options, "Name or value are malformed"))
+        let promise = self.request_cookie_mutation(cx.vm(), &options, "Name or value are malformed", cx.realm());
+        Ok(promise.load(cx))
     }
 
     // https://cookiestore.spec.whatwg.org/#dom-cookiestore-set-options
-    pub(crate) fn set(&self, cx: &mut CallContext, options: CookieInit) -> WebIdlResult<WebIdlPromise> {
-        Ok(self.request_cookie_mutation(cx.vm(), &options, "Name, value, domain or path are malformed"))
+    pub(crate) fn set<'w>(
+        &self,
+        cx: &mut BrandedCallContext<'w>,
+        options: CookieInit,
+    ) -> WebIdlResult<world::Promise<'w>> {
+        let promise = self.request_cookie_mutation(
+            cx.vm(),
+            &options,
+            "Name, value, domain or path are malformed",
+            cx.realm(),
+        );
+        Ok(promise.load(cx))
     }
 
-    fn request_cookie_deletion(&self, vm: &Vm, options: &CookieStoreDeleteOptions) -> WebIdlPromise {
+    fn request_cookie_deletion(
+        &self,
+        vm: &Vm,
+        options: &CookieStoreDeleteOptions,
+        promise_realm: Gc<Realm>,
+    ) -> StoredPromise {
         let url = match validate_cookie_store_mutation(self.realm) {
             Ok(url) => url,
-            Err(exception) => return create_rejected_promise_from_exception(vm, self.realm, exception),
+            Err(exception) => return StoredPromise::create_rejected_with_exception(vm, promise_realm, exception),
         };
 
-        let promise = create_promise(vm, self.realm);
+        let promise = StoredPromise::create(vm, promise_realm);
         let deletion = CookieDeletion {
             environment: relevant_settings_object(self.realm.global_object()),
             url,
@@ -1014,7 +1061,6 @@ impl CookieStore {
             domain: options.domain.as_ref().map(UsvString::to_utf8),
             path: options.path.to_utf8(),
             partitioned: options.partitioned,
-            global: self.realm.global_object(),
             promise,
             failure_message: "Name is malformed",
         };
@@ -1031,28 +1077,40 @@ impl CookieStore {
                 &deletion.path,
                 deletion.partitioned,
             );
-            complete_cookie_mutation(vm, deletion.global, deletion.promise, deletion.failure_message, result);
+            complete_cookie_mutation(
+                vm,
+                deletion.environment,
+                deletion.promise,
+                deletion.failure_message,
+                result,
+            );
         });
         promise
     }
 
-    pub(crate) fn delete_with_name(&self, cx: &mut CallContext, name: UsvString) -> WebIdlResult<WebIdlPromise> {
+    pub(crate) fn delete_with_name<'w>(
+        &self,
+        cx: &mut BrandedCallContext<'w>,
+        name: UsvString,
+    ) -> WebIdlResult<world::Promise<'w>> {
         let options = CookieStoreDeleteOptions {
             name,
             domain: None,
             path: UsvString::from_ascii(b"/"),
             partitioned: true,
         };
-        Ok(self.request_cookie_deletion(cx.vm(), &options))
+        let promise = self.request_cookie_deletion(cx.vm(), &options, cx.realm());
+        Ok(promise.load(cx))
     }
 
     // https://cookiestore.spec.whatwg.org/#dom-cookiestore-delete-options
-    pub(crate) fn delete(
+    pub(crate) fn delete<'w>(
         &self,
-        cx: &mut CallContext,
+        cx: &mut BrandedCallContext<'w>,
         options: CookieStoreDeleteOptions,
-    ) -> WebIdlResult<WebIdlPromise> {
-        Ok(self.request_cookie_deletion(cx.vm(), &options))
+    ) -> WebIdlResult<world::Promise<'w>> {
+        let promise = self.request_cookie_deletion(cx.vm(), &options, cx.realm());
+        Ok(promise.load(cx))
     }
 
     // https://cookiestore.spec.whatwg.org/#process-cookie-changes
@@ -1095,7 +1153,7 @@ impl CookieStore {
                         CookieChangeEvent::create(vm, this.realm, &Utf16String::from_utf8("change"), event_init);
 
                     // 7. Dispatch event at target.
-                    this.event_target.dispatch_event(event.event());
+                    this.event_target.dispatch_event(event);
                 });
             },
         );

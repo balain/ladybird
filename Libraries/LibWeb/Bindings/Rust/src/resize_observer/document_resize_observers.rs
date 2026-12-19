@@ -9,8 +9,10 @@
 //! The resize observers of a document, [[resizeObservers]], and the steps of the rendering update that gather and
 //! broadcast their observations.
 
+use crate::bindings::world::on_main_thread;
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use libweb_rust::dom::bindings::OnMainThread;
 
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcWeak, MarkedVec, Trace, Vm};
 
@@ -105,7 +107,12 @@ impl DocumentResizeObservers {
 
     // https://drafts.csswg.org/resize-observer-1/#gather-active-observations-h
     /// Says whether the document has resize observers left.
-    fn gather_active_observations_at_depth(&self, depth: usize, rendering_update_serial: u64) -> bool {
+    fn gather_active_observations_at_depth(
+        &self,
+        cx: impl OnMainThread,
+        depth: usize,
+        rendering_update_serial: u64,
+    ) -> bool {
         // NB: Removing the observations whose targets are gone can unregister an observer, which is done for all of them
         //     first, so the list does not change while the observations are gathered, which runs no script.
         self.observers.borrow_mut().retain(|observer| {
@@ -143,11 +150,11 @@ impl DocumentResizeObservers {
                 }
 
                 // 1. If observation.isActive() is true
-                if observation.is_active() {
+                if observation.is_active(cx) {
                     let target = observation.target().expect("an active observation has a target");
 
                     // 1. Let targetDepth be result of calculate depth for node for observation.target.
-                    let target_depth = calculate_depth_for_node(&target);
+                    let target_depth = calculate_depth_for_node(&target, cx);
 
                     // 2. If targetDepth is greater than depth then add observation to [[activeTargets]].
                     if target_depth > depth {
@@ -164,7 +171,7 @@ impl DocumentResizeObservers {
     }
 
     // https://drafts.csswg.org/resize-observer-1/#broadcast-active-resize-observations
-    fn broadcast_active_resize_observations(&self, vm: &Vm, read: *const c_void) -> usize {
+    fn broadcast_active_resize_observations(&self, vm: &Vm) -> usize {
         // 1. Let shallowestTargetDepth be ∞
         let mut shallowest_target_depth = usize::MAX;
 
@@ -201,7 +208,7 @@ impl DocumentResizeObservers {
                 };
 
                 // 1. Let entry be the result of running create and populate a ResizeObserverEntry given observation.target.
-                let entry = ResizeObserverEntry::create_and_populate(vm, read, target.clone());
+                let entry = ResizeObserverEntry::create_and_populate(vm, target.clone());
 
                 // 2. Add entry to entries.
                 entries.push(entry);
@@ -218,7 +225,7 @@ impl DocumentResizeObservers {
                 observation.set_last_reported_size(matching_size);
 
                 // 4. Set targetDepth to the result of calculate depth for node for observation.target.
-                let target_depth = calculate_depth_for_node(&target);
+                let target_depth = calculate_depth_for_node(&target, on_main_thread(vm));
 
                 // 5. Set shallowestTargetDepth to targetDepth if targetDepth < shallowestTargetDepth
                 if target_depth < shallowest_target_depth {
@@ -286,7 +293,11 @@ pub extern "C" fn web_rust_document_resize_observers_gather_active_observations_
     rendering_update_serial: u64,
 ) -> bool {
     // SAFETY: The document lends its live resize observers.
-    unsafe { observers_from_abi(observers) }.gather_active_observations_at_depth(depth, rendering_update_serial)
+    unsafe { observers_from_abi(observers) }.gather_active_observations_at_depth(
+        on_main_thread(Vm::of_this_thread()),
+        depth,
+        rendering_update_serial,
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -302,13 +313,10 @@ pub extern "C" fn web_rust_document_resize_observers_has_skipped_observations(ob
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_document_resize_observers_broadcast_active_observations(
-    observers: *mut c_void,
-    read: *const c_void,
-) -> usize {
+pub extern "C" fn web_rust_document_resize_observers_broadcast_active_observations(observers: *mut c_void) -> usize {
     let vm = Vm::of_this_thread();
     // SAFETY: The document lends its live resize observers.
-    unsafe { observers_from_abi(observers) }.broadcast_active_resize_observations(vm, read)
+    unsafe { observers_from_abi(observers) }.broadcast_active_resize_observations(vm)
 }
 
 #[unsafe(no_mangle)]

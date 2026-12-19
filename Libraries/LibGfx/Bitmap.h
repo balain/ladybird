@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <AK/Atomic.h>
 #include <AK/AtomicRefCounted.h>
 #include <AK/Function.h>
 #include <LibCore/AnonymousBuffer.h>
@@ -91,8 +92,6 @@ public:
 
     [[nodiscard]] u8* unchecked_scanline_u8(int physical_y);
     [[nodiscard]] u8 const* unchecked_scanline_u8(int physical_y) const;
-    [[nodiscard]] RawPixel* unchecked_scanline(int physical_y);
-    [[nodiscard]] RawPixel const* unchecked_scanline(int physical_y) const;
 
     [[nodiscard]] RawPixel* begin();
     [[nodiscard]] RawPixel const* begin() const;
@@ -110,7 +109,6 @@ public:
     [[nodiscard]] static size_t minimum_pitch(size_t width, BitmapFormat);
     [[nodiscard]] static bool size_would_overflow(BitmapFormat, IntSize);
 
-    [[nodiscard]] bool has_alpha_channel() const { return m_format == BitmapFormat::BGRA8888 || m_format == BitmapFormat::RGBA8888; }
     [[nodiscard]] BitmapFormat format() const { return m_format; }
 
     [[nodiscard]] static constexpr size_t size_in_bytes(size_t pitch, int height) { return pitch * height; }
@@ -123,7 +121,7 @@ public:
     [[nodiscard]] Core::AnonymousBuffer const& anonymous_buffer() const { return m_buffer; }
 
 #ifdef AK_OS_MACOS
-    [[nodiscard]] Core::IOSurfaceHandle const* iosurface() const { return m_iosurface.has_value() ? &m_iosurface.value() : nullptr; }
+    [[nodiscard]] Core::IOSurfaceHandle const* iosurface_for_sharing() const;
 #endif
 
     [[nodiscard]] bool is_in_shareable_memory() const
@@ -167,6 +165,7 @@ private:
     Bitmap(BitmapFormat, AlphaType, Core::AnonymousBuffer, IntSize);
 #ifdef AK_OS_MACOS
     Bitmap(BitmapFormat, AlphaType, IntSize, Core::IOSurfaceHandle);
+    void finish_iosurface_writes() const;
 #endif
 
     enum class InitializeBackingStore {
@@ -184,6 +183,7 @@ private:
     Function<void()> m_destruction_callback;
 #ifdef AK_OS_MACOS
     Optional<Core::IOSurfaceHandle> m_iosurface;
+    mutable Atomic<bool> m_iosurface_write_locked { false };
 #endif
 };
 
@@ -195,16 +195,6 @@ ALWAYS_INLINE u8* Bitmap::unchecked_scanline_u8(int y)
 ALWAYS_INLINE u8 const* Bitmap::unchecked_scanline_u8(int y) const
 {
     return reinterpret_cast<u8 const*>(m_data) + (y * m_pitch);
-}
-
-ALWAYS_INLINE RawPixel* Bitmap::unchecked_scanline(int y)
-{
-    return reinterpret_cast<RawPixel*>(unchecked_scanline_u8(y));
-}
-
-ALWAYS_INLINE RawPixel const* Bitmap::unchecked_scanline(int y) const
-{
-    return reinterpret_cast<RawPixel const*>(unchecked_scanline_u8(y));
 }
 
 ALWAYS_INLINE u8* Bitmap::scanline_u8(int y)

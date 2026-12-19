@@ -50,8 +50,8 @@ describe("closing an iterator looks up return every time", () => {
     });
 
     test("return added to a prototype with a dictionary shape", () => {
-        for (let i = 0; i < 100; ++i) IteratorPrototype[`property${i}`] = i;
-        for (let i = 0; i < 100; ++i) delete IteratorPrototype[`property${i}`];
+        for (let i = 0; i < 200; ++i) IteratorPrototype[`property${i}`] = i;
+        for (let i = 0; i < 200; ++i) delete IteratorPrototype[`property${i}`];
         expectReturnMethodOn(IteratorPrototype);
     });
 
@@ -74,6 +74,29 @@ describe("closing an iterator looks up return every time", () => {
         } finally {
             delete IteratorPrototype.return;
         }
+    });
+
+    test("a throw of undefined takes precedence over an error closing the iterator", () => {
+        let closes = 0;
+        function* values() {
+            try {
+                yield 1;
+            } finally {
+                ++closes;
+                throw new Error("close");
+            }
+        }
+
+        expect(() => breakAfterFirst(values())).toThrowWithMessage(Error, "close");
+        let caught = false;
+        try {
+            for (const value of values()) throw undefined;
+        } catch (error) {
+            caught = true;
+            expect(error).toBeUndefined();
+        }
+        expect(caught).toBeTrue();
+        expect(closes).toBe(2);
     });
 
     test("an own return method", () => {

@@ -11,6 +11,7 @@
 use super::HashMap;
 use super::RetainedState;
 use super::layout_style::LayoutStyle;
+use super::pipeline::rule_store::CascadeLayerID;
 use super::tree::{StyleNodeID, TreeScopeID};
 use crate::css::animated_overlay::{AnimatedOverlay, overlay_wins};
 use crate::css::computed_value_types::{AnchorValues, FontValues};
@@ -25,20 +26,28 @@ use crate::css::style_value_arc::StyleValueArc;
 use crate::css::table_group_builder::group_index;
 use std::sync::Arc;
 
-/// One style scope's `@position-try` rules: the declarations of the rule each name resolves to.
-pub(crate) type PositionTryRow = HashMap<Box<[u16]>, PositionTryRule>;
+/// One style scope's `@position-try` rules: the rules of each name, the last one of each cascade origin and layer.
+pub(crate) type PositionTryRow = HashMap<Box<[u16]>, Vec<PositionTryRule>>;
 
 /// One `@position-try` rule as a scope resolved it.
 #[derive(Clone)]
 pub(crate) struct PositionTryRule {
     declarations: SharedDeclarationBlock,
+    /// The precedence of the rule's cascade origin: user agent, user, then author.
+    origin: u8,
+    layer: CascadeLayerID,
     id: PositionTryRuleID,
 }
 
+/// The precedence of the author cascade origin.
+const AUTHOR_ORIGIN: u8 = 2;
+
 impl PositionTryRule {
-    pub(crate) fn new(declarations: SharedDeclarationBlock) -> Self {
+    pub(crate) fn new(declarations: SharedDeclarationBlock, origin: u8, layer: CascadeLayerID) -> Self {
         Self {
             declarations,
+            origin,
+            layer,
             id: PositionTryRuleID::NONE,
         }
     }
@@ -73,22 +82,48 @@ impl PositionTryRules {
             return;
         }
         let previous = self.scopes.get(&tree_scope);
-        for (name, rule) in &mut row {
-            rule.id = match previous.and_then(|previous| previous.get(name)) {
+        for (name, rules) in &mut row {
+            let held_rules = previous.and_then(|previous| previous.get(name));
+            for rule in rules {
                 // NB: The row held these declarations, which no others can have taken the address of.
-                Some(held) if held.declarations.as_ptr() == rule.declarations.as_ptr() => held.id,
-                _ => {
-                    self.last_id += 1;
-                    PositionTryRuleID(self.last_id)
-                }
-            };
+                let held = held_rules.and_then(|held_rules| {
+                    held_rules
+                        .iter()
+                        .find(|held| held.declarations.as_ptr() == rule.declarations.as_ptr())
+                });
+                rule.id = match held {
+                    Some(held) => held.id,
+                    None => {
+                        self.last_id += 1;
+                        PositionTryRuleID(self.last_id)
+                    }
+                };
+            }
         }
         self.scopes.insert(tree_scope, row);
     }
 
-    /// The `@position-try` rule of this name that the tree scope `scope` defines.
-    fn in_scope(&self, scope: TreeScopeID, name: &[u16]) -> Option<&PositionTryRule> {
-        self.scopes.get(&scope)?.get(name)
+    /// The `@position-try` rule of this name that the tree scope `scope` defines, where `layer_index` ranks the scope's
+    /// cascade layers.
+    /// https://drafts.csswg.org/css-cascade-5/#cascade-layers
+    /// At-rules (such as @keyframes, @font-face, @page, etc.) that are defined inside cascade layers also use the layer
+    /// order when resolving collisions or cascading.
+    fn in_scope(
+        &self,
+        scope: TreeScopeID,
+        name: &[u16],
+        layer_index: impl Fn(CascadeLayerID) -> u32,
+    ) -> Option<&PositionTryRule> {
+        // NB: The rules are in sheet order, and max_by_key() answers the last of equally ranked ones. Only the author
+        //     origin's layers are ranked, so the rules of another origin stay in sheet order.
+        self.scopes.get(&scope)?.get(name)?.iter().max_by_key(|rule| {
+            let layer_rank = if rule.origin == AUTHOR_ORIGIN {
+                layer_index(rule.layer)
+            } else {
+                0
+            };
+            (rule.origin, layer_rank)
+        })
     }
 }
 
@@ -669,9 +704,11 @@ impl RetainedState {
         record: u64,
         limit: usize,
     ) -> Vec<(usize, PositionTryRuleID)> {
-        let Some(view) = self.computed_group_sets.style_record_view(record) else {
+        let Some(host_record) = self.computed_group_sets.host_record(record) else {
             return Vec::new();
         };
+        let declaration_scope = host_record.rare().declaration_scopes.position_try_fallbacks();
+        let view = super::computed::StyleRecordView::of_host_record(host_record);
         // SAFETY: A live record's payloads are live payloads of their groups.
         let anchor = unsafe { view.payloads[group_index::ANCHOR].cast::<AnchorValues>().deref() };
         anchor
@@ -686,7 +723,7 @@ impl RetainedState {
                 }
                 // <dashed-ident>: If there is a @position-try rule with the given name, its associated position
                 // option is added to the position options list. Otherwise, this value has no effect.
-                let rule = self.resolve_position_try_rule(node, &name)?;
+                let rule = self.resolve_position_try_rule(node, declaration_scope, &name)?;
                 Some((index, rule.id))
             })
             .take(limit)
@@ -707,7 +744,9 @@ impl RetainedState {
         containing_block_writing_mode: u8,
         containing_block_direction: u8,
     ) -> Option<PositionOptionStyle> {
-        let view = self.computed_group_sets.style_record_view(record)?;
+        let host_record = self.computed_group_sets.host_record(record)?;
+        let declaration_scope = host_record.rare().declaration_scopes.position_try_fallbacks();
+        let view = super::computed::StyleRecordView::of_host_record(host_record);
         let base = view.longhands();
         // SAFETY: A live record's payloads are live payloads of their groups.
         let anchor = unsafe { view.payloads[group_index::ANCHOR].cast::<AnchorValues>().deref() };
@@ -738,7 +777,10 @@ impl RetainedState {
         let declarations = if name.is_empty() {
             None
         } else {
-            Some(self.resolve_position_try_rule(node, &name)?.declarations)
+            Some(
+                self.resolve_position_try_rule(node, declaration_scope, &name)?
+                    .declarations,
+            )
         };
         // NB: The Animation Origin lies above the Position Fallback Origin.
         let animated_overlay = self
@@ -799,11 +841,20 @@ impl RetainedState {
 
     /// https://drafts.csswg.org/css-shadow-1/#tree-scoped-name
     /// The declarations of the `@position-try` rule of this name that the element of `node` refers to: the one of the
-    /// closest tree scope around the element that defines one.
-    fn resolve_position_try_rule(&self, node: StyleNodeID, name: &[u16]) -> Option<PositionTryRule> {
-        let mut scope = self.projection.tree_scope(node);
+    /// closest tree scope around the style sheet of the declaration that names it, `declaration_scope`, or around the
+    /// element where no style sheet declared it, that defines one.
+    /// NB: A :host, ::slotted() or ::part() rule names the rules of the tree scope of its style sheet, which is not the
+    ///     element's.
+    fn resolve_position_try_rule(
+        &self,
+        node: StyleNodeID,
+        declaration_scope: Option<TreeScopeID>,
+        name: &[u16],
+    ) -> Option<PositionTryRule> {
+        let mut scope = declaration_scope.unwrap_or_else(|| self.projection.tree_scope(node));
         loop {
-            if let Some(rule) = self.position_try_rules.in_scope(scope, name) {
+            let layer_index = |layer| self.rules.layer_index(scope, layer);
+            if let Some(rule) = self.position_try_rules.in_scope(scope, name, layer_index) {
                 return Some(rule.clone());
             }
             if scope == TreeScopeID::DOCUMENT {
@@ -847,20 +898,41 @@ impl RetainedState {
         let store = custom_property_store(Some(node));
         let inheritance_store = custom_property_store(self.projection.inheritance_parent(node));
         for declaration in declarations.properties() {
+            let mut property = declaration.property_id;
             let mut value = RetainedStyleValueData::from_arc(declaration.value.clone());
+            // https://drafts.csswg.org/css-values-5/#pending-substitution-value
+            // NB: The longhand of a shorthand written with an arbitrary substitution function takes its part of the
+            //     written shorthand's value once that substitutes. A nested shorthand's longhands pend the nested
+            //     shorthand's pending value in turn.
+            let pending_longhand = matches!(value.optional_data(), Some(StyleValueData::PendingSubstitution { .. }))
+                .then_some(declaration.property_id);
+            while let Some(StyleValueData::PendingSubstitution {
+                original_shorthand,
+                original_shorthand_value,
+            }) = value.optional_data()
+            {
+                property = *original_shorthand;
+                value = original_shorthand_value.clone_retained();
+            }
             if matches!(value.optional_data(), Some(StyleValueData::Unresolved { .. })) {
+                // FIXME: A random caching key that only a @position-try rule names has no base value drawn yet, and
+                //        takes 0 here: layout only reads the engine, and nothing draws such keys before it runs.
                 value = self.substitute_keyframe_value(
                     node,
                     None,
                     store,
                     inheritance_store,
-                    declaration.property_id,
+                    property,
                     &[],
                     &value,
                     &std::cell::RefCell::new(None),
+                    None,
                 );
             }
-            expand_shorthands_with(declaration.property_id, &value, false, &mut |longhand, data, _| {
+            expand_shorthands_with(property, &value, false, &mut |longhand, data, _| {
+                if pending_longhand.is_some_and(|pending_longhand| pending_longhand != longhand) {
+                    return;
+                }
                 let longhand = map_logical_alias_to_physical(longhand, own.writing_mode, own.direction);
                 if !ACCEPTED_POSITION_TRY_LONGHANDS.contains(&longhand) {
                     return;
@@ -879,9 +951,14 @@ impl RetainedState {
                     })),
                     // As with the Animation Origin, revert-layer has no special behavior and acts as specified,
                     // reverting to the base styles.
+                    // NB: revert-rule behaves like revert-layer where revert-layer has no special behavior. An earlier
+                    //     declaration of the same longhand in the rule is rolled back with it, keeping the base value.
                     Some(StyleValueData::Keyword {
-                        keyword: keyword::REVERT_LAYER,
-                    }) => return,
+                        keyword: keyword::REVERT_LAYER | keyword::REVERT_RULE,
+                    }) => {
+                        declared.retain(|(property, _)| *property != longhand);
+                        return;
+                    }
                     // Similar to the Animation Origin, use of the revert value acts as if the property was part of
                     // the Author Origin, so that it instead reverts back to the User Origin.
                     // NB: No user style sheet sets an accepted @position-try property, so this is unset.

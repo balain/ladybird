@@ -8,11 +8,9 @@
 
 // NB: The shell HTMLFormElement.h, which Rust/build.rs generates, ends by including this.
 
-#include <AK/Variant.h>
 #include <LibGC/RootVector.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/RustFFI.h>
-#include <LibWeb/HTML/UserNavigationInvolvement.h>
 #include <LibWebCommon/WebIDL/Types.h>
 
 namespace Web::HTML {
@@ -30,30 +28,6 @@ inline ReadonlySpan<GC::Member<DOM::Node>> form_associated_elements_in_tree_orde
     return { elements, count };
 }
 
-// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#default-button
-inline DOM::Node const* form_default_button(HTMLFormElement const& form)
-{
-    return DOM::RustFFI::rust_html_form_default_button(&form);
-}
-
-// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-form-submit
-inline void submit_form(HTMLFormElement& form, HTMLElement& submitter, UserNavigationInvolvement user_involvement)
-{
-    DOM::RustFFI::rust_html_submit_form(&form, &submitter, to_underlying(user_involvement));
-}
-
-// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#implicit-submission
-inline void implicitly_submit_form(HTMLFormElement& form)
-{
-    DOM::RustFFI::rust_html_implicitly_submit_form(&form);
-}
-
-// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-form-reset
-inline void reset_form(HTMLFormElement& form)
-{
-    DOM::RustFFI::rust_html_reset_form(&form);
-}
-
 // Restyles the old and the new default button of the form and the element, whose :default state was was_default.
 inline void form_default_button_state_maybe_changed(HTMLFormElement& form, DOM::Element& element, bool was_default)
 {
@@ -67,7 +41,5 @@ inline DOM::Element* form_item(HTMLFormElement const& form, WebIDL::UnsignedLong
 }
 
 GC::RootVector<GC::Ref<DOM::Element>> form_submittable_elements(HTMLFormElement const&);
-bool form_has_invalid_associated_element(HTMLFormElement const&);
-Variant<Empty, GC::Ref<DOM::Node>, GC::Ref<RadioNodeList>> form_named_item_or_radio_node_list(HTMLFormElement const&, Utf16FlyString const& name);
 
 }

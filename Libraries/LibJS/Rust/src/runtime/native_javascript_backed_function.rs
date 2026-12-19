@@ -9,19 +9,16 @@ use core::ops::Deref;
 
 use libgc_api::Trace;
 
+use crate::bytecode::dump_options::should_dump_bytecode;
 use crate::bytecode::executable::Executable;
 use crate::gc::class::{GcCell, cast_ref, define_cell};
-use crate::interpreter::run::should_dump_bytecode;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
-use crate::runtime::async_function_driver_wrapper::AsyncFunctionDriverWrapper;
-use crate::runtime::async_generator::AsyncGenerator;
 use crate::runtime::class_field_definition::ClassElementName;
-use crate::runtime::completion::{Throw, ThrowCompletionOr};
+use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::function_object::FunctionObject;
-use crate::runtime::generator_object::{GeneratingFunction, GeneratorObject};
 use crate::runtime::native_function::{
     NATIVE_FUNCTION_METHODS, NATIVE_FUNCTION_VIRTUAL_METHODS, NativeFunction, NativeFunctionMethods,
 };
@@ -43,9 +40,6 @@ static NATIVE_JAVASCRIPT_BACKED_FUNCTION_VIRTUAL_METHODS: NativeFunctionMethods 
     call: NativeJavaScriptBackedFunction::call,
     function_environment_needed: |function| {
         as_native_javascript_backed_function(function).function_environment_needed()
-    },
-    function_environment_bindings_count: |function| {
-        as_native_javascript_backed_function(function).function_environment_bindings_count()
     },
     ..NATIVE_FUNCTION_VIRTUAL_METHODS
 };
@@ -119,10 +113,6 @@ impl NativeJavaScriptBackedFunction {
         function
     }
 
-    pub fn as_native_javascript_backed_function_gc(&self) -> Gc<NativeJavaScriptBackedFunction> {
-        Gc::from_ref(self)
-    }
-
     fn get_stack_frame_info(object: &Object, vm: &Vm, stack_frame_info: &mut StackFrameInfo) -> ThrowCompletionOr<()> {
         let function = as_native_javascript_backed_function(object);
         let bytecode_executable = function.bytecode_executable(vm)?;
@@ -140,50 +130,7 @@ impl NativeJavaScriptBackedFunction {
     fn call(function: &NativeFunction, vm: &Vm) -> ThrowCompletionOr<Value> {
         let function = as_native_javascript_backed_function(function);
 
-        let running_execution_context = vm
-            .running_execution_context()
-            .expect("a NativeJavaScriptBackedFunction runs in its own execution context");
-        let result = vm.run_executable(running_execution_context, function.bytecode_executable(vm)?, 0);
-
-        let kind = function.kind();
-        if kind == FunctionKind::Normal {
-            return result.map_err(Throw::new);
-        }
-
-        let realm = vm
-            .current_realm()
-            .expect("a NativeJavaScriptBackedFunction runs in a realm");
-        let generating_function =
-            GeneratingFunction::NativeJavaScriptBacked(function.as_native_javascript_backed_function_gc());
-        // SAFETY: The running execution context is live.
-        let running_execution_context = unsafe { running_execution_context.as_ref() };
-        if kind == FunctionKind::Async {
-            return Ok(Value::from_object(AsyncFunctionDriverWrapper::start(
-                vm,
-                realm,
-                generating_function,
-                running_execution_context,
-                result,
-            )));
-        }
-        result.map_err(Throw::new)?;
-
-        if kind == FunctionKind::AsyncGenerator {
-            return Ok(Value::from_object(AsyncGenerator::create(
-                vm,
-                realm,
-                generating_function,
-                running_execution_context.copy(),
-            )));
-        }
-
-        assert!(kind == FunctionKind::Generator);
-        Ok(Value::from_object(GeneratorObject::create(
-            vm,
-            realm,
-            generating_function,
-            running_execution_context.copy(),
-        )))
+        vm.run_function_body(function.bytecode_executable(vm)?, function.kind())
     }
 
     pub fn bytecode_executable(&self, vm: &Vm) -> ThrowCompletionOr<Gc<Executable>> {
@@ -202,9 +149,9 @@ impl NativeJavaScriptBackedFunction {
         shared_data.set_executable(Some(rust_executable));
         rust_executable.set_name(shared_data.name());
         if should_dump_bytecode() {
-            rust_executable.dump();
+            rust_executable.dump(Some(&shared_data));
         }
-        shared_data.clear_compile_inputs();
+        shared_data.clear_payload();
         Ok(rust_executable)
     }
 
@@ -231,10 +178,6 @@ impl NativeJavaScriptBackedFunction {
 
     pub fn function_environment_needed(&self) -> bool {
         self.shared_data().function_environment_needed()
-    }
-
-    pub fn function_environment_bindings_count(&self) -> usize {
-        self.shared_data().function_environment_bindings_count()
     }
 
     pub fn is_strict_mode(&self) -> bool {

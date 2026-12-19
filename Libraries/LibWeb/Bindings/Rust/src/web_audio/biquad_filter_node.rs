@@ -26,7 +26,9 @@ use super::audio_param::{AudioParam, AutomationRate, FixedAutomationRate};
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::with_call_context;
+use crate::bindings::{Exception, WebIdlResult};
 
 pub(crate) use libweb_rust::web_audio::rendering::biquad_coefficients::BiquadFilterType;
 
@@ -85,7 +87,7 @@ pub(crate) struct BiquadFilterOptions {
 
 impl BiquadFilterNode {
     pub(crate) fn create(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         context: AnyBaseAudioContext,
         options: &BiquadFilterOptions,
     ) -> WebIdlResult<Ref<Self>> {
@@ -174,7 +176,7 @@ impl BiquadFilterNode {
 
     // https://webaudio.github.io/web-audio-api/#dom-biquadfilternode-biquadfilternode
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         context: AnyBaseAudioContext,
         options: BiquadFilterOptions,
     ) -> WebIdlResult<Ref<Self>> {
@@ -182,7 +184,7 @@ impl BiquadFilterNode {
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-biquadfilternode-type
-    pub(crate) fn set_type(&self, _: &mut CallContext, r#type: BiquadFilterType) -> WebIdlResult<()> {
+    pub(crate) fn set_type(&self, _: &BrandedCallContext<'_>, r#type: BiquadFilterType) -> WebIdlResult<()> {
         self.r#type.set(r#type);
         self.node
             .context_value()
@@ -196,34 +198,34 @@ impl BiquadFilterNode {
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-biquadfilternode-type
-    pub(crate) fn r#type(&self, _: &mut CallContext) -> WebIdlResult<BiquadFilterType> {
+    pub(crate) fn r#type(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<BiquadFilterType> {
         Ok(self.r#type.get())
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-biquadfilternode-frequency
-    pub(crate) fn frequency(&self, _: &mut CallContext) -> WebIdlResult<Ref<AudioParam>> {
+    pub(crate) fn frequency(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AudioParam>> {
         Ok(self.frequency)
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-biquadfilternode-detune
-    pub(crate) fn detune(&self, _: &mut CallContext) -> WebIdlResult<Ref<AudioParam>> {
+    pub(crate) fn detune(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AudioParam>> {
         Ok(self.detune)
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-biquadfilternode-q
-    pub(crate) fn q(&self, _: &mut CallContext) -> WebIdlResult<Ref<AudioParam>> {
+    pub(crate) fn q(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AudioParam>> {
         Ok(self.q)
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-biquadfilternode-gain
-    pub(crate) fn gain(&self, _: &mut CallContext) -> WebIdlResult<Ref<AudioParam>> {
+    pub(crate) fn gain(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AudioParam>> {
         Ok(self.gain)
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-biquadfilternode-getfrequencyresponse
     pub(crate) fn get_frequency_response(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         frequency_hz: Gc<TypedArrayBase>,
         mag_response: Gc<TypedArrayBase>,
         phase_response: Gc<TypedArrayBase>,
@@ -232,13 +234,17 @@ impl BiquadFilterNode {
 
         // If these arrays do not have the same length, an InvalidAccessError MUST be thrown.
         if float32_array_length(&mag_response) != length || float32_array_length(&phase_response) != length {
-            return Err(Exception::Thrown(
-                Exception::Dom(
-                    "InvalidAccessError",
-                    Utf16String::from_ascii(b"Arrays must have the same length"),
-                )
-                .throw(&CallContext::new(cx.vm(), self.node.context_value().realm())),
-            ));
+            return Err(Exception::Thrown(with_call_context(
+                cx.vm(),
+                self.node.context_value().realm(),
+                |cx| {
+                    Exception::Dom(
+                        "InvalidAccessError",
+                        Utf16String::from_ascii(b"Arrays must have the same length"),
+                    )
+                    .throw(cx)
+                },
+            )));
         }
         let frequencies = copy_float32_array(&frequency_hz);
         let mut magnitudes = vec![0.; length];

@@ -27,6 +27,7 @@ mod shorthand;
 
 use crate::css::css_enums::keyword;
 use crate::css::css_tokenizer::TokenizerInput;
+use crate::css::display::FfiDisplay;
 use crate::css::parser::component_value::{ComponentSerializationMode, serialize_component_values_into};
 pub(crate) use declarations::{serialize_a_css_declaration_block, shorthand_value_of_longhands};
 
@@ -42,6 +43,8 @@ pub(crate) enum SerializationMode {
     Normal,
     ResolvedValue,
     ResolvedValueForReparse,
+    /// Normal serialization whose numbers keep their exact value, for text parsed back into the value it came from.
+    NormalForReparse,
 }
 
 impl SerializationMode {
@@ -50,16 +53,17 @@ impl SerializationMode {
             0 => Self::Normal,
             1 => Self::ResolvedValue,
             2 => Self::ResolvedValueForReparse,
+            3 => Self::NormalForReparse,
             _ => unreachable!("unknown serialization mode"),
         }
     }
 
     fn is_resolved(self) -> bool {
-        self != Self::Normal
+        !matches!(self, Self::Normal | Self::NormalForReparse)
     }
 
     fn preserves_numeric_value(self) -> bool {
-        self == Self::ResolvedValueForReparse
+        matches!(self, Self::ResolvedValueForReparse | Self::NormalForReparse)
     }
 }
 
@@ -395,6 +399,93 @@ pub(crate) fn normalized_component_values_equal(
     first_sink.content_equals(&second_sink)
 }
 
+/// Whether two component value lists are the same text: their original text when both keep it, else their normalized
+/// serialization.
+pub(crate) fn component_values_text_equal(
+    first: &[crate::css::parser::component_value::ComponentValue],
+    second: &[crate::css::parser::component_value::ComponentValue],
+) -> bool {
+    if keeps_source_text(first) && keeps_source_text(second) {
+        source_texts_equal(first, second)
+    } else {
+        normalized_component_values_equal(first, second)
+    }
+}
+
+/// Whether every token of component values, and the opening and closing of every function and block, keeps its text.
+fn keeps_source_text(values: &[crate::css::parser::component_value::ComponentValue]) -> bool {
+    use crate::css::parser::component_value::ComponentKind;
+    values.iter().all(|value| match &value.kind {
+        ComponentKind::Token(_) => value.original_source_text.len() != 0,
+        ComponentKind::Function { values, .. } | ComponentKind::SimpleBlock { values, .. } => {
+            value.opening_source_length != 0
+                && value.closing_source_length != 0
+                && value.opening_source_length + value.closing_source_length <= value.original_source_text.len()
+                && keeps_source_text(values)
+        }
+    })
+}
+
+/// Whether component values that keep their text are the same tokens, each spelled the same. A function or block
+/// compares its own opening and closing text, and the values it holds now, which substitution may have replaced.
+fn source_texts_equal(
+    first: &[crate::css::parser::component_value::ComponentValue],
+    second: &[crate::css::parser::component_value::ComponentValue],
+) -> bool {
+    use crate::css::css_tokenizer::ParserTokenKind;
+    use crate::css::parser::component_value::{ComponentKind, ComponentValue, source_is_whitespace};
+    fn opening(value: &ComponentValue) -> impl Iterator<Item = u16> + '_ {
+        value.original_source_text.iter().take(value.opening_source_length)
+    }
+    fn closing(value: &ComponentValue) -> impl Iterator<Item = u16> + '_ {
+        let length = value.original_source_text.len();
+        value
+            .original_source_text
+            .iter()
+            .skip(length - value.closing_source_length)
+    }
+    first.len() == second.len()
+        && first
+            .iter()
+            .zip(second)
+            .all(|(first, second)| match (&first.kind, &second.kind) {
+                // NB: A whitespace token that stands for a comment is not spelled the same wherever the engine rewrote
+                //     it, so it matches any whitespace token.
+                (
+                    ComponentKind::Token(ParserTokenKind::Whitespace),
+                    ComponentKind::Token(ParserTokenKind::Whitespace),
+                ) if !source_is_whitespace(&first.original_source_text)
+                    || !source_is_whitespace(&second.original_source_text) =>
+                {
+                    true
+                }
+                (ComponentKind::Token(_), ComponentKind::Token(_)) => {
+                    first.original_source_text.iter().eq(second.original_source_text.iter())
+                }
+                (
+                    ComponentKind::Function {
+                        values: first_values, ..
+                    },
+                    ComponentKind::Function {
+                        values: second_values, ..
+                    },
+                )
+                | (
+                    ComponentKind::SimpleBlock {
+                        values: first_values, ..
+                    },
+                    ComponentKind::SimpleBlock {
+                        values: second_values, ..
+                    },
+                ) => {
+                    opening(first).eq(opening(second))
+                        && closing(first).eq(closing(second))
+                        && source_texts_equal(first_values, second_values)
+                }
+                _ => false,
+            })
+}
+
 pub(crate) fn original_component_values_source(
     values: &[crate::css::parser::component_value::ComponentValue],
 ) -> Option<Vec<u16>> {
@@ -644,6 +735,20 @@ pub(crate) fn serialize_a_number(sink: &mut TextSink, value: f64, mode: Serializ
         return;
     }
     // FIXME: Prevent scientific notation for large values. (Matches the C++ FIXME.)
+    // INTEROP: Other engines serialize six significant digits, so a number past 1 keeps fewer fraction digits.
+    let integer_digits = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5]
+        .iter()
+        .filter(|&&power| value.abs() >= power)
+        .count();
+    format_double_with_precision(sink, value, 6 - integer_digits, false);
+}
+
+/// A number serialized with six fraction digits, for text that is parsed back into the value it came from.
+pub(crate) fn serialize_a_number_with_six_fraction_digits(sink: &mut TextSink, value: f64) {
+    if value.abs() < 0.000_000_5 {
+        sink.push_ascii("0");
+        return;
+    }
     format_double_with_precision_6(sink, value, false);
 }
 
@@ -887,7 +992,7 @@ pub(crate) fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData,
         }
         StyleValueData::Calculated { .. } => serialize_calculated(sink, value, mode),
         StyleValueData::Display { raw } => {
-            serialize_display(sink, *raw);
+            serialize_display(sink, FfiDisplay::from_raw(*raw));
         }
         StyleValueData::ColorScheme(color_scheme_payload) => {
             let ColorSchemePayload {
@@ -1952,11 +2057,23 @@ pub(crate) fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData,
                 }
                 5 => {
                     sink.push_ascii("polygon(");
-                    let mut first = true;
+                    let mut prelude = TextSink::new();
                     if *fill_rule == 1 {
-                        sink.push_ascii("evenodd");
-                        first = false;
+                        prelude.push_ascii("evenodd");
                     }
+                    if v0.optional_data().is_some() {
+                        let mut radius = TextSink::new();
+                        serialize_style_value(&mut radius, v0.data(), mode);
+                        if !sink_is_ascii_str(&radius, "0px") {
+                            if *fill_rule == 1 {
+                                prelude.push_ascii(" ");
+                            }
+                            prelude.push_ascii("round ");
+                            prelude.push_sink(&radius);
+                        }
+                    }
+                    let mut first = prelude.len() == 0;
+                    sink.push_sink(&prelude);
                     for point in points.as_slice() {
                         if !first {
                             sink.push_ascii(", ");
@@ -2018,16 +2135,34 @@ pub(crate) fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData,
                         else {
                             unreachable!("Transformation style values must have valid value graphs");
                         };
-                        if x > 0.0 && y == 0.0 && z == 0.0 {
-                            sink.push_ascii("x ");
-                            return serialize_style_value(sink, angle, mode);
-                        }
-                        if x == 0.0 && y > 0.0 && z == 0.0 {
-                            sink.push_ascii("y ");
-                            return serialize_style_value(sink, angle, mode);
-                        }
-                        if x == 0.0 && y == 0.0 && z > 0.0 {
-                            return serialize_style_value(sink, angle, mode);
+                        // https://drafts.csswg.org/css-transforms-2/#individual-transforms
+                        // If the axis is parallel with the x or y axes, it must serialize as the appropriate keyword.
+                        // If a rotation about the z axis (that is, in 2D) is specified, the property must serialize as
+                        // just an <angle>.
+                        // NB: An axis that points the other way negates the angle, as in other engines. A calculated
+                        //     angle keeps the axis instead.
+                        let keyword = match (x != 0.0, y != 0.0, z != 0.0) {
+                            (true, false, false) => Some(("x ", x)),
+                            (false, true, false) => Some(("y ", y)),
+                            (false, false, true) => Some(("", z)),
+                            _ => None,
+                        };
+                        if let Some((keyword, component)) = keyword {
+                            if component > 0.0 {
+                                sink.push_ascii(keyword);
+                                return serialize_style_value(sink, angle, mode);
+                            }
+                            if let StyleValueData::Angle { value, unit } = angle {
+                                sink.push_ascii(keyword);
+                                return serialize_style_value(
+                                    sink,
+                                    &StyleValueData::Angle {
+                                        value: -value,
+                                        unit: *unit,
+                                    },
+                                    mode,
+                                );
+                            }
                         }
                         for value in [x, y, z] {
                             serialize_a_number(sink, value, mode);
@@ -2901,7 +3036,7 @@ fn serialize_color_component(
         sink.push_ascii("none");
         return;
     }
-    if matches!(value, StyleValueData::Calculated { .. }) && mode == SerializationMode::Normal {
+    if matches!(value, StyleValueData::Calculated { .. }) && !mode.is_resolved() {
         return serialize_style_value(sink, value, mode);
     }
     match resolve_with_reference_value(value, one_hundred_percent, &EMPTY_INPUT) {
@@ -2911,6 +3046,18 @@ fn serialize_color_component(
             }
             if let Some(clamp_max) = clamp_max {
                 resolved = resolved.min(clamp_max);
+            }
+            // https://drafts.csswg.org/css-values-4/#calc-serialize
+            // NB: Calculations clamp an infinite result to the range of a float, so a calculated component at either
+            //     end of that range was infinite, and serializes as such.
+            let is_calculated = matches!(value, StyleValueData::Calculated { .. });
+            if is_calculated && resolved >= f64::from(f32::MAX) {
+                sink.push_ascii("calc(infinity)");
+                return;
+            }
+            if is_calculated && resolved <= f64::from(f32::MIN) {
+                sink.push_ascii("calc(-infinity)");
+                return;
             }
             serialize_a_number(sink, resolved, mode);
         }
@@ -2925,7 +3072,7 @@ fn serialize_alpha_component(sink: &mut TextSink, value: &StyleValueData, mode: 
         sink.push_ascii("none");
         return;
     }
-    if matches!(value, StyleValueData::Calculated { .. }) && mode == SerializationMode::Normal {
+    if matches!(value, StyleValueData::Calculated { .. }) && !mode.is_resolved() {
         return serialize_style_value(sink, value, mode);
     }
     match resolve_alpha(value, &EMPTY_INPUT) {
@@ -2944,7 +3091,7 @@ fn serialize_hue_component(sink: &mut TextSink, value: &StyleValueData, mode: Se
         sink.push_ascii("none");
         return;
     }
-    if matches!(value, StyleValueData::Calculated { .. }) && mode == SerializationMode::Normal {
+    if matches!(value, StyleValueData::Calculated { .. }) && !mode.is_resolved() {
         return serialize_style_value(sink, value, mode);
     }
     match resolve_hue(value, &EMPTY_INPUT) {
@@ -3146,12 +3293,18 @@ fn push_escaped_for_json(sink: &mut TextSink, units: &StringUnits) {
     }
 }
 
-/// Port of Web::CSS::Display::to_string, including to_keyword's short-form precedence.
-fn serialize_display(sink: &mut TextSink, raw: u32) {
-    use crate::css::css_enums::{display_box, display_inside, display_internal, display_outside};
-    use crate::css::display::{DISPLAY_TAG_BOX, DISPLAY_TAG_INTERNAL, FfiDisplay};
+/// `display` serialized, as getComputedStyle() serializes it.
+pub(crate) fn display_to_string(display: FfiDisplay) -> ak::Utf16String {
+    let mut sink = TextSink::new();
+    serialize_display(&mut sink, display);
+    sink.into_utf16_string()
+}
 
-    let display = FfiDisplay::from_raw(raw);
+/// Port of Web::CSS::Display::to_string, including to_keyword's short-form precedence.
+fn serialize_display(sink: &mut TextSink, display: FfiDisplay) {
+    use crate::css::css_enums::{display_box, display_inside, display_internal, display_outside};
+    use crate::css::display::{DISPLAY_TAG_BOX, DISPLAY_TAG_INTERNAL};
+
     match display.tag {
         DISPLAY_TAG_BOX => sink.push_ascii(display_box::NAMES[display.box_value as usize]),
         DISPLAY_TAG_INTERNAL => sink.push_ascii(display_internal::NAMES[display.internal as usize]),
@@ -3290,6 +3443,9 @@ fn serialize_shorthand(
         if entries.iter().all(|value| value.data() == first_value) {
             return serialize_style_value(sink, first_value, mode);
         }
+        if shorthand_property == property_id::MARKER {
+            return;
+        }
         let mut first = true;
         for (index, value) in entries.iter().enumerate() {
             let value_sink = sub_sink(value.data());
@@ -3321,6 +3477,32 @@ fn serialize_shorthand(
     if shorthand_property == property_id::ALL {
         // NOTE: 'all' can only be serialized in the case all sub-properties share the same
         //       CSS-wide keyword, which was handled above; serialize the empty string.
+        return;
+    }
+    if shorthand_property == property_id::TEXT_BOX {
+        let (Some(trim), Some(edge)) = (
+            longhand(property_id::TEXT_BOX_TRIM),
+            longhand(property_id::TEXT_BOX_EDGE),
+        ) else {
+            unreachable!("Shorthand style values must have valid value graphs");
+        };
+        let trim_is = |expected| matches!(trim, StyleValueData::Keyword { keyword: code } if *code == expected);
+        let edge_is_auto = matches!(edge, StyleValueData::Keyword { keyword: code } if *code == keyword::AUTO);
+        if trim_is(keyword::NONE) && edge_is_auto {
+            sink.push_ascii("normal");
+            return;
+        }
+        // An omitted text-box-trim means trim-both, and an omitted text-box-edge means auto.
+        let write_trim = !trim_is(keyword::TRIM_BOTH) || edge_is_auto;
+        if write_trim {
+            serialize_style_value(sink, trim, mode);
+        }
+        if !edge_is_auto {
+            if write_trim {
+                sink.push_ascii(" ");
+            }
+            serialize_style_value(sink, edge, mode);
+        }
         return;
     }
     if matches!(
@@ -4049,7 +4231,7 @@ mod tests {
     }
 
     #[test]
-    fn number_serialization_matches_ak_format() {
+    fn number_serialization_keeps_six_significant_digits() {
         assert_eq!(number_to_string(0.0), "0");
         assert_eq!(number_to_string(1.0), "1");
         assert_eq!(number_to_string(-1.0), "-1");
@@ -4059,8 +4241,11 @@ mod tests {
         assert_eq!(number_to_string(0.0000004), "0");
         assert_eq!(number_to_string(100.0), "100");
         assert_eq!(number_to_string(0.1), "0.1");
-        assert_eq!(number_to_string(16.0 / 9.0), "1.777778");
+        assert_eq!(number_to_string(16.0 / 9.0), "1.77778");
         assert_eq!(number_to_string(1.0 / 3.0), "0.333333");
+        assert_eq!(number_to_string(124.975_303_851), "124.975");
+        assert_eq!(number_to_string(19_753.086), "19753.1");
+        assert_eq!(number_to_string(123_456.7), "123457");
     }
 
     #[test]

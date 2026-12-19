@@ -15,7 +15,7 @@
 #include <LibHTTP/HSTS/ParsedHSTSPolicy.h>
 #include <LibIPC/ConnectionToServer.h>
 #include <LibIPC/TransportHandle.h>
-#include <LibMediaClient/Client.h>
+#include <LibMediaClient/MediaServerControllerClient.h>
 #include <LibURL/Origin.h>
 #include <LibWebCommon/HTML/BroadcastChannelMessage.h>
 #include <LibWebCommon/HTML/WorkerAgentTypes.h>
@@ -36,11 +36,15 @@ class WEBVIEW_API WebWorkerClient final
     C_OBJECT_ABSTRACT(WebWorkerClient);
 
 public:
-    WebWorkerClient(NonnullOwnPtr<IPC::Transport>, BrowsingSession&, Web::HTML::WorkerAgentId agent_id);
+    WebWorkerClient(NonnullOwnPtr<IPC::Transport>, BrowsingSession&, Web::HTML::WorkerAgentId agent_id, Web::HTML::AgentType);
     ~WebWorkerClient();
 
     RefPtr<BrowsingSession> session() const { return m_session.strong_ref(); }
     IsPrivate is_private() const { return m_is_private; }
+
+    // Every dedicated worker has the agent ID 0.
+    Web::HTML::WorkerAgentId agent_id() const { return m_agent_id; }
+    Web::HTML::AgentType agent_type() const { return m_agent_type; }
 
     // The sites this worker asked for the permissions of: at most its top-level site.
     Vector<URL::Origin> const& permission_origins() const { return m_permission_origins; }
@@ -66,17 +70,20 @@ public:
 
     virtual void did_close_worker() override;
     virtual void did_close_shared_worker() override;
-    virtual void did_finish_loading_worker_script(bool worker_is_secure_context) override;
+    virtual void did_finish_loading_worker_script(bool worker_is_secure_context, Optional<URL::URL> creation_url) override;
     virtual void did_fail_loading_worker_script() override;
     virtual void did_report_outside_settings_content_security_policy_violation(u64 policy_index, String effective_directive, URL::URL resource) override;
     virtual Messages::WebWorkerClient::DidRequestCookieResponse did_request_cookie(URL::URL, HTTP::Cookie::Source) override;
     virtual Messages::WebWorkerClient::DidRequestFileSystemOperationResponse did_request_file_system_operation(Web::HTML::EnvironmentId environment_id, Web::FileSystem::Request request) override;
+    virtual Messages::WebWorkerClient::DidRequestAllCookiesCookiestoreResponse did_request_all_cookies_cookiestore(Web::HTML::EnvironmentId environment_id, URL::URL url) override;
+    virtual void did_set_cookie(Web::HTML::EnvironmentId environment_id, URL::URL url, HTTP::Cookie::ParsedCookie cookie) override;
     virtual Messages::WebWorkerClient::DidAddBlobUrlEntryResponse did_add_blob_url_entry(Web::HTML::EnvironmentId environment_id, Utf16String url, Web::FileAPI::SerializedBlobURLEntry entry) override;
     virtual void did_remove_blob_url_entries(Web::HTML::EnvironmentId environment_id, Vector<Utf16String> urls) override;
     virtual Messages::WebWorkerClient::DidRequestBlobUrlEntryResponse did_request_blob_url_entry(Utf16String url, Optional<URL::BlobURLEntry::Token> token) override;
     virtual void did_request_file(ByteString path, i32 request_id) override;
+    virtual void did_request_extension_resource(URL::URL url, ByteString method, Optional<URL::URL> url_that_redirected, ByteString web_request_type, i32 request_id) override;
     virtual Messages::WebWorkerClient::DidRequestPermissionSnapshotResponse did_request_permission_snapshot(URL::Origin top_level_origin) override;
-    virtual Messages::WebWorkerClient::RequestMediaServerConnectionResponse request_media_server_connection() override;
+    virtual void request_media_server_connection() override;
     virtual Messages::WebWorkerClient::RequestImageDecoderConnectionResponse request_image_decoder_connection() override;
     virtual void did_release_image_decoder() override;
     virtual Messages::WebWorkerClient::RequestCompositorConnectionResponse request_compositor_connection() override;
@@ -86,11 +93,39 @@ public:
     virtual void indexed_db_request(u64 client_id, ByteBuffer request) override;
     virtual void disconnect_from_indexed_db(u64 client_id) override;
     virtual void indexed_db_events(u64 client_id, ByteBuffer events) override;
+    virtual void did_schedule_service_worker_job(Web::ServiceWorker::ServiceWorkerJobRequest) override;
+    virtual void did_request_service_worker_registration(Web::HTML::EnvironmentId, u64 request_id, URL::URL client_url) override;
+    virtual void did_request_service_worker_registrations(Web::HTML::EnvironmentId, u64 request_id) override;
+    virtual void did_request_service_worker_ready(Web::HTML::EnvironmentId, u64 request_id, URL::URL creation_url) override;
+    virtual void did_import_service_worker_script(Web::ServiceWorker::ServiceWorkerScriptResource) override;
+    virtual void did_use_service_worker_script(URL::URL) override;
+    virtual void did_fetch_imported_service_worker_script_from_network() override;
+    virtual void did_post_message_to_service_worker(Web::ServiceWorker::ServiceWorkerClientSnapshot source, u64 service_worker_id, Web::HTML::SerializedTransferRecord message) override;
+    virtual void did_post_message_to_service_worker_client(String client_id, Web::HTML::SerializedTransferRecord message) override;
+    virtual void did_request_service_worker_match(u64 request_id, Web::HTML::EnvironmentId reserved_client, URL::URL url) override;
+    virtual void did_request_service_worker_claim(u64 request_id) override;
+    virtual void did_request_service_worker_client_navigation(u64 request_id, String client_id, URL::URL url) override;
+    virtual void did_request_service_worker_fetch_channel(u64 request_id, Web::HTML::EnvironmentId client_id, u64 service_worker_id) override;
+    virtual void did_fetch_subresource_with_service_worker(Web::HTML::EnvironmentId client_id, u64 service_worker_id) override;
+    virtual void did_change_service_worker_pending_events(bool has_pending_events) override;
+    virtual void did_respond_to_service_worker_heartbeat(u64 heartbeat_id) override;
+    virtual void did_request_navigation_preload(Web::HTML::EnvironmentId environment_id, u64 request_id, u64 registration_id, Web::ServiceWorker::ServiceWorkerNavigationPreloadOperation operation, ByteString header_value) override;
+    virtual void did_request_cache_storage_operation(Web::HTML::EnvironmentId environment_id, u64 request_id, Web::ServiceWorker::CacheStorageRequest request) override;
+    virtual void did_release_cache_objects(Web::HTML::EnvironmentId environment_id, Vector<u64> cache_ids) override;
+    virtual void did_request_service_worker_clients(u64 request_id, String client_id, bool is_get, bool include_uncontrolled, Web::Bindings::ClientType type) override;
+    virtual void did_provide_service_worker_client_snapshots(u64 gather_id, Vector<Web::ServiceWorker::ServiceWorkerClientSnapshot> snapshots) override;
+    virtual void did_run_service_worker(Web::ServiceWorker::RunServiceWorkerResult, Vector<String> event_types_to_handle) override;
+    virtual void did_finish_service_worker_lifecycle_event(Web::ServiceWorker::ServiceWorkerLifecycleEvent, bool succeeded) override;
+    virtual void did_call_service_worker_skip_waiting(u64 request_id) override;
 
 private:
     virtual void did_misbehave(StringView message_name, StringView reason) override;
 
     virtual void die() override;
+
+    ServiceWorkerRegistry* service_worker_registry_of_this_service_worker(StringView message_name);
+
+    Optional<HTTP::Cookie::PartitionContext> cookie_partition_context_for(URL::URL const&) const;
 
     IsPrivate m_is_private { IsPrivate::No };
     WeakPtr<BrowsingSession> m_session;
@@ -100,6 +135,8 @@ private:
     WeakPtr<WebContentClient> m_host;
     Optional<u64> m_image_decoder_client_generation;
     Web::HTML::WorkerAgentId m_agent_id { 0 };
+    ResourceRequesterID m_resource_requester_id { next_resource_requester_id() };
+    Web::HTML::AgentType m_agent_type;
     Vector<URL::Origin> m_permission_origins;
 
     OwnPtr<CanonicalWorkerEnvironmentSettingsObject> m_inside_settings;
@@ -111,7 +148,7 @@ private:
 
     // The controller connections to the MediaServer and AudioServer spawned for this worker, from its first media use
     // until it ends.
-    RefPtr<MediaClient::Client> m_media_server_client;
+    RefPtr<MediaClient::MediaServerControllerClient> m_media_server_client;
     RefPtr<AudioServerControlClient> m_audio_server_client;
     u64 m_audio_tab_id { 0 };
 };

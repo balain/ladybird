@@ -16,23 +16,25 @@ use super::composite_order::composite_order;
 use super::easing::CompactEasing;
 use super::effect::{AnimationEffectCell, EffectHandle};
 use super::effect::{EffectTimingAtLocalTime, resolve_effect_timing};
-use super::ffi::{FfiScrollTimelineSource, SCROLLER_NEAREST, retained_view_inset};
-use super::ffi::{FfiTreeOrder, host_tree_order};
-use super::ffi::{invalidate, run_procedure, run_procedure_on};
+use super::ffi::element_tree_order;
+use super::ffi::{SCROLLER_NEAREST, retained_view_inset};
+use super::ffi::{
+    invalidate, perform_host_effects, run_procedure, run_procedure_on, web_animation_perform_host_effect,
+};
 use super::keyframes::{KeyframeProperty, KeyframeSet, ProcessedKeyframe, key_of_offset};
-use super::procedures::AnimationError;
+use super::procedures::{self, AnimationError};
 use super::timeline::{TimelineHandle, TimelineKind, ViewTimelineInset, ViewTimelineInsetEdge};
 use super::timing::{AnimationEffectTiming, FillMode, SpecifiedEffectTiming, TimeValue};
 use crate::css::animation::FfiCompositeOperation;
 use crate::css::retained_fly_string::RetainedUtf16FlyString;
 use crate::css::style::effect_descriptions::easing_from_computed_timing_function;
 use crate::css::style_value::{RetainedStyleValueData, StyleValueData, retain_style_value};
+use crate::dom::node::NodeCell;
+use crate::dom::node_ref::NodeRef;
+use crate::stage::{MainThread, OnMainThread};
 use libcompositing_rust::easing::{Easing, FfiEasingKind};
 
-pub use super::ffi::{
-    FfiHostEffect as HostEffect, HostEffectPerformer, element_node_document,
-    web_animation_compare_elements_in_tree_order,
-};
+pub use super::ffi::{FfiHostEffect as HostEffect, HostEffectPerformer, element_node_document};
 pub use super::keyframes::CompositeOperationOrAuto;
 pub use crate::css::animation::FfiCompositeOperation as CompositeOperation;
 pub use libcompositing_rust::animation_timing::{AnimationPlayState, AnimationReplaceState};
@@ -48,6 +50,10 @@ impl ParsedEasing {
     #[must_use]
     pub fn serialization(&self) -> &ak::Utf16String {
         &self.serialization
+    }
+
+    pub(crate) fn into_parts(self) -> (Easing, ak::Utf16String) {
+        (self.easing, self.serialization)
     }
 
     /// The `linear` keyword.
@@ -265,11 +271,54 @@ impl KeyframeSetRef {
             resource_context,
         )))
     }
+}
 
-    /// Hands the reference to the host.
-    #[must_use]
-    pub fn into_host_ptr(self) -> *const c_void {
-        Arc::into_raw(self.0).cast()
+fn invalidate_effect(effect: &AnimationEffectCell) {
+    effect.borrow_mut().forget_what_the_host_concluded();
+    super::compositor_update::set_needs_animated_style_update(effect);
+}
+
+/// Sets the host's `DOM::Element` that `effect` targets, or none, and where `update`, notes what its keyframes read of
+/// the element and invalidates the style the effect produces.
+pub(crate) fn set_effect_target_element(effect: &EffectHandle, element: Option<NonNull<c_void>>, update: bool) {
+    // NB: The record associates the associated animation with the new target rather than the old.
+    perform_host_effects(
+        procedures::set_effect_target(effect, element),
+        web_animation_perform_host_effect,
+    );
+    if !update {
+        return;
+    }
+
+    if let Some(target) = element {
+        note_attr_names_read_by_keyframes(effect, target);
+    }
+    invalidate_effect(effect);
+    // FIXME: We don't remove the animated style from the old target element as part of normal animated style update and
+    //        it will remain "stuck" until its style is fully invalidated for some other reason.
+}
+
+/// Notes what the `attr()`s of the keyframes `effect` runs can read of `target`, the element it targets.
+fn note_attr_names_read_by_keyframes(effect: &AnimationEffectCell, target: NonNull<c_void>) {
+    let Some(keyframe_set) = effect.borrow().keyframes().cloned() else {
+        return;
+    };
+    // SAFETY: The effect keeps the element it targets alive.
+    let element = unsafe { NodeRef::from_cell_unchecked(target.cast()) };
+    if !element.is_tracked_by_style_engine() {
+        return;
+    }
+    let host = element
+        .document_core()
+        .style_engine_host()
+        .expect("a tracked tree has a style engine");
+    let before = crate::css::style::host_atoms::attr_names_read_generation(host);
+    crate::css::style::host_atoms::note_attr_names_read_by(host, keyframe_set.declared_values());
+    // NB: An effect is sampled against what the engine holds as a read begins, so the attributes go over
+    //     now. Only a script's keyframes get here with a new name, between reads: the keyframes of a CSS
+    //     animation were noted as their rule was published.
+    if crate::css::style::host_atoms::attr_names_read_generation(host) != before {
+        crate::css::style::sheet_input::flush_style_engine(element.document());
     }
 }
 
@@ -307,8 +356,30 @@ impl EffectRecordRef {
 
     /// Invalidates the style the effect produces, forgetting what the host concluded of it.
     pub fn invalidate(&self) {
-        self.0.borrow_mut().forget_what_the_host_concluded();
-        super::compositor_update::set_needs_animated_style_update(&self.0);
+        invalidate_effect(&self.0);
+    }
+
+    /// Sets the host's `DOM::Element` that the effect targets, or none, and where `update`, notes what its keyframes
+    /// read of the element and invalidates the style the effect produces.
+    pub fn set_target_element(&self, element: Option<NonNull<c_void>>, update: bool) {
+        set_effect_target_element(&self.0, element, update);
+    }
+
+    /// Sets the keyframes the effect runs, invalidating the style it produces where they change.
+    pub fn set_keyframe_set(&self, keyframe_set: KeyframeSetRef) {
+        if self
+            .0
+            .borrow()
+            .keyframes()
+            .is_some_and(|keyframes| Arc::ptr_eq(keyframes, &keyframe_set.0))
+        {
+            return;
+        }
+        self.0.borrow_mut().set_keyframes(Some(keyframe_set.0));
+        if let Some(target) = self.target_element() {
+            note_attr_names_read_by_keyframes(&self.0, target);
+        }
+        self.invalidate();
     }
 
     /// Notes the cell of the object script sees of the effect, or that it has none, which the host's code reaches it
@@ -477,10 +548,33 @@ impl EffectRecordRef {
     }
 }
 
+/// The animations associated with the element `node`, and with the elements of its subtree where `subtree` is set, or
+/// with the elements of the subtree of the document or shadow root `node`.
+pub fn associated_animations(cx: impl OnMainThread, node: &NodeCell, subtree: bool) -> Vec<AnimationRecordRef> {
+    let main_thread = MainThread::of(cx);
+    // SAFETY: The bindings hand over a live node.
+    let root = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let mut animations = Vec::new();
+    let mut current = Some(root);
+    while let Some(node) = current {
+        if let Some(element_animations) = node.element_animations() {
+            animations.extend(
+                element_animations
+                    .associated()
+                    .iter()
+                    .cloned()
+                    .map(AnimationRecordRef::from_handle),
+            );
+        }
+        current = if subtree { node.next_in_subtree(root) } else { None };
+    }
+    animations
+}
+
 /// https://www.w3.org/TR/web-animations-1/#animation-composite-order
-/// Sorts the animations in composite order, with `tree_order` comparing elements in tree order.
-pub fn sort_in_composite_order(animations: &mut [AnimationRecordRef], tree_order: FfiTreeOrder) {
-    let mut tree_order = host_tree_order(tree_order);
+/// Sorts the animations in composite order.
+pub fn sort_in_composite_order(animations: &mut [AnimationRecordRef]) {
+    let mut tree_order = element_tree_order();
     animations.sort_by(|a, b| {
         if std::ptr::eq(a.cell(), b.cell()) {
             return std::cmp::Ordering::Equal;
@@ -655,8 +749,10 @@ impl TimelineRecordRef {
         let record = self.0.borrow();
         let scroll = record.scroll()?;
         scroll.view.as_ref()?;
-        let source: FfiScrollTimelineSource = scroll.source.into();
-        NonNull::new(source.target)
+        match scroll.source {
+            super::timeline::ScrollTimelineSource::Anonymous { target, .. } => Some(target),
+            super::timeline::ScrollTimelineSource::Element(_) => None,
+        }
     }
 
     /// The scroll offsets at the start and at the end of the cover range of a view timeline as its progress was last
@@ -1270,19 +1366,17 @@ pub fn timeline_range_name_to_string(name: u8) -> Option<&'static str> {
 
 pub use super::css_events::FfiCssEventType as CssEventType;
 pub use super::pending_animation_events::{
-    FfiPendingAnimationEvent as PendingAnimationEvent, PendingAnimationEventKind,
+    FfiPendingAnimationEvent as PendingAnimationEvent, PendingAnimationEventKind, TimeEventType,
 };
 
 /// https://www.w3.org/TR/web-animations-1/#update-animations-and-send-events
 /// Takes the events of the pending animation event queue of a document, whose animations the host's
-/// `DocumentAnimations` `animations` are, in the order to dispatch them in, comparing elements in tree order with
-/// `tree_order`, each with the animation it is of.
+/// `DocumentAnimations` `animations` are, in the order to dispatch them in, each with the animation it is of.
 ///
 /// # Safety
 /// `animations` must be what a live document knows of animations, which nothing else reaches for the call.
 pub unsafe fn take_pending_animation_events_to_dispatch(
     animations: NonNull<c_void>,
-    tree_order: FfiTreeOrder,
 ) -> Vec<(AnimationRecordRef, PendingAnimationEvent)> {
     // SAFETY: Guaranteed by the caller.
     let animations = unsafe {
@@ -1293,7 +1387,7 @@ pub unsafe fn take_pending_animation_events_to_dispatch(
     // NB: Steps 4 to 6 take and sort the events.
     animations
         .pending_events
-        .take_events_to_dispatch(&mut host_tree_order(tree_order))
+        .take_events_to_dispatch(&mut element_tree_order())
         .into_iter()
         .map(|event| (AnimationRecordRef::from_handle(event.animation), event.event))
         .collect()

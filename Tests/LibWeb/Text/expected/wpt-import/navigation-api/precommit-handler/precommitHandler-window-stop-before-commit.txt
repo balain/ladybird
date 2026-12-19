@@ -1,0 +1,10 @@
+Harness status: OK
+
+Found 5 tests
+
+5 Pass
+Pass	Setup
+Pass	 precommitHandler with window.stop() before navigation commit
+Pass	 precommitHandler with window.stop() before fragment navigation commit
+Pass	 precommitHandler with window.stop() before history.pushState() commit
+Pass	 precommitHandler with window.stop() before reload commit

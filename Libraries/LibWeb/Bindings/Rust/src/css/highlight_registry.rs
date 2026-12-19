@@ -12,21 +12,21 @@ use core::ffi::c_void;
 use ak::Utf16String;
 use libjs_rust::api::{Gc, GcRefCell, Map, MarkedVec, Trace, Value, Vm};
 
-use super::css_rule::wrap_cpp_cell;
 use super::highlight::Highlight;
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::{CppInterface, ToJs};
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::interface::{Ref, Wrappable, allocate, implementation_of, wrap};
-use crate::bindings::maplike::context_of_map;
+use crate::bindings::maplike::with_context_of_map;
 use crate::bindings::maplike::{Maplike, WritableMaplike};
 use crate::bindings::setlike::WorldEntries;
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::dom::abstract_range::AnyAbstractRange;
 
 unsafe extern "C" {
     fn web_css_highlight_registry_point_is_in_viewport(document: *mut c_void, x: f32, y: f32) -> bool;
     fn web_css_highlight_registry_shadow_root_at_point(document: *mut c_void, x: f32, y: f32) -> *mut c_void;
     fn web_css_highlight_registry_range_is_hit(range: *mut c_void, x: f32, y: f32) -> bool;
-    fn web_css_shadow_root_of_wrapper(wrapper: *mut c_void) -> *mut c_void;
     fn web_css_highlight_registry_invalidate_custom_highlights(document: *mut c_void);
 }
 
@@ -39,7 +39,7 @@ pub(crate) struct HighlightsFromPointOptions<'vm> {
 #[derive(Clone, Trace)]
 pub(crate) struct HighlightHitResult {
     pub(crate) highlight: Option<Ref<Highlight>>,
-    pub(crate) ranges: Option<Vec<CppInterface>>,
+    pub(crate) ranges: Option<Vec<AnyAbstractRange>>,
 }
 
 #[derive(Clone, Trace)]
@@ -66,7 +66,7 @@ pub(crate) struct HighlightRegistry {
 
 impl Wrappable for HighlightRegistry {}
 
-fn set_map_entry(cx: &CallContext, map: Gc<Map>, name: &Utf16String, highlight: Ref<Highlight>) {
+fn set_map_entry(cx: &BrandedCallContext<'_>, map: Gc<Map>, name: &Utf16String, highlight: Ref<Highlight>) {
     let key = name.clone().to_js(cx).expect("a string converts to a JS value");
     map.map_set(cx.vm(), key, Value::from_object(wrap(cx, highlight)));
 }
@@ -137,7 +137,7 @@ impl HighlightRegistry {
     // https://drafts.csswg.org/css-highlight-api-1/#dom-highlightregistry-highlightsfrompoint
     pub(crate) fn highlights_from_point<'vm>(
         &self,
-        cx: &mut CallContext<'vm>,
+        cx: &BrandedCallContext<'vm>,
         x: f32,
         y: f32,
         options: HighlightsFromPointOptions<'_>,
@@ -162,10 +162,11 @@ impl HighlightRegistry {
         // SAFETY: The document is live.
         let shadow_root = unsafe { web_css_highlight_registry_shadow_root_at_point(document, x, y) };
         if !shadow_root.is_null() {
-            let is_contained = options.shadow_roots.to_vec().iter().any(|allowed_shadow_root| {
-                // SAFETY: The bindings checked that the wrapper is that of a ShadowRoot.
-                unsafe { web_css_shadow_root_of_wrapper(allowed_shadow_root.wrapper().as_ptr().cast()) == shadow_root }
-            });
+            let is_contained = options
+                .shadow_roots
+                .to_vec()
+                .iter()
+                .any(|allowed_shadow_root| allowed_shadow_root.cell_ptr().as_ptr() == shadow_root);
             if !is_contained {
                 return Ok(results);
             }
@@ -194,7 +195,7 @@ impl HighlightRegistry {
                 //    getClientRects() on range, then append abstractRange to result.ranges.
                 // SAFETY: The range is live.
                 if unsafe { web_css_highlight_registry_range_is_hit(abstract_range.as_ptr(), x, y) } {
-                    ranges.push(wrap_cpp_cell(cx, abstract_range));
+                    ranges.push(*abstract_range);
                 }
             }
 
@@ -226,7 +227,7 @@ impl HighlightRegistry {
 }
 
 impl Maplike for HighlightRegistry {
-    fn map_entries(&self, cx: &CallContext) -> Gc<Map> {
+    fn map_entries(&self, cx: &BrandedCallContext<'_>) -> Gc<Map> {
         self.map_entries.get_or_create(cx, || {
             let map = Map::create(cx.vm(), cx.realm());
             for entry in self.registered_highlights(cx.vm()).values().iter() {
@@ -238,7 +239,7 @@ impl Maplike for HighlightRegistry {
 }
 
 impl WritableMaplike for HighlightRegistry {
-    fn map_set(&self, cx: &CallContext, key: Utf16String, value: Value) {
+    fn map_set(&self, cx: &BrandedCallContext<'_>, key: Utf16String, value: Value) {
         let highlight = implementation_of::<Highlight>(value.as_object());
         // NB: Setting a name again registers it again, though the maplike entry keeps its place in iteration order.
         let registration_sequence = self.next_registration_sequence.get() + 1;
@@ -265,12 +266,12 @@ impl WritableMaplike for HighlightRegistry {
         }
         highlight.did_register(cx.vm(), self.this());
         self.map_entries.for_each_live(cx.vm(), |map| {
-            set_map_entry(&context_of_map(cx, map), map, &key, highlight);
+            with_context_of_map(cx, map, |cx| set_map_entry(cx, map, &key, highlight));
         });
         self.invalidate_custom_highlights();
     }
 
-    fn map_remove(&self, cx: &CallContext, key: &Utf16String) -> bool {
+    fn map_remove(&self, cx: &BrandedCallContext<'_>, key: &Utf16String) -> bool {
         let position = self.highlights.borrow().iter().position(|entry| entry.name == *key);
         let Some(position) = position else {
             return false;
@@ -285,7 +286,7 @@ impl WritableMaplike for HighlightRegistry {
         true
     }
 
-    fn map_clear(&self, cx: &CallContext) {
+    fn map_clear(&self, cx: &BrandedCallContext<'_>) {
         let removed = self.registered_highlights(cx.vm());
         self.highlights.borrow_mut(cx.vm()).clear();
         for entry in removed.values().iter() {

@@ -4,11 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibWeb/CSS/CSSStyleSheet.h>
-#include <LibWeb/CSS/FontFaceSet.h>
-#include <LibWeb/CSS/Invalidation/AdoptedStyleSheetInvalidator.h>
-#include <LibWeb/CSS/StyleEngineInput.h>
-#include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/DOM/AdoptedStyleSheets.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/ShadowRoot.h>
@@ -19,14 +14,9 @@ namespace Web::DOM {
 extern "C" {
 // Defined in Bindings/Rust/src/dom/adopted_style_sheets.rs.
 GC::ForeignCell* web_dom_create_adopted_style_sheets(HTML::EnvironmentSettingsObject&, Node&);
-void web_dom_for_each_adopted_style_sheet(GC::ForeignCell&, void* context, void (*callback)(void*, CSS::CSSStyleSheet*));
+void web_dom_clear_adopted_style_sheets(GC::ForeignCell&);
 
 // Called by Bindings/Rust/src/dom/adopted_style_sheets.rs.
-bool web_dom_adopted_style_sheet_is_constructed(CSS::CSSStyleSheet*);
-bool web_dom_adopted_style_sheet_was_constructed_for(CSS::CSSStyleSheet*, Node*);
-void web_dom_adopted_style_sheet_attached(Node*, CSS::CSSStyleSheet*, CSS::CSSStyleSheet* before);
-void web_dom_adopted_style_sheet_detached(Node*, CSS::CSSStyleSheet*);
-void web_dom_adopted_style_sheets_changed(Node*);
 GC::ForeignCell* web_dom_node_adopted_style_sheets(Node*);
 }
 
@@ -45,42 +35,9 @@ GC::Ref<GC::ForeignCell> create_adopted_style_sheets_list(Node& document_or_shad
     return *web_dom_create_adopted_style_sheets(document_or_shadow_root.document().relevant_settings_object(), document_or_shadow_root);
 }
 
-void for_each_adopted_style_sheet(GC::ForeignCell& adopted_style_sheets, Function<void(CSS::StyleSheetState&)> const& callback)
+void clear_adopted_style_sheets(GC::ForeignCell& adopted_style_sheets)
 {
-    web_dom_for_each_adopted_style_sheet(adopted_style_sheets, const_cast<Function<void(CSS::StyleSheetState&)>*>(&callback), [](void* context, CSS::CSSStyleSheet* style_sheet) {
-        (*static_cast<Function<void(CSS::StyleSheetState&)>*>(context))(style_sheet->state());
-    });
-}
-
-bool web_dom_adopted_style_sheet_is_constructed(CSS::CSSStyleSheet* style_sheet)
-{
-    return style_sheet->state().constructed();
-}
-
-bool web_dom_adopted_style_sheet_was_constructed_for(CSS::CSSStyleSheet* style_sheet, Node* document_or_shadow_root)
-{
-    return style_sheet->state().constructor_document().ptr() == &document_or_shadow_root->document();
-}
-
-void web_dom_adopted_style_sheet_attached(Node* document_or_shadow_root, CSS::CSSStyleSheet* style_sheet, CSS::CSSStyleSheet* before)
-{
-    auto& state = style_sheet->state();
-    CSS::record_stylesheet_attached(state, *document_or_shadow_root, before ? &before->state() : nullptr);
-    CSS::Invalidation::invalidate_style_after_adopting_style_sheet(*document_or_shadow_root, state);
-}
-
-void web_dom_adopted_style_sheet_detached(Node* document_or_shadow_root, CSS::CSSStyleSheet* style_sheet)
-{
-    auto& state = style_sheet->state();
-    CSS::record_stylesheet_detached(state, *document_or_shadow_root);
-    CSS::Invalidation::invalidate_style_after_removing_adopted_style_sheet(*document_or_shadow_root, state);
-}
-
-void web_dom_adopted_style_sheets_changed(Node* document_or_shadow_root)
-{
-    // The indexed algorithms run before the backing list changes. Font matching needs the resulting sheet order.
-    if (auto* document = as_if<Document>(*document_or_shadow_root))
-        document->fonts()->synchronize_css_connected_font_order();
+    web_dom_clear_adopted_style_sheets(adopted_style_sheets);
 }
 
 GC::ForeignCell* web_dom_node_adopted_style_sheets(Node* node)

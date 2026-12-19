@@ -13,10 +13,9 @@
 use crate::css_pixels::CssPixelPoint;
 use crate::display_list::chunks::ChunkId;
 use crate::display_list::commands::{CanvasId, CompositorContextId, UniqueNodeId};
-use crate::display_list::layers::{LayerPlan, UnvalidatedLayerPlan};
 use crate::display_list::storage::PackedChunkSize;
 use crate::visual_context::VisualContextTree;
-use libipc_rust::wire::{Decode, DecodeError, Decoder, Encode, EncodeError, Encoder, File};
+use libipc_rust::wire::{Decode, DecodeError, Decoder, Encode, EncodeError, Encoder};
 use std::sync::Arc;
 
 pub type Web_CompositorContextId = CompositorContextId;
@@ -28,6 +27,7 @@ pub type Web_CSSPixelPoint = CssPixelPoint;
 pub type Gfx_IntPoint = libgfx_rust::IntPoint;
 pub type Gfx_FloatPoint = libgfx_rust::FloatPoint;
 pub type Gfx_IntSize = libgfx_rust::IntSize;
+pub type Gfx_FloatSize = libgfx_rust::FloatSize;
 pub type Gfx_IntRect = libgfx_rust::IntRect;
 pub type Gfx_FloatRect = libgfx_rust::FloatRect;
 pub type Gfx_Color = libgfx_rust::Color;
@@ -35,7 +35,6 @@ pub type Compositing_VisualContextTree = Arc<VisualContextTree>;
 pub type Compositing_RasterInsideContext = crate::display_list::raster_inside_context::RasterInsideContext;
 pub type Compositing_ScrollStateSnapshot = crate::scrolling::ScrollStateSnapshot;
 pub type Compositing_DisplayList = SharedDisplayList;
-pub type Compositing_LayerPlan = LayerPlanOnWire;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
 pub struct Web_DevicePixelPoint {
@@ -66,38 +65,7 @@ impl Web_InputRoutingDecision {
     }
 }
 
-/// `Core::AnonymousBuffer`: shared memory, which goes as its size and a descriptor of it, or as nothing for a buffer
-/// that holds nothing.
-#[derive(Debug)]
-pub struct Core_AnonymousBuffer {
-    pub shared_memory: Option<(u64, File)>,
-}
-
-impl Encode for Core_AnonymousBuffer {
-    fn encode(&self, encoder: &mut Encoder) -> Result<(), EncodeError> {
-        encoder.encode(&self.shared_memory.is_some())?;
-        if let Some((size, file)) = &self.shared_memory {
-            encoder.encode(size)?;
-            encoder.encode(file)?;
-        }
-        Ok(())
-    }
-}
-
-impl Decode for Core_AnonymousBuffer {
-    const MIN_ENCODED_SIZE: usize = size_of::<bool>();
-
-    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        if !decoder.decode::<bool>()? {
-            return Ok(Self { shared_memory: None });
-        }
-        let size = decoder.decode()?;
-        let file = decoder.decode()?;
-        Ok(Self {
-            shared_memory: Some((size, file)),
-        })
-    }
-}
+pub use libcore_rust::anonymous_buffer::AnonymousBuffer as Core_AnonymousBuffer;
 
 /// `Compositing::DisplayList`: a display list on its way to the compositor. It names its chunks in paint order, and
 /// carries the records and runs of those the compositor does not keep packed in shared memory, which the compositor
@@ -110,44 +78,6 @@ pub struct SharedDisplayList {
     pub packed_chunk_sizes: Vec<PackedChunkSize>,
     pub properties: Compositing_DisplayListProperties,
     pub async_scrolling_metadata: Option<Compositing_AsyncScrollingMetadata>,
-}
-
-/// `Compositing::LayerPlan`: a plan of the layers of a display list on its way to the compositor. WebContent encodes a
-/// plan it made, and the compositor decodes a plan that nothing reads until it passes the checks against the list and the
-/// tree it is installed with.
-#[derive(Debug)]
-pub enum LayerPlanOnWire {
-    Planned(Arc<LayerPlan>),
-    Received(Box<UnvalidatedLayerPlan>),
-}
-
-impl LayerPlanOnWire {
-    /// The plan a message from WebContent carried, which nothing reads until it is checked.
-    pub fn into_received(self) -> UnvalidatedLayerPlan {
-        match self {
-            Self::Received(layer_plan) => *layer_plan,
-            Self::Planned(_) => unreachable!("a message the compositor decoded carries a received plan"),
-        }
-    }
-}
-
-impl Encode for LayerPlanOnWire {
-    fn encode(&self, encoder: &mut Encoder) -> Result<(), EncodeError> {
-        match self {
-            Self::Planned(plan) => encoder.encode(&**plan),
-            Self::Received(_) => Err(EncodeError::InvalidValue(
-                "A plan of layers goes on only from the process that planned it",
-            )),
-        }
-    }
-}
-
-impl Decode for LayerPlanOnWire {
-    const MIN_ENCODED_SIZE: usize = UnvalidatedLayerPlan::MIN_ENCODED_SIZE;
-
-    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        Ok(Self::Received(Box::new(decoder.decode()?)))
-    }
 }
 
 impl Encode for ChunkId {

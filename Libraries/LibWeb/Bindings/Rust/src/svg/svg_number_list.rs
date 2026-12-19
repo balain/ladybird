@@ -9,7 +9,7 @@
 use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::{Trace, Vm};
 use libweb_rust::parse_svg_table_values;
-use libweb_rust::typed_om::serialize_a_number;
+use libweb_rust::typed_om::serialize_a_number_with_six_fraction_digits;
 
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::dom::element::CppElement;
@@ -55,17 +55,13 @@ impl SVGListInterface for SVGNumberList {
             if index > 0 {
                 serialization.push(' ');
             }
-            serialize_a_number(&mut serialization, f64::from(number.number()));
+            serialize_a_number_with_six_fraction_digits(&mut serialization, f64::from(number.number()));
         }
         Utf16String::from_utf8(&serialization)
     }
 }
 
 impl SVGNumberList {
-    pub(crate) fn items(&self) -> core::cell::Ref<'_, Vec<Ref<SVGNumber>>> {
-        self.list.items()
-    }
-
     svg_list_members!(Ref<SVGNumber>);
 
     pub(crate) fn create(

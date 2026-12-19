@@ -7,19 +7,23 @@
 //! The slow paths for calls, function and class creation, and their helpers.
 
 use ak::ScopeGuard;
-use core::ops::Deref;
-use libjs_abi::{ArgumentsKind, FunctionNamePrefix};
+use core::cell::Cell;
+use libjs_abi::ArgumentsKind;
 
-use super::strict_at;
-use crate::bytecode::encoding::OptionalOperand;
+use super::property_access::running_class_constructor;
+use super::{ValueSlice, strict_at, throw_error};
+use crate::bytecode::executable::Executable;
+use crate::bytecode::feedback::call_feedback_flags;
 use crate::bytecode::op;
 use crate::bytecode::property_access::Strict;
-use crate::gc::root::{MarkedValues, MarkedVec};
+use crate::gc::root::MarkedVec;
 use crate::interpreter::runtime_functions::{
     SlowPathControl, asm_try, handle_asm_exception, unimplemented_runtime_function,
 };
 use crate::interpreter::slow_paths::feedback;
 use crate::interpreter::vm::{EvalMode, Vm};
+use crate::jit::code::EntryStatus;
+use crate::jit::entry_exit::{can_enter_jit_code, enter_jit_code};
 use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::execution_context::ExecutionContext;
 use crate::layout::feedback::CallFeedbackForwarding;
@@ -33,7 +37,8 @@ use crate::runtime::bound_function::BoundFunction;
 use crate::runtime::class_construction::ClassHeritage;
 use crate::runtime::class_construction::class_proto_parent;
 use crate::runtime::class_construction::construct_class;
-use crate::runtime::class_field_definition::ClassElementName;
+use crate::runtime::class_field_definition::{ClassElementName, ClassFieldInitializer};
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::ecmascript_function_object::{
     EcmascriptFunctionObject, as_ecmascript_function_object, value_as_ecmascript_function_object,
@@ -43,37 +48,32 @@ use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_environment::FunctionEnvironment;
 use crate::runtime::function_object::FunctionObject;
+use crate::runtime::iterator::get_iterator_values;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
-use crate::runtime::object::{Object, StackFrameInfo};
-use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
+use crate::runtime::object::{IndexedStorageKind, Object, StackFrameInfo};
+use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
+use crate::runtime::realm_watchpoints;
 use crate::runtime::shared_function_instance_data::{ClassFieldInitializerName, ConstructorKind, FunctionKind};
-use crate::utf16::Utf16Display;
 
-/// Op::CallType: how a call instruction calls its callee.
+/// How a call instruction calls its callee.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CallType {
     Call,
     Construct,
-    DirectEval,
+    DirectEval(CallerMode),
 }
 
-fn running_execution_context(vm: &Vm) -> &ExecutionContext {
-    // NB: Callers only use the reference before anything can unwind the frame.
-    vm.running_execution_context_if_any()
-        .expect("a slow path runs in a running frame")
-}
-
-fn caller_mode_of(strict: Strict) -> CallerMode {
-    if strict == Strict::Yes {
+fn caller_mode_at(vm: &Vm, pc: u32) -> CallerMode {
+    if strict_at(vm, pc) == Strict::Yes {
         CallerMode::Strict
     } else {
         CallerMode::NonStrict
     }
 }
 
-/// Value::as_array_exotic_object(): the arguments the bytecode collected into an Array for a call.
+/// The Array the bytecode collected the arguments of a call into.
 fn as_array_exotic_object(value: Value) -> Gc<Array> {
     value
         .as_object()
@@ -81,21 +81,6 @@ fn as_array_exotic_object(value: Value) -> Gc<Array> {
         .expect("the arguments of the call are an Array")
 }
 
-/// Throws a new error and hands it to the interpreter, the ASM_TRY of a throw completion.
-pub(crate) fn throw_error(
-    vm: &Vm,
-    pc: u32,
-    kind: ErrorKind,
-    error_type: ErrorType,
-    arguments: &[&dyn Utf16Display],
-) -> SlowPathControl {
-    match vm.throw_completion::<()>(kind, error_type, arguments) {
-        Err(throw) => handle_asm_exception(vm, pc, throw.value()),
-        Ok(()) => unreachable!("throw_completion always throws"),
-    }
-}
-
-/// FunctionObject::internal_call(), which every class of function object has.
 fn internal_call(
     vm: &Vm,
     function: Gc<FunctionObject>,
@@ -109,7 +94,6 @@ fn internal_call(
     internal_call(&function, vm, callee_context, this_value)
 }
 
-/// FunctionObject::internal_construct(), which every class of constructor has.
 fn internal_construct(
     vm: &Vm,
     function: Gc<FunctionObject>,
@@ -123,7 +107,6 @@ fn internal_construct(
     internal_construct(&function, vm, callee_context, new_target)
 }
 
-/// What FunctionObject::get_stack_frame_info() reports for a call of `function` with `argument_count` arguments.
 fn stack_frame_info_for_call(
     vm: &Vm,
     function: Gc<FunctionObject>,
@@ -151,18 +134,14 @@ pub fn get_super_constructor(vm: &Vm, pc: u32, values: &mut op::GetSuperConstruc
     SlowPathControl::continue_at(pc + op::GetSuperConstructor::LENGTH)
 }
 
-/// The element key operands NewClass stores after its fixed fields.
-fn element_key_operands(instruction: &op::NewClass) -> &[OptionalOperand] {
-    instruction.element_keys()
-}
-
 /// The [[ClassFieldInitializerName]] of the running field initializer, whose field has a computed key.
 pub fn get_class_field_initializer_name(
     vm: &Vm,
     pc: u32,
     values: &mut op::GetClassFieldInitializerNameValues,
 ) -> SlowPathControl {
-    let function = running_execution_context(vm)
+    let function = vm
+        .running_execution_context_ref()
         .function
         .get()
         .and_then(as_ecmascript_function_object)
@@ -184,7 +163,7 @@ pub fn new_class(
     pc: u32,
     instruction: &op::NewClass,
     values: &mut op::NewClassValues,
-    element_keys: &mut [Value],
+    element_keys: &[Value],
 ) -> SlowPathControl {
     let mut heritage = None;
     if instruction.super_class.get().is_some() {
@@ -194,20 +173,14 @@ pub fn new_class(
             proto_parent: values.proto_parent,
         });
     }
-    // NB: The element keys stay in the operand record the interpreter passed, which lives on its stack, so the keys
-    //     of elements without one become undefined in place.
-    for (element_key, operand) in element_keys.iter_mut().zip(element_key_operands(instruction)) {
-        if operand.get().is_none() {
-            *element_key = Value::UNDEFINED;
-        }
-    }
     let element_keys = super::operand_list(vm, instruction.element_keys_are_in_array, element_keys);
     let element_keys = element_keys.values();
     let element_keys = &*element_keys;
 
-    let class_environment = values.class_environment.as_environment();
-    let outer_environment = running_execution_context(vm).lexical_environment.get();
-
+    let class_environment = instruction.class_environment.get().map_or_else(
+        || vm.lexical_environment(),
+        |_| Some(values.class_environment.as_environment()),
+    );
     let executable = vm.current_executable();
     let blueprint = executable.class_blueprint(instruction.class_blueprint_index);
 
@@ -221,7 +194,9 @@ pub fn new_class(
         class_name = ClassElementName::PropertyKey(asm_try!(vm, pc, values.computed_name.to_property_key(vm)));
     } else {
         class_name = ClassElementName::PropertyKey(PropertyKey::from(blueprint.name.clone()));
-        binding_name = Some(blueprint.name.clone());
+        if blueprint.has_name {
+            binding_name = Some(blueprint.name.clone());
+        }
     }
 
     let retval = asm_try!(
@@ -231,8 +206,7 @@ pub fn new_class(
             vm,
             blueprint,
             executable,
-            Some(class_environment),
-            outer_environment,
+            class_environment,
             heritage,
             element_keys,
             binding_name.as_ref(),
@@ -244,7 +218,7 @@ pub fn new_class(
 }
 
 #[cold]
-fn throw_type_error_for_asm_callee(vm: &Vm, callee: Value, callee_type: &str) -> ThrowCompletionOr<()> {
+fn throw_type_error_for_callee(vm: &Vm, callee: Value, callee_type: &str) -> ThrowCompletionOr<()> {
     let program_counter = vm.running_execution_context_ref().program_counter.get();
     if let Some(text) = vm.current_executable().callee_text_at(program_counter) {
         return vm.throw_completion(
@@ -256,14 +230,14 @@ fn throw_type_error_for_asm_callee(vm: &Vm, callee: Value, callee_type: &str) ->
     vm.throw_completion(ErrorKind::TypeError, ErrorType::IsNotA, &[&callee, &callee_type])
 }
 
-pub(crate) fn throw_if_needed_for_asm_call(vm: &Vm, callee: Value, call_type: CallType) -> ThrowCompletionOr<()> {
-    if (call_type == CallType::Call || call_type == CallType::DirectEval) && !callee.is_function() {
-        return throw_type_error_for_asm_callee(vm, callee, "function");
+pub(crate) fn throw_if_needed_for_call(vm: &Vm, callee: Value, call_type: CallType) -> ThrowCompletionOr<()> {
+    match call_type {
+        CallType::Call | CallType::DirectEval(_) if !callee.is_function() => {
+            throw_type_error_for_callee(vm, callee, "function")
+        }
+        CallType::Construct if !callee.is_constructor() => throw_type_error_for_callee(vm, callee, "constructor"),
+        _ => Ok(()),
     }
-    if call_type == CallType::Construct && !callee.is_constructor() {
-        return throw_type_error_for_asm_callee(vm, callee, "constructor");
-    }
-    Ok(())
 }
 
 /// Whether `callee` is the realm's %eval%, which makes a direct eval call evaluate its argument.
@@ -272,45 +246,28 @@ fn is_intrinsic_eval_function(vm: &Vm, callee: Value) -> bool {
     callee == Value::from_object(realm.eval_function())
 }
 
-/// The argument PerformEval evaluates: the callee frame's first argument, or undefined.
-fn eval_argument(callee_context: &ExecutionContext) -> Value {
-    if callee_context.argument_count.get() > 0 {
-        callee_context.arguments()[0].get()
-    } else {
-        Value::UNDEFINED
-    }
-}
-
-/// Fills the argument slots of a callee frame with `arguments`, and the remaining ones with undefined.
-fn copy_arguments_into_callee_context(callee_context: &ExecutionContext, arguments: &[Value]) {
-    let callee_context_argument_values = callee_context.arguments();
-    for (slot, argument) in callee_context_argument_values.iter().zip(arguments) {
+fn fill_from_values(slots: &[Cell<Value>], arguments: &[Value]) {
+    for (slot, argument) in slots.iter().zip(arguments) {
         slot.set(*argument);
     }
-    for slot in &callee_context_argument_values[arguments.len()..] {
-        slot.set(Value::UNDEFINED);
-    }
-    callee_context
-        .passed_argument_count
-        .set(argument_count_of(arguments.len()));
 }
 
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_asm_call(
-    call_type: CallType,
+fn fill_from_array(slots: &[Cell<Value>], array: Gc<Array>) {
+    for (index, slot) in slots.iter().enumerate() {
+        let index = u32::try_from(index).expect("the argument index fits in u32");
+        slot.set(array.indexed_get(index).map_or(Value::UNDEFINED, |value| value.value));
+    }
+}
+
+/// Calls `call` with a new frame for `function`, which is freed afterwards. The argument slots are not initialized, so
+/// `fill_arguments` must set every one it gets.
+fn with_callee_context<T>(
     vm: &Vm,
-    callee: Value,
-    this_value: Value,
-    arguments: &[Value],
-    dst: &mut Value,
-    strict: Strict,
-) -> ThrowCompletionOr<()> {
-    throw_if_needed_for_asm_call(vm, callee, call_type)?;
-
-    let function = callee.as_function();
-
-    let argument_count = argument_count_of(arguments.len());
+    function: Gc<FunctionObject>,
+    argument_count: u32,
+    fill_arguments: impl FnOnce(&[Cell<Value>]),
+    call: impl FnOnce(&ExecutionContext) -> ThrowCompletionOr<T>,
+) -> ThrowCompletionOr<T> {
     let stack_frame_info = stack_frame_info_for_call(vm, function, argument_count)?;
 
     let stack = vm.interpreter_stack();
@@ -330,29 +287,97 @@ pub(crate) fn execute_asm_call(
     // SAFETY: The frame was just allocated and stays allocated until the guard frees it.
     let callee_context = unsafe { callee_context.as_ref() };
 
-    copy_arguments_into_callee_context(callee_context, arguments);
+    let (arguments, missing_arguments) = callee_context.arguments().split_at(argument_count as usize);
+    fill_arguments(arguments);
+    for slot in missing_arguments {
+        slot.set(Value::UNDEFINED);
+    }
+    callee_context.passed_argument_count.set(argument_count);
 
-    let retval = if call_type == CallType::DirectEval {
-        if is_intrinsic_eval_function(vm, callee) {
-            perform_eval(
-                vm,
-                eval_argument(callee_context),
-                caller_mode_of(strict),
-                EvalMode::Direct,
-            )?
-        } else {
-            internal_call(vm, function, callee_context, this_value)?
-        }
-    } else if call_type == CallType::Construct {
-        Value::from_object(internal_construct(vm, function, callee_context, function)?)
-    } else {
-        internal_call(vm, function, callee_context, this_value)?
-    };
-    *dst = retval;
-    Ok(())
+    call(callee_context)
+}
+
+fn execute_call(
+    call_type: CallType,
+    vm: &Vm,
+    callee: Value,
+    this_value: Value,
+    argument_count: u32,
+    fill_arguments: impl FnOnce(&[Cell<Value>]),
+) -> ThrowCompletionOr<Value> {
+    throw_if_needed_for_call(vm, callee, call_type)?;
+
+    let function = callee.as_function();
+    with_callee_context(
+        vm,
+        function,
+        argument_count,
+        fill_arguments,
+        |callee_context| match call_type {
+            CallType::DirectEval(caller_mode) if is_intrinsic_eval_function(vm, callee) => {
+                perform_eval(vm, callee_context.argument(0), caller_mode, EvalMode::Direct)
+            }
+            CallType::Call | CallType::DirectEval(_) => internal_call(vm, function, callee_context, this_value),
+            CallType::Construct => internal_construct(vm, function, callee_context, function).map(Value::from_object),
+        },
+    )
+}
+
+#[inline(never)]
+pub(crate) fn execute_call_with_arguments(
+    call_type: CallType,
+    vm: &Vm,
+    callee: Value,
+    this_value: Value,
+    arguments: &[Value],
+) -> ThrowCompletionOr<Value> {
+    execute_call(
+        call_type,
+        vm,
+        callee,
+        this_value,
+        argument_count_of(arguments.len()),
+        |slots| fill_from_values(slots, arguments),
+    )
+}
+
+/// A slow path can push a new frame or resume an existing one, even at offset zero.
+/// JIT callers handle a new frame in finish_generic_call() instead.
+fn finish_call(vm: &Vm, control: SlowPathControl) -> SlowPathControl {
+    if control == SlowPathControl::ENTER_FRAME {
+        return start_inline_frame(vm);
+    }
+    control
+}
+
+/// Run the new frame in its installed code if possible. A return resumes the caller and an
+/// exit resumes the frame the JIT left running. The slow path has already bound the receiver.
+pub(super) fn start_inline_frame(vm: &Vm) -> SlowPathControl {
+    if !can_enter_jit_code(vm, &vm.current_executable()) {
+        return SlowPathControl::dispatch_at(0);
+    }
+    let frame = vm.running_execution_context().expect("the callee is running");
+    let result = enter_jit_code(vm, frame);
+    match result.status {
+        EntryStatus::Returned => vm.return_from_running_frame(Value::from_bits(result.value)),
+        EntryStatus::Resume => {}
+        EntryStatus::ExitInterpreter => return SlowPathControl::EXIT,
+    }
+    SlowPathControl::dispatch_at(vm.running_execution_context_ref().program_counter.get())
 }
 
 pub fn call(
+    vm: &Vm,
+    pc: u32,
+    instruction: &op::Call,
+    values: &mut op::CallValues,
+    arguments: &[Value],
+) -> SlowPathControl {
+    let control = call_impl(vm, pc, instruction, values, arguments);
+    finish_call(vm, control)
+}
+
+pub(crate) fn call_impl(
     vm: &Vm,
     pc: u32,
     instruction: &op::Call,
@@ -393,67 +418,16 @@ pub fn call(
             )
             .is_some()
         {
-            return SlowPathControl::dispatch_at(0);
+            return SlowPathControl::ENTER_FRAME;
         }
     }
-    asm_try!(
+    values.dst = asm_try!(
         vm,
         pc,
-        execute_asm_call(
-            CallType::Call,
-            vm,
-            values.callee,
-            values.this_value,
-            arguments,
-            &mut values.dst,
-            strict_at(vm, pc),
-        )
+        execute_call_with_arguments(CallType::Call, vm, values.callee, values.this_value, arguments)
     );
+    feedback::record_call_value(vm, instruction.call_feedback, values.dst);
     SlowPathControl::continue_at(pc + instruction.length())
-}
-
-fn call_direct_eval_impl(
-    vm: &Vm,
-    callee: Value,
-    this_value: Value,
-    arguments: &[Value],
-    dst: &mut Value,
-    strict: Strict,
-) -> ThrowCompletionOr<()> {
-    throw_if_needed_for_asm_call(vm, callee, CallType::DirectEval)?;
-
-    let function = callee.as_function();
-
-    let argument_count = argument_count_of(arguments.len());
-    let stack_frame_info = stack_frame_info_for_call(vm, function, argument_count)?;
-
-    let stack = vm.interpreter_stack();
-    let stack_mark = stack.top.get();
-    let Some(callee_context) = stack.allocate(
-        stack_frame_info.registers_and_locals_count,
-        stack_frame_info.constant_count,
-        argument_count.max(stack_frame_info.argument_count),
-    ) else {
-        return vm.throw_completion(ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[]);
-    };
-    let _deallocate_guard = ScopeGuard::new(|| stack.deallocate(stack_mark));
-    // SAFETY: The frame was just allocated and stays allocated until the guard frees it.
-    let callee_context = unsafe { callee_context.as_ref() };
-
-    copy_arguments_into_callee_context(callee_context, arguments);
-
-    let retval = if is_intrinsic_eval_function(vm, callee) {
-        perform_eval(
-            vm,
-            eval_argument(callee_context),
-            caller_mode_of(strict),
-            EvalMode::Direct,
-        )?
-    } else {
-        internal_call(vm, function, callee_context, this_value)?
-    };
-    *dst = retval;
-    Ok(())
 }
 
 pub fn call_direct_eval(
@@ -463,135 +437,148 @@ pub fn call_direct_eval(
     values: &mut op::CallDirectEvalValues,
     arguments: &[Value],
 ) -> SlowPathControl {
-    asm_try!(
+    feedback::record_call(vm, instruction.call_feedback, values.callee, call_feedback_flags::NONE);
+    values.dst = asm_try!(
         vm,
         pc,
-        call_direct_eval_impl(
+        execute_call_with_arguments(
+            CallType::DirectEval(caller_mode_at(vm, pc)),
             vm,
             values.callee,
             values.this_value,
             arguments,
-            &mut values.dst,
-            strict_at(vm, pc),
         )
     );
+    feedback::record_call_value(vm, instruction.call_feedback, values.dst);
     SlowPathControl::continue_at(pc + instruction.length())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn call_with_argument_array_impl(
     call_type: CallType,
     vm: &Vm,
     callee: Value,
     this_value: Value,
     arguments: Value,
-    dst: &mut Value,
-    strict: Strict,
-) -> ThrowCompletionOr<()> {
-    throw_if_needed_for_asm_call(vm, callee, call_type)?;
-
-    let function = callee.as_function();
-
-    let argument_array = as_array_exotic_object(arguments);
-    let argument_array_length = argument_array.indexed_array_like_size();
-
-    let stack_frame_info = stack_frame_info_for_call(vm, function, argument_array_length)?;
-
-    let stack = vm.interpreter_stack();
-    let stack_mark = stack.top.get();
-    let Some(callee_context) = stack.allocate(
-        stack_frame_info.registers_and_locals_count,
-        stack_frame_info.constant_count,
-        argument_array_length.max(stack_frame_info.argument_count),
-    ) else {
-        return vm.throw_completion(ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[]);
-    };
-    let _deallocate_guard = ScopeGuard::new(|| {
-        if stack.top.get() > stack_mark {
-            stack.deallocate(stack_mark);
-        }
-    });
-    // SAFETY: The frame was just allocated and stays allocated until the guard frees it.
-    let callee_context = unsafe { callee_context.as_ref() };
-
-    let callee_context_argument_values = callee_context.arguments();
-    let insn_argument_count = argument_array_length as usize;
-
-    for (index, slot) in callee_context_argument_values
-        .iter()
-        .take(insn_argument_count)
-        .enumerate()
-    {
-        let index = u32::try_from(index).expect("the argument index fits in u32");
-        if let Some(value) = argument_array.indexed_get(index) {
-            slot.set(value.value);
-        } else {
-            slot.set(Value::UNDEFINED);
-        }
-    }
-    for slot in &callee_context_argument_values[insn_argument_count..] {
-        slot.set(Value::UNDEFINED);
-    }
-    callee_context.passed_argument_count.set(argument_array_length);
-
-    let retval = if call_type == CallType::DirectEval && is_intrinsic_eval_function(vm, callee) {
-        perform_eval(
-            vm,
-            eval_argument(callee_context),
-            caller_mode_of(strict),
-            EvalMode::Direct,
-        )?
-    } else if call_type == CallType::Construct {
-        Value::from_object(internal_construct(vm, function, callee_context, function)?)
-    } else {
-        internal_call(vm, function, callee_context, this_value)?
-    };
-
-    *dst = retval;
-    Ok(())
+) -> ThrowCompletionOr<Value> {
+    let arguments = as_array_exotic_object(arguments);
+    execute_call(
+        call_type,
+        vm,
+        callee,
+        this_value,
+        arguments.indexed_array_like_size(),
+        |slots| fill_from_array(slots, arguments),
+    )
 }
 
 pub fn call_with_argument_array(
     vm: &Vm,
     pc: u32,
-    _instruction: &op::CallWithArgumentArray,
+    instruction: &op::CallWithArgumentArray,
     values: &mut op::CallWithArgumentArrayValues,
 ) -> SlowPathControl {
-    asm_try!(
+    feedback::record_call(vm, instruction.call_feedback, values.callee, call_feedback_flags::NONE);
+    values.dst = asm_try!(
         vm,
         pc,
-        call_with_argument_array_impl(
-            CallType::Call,
-            vm,
-            values.callee,
-            values.this_value,
-            values.arguments,
-            &mut values.dst,
-            strict_at(vm, pc),
-        )
+        call_with_argument_array_impl(CallType::Call, vm, values.callee, values.this_value, values.arguments)
     );
+    feedback::record_call_value(vm, instruction.call_feedback, values.dst);
     SlowPathControl::continue_at(pc + op::CallWithArgumentArray::LENGTH)
+}
+
+/// The arguments a rest parameter collects, without the padding for missing parameters.
+fn rest_parameter_values(frame: &ExecutionContext, rest_index: u32) -> impl ExactSizeIterator<Item = Value> + '_ {
+    frame
+        .arguments()
+        .iter()
+        .take(frame.passed_argument_count.get() as usize)
+        .skip(rest_index as usize)
+        .map(core::cell::Cell::get)
+}
+
+/// Calls `call` with the values that a spread of the rest parameter of the running frame gives, for the
+/// CallWithRestArguments instruction at `pc`: `rest` is the parameter at `rest_index`, unless the code made no array for
+/// it (see `ExecutableData::rest_parameter_is_only_forwarded`).
+pub(crate) fn call_with_spread_of_rest_parameter(
+    vm: &Vm,
+    pc: u32,
+    rest_index: u32,
+    mut rest: Value,
+    call: impl FnOnce(&[Value]) -> SlowPathControl,
+) -> SlowPathControl {
+    let frame = vm.running_execution_context_ref();
+    if vm.current_executable().rest_parameter_is_only_forwarded() {
+        let rest_arguments = rest_parameter_values(frame, rest_index);
+        let realm = vm.current_realm().expect("there is a current realm");
+        // OPTIMIZATION: Nothing can observe the iteration of a new array with the array iterators of the realm, which
+        //               gives the arguments that the array would hold.
+        if realm_watchpoints::arrays_have_builtin_iterator_method(vm, realm)
+            && realm_watchpoints::array_iterators_have_builtin_next(vm, realm)
+        {
+            let mut arguments = ArgumentStorage::empty();
+            arguments.fill_from(vm, rest_arguments);
+            return call(&arguments.values());
+        }
+        // NB: The array that CreateRestParams did not make. This is the one instruction that reads it, and it runs
+        //     once at most.
+        let array = Array::create(vm, realm, 0, None).must();
+        array.set_indexed_property_elements_from(rest_arguments);
+        rest = Value::from_object(array);
+    }
+    let arguments = MarkedVec::with_capacity(vm, 0);
+    let completion = get_iterator_values(vm, rest, |value| {
+        arguments.push(value);
+        None
+    });
+    if completion.is_error() {
+        return handle_asm_exception(vm, pc, completion.value());
+    }
+    call(&arguments.values())
+}
+
+/// `f(...rest)`, where `rest` is the rest parameter of the function.
+pub fn call_with_rest_arguments(
+    vm: &Vm,
+    pc: u32,
+    instruction: &op::CallWithRestArguments,
+    values: &mut op::CallWithRestArgumentsValues,
+) -> SlowPathControl {
+    feedback::record_call(vm, instruction.call_feedback, values.callee, call_feedback_flags::NONE);
+    let callee = values.callee;
+    let this_value = values.this_value;
+    let return_pc = pc + op::CallWithRestArguments::LENGTH;
+    let dst = &mut values.dst;
+    call_with_spread_of_rest_parameter(vm, pc, instruction.rest_index, values.rest, |arguments| {
+        *dst = asm_try!(
+            vm,
+            pc,
+            execute_call_with_arguments(CallType::Call, vm, callee, this_value, arguments)
+        );
+        feedback::record_call_value(vm, instruction.call_feedback, *dst);
+        SlowPathControl::continue_at(return_pc)
+    })
 }
 
 pub fn call_direct_eval_with_argument_array(
     vm: &Vm,
     pc: u32,
-    _instruction: &op::CallDirectEvalWithArgumentArray,
+    instruction: &op::CallDirectEvalWithArgumentArray,
     values: &mut op::CallDirectEvalWithArgumentArrayValues,
 ) -> SlowPathControl {
-    asm_try!(
+    feedback::record_call(vm, instruction.call_feedback, values.callee, call_feedback_flags::NONE);
+    values.dst = asm_try!(
         vm,
         pc,
         call_with_argument_array_impl(
-            CallType::DirectEval,
+            CallType::DirectEval(caller_mode_at(vm, pc)),
             vm,
             values.callee,
             values.this_value,
             values.arguments,
-            &mut values.dst,
-            strict_at(vm, pc),
         )
     );
+    feedback::record_call_value(vm, instruction.call_feedback, values.dst);
     SlowPathControl::continue_at(pc + op::CallDirectEvalWithArgumentArray::LENGTH)
 }
 
@@ -602,67 +589,119 @@ pub fn call_construct(
     values: &mut op::CallConstructValues,
     arguments: &[Value],
 ) -> SlowPathControl {
+    let control = call_construct_impl(vm, pc, instruction, values, arguments);
+    finish_call(vm, control)
+}
+
+/// Base constructors receive a new object on entry. Derived constructors
+/// bind their receiver in super() and use it when they return undefined.
+#[allow(clippy::too_many_arguments)]
+fn enter_inline_constructor(
+    vm: &Vm,
+    pc: u32,
+    function: Gc<EcmascriptFunctionObject>,
+    executable: Gc<Executable>,
+    new_target: Gc<FunctionObject>,
+    arguments: &[Value],
+    return_pc: u32,
+    dst_raw: u32,
+) -> SlowPathControl {
+    let mut this_object = None;
+    if function.constructor_kind() == ConstructorKind::Base {
+        // 10.2.2 [[Construct]], step 3.a: Let thisArgument be ? OrdinaryCreateFromConstructor(newTarget,
+        // "%Object.prototype%").
+        // NB: With room for the properties the constructor is known to add.
+        this_object = Some(asm_try!(
+            vm,
+            pc,
+            Object::create_from_constructor_for_construct(vm, new_target, function.shared_data())
+        ));
+    }
+    let Some(context) = vm.push_inline_frame_without_this(
+        function,
+        executable,
+        arguments,
+        argument_count_of(arguments.len()),
+        return_pc,
+        dst_raw,
+        Some(function_object_as_object(new_target)),
+        true,
+    ) else {
+        return throw_error(vm, pc, ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[]);
+    };
+    // SAFETY: This is the newly pushed frame, before the constructor starts running.
+    let context = unsafe { context.as_ref() };
+    if let Some(this_object) = this_object {
+        vm.bind_this_in_inline_frame(function, context, Value::from_object(this_object));
+        // Constructors retain their receiver even when the body never reads this.
+        context.this_value.set(Value::from_object(this_object));
+    } else {
+        context.caller_is_derived_construct.set(true);
+    }
+    SlowPathControl::ENTER_FRAME
+}
+
+pub(crate) fn call_construct_impl(
+    vm: &Vm,
+    pc: u32,
+    instruction: &op::CallConstruct,
+    values: &mut op::CallConstructValues,
+    arguments: &[Value],
+) -> SlowPathControl {
+    feedback::record_call(
+        vm,
+        instruction.call_feedback,
+        values.callee,
+        call_feedback_flags::SAW_CONSTRUCT,
+    );
     let callee = values.callee;
-    // NB: Class constructors cannot be called, so their code is no inline call executable, but a construct of a base
-    //     class without fields runs it in an inline frame all the same.
+    // NB: Class constructors cannot be called but may still run in an inline frame for a construct.
     if let Some(function) = value_as_ecmascript_function_object(callee)
         && (function.can_inline_call() || function.is_class_constructor())
         && callee.is_constructor()
         && vm.is_in_current_realm(function.as_function_object_gc())
-        && function.constructor_kind() == ConstructorKind::Base
-        && !function.has_class_data()
         // NB: Taken before anything allocates: a collection could flush the code of the function otherwise, which this
         //     local keeps from happening (see `bytecode::flushing`).
         && let Some(executable) = function.bytecode_executable()
+        && match function.constructor_kind() {
+            ConstructorKind::Base => true,
+            ConstructorKind::Derived => executable.code().returns_object_from_super
+                && !function.shared_data().function_environment_has_this_binding(),
+        }
     {
-        // NB: With room for the properties the constructor is known to add.
-        let this_object = asm_try!(
+        return enter_inline_constructor(
             vm,
             pc,
-            Object::create_from_constructor_for_construct(vm, function.as_function_object_gc(), function.shared_data())
-        );
-        let Some(context) = vm.push_inline_frame(
             function,
             executable,
+            function.as_function_object_gc(),
             arguments,
             pc + instruction.length(),
             instruction.dst.0.into(),
-            Value::from_object(this_object),
-            Some(function.upcast()),
-            true,
-        ) else {
-            return throw_error(vm, pc, ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[]);
-        };
-        // Constructors retain their receiver even when the body never reads this.
-        // SAFETY: The frame was just entered, and the interpreter runs it next.
-        unsafe { context.as_ref() }
-            .this_value
-            .set(Value::from_object(this_object));
-        return SlowPathControl::dispatch_at(0);
+        );
     }
-    asm_try!(
+    values.dst = asm_try!(
         vm,
         pc,
-        execute_asm_call(
-            CallType::Construct,
-            vm,
-            values.callee,
-            Value::UNDEFINED,
-            arguments,
-            &mut values.dst,
-            strict_at(vm, pc),
-        )
+        execute_call_with_arguments(CallType::Construct, vm, values.callee, Value::UNDEFINED, arguments)
     );
+    feedback::record_call_value(vm, instruction.call_feedback, values.dst);
     SlowPathControl::continue_at(pc + instruction.length())
 }
 
 pub fn call_construct_with_argument_array(
     vm: &Vm,
     pc: u32,
-    _instruction: &op::CallConstructWithArgumentArray,
+    instruction: &op::CallConstructWithArgumentArray,
     values: &mut op::CallConstructWithArgumentArrayValues,
 ) -> SlowPathControl {
-    asm_try!(
+    feedback::record_call(
+        vm,
+        instruction.call_feedback,
+        values.callee,
+        call_feedback_flags::SAW_CONSTRUCT,
+    );
+    values.dst = asm_try!(
         vm,
         pc,
         call_with_argument_array_impl(
@@ -671,40 +710,76 @@ pub fn call_construct_with_argument_array(
             values.callee,
             Value::UNDEFINED,
             values.arguments,
-            &mut values.dst,
-            strict_at(vm, pc),
         )
     );
+    feedback::record_call_value(vm, instruction.call_feedback, values.dst);
     SlowPathControl::continue_at(pc + op::CallConstructWithArgumentArray::LENGTH)
 }
 
 // 13.3.7.1 Runtime Semantics: Evaluation, https://tc39.es/ecma262/#sec-super-keyword-runtime-semantics-evaluation
 // SuperCall : super Arguments
+pub fn super_call_with_spread_arguments(
+    vm: &Vm,
+    pc: u32,
+    instruction: &op::SuperCallWithArgumentArray,
+    values: &mut op::SuperCallWithArgumentArrayValues,
+) -> SlowPathControl {
+    let control = super_call_with_argument_array(vm, pc, instruction, values);
+    finish_call(vm, control)
+}
+
+/// Steps 1, 2, 5 and 6 for a spread call. The preceding instructions
+/// already iterated the arguments and put the results in an array.
 pub fn super_call_with_argument_array(
     vm: &Vm,
     pc: u32,
-    _instruction: &op::SuperCallWithArgumentArray,
+    instruction: &op::SuperCallWithArgumentArray,
     values: &mut op::SuperCallWithArgumentArrayValues,
 ) -> SlowPathControl {
     let argument_array = as_array_exotic_object(values.arguments);
     let argument_count = argument_array.indexed_array_like_size();
-    let result = match construct_for_super_call(vm, pc, values.super_constructor, argument_count, |slots| {
-        for (index, slot) in slots.iter().enumerate() {
-            let index = u32::try_from(index).expect("the argument index fits in u32");
-            slot.set(
-                argument_array
-                    .indexed_get(index)
-                    .map_or(Value::UNDEFINED, |value| value.value),
-            );
+    // Give small packed argument lists the same chance to enter an
+    // inline frame as arguments that came from operands. Take a copy
+    // before creating the receiver, which can run arbitrary code.
+    if argument_count == 0
+        || (argument_count as usize <= ArgumentStorage::INLINE_CAPACITY
+            && argument_array.indexed_storage_kind() == IndexedStorageKind::Packed
+            && argument_count == argument_array.indexed_packed_element_count())
+    {
+        let mut storage = ArgumentStorage::empty();
+        if argument_count != 0 {
+            storage.fill(vm, argument_count as usize, |slots| {
+                argument_array.copy_indexed_packed_elements(slots);
+            });
         }
-    }) {
-        Ok(result) => result,
-        Err(control) => return control,
-    };
-    if let Some(control) = bind_this_from_super_call_result(vm, pc, result) {
-        return control;
+        let arguments = storage.values();
+        return super_call_with_arguments(
+            vm,
+            pc,
+            pc + op::SuperCallWithArgumentArray::LENGTH,
+            instruction.dst.0.into(),
+            values.super_constructor,
+            &arguments,
+            instruction.call_feedback,
+            &mut values.dst,
+        );
     }
+
+    feedback::record_call(
+        vm,
+        instruction.call_feedback,
+        values.super_constructor,
+        call_feedback_flags::SAW_CONSTRUCT,
+    );
+    let result = asm_try!(
+        vm,
+        pc,
+        construct_for_super_call(vm, values.super_constructor, argument_count, |slots| {
+            fill_from_array(slots, argument_array);
+        })
+    );
     values.dst = Value::from_object(result);
+    feedback::record_call_value(vm, instruction.call_feedback, values.dst);
     SlowPathControl::continue_at(pc + op::SuperCallWithArgumentArray::LENGTH)
 }
 
@@ -717,15 +792,17 @@ pub fn super_call(
     values: &mut op::SuperCallValues,
     arguments: &[Value],
 ) -> SlowPathControl {
-    super_call_with_arguments(
+    let control = super_call_with_arguments(
         vm,
         pc,
         pc + instruction.length(),
         instruction.dst.0.into(),
         values.super_constructor,
         arguments,
+        instruction.call_feedback,
         &mut values.dst,
-    )
+    );
+    finish_call(vm, control)
 }
 
 /// Steps 1, 2, 5 and 6 of the evaluation of `super(...)` for the SuperCallWithForwardedArguments instruction of a
@@ -736,42 +813,47 @@ pub fn super_call_with_forwarded_arguments(
     instruction: &op::SuperCallWithForwardedArguments,
     values: &mut op::SuperCallWithForwardedArgumentsValues,
 ) -> SlowPathControl {
-    let frame = running_execution_context(vm);
+    let frame = vm.running_execution_context_ref();
     let mut storage = ArgumentStorage::empty();
     storage.fill_from_passed_arguments(vm, frame);
     let arguments = storage.values();
-    super_call_with_arguments(
+    let control = super_call_with_arguments(
         vm,
         pc,
         pc + op::SuperCallWithForwardedArguments::LENGTH,
         instruction.dst.0.into(),
         values.super_constructor,
         &arguments,
+        instruction.call_feedback,
         &mut values.dst,
-    )
+    );
+    finish_call(vm, control)
 }
 
-fn super_call_with_arguments(
+/// Steps 1, 2, 5 and 6 of the evaluation of `super(...)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn super_call_with_arguments(
     vm: &Vm,
     pc: u32,
     return_pc: u32,
     dst_raw: u32,
     super_constructor: Value,
     arguments: &[Value],
+    call_feedback: u16,
     dst: &mut Value,
 ) -> SlowPathControl {
+    feedback::record_call(vm, call_feedback, super_constructor, call_feedback_flags::SAW_CONSTRUCT);
+
     // OPTIMIZATION: An ordinary ECMAScript super constructor runs in an inline frame, like the construct fast path
     //               does. BindThisFromSuperCall checks the value the frame returns.
     if let Some(function) = value_as_ecmascript_function_object(super_constructor)
         && function.kind() == FunctionKind::Normal
         && super_constructor.is_constructor()
         && vm.is_in_current_realm(function.as_function_object_gc())
-        && match function.constructor_kind() {
-            ConstructorKind::Base => !function.has_class_data(),
-            // NB: The frame of such a derived constructor returns its this value for undefined (see
-            //     ExecutionContext::caller_is_derived_construct).
-            ConstructorKind::Derived => !function.shared_data().function_environment_has_this_binding(),
-        }
+        // NB: The frame of such a derived constructor returns its this value for undefined (see
+        //     ExecutionContext::caller_is_derived_construct).
+        && (function.constructor_kind() == ConstructorKind::Base
+            || !function.shared_data().function_environment_has_this_binding())
         // NB: Taken before anything allocates: a collection could flush the code of the function otherwise, which this
         //     local keeps from happening (see `bytecode::flushing`).
         && let Some(executable) = function.bytecode_executable()
@@ -779,59 +861,32 @@ fn super_call_with_arguments(
         let new_target = vm.get_new_target();
         assert!(new_target.is_object());
         let new_target = new_target.as_function();
-        let mut this_object = None;
-        if function.constructor_kind() == ConstructorKind::Base {
-            // 10.2.2 [[Construct]], step 3.a: Let thisArgument be ? OrdinaryCreateFromConstructor(newTarget,
-            // "%Object.prototype%").
-            // NB: With room for the properties the constructor is known to add.
-            this_object = Some(asm_try!(
-                vm,
-                pc,
-                Object::create_from_constructor_for_construct(vm, new_target, function.shared_data())
-            ));
-        }
-        let Some(context) = vm.push_inline_frame_without_this(
-            function,
-            executable,
-            arguments,
-            argument_count_of(arguments.len()),
-            return_pc,
-            dst_raw,
-            Some(function_object_as_object(new_target)),
-            this_object.is_some(),
-        ) else {
-            return throw_error(vm, pc, ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[]);
-        };
-        // SAFETY: The frame was just entered, and the interpreter runs it next.
-        let context = unsafe { context.as_ref() };
-        if let Some(this_object) = this_object {
-            vm.bind_this_in_inline_frame(function, context, Value::from_object(this_object));
-            // Constructors retain their receiver even when the body never reads this.
-            context.this_value.set(Value::from_object(this_object));
-        } else {
-            context.caller_is_construct.set(true);
-            context.caller_is_derived_construct.set(true);
-        }
-        return SlowPathControl::dispatch_at(0);
+        return enter_inline_constructor(vm, pc, function, executable, new_target, arguments, return_pc, dst_raw);
     }
 
-    let result =
-        match construct_for_super_call(vm, pc, super_constructor, argument_count_of(arguments.len()), |slots| {
-            for (slot, value) in slots.iter().zip(arguments) {
-                slot.set(*value);
-            }
-        }) {
-            Ok(result) => result,
-            Err(control) => return control,
-        };
+    let argument_count = argument_count_of(arguments.len());
+    let result = asm_try!(
+        vm,
+        pc,
+        construct_for_super_call(vm, super_constructor, argument_count, |slots| {
+            fill_from_values(slots, arguments);
+        })
+    );
     *dst = Value::from_object(result);
+    feedback::record_call_value(vm, call_feedback, *dst);
     SlowPathControl::continue_at(return_pc)
 }
 
-/// Steps 7 to 12 of the evaluation of `super(...)`, after a SuperCall instruction, for the value the super constructor
-/// returned. An inline frame of a derived super constructor returns its this value (empty if super() was never called
-/// in it) for undefined, or what it returned otherwise, which steps 12 to 17 of its [[Construct]] check here.
-pub fn bind_this_from_super_call(vm: &Vm, pc: u32, values: &mut op::BindThisFromSuperCallValues) -> SlowPathControl {
+/// Steps 7 to 12 of the evaluation of `super(...)` (without step 12 if the constructor has instructions for it), after a
+/// SuperCall instruction, for the value the super constructor returned. An inline frame of a derived super constructor
+/// returns its this value (empty if super() was never called in it) for undefined, or what it returned otherwise, which
+/// steps 12 to 17 of its [[Construct]] check here.
+pub fn bind_this_from_super_call(
+    vm: &Vm,
+    pc: u32,
+    instruction: &op::BindThisFromSuperCall,
+    values: &mut op::BindThisFromSuperCallValues,
+) -> SlowPathControl {
     let result = values.result;
     if !result.is_object() {
         if result.is_empty() {
@@ -851,8 +906,14 @@ pub fn bind_this_from_super_call(vm: &Vm, pc: u32, values: &mut op::BindThisFrom
             &[],
         );
     }
-    if let Some(control) = bind_this_from_super_call_result(vm, pc, result.as_object()) {
-        return control;
+    let result = result.as_object();
+    let function = match bind_this_to_super_call_result(vm, pc, result) {
+        Ok(function) => function,
+        Err(control) => return control,
+    };
+    if instruction.initializes_instance_elements {
+        // 12. Perform ? InitializeInstanceElements(result, funcObj).
+        asm_try!(vm, pc, result.initialize_instance_elements(vm, function));
     }
     SlowPathControl::continue_at(pc + op::BindThisFromSuperCall::LENGTH)
 }
@@ -861,11 +922,10 @@ pub fn bind_this_from_super_call(vm: &Vm, pc: u32, values: &mut op::BindThisFrom
 /// the running function through the generic [[Construct]], with `fill_arguments` writing the arguments.
 fn construct_for_super_call(
     vm: &Vm,
-    pc: u32,
     super_constructor: Value,
     argument_count: u32,
-    fill_arguments: impl FnOnce(&[std::cell::Cell<Value>]),
-) -> Result<Gc<Object>, SlowPathControl> {
+    fill_arguments: impl FnOnce(&[Cell<Value>]),
+) -> ThrowCompletionOr<Gc<Object>> {
     // 1. Let newTarget be GetNewTarget().
     let new_target = vm.get_new_target();
     // 2. Assert: newTarget is a constructor.
@@ -873,68 +933,33 @@ fn construct_for_super_call(
 
     // 5. If IsConstructor(superCtor) is false, throw a TypeError exception.
     if !super_constructor.is_constructor() {
-        running_execution_context(vm).program_counter.set(pc);
-        return Err(throw_error(
-            vm,
-            pc,
+        return vm.throw_completion(
             ErrorKind::TypeError,
             ErrorType::NotAConstructor,
             &[&"Super constructor"],
-        ));
+        );
     }
-
-    let function = super_constructor.as_function();
-    let stack_frame_info = match stack_frame_info_for_call(vm, function, argument_count) {
-        Ok(info) => info,
-        Err(throw) => return Err(handle_asm_exception(vm, pc, throw.value())),
-    };
-
-    let stack = vm.interpreter_stack();
-    let stack_mark = stack.top.get();
-    let Some(callee_context) = stack.allocate(
-        stack_frame_info.registers_and_locals_count,
-        stack_frame_info.constant_count,
-        argument_count.max(stack_frame_info.argument_count),
-    ) else {
-        running_execution_context(vm).program_counter.set(pc);
-        return Err(throw_error(
-            vm,
-            pc,
-            ErrorKind::InternalError,
-            ErrorType::CallStackSizeExceeded,
-            &[],
-        ));
-    };
-    let _deallocate_guard = ScopeGuard::new(|| {
-        if stack.top.get() > stack_mark {
-            stack.deallocate(stack_mark);
-        }
-    });
-    // SAFETY: The frame was just allocated and stays allocated until the guard frees it.
-    let callee_context = unsafe { callee_context.as_ref() };
-
-    let callee_context_argument_values = callee_context.arguments();
-    let passed = argument_count as usize;
-    fill_arguments(&callee_context_argument_values[..passed]);
-    for slot in &callee_context_argument_values[passed..] {
-        slot.set(Value::UNDEFINED);
-    }
-    callee_context.passed_argument_count.set(argument_count);
 
     // 6. Let result be ? Construct(superCtor, argList, newTarget).
-    internal_construct(vm, function, callee_context, new_target.as_function())
-        .map_err(|throw| handle_asm_exception(vm, pc, throw.value()))
+    let function = super_constructor.as_function();
+    with_callee_context(vm, function, argument_count, fill_arguments, |callee_context| {
+        internal_construct(vm, function, callee_context, new_target.as_function())
+    })
 }
 
-/// Steps 7 to 12 of the evaluation of `super(...)` for `result`, what the super constructor returned. Returns the
-/// control of a thrown exception.
-fn bind_this_from_super_call_result(vm: &Vm, pc: u32, result: Gc<Object>) -> Option<SlowPathControl> {
-    let f = if let Some(function) = function_with_frame_as_this_environment(vm) {
+/// Steps 7 to 11 of the evaluation of `super(...)` for `result`, what the super constructor returned. Returns the
+/// constructor, or the control of a thrown exception.
+fn bind_this_to_super_call_result(
+    vm: &Vm,
+    pc: u32,
+    result: Gc<Object>,
+) -> Result<Gc<EcmascriptFunctionObject>, SlowPathControl> {
+    if let Some(function) = function_with_frame_as_this_environment(vm) {
         // OPTIMIZATION: BindThisValue() of the function environment, for a running function whose frame answers for
         //               it. The empty this value of the frame means that the binding is not initialized.
-        let frame = running_execution_context(vm);
+        let frame = vm.running_execution_context_ref();
         if !frame.this_value.get().is_empty() {
-            return Some(throw_error(
+            return Err(throw_error(
                 vm,
                 pc,
                 ErrorKind::ReferenceError,
@@ -943,7 +968,7 @@ fn bind_this_from_super_call_result(vm: &Vm, pc: u32, result: Gc<Object>) -> Opt
             ));
         }
         frame.this_value.set(Value::from_object(result));
-        function
+        Ok(function)
     } else {
         // 7. Let thisER be GetThisEnvironment().
         // 8. Assert: thisER is a Function Environment Record.
@@ -952,23 +977,50 @@ fn bind_this_from_super_call_result(vm: &Vm, pc: u32, result: Gc<Object>) -> Opt
             .expect("super() runs in a function environment");
         // 9. Perform ? BindThisValue(thisER, result).
         if let Err(throw) = this_environment.bind_this_value(vm, Value::from_object(result)) {
-            return Some(handle_asm_exception(vm, pc, throw.value()));
+            return Err(handle_asm_exception(vm, pc, throw.value()));
         }
-        as_ecmascript_function_object(this_environment.function_object())
-            .expect("super() runs in an ECMAScript function")
+        // 10. Let funcObj be thisER.[[FunctionObject]].
+        // 11. Assert: funcObj is an ECMAScript function object.
+        Ok(as_ecmascript_function_object(this_environment.function_object())
+            .expect("super() runs in an ECMAScript function"))
+    }
+}
+
+/// Step 3.a of DefineField, for the field at an index of the running class constructor.
+pub fn call_field_initializer(
+    vm: &Vm,
+    pc: u32,
+    instruction: &op::CallFieldInitializer,
+    values: &mut op::CallFieldInitializerValues,
+) -> SlowPathControl {
+    let initializer = field_initializer(vm, instruction.index);
+    let return_pc = pc + op::CallFieldInitializer::LENGTH;
+    if try_push_call_frame(
+        vm,
+        pc,
+        initializer,
+        values.object,
+        &[],
+        return_pc,
+        instruction.dst.0.into(),
+    ) {
+        return start_inline_frame(vm);
+    }
+    values.dst = asm_try!(
+        vm,
+        pc,
+        execute_call_with_arguments(CallType::Call, vm, Value::from_object(initializer), values.object, &[])
+    );
+    SlowPathControl::continue_at(return_pc)
+}
+
+/// The initializer of the field at `index` of the running class constructor.
+pub(crate) fn field_initializer(vm: &Vm, index: u32) -> Gc<EcmascriptFunctionObject> {
+    let ClassFieldInitializer::Function(initializer) = running_class_constructor(vm).field(index as usize).initializer
+    else {
+        unreachable!("the field has an initializer to call");
     };
-    // 10. Let funcObj be thisER.[[FunctionObject]].
-    // 11. Assert: funcObj is an ECMAScript function object.
-    // 12. Perform ? InitializeInstanceElements(result, funcObj).
-    // NB: JIT code initializes objects of the shape it always had here like this does (see
-    //     EcmascriptFunctionObject::instance_elements_shape()).
-    if f.has_class_data() {
-        f.record_instance_elements_shape(vm, result.shape());
-    }
-    if let Err(throw) = result.initialize_instance_elements(vm, f) {
-        return Some(handle_asm_exception(vm, pc, throw.value()));
-    }
-    None
+    initializer
 }
 
 /// Records the function a call of a builtin written in JavaScript passes it as its first argument, which the builtins
@@ -1011,59 +1063,55 @@ pub fn try_inline_call(vm: &Vm, pc: u32, instruction: &op::Call, values: &op::Ca
         return false;
     };
 
-    if !callee_function.can_inline_call() || !vm.is_in_current_realm(callee_function.as_function_object_gc()) {
+    let return_pc = pc + instruction.length();
+    try_push_call_frame(
+        vm,
+        pc,
+        callee_function,
+        values.this_value,
+        arguments,
+        return_pc,
+        instruction.dst.0.into(),
+    )
+}
+
+/// Pushes an inline frame for a call at `pc` of `function`, if it can have one. Returns whether it did.
+fn try_push_call_frame(
+    vm: &Vm,
+    pc: u32,
+    function: Gc<EcmascriptFunctionObject>,
+    this_value: Value,
+    arguments: &[Value],
+    return_pc: u32,
+    dst: u32,
+) -> bool {
+    if !function.can_inline_call() || !vm.is_in_current_realm(function.as_function_object_gc()) {
         return false;
     }
 
     // NB: Stack traces show the caller at its program counter.
     vm.running_execution_context_ref().program_counter.set(pc);
     vm.push_inline_frame(
-        callee_function,
-        callee_function.inline_call_executable(),
+        function,
+        function.inline_call_executable(),
         arguments,
-        pc + instruction.length(),
-        instruction.dst.0.into(),
-        values.this_value,
+        return_pc,
+        dst,
+        this_value,
         None,
         false,
     )
     .is_some()
 }
 
-fn function_name_prefix_of(raw_prefix: u8) -> FunctionNamePrefix {
-    match raw_prefix {
-        prefix if prefix == FunctionNamePrefix::None as u8 => FunctionNamePrefix::None,
-        prefix if prefix == FunctionNamePrefix::Get as u8 => FunctionNamePrefix::Get,
-        prefix if prefix == FunctionNamePrefix::Set as u8 => FunctionNamePrefix::Set,
-        _ => unreachable!("{raw_prefix} is not a function name prefix"),
-    }
-}
-
-fn asm_function_name_prefix_to_string(prefix: FunctionNamePrefix) -> Option<&'static str> {
-    match prefix {
-        FunctionNamePrefix::None => None,
-        FunctionNamePrefix::Get => Some("get"),
-        FunctionNamePrefix::Set => Some("set"),
-    }
-}
-
-pub fn set_function_name(
-    vm: &Vm,
-    pc: u32,
-    instruction: &op::SetFunctionName,
-    values: &mut op::SetFunctionNameValues,
-) -> SlowPathControl {
+pub fn set_function_name(vm: &Vm, pc: u32, values: &mut op::SetFunctionNameValues) -> SlowPathControl {
     let function = value_as_ecmascript_function_object(values.function);
     let Some(function) = function.filter(|function| function.name().is_empty()) else {
         return SlowPathControl::continue_at(pc + op::SetFunctionName::LENGTH);
     };
 
     let property_key = asm_try!(vm, pc, values.name.to_property_key(vm));
-    function.set_inferred_name(
-        vm,
-        &ClassElementName::PropertyKey(property_key),
-        asm_function_name_prefix_to_string(function_name_prefix_of(instruction.prefix)),
-    );
+    function.set_inferred_name(vm, &ClassElementName::PropertyKey(property_key), None);
     SlowPathControl::continue_at(pc + op::SetFunctionName::LENGTH)
 }
 
@@ -1073,18 +1121,16 @@ pub fn create_rest_params(
     instruction: &op::CreateRestParams,
     values: &mut op::CreateRestParamsValues,
 ) -> SlowPathControl {
-    let context = running_execution_context(vm);
-    let arguments = context.arguments();
-    let arguments_count = context.passed_argument_count.get() as usize;
+    // OPTIMIZATION: Code that only spreads its rest parameter into a call passes on the arguments of the frame there,
+    //               so the argument slot keeps the first of them (see call_with_spread_of_rest_parameter()).
+    let context = vm.running_execution_context_ref();
+    if vm.current_executable().rest_parameter_is_only_forwarded() {
+        values.dst = context.arguments()[instruction.rest_index as usize].get();
+        return SlowPathControl::continue_at(pc + op::CreateRestParams::LENGTH);
+    }
     let realm = vm.current_realm().expect("there is a current realm");
     let array = Array::create(vm, realm, 0, None).must();
-    for argument in arguments
-        .iter()
-        .take(arguments_count)
-        .skip(instruction.rest_index as usize)
-    {
-        array.indexed_append(argument.get(), DEFAULT_ATTRIBUTES);
-    }
+    array.set_indexed_property_elements_from(rest_parameter_values(context, instruction.rest_index));
     values.dst = Value::from_object(array);
     SlowPathControl::continue_at(pc + op::CreateRestParams::LENGTH)
 }
@@ -1095,7 +1141,7 @@ pub fn create_arguments(
     instruction: &op::CreateArguments,
     values: &mut op::CreateArgumentsValues,
 ) -> SlowPathControl {
-    let context = running_execution_context(vm);
+    let context = vm.running_execution_context_ref();
     let function = context
         .function
         .get()
@@ -1108,22 +1154,10 @@ pub fn create_arguments(
 
     let passed_arguments = &arguments[..context.passed_argument_count.get() as usize];
     let arguments_object = if instruction.kind == ArgumentsKind::Mapped as u8 {
-        let ecmascript_function =
-            as_ecmascript_function_object(function).expect("only ECMAScript functions have mapped arguments objects");
-        // NB: The bytecode leaves creating the bindings of the parameters that a mapped arguments object aliases to it,
-        //     which makes them all at once in the function environment, in the order of the parameters.
-        if instruction.creates_parameter_bindings {
-            for name in ecmascript_function.parameter_binding_names().iter() {
-                environment.create_mutable_binding(vm, name, false).must();
-            }
-        }
-        create_mapped_arguments_object(
-            vm,
-            function,
-            ecmascript_function.shared_data(),
-            passed_arguments,
-            environment,
-        )
+        let shared_data = as_ecmascript_function_object(function)
+            .expect("only ECMAScript functions have mapped arguments objects")
+            .shared_data();
+        create_mapped_arguments_object(vm, function, shared_data, passed_arguments, environment)
     } else {
         create_unmapped_arguments_object(vm, passed_arguments)
     };
@@ -1133,12 +1167,7 @@ pub fn create_arguments(
         return SlowPathControl::continue_at(pc + op::CreateArguments::LENGTH);
     }
 
-    let arguments_name = vm.names.arguments.as_string();
-    if instruction.is_immutable {
-        environment.create_immutable_binding(vm, arguments_name, false).must();
-    } else {
-        environment.create_mutable_binding(vm, arguments_name, false).must();
-    }
+    let arguments_name = NAMES.arguments.as_string();
     environment
         .initialize_binding(
             vm,
@@ -1160,7 +1189,7 @@ pub fn get_argument(
     values: &mut op::GetArgumentValues,
 ) -> SlowPathControl {
     let property_key = asm_try!(vm, pc, values.index.to_property_key(vm));
-    let context = running_execution_context(vm);
+    let context = vm.running_execution_context_ref();
     let passed_arguments = &context.arguments()[..context.passed_argument_count.get() as usize];
     let is_mapped = instruction.kind == ArgumentsKind::Mapped as u8;
     let function = || {
@@ -1175,9 +1204,9 @@ pub fn get_argument(
             Some(argument) => Some(argument.get()),
             None => object_prototype_value(vm, realm, &property_key),
         }
-    } else if property_key == vm.names.length {
+    } else if property_key == NAMES.length {
         Some(Value::from_f64(passed_arguments.len() as f64))
-    } else if property_key == vm.names.callee {
+    } else if property_key == NAMES.callee {
         // NB: The callee of an unmapped arguments object is an accessor that throws, which the object made below runs.
         is_mapped.then(|| Value::from_object(function()))
     } else if property_key == PropertyKey::from(vm.well_known_symbols().iterator) {
@@ -1196,7 +1225,7 @@ pub fn get_argument(
     if is_mapped {
         arguments_object.define_direct_property(
             vm,
-            &vm.names.callee,
+            &NAMES.callee,
             Value::from_object(function()),
             PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE),
         );
@@ -1249,7 +1278,7 @@ fn new_function_object(vm: &Vm, shared_function_data_index: u32, home_object: Op
             realm,
             shared_data,
             vm.lexical_environment(),
-            running_execution_context(vm).private_environment(),
+            vm.running_execution_context_ref().private_environment(),
             home_object.as_object(),
         )
     } else {
@@ -1258,7 +1287,7 @@ fn new_function_object(vm: &Vm, shared_function_data_index: u32, home_object: Op
             realm,
             shared_data,
             vm.lexical_environment(),
-            running_execution_context(vm).private_environment(),
+            vm.running_execution_context_ref().private_environment(),
         )
     };
 
@@ -1267,7 +1296,7 @@ fn new_function_object(vm: &Vm, shared_function_data_index: u32, home_object: Op
 
 /// Handles an exception a raw native function the interpreter called threw.
 pub fn handle_raw_native_exception(vm: &Vm, exception: Value) -> SlowPathControl {
-    let callee_frame = running_execution_context(vm);
+    let callee_frame = vm.running_execution_context_ref();
     assert!(!callee_frame.caller_frame.get().is_null());
 
     // Raw-native asm calls keep their callee frame off the VM execution
@@ -1334,10 +1363,10 @@ impl<'vm> ArgumentStorage<'vm> {
         }
     }
 
-    pub(crate) fn values(&self) -> ArgumentValues<'_> {
+    pub(crate) fn values(&self) -> ValueSlice<'_> {
         match &self.rooted {
-            Some(rooted) => ArgumentValues::Rooted(rooted.values()),
-            None => ArgumentValues::Inline(&self.inline[..self.count]),
+            Some(rooted) => ValueSlice::Rooted(rooted.values()),
+            None => ValueSlice::Borrowed(&self.inline[..self.count]),
         }
     }
 }
@@ -1354,23 +1383,6 @@ impl Drop for ArgumentStorage<'_> {
             // NB: The writes are volatile so that they are not taken for dead stores.
             // SAFETY: The slot is a valid, aligned value of this storage.
             unsafe { core::ptr::write_volatile(slot, Value::UNDEFINED) };
-        }
-    }
-}
-
-/// The values of an ArgumentStorage, which it lends.
-pub(crate) enum ArgumentValues<'a> {
-    Inline(&'a [Value]),
-    Rooted(MarkedValues<'a, Value>),
-}
-
-impl Deref for ArgumentValues<'_> {
-    type Target = [Value];
-
-    fn deref(&self) -> &[Value] {
-        match self {
-            Self::Inline(values) => values,
-            Self::Rooted(values) => values,
         }
     }
 }

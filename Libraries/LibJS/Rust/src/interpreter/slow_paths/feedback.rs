@@ -16,7 +16,7 @@ use crate::bytecode::feedback::{
 use crate::bytecode::instruction::OpCode;
 use crate::bytecode::instruction_at;
 use crate::bytecode::op;
-use crate::interpreter::runtime_functions::SlowPathControl;
+use crate::embedding::host::host_object::host_class_of;
 use crate::interpreter::vm::Vm;
 use crate::jit::code::CompileState;
 use crate::layout::cell::CellHeader;
@@ -49,39 +49,11 @@ pub fn record_value(vm: &Vm, slot: u16, value: Value) {
     });
 }
 
-/// Records the value a slow path produced, if it continues in the frame it was called from, and passes its control
-/// word on.
-pub fn record_value_after(
-    vm: &Vm,
-    control: SlowPathControl,
-    slot: u16,
-    value: impl FnOnce() -> Value,
-) -> SlowPathControl {
-    if control.continues_in_frame() {
-        record_value(vm, slot, value());
-    }
-    control
-}
-
 /// Stores `value` in the value bucket of the site of property lookup cache `cache` of the running executable.
 pub fn record_cache_value(vm: &Vm, cache: u16, value: Value) {
     record_for_running_executable(vm, |feedback| {
         feedback.record_cache_value(u32::from(cache), value.0);
     });
-}
-
-/// Records the value a slow path of an instruction with a property lookup cache produced, if it continues in the
-/// frame it was called from, and passes its control word on.
-pub fn record_cache_value_after(
-    vm: &Vm,
-    control: SlowPathControl,
-    cache: u16,
-    value: impl FnOnce() -> Value,
-) -> SlowPathControl {
-    if control.continues_in_frame() {
-        record_cache_value(vm, cache, value());
-    }
-    control
 }
 
 /// Stores `value` in the value bucket of the call site with call feedback slot `slot` of the running executable.
@@ -93,20 +65,6 @@ pub fn record_call_value(vm: &Vm, slot: u16, value: Value) {
     });
 }
 
-/// Records the value a call slow path produced, if it continues in the frame it was called from, and passes its
-/// control word on.
-pub fn record_call_value_after(
-    vm: &Vm,
-    control: SlowPathControl,
-    slot: u16,
-    value: impl FnOnce() -> Value,
-) -> SlowPathControl {
-    if control.continues_in_frame() {
-        record_call_value(vm, slot, value());
-    }
-    control
-}
-
 /// Records a callee of the call site with call feedback slot `slot`, and `flags`.
 pub fn record_call(vm: &Vm, slot: u16, callee: Value, mut flags: u8) {
     record_for_running_executable(vm, |feedback| {
@@ -115,7 +73,9 @@ pub fn record_call(vm: &Vm, slot: u16, callee: Value, mut flags: u8) {
             let target = callee.as_cell();
             if call.target() != Some(target) {
                 match call.target() {
-                    None => call.target.set(Some(target)),
+                    None => {
+                        call.target.set(Some(target));
+                    }
                     Some(first) => {
                         flags |= call_feedback_flags::POLYMORPHIC;
                         if !are_closures_of_one_function(first, target) {
@@ -143,13 +103,25 @@ pub fn record_keyed_bits(vm: &Vm, slot: u16, bits: u32) {
 /// Records the key and element kinds of a keyed access of `property` on `base`.
 pub fn record_keyed(vm: &Vm, slot: u16, base: Value, property: Value) {
     record_for_running_executable(vm, |feedback| {
-        let keyed = &feedback.keyed()[usize::from(slot)];
-        keyed.bits.set(keyed.bits.get() | keyed_bits(keyed, base, property));
+        record_keyed_access(vm, &feedback.keyed()[usize::from(slot)], base, property);
     });
 }
 
+/// Records the access and the result of a GetByValue, like record_keyed() and record_cache_value().
+pub fn record_get_by_value(vm: &Vm, instruction: &op::GetByValue, values: &op::GetByValueValues) {
+    record_for_running_executable(vm, |feedback| {
+        feedback.record_cache_value(u32::from(instruction.cache), values.dst.0);
+        let keyed = &feedback.keyed()[usize::from(instruction.keyed_feedback)];
+        record_keyed_access(vm, keyed, values.base, values.property);
+    });
+}
+
+fn record_keyed_access(vm: &Vm, keyed: &KeyedFeedback, base: Value, property: Value) {
+    keyed.bits.set(keyed.bits.get() | keyed_bits(vm, keyed, base, property));
+}
+
 /// The keyed feedback bits of an access of `property` on `base`, noting a string or symbol key as the last key.
-fn keyed_bits(keyed: &KeyedFeedback, base: Value, property: Value) -> u32 {
+fn keyed_bits(vm: &Vm, keyed: &KeyedFeedback, base: Value, property: Value) -> u32 {
     if property.is_int32() {
         let Ok(index) = u32::try_from(property.as_i32()) else {
             return keyed_feedback_bits::OTHER_KEY | keyed_feedback_bits::OTHER_ELEMENTS;
@@ -165,6 +137,13 @@ fn keyed_bits(keyed: &KeyedFeedback, base: Value, property: Value) -> u32 {
                 ByteLength::Length(length) if (index as usize) < length => {}
                 _ => bits |= keyed_feedback_bits::OUT_OF_BOUNDS,
             }
+        } else if object.is_platform_object()
+            && let Some(class) = host_class_of(&object)
+            && let Some(getter) = vm.host_classes().borrow().direct_indexed_getter()
+            && getter.classes.contains(&(core::ptr::from_ref(class) as u64))
+        {
+            // These objects get indexed properties from their embedder, outside ordinary indexed storage.
+            bits |= keyed_feedback_bits::DIRECT_INDEXED_GETTER;
         } else {
             bits |= match object.indexed_storage_kind() {
                 IndexedStorageKind::Packed => keyed_feedback_bits::PACKED,

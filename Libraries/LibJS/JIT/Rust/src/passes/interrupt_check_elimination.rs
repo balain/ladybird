@@ -28,7 +28,7 @@
 use ak::Zone;
 use ak::ZoneVec;
 
-use super::dominators::Dominators;
+use super::dominators::{Dominators, Loop};
 use crate::ir::BinaryOp;
 use crate::ir::BlockId;
 use crate::ir::BranchCondition;
@@ -45,12 +45,6 @@ const MAX_LOOP_SIZE: usize = 64;
 /// How many iterations a loop may have to lose its check without a loop around
 /// it, the bound V8 uses for this.
 const MAX_ITERATIONS_WITHOUT_CHECK: i64 = 5000;
-
-struct Loop<'w> {
-    header: BlockId,
-    blocks: ZoneBitSet<'w>,
-    back_edge_sources: ZoneVec<'w, BlockId>,
-}
 
 /// By how much `next` changes the phi `phi`, if that is a constant, and
 /// whether the change exits on overflow.
@@ -231,28 +225,14 @@ fn has_loop_around(graph: &Graph, loop_: &Loop, visited: &mut ZoneBitSet, workli
     false
 }
 
-pub fn run(graph: &mut Graph, work: &Zone) {
+pub fn run(graph: &mut Graph, work: &Zone, dominators: &mut Dominators) {
     if !graph.nodes.iter().any(|node| matches!(node.op, Op::CheckInterrupt)) {
         return;
     }
-    let dominators = &Dominators::of(graph, work);
-    let mut loops = ZoneVec::new_in(work);
-    for index in 0..graph.blocks.len() {
-        let header = BlockId::from_index(index);
-        let back_edge_sources = dominators.back_edge_sources(graph, header, work);
-        if back_edge_sources.is_empty() {
-            continue;
-        }
-        let blocks = dominators.loop_blocks(graph, header, &back_edge_sources, work);
-        loops.push(Loop {
-            header,
-            blocks,
-            back_edge_sources,
-        });
-    }
+    dominators.ensure_numbered(graph);
     let mut visited = ZoneBitSet::new_in(graph.blocks.len(), work);
     let mut worklist = ZoneVec::new_in(work);
-    for loop_ in &loops {
+    for loop_ in dominators.loops(graph) {
         if !is_small_and_innermost(graph, loop_) {
             continue;
         }

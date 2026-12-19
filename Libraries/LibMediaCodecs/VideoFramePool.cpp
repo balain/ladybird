@@ -6,7 +6,6 @@
 
 #include <AK/Debug.h>
 #include <LibGfx/YUVData.h>
-#include <LibMediaCodecs/VideoFrame.h>
 #include <LibMediaCodecs/VideoSurface.h>
 
 #include "VideoFramePool.h"
@@ -190,6 +189,12 @@ void VideoFramePool::release_slot(u32 slot_index)
         m_slot_freed_callback();
 }
 
+u32 VideoFramePool::held_slot_count() const
+{
+    MutexLocker locker { m_mutex };
+    return held_slot_count_while_locked();
+}
+
 size_t VideoFramePool::allocated_byte_count() const
 {
     MutexLocker locker { m_mutex };
@@ -232,35 +237,16 @@ void VideoSurfaceBudget::release_hold()
         m_storage_freed_callback();
 }
 
-ErrorOr<Gfx::YUVData> yuv_data_in_buffer(Core::AnonymousBuffer const& buffer, Gfx::IntSize size, u8 bit_depth, Subsampling subsampling, CodingIndependentCodePoints const& cicp)
+ErrorOr<Gfx::YUVData> yuv_data_in_slot(Bytes bytes, Gfx::IntSize size, u8 bit_depth, Subsampling subsampling, CodingIndependentCodePoints const& cicp, Optional<Gfx::AlphaType> alpha_type)
 {
-    if (!buffer.is_valid() || buffer.size() == 0)
-        return Error::from_string_literal("Invalid video frame buffer");
-
-    auto layout = TRY(frame_plane_layout(size, bit_depth, subsampling));
-    if (layout.total_byte_count > buffer.size())
+    auto layout = TRY(frame_plane_layout(size, bit_depth, subsampling, alpha_type.has_value()));
+    if (layout.total_byte_count > bytes.size())
         return Error::from_string_literal("Video frame format does not fit its buffer");
 
-    auto bytes = Bytes { const_cast<u8*>(buffer.data<u8 const>()), buffer.size() };
-    return Gfx::YUVData::create(size, bit_depth, subsampling, cicp, bytes.slice(0, layout.y_size), bytes.slice(layout.u_offset, layout.u_size), bytes.slice(layout.v_offset, layout.v_size));
-}
-
-ErrorOr<NonnullRefPtr<VideoFrame>> create_received_video_frame(VideoFrameMetadata const& metadata, VideoFramePixels pixels, u64 sender_id, Function<void()> on_release)
-{
-    auto storage = make_ref_counted<VideoFrameStorage>(move(pixels), sender_id, move(on_release));
-
-    if (!metadata.is_valid())
-        return Error::from_string_literal("Video frame metadata describes a frame that could not have been decoded");
-
-    if (auto surface = storage->surface()) {
-        auto surface_size = surface->size();
-        if (metadata.subsampling != surface->subsampling() || metadata.size.width() > surface_size.width() || metadata.size.height() > surface_size.height())
-            return Error::from_string_literal("Video frame metadata does not match its surface");
-    } else {
-        TRY(yuv_data_in_buffer(storage->pixel_buffer(), metadata.size, metadata.bit_depth, metadata.subsampling, metadata.color_metadata.cicp));
-    }
-
-    return make_ref_counted<VideoFrame>(metadata.timestamp, metadata.duration, metadata.size.to_type<u32>(), metadata.bit_depth, metadata.subsampling, metadata.color_metadata, move(storage));
+    Optional<Gfx::YUVData::AlphaPlane> alpha_plane;
+    if (alpha_type.has_value())
+        alpha_plane = Gfx::YUVData::AlphaPlane { bytes.slice(layout.alpha_offset, layout.alpha_size), alpha_type.value() };
+    return Gfx::YUVData::create(size, bit_depth, subsampling, cicp, bytes.slice(0, layout.y_size), bytes.slice(layout.u_offset, layout.u_size), bytes.slice(layout.v_offset, layout.v_size), alpha_plane);
 }
 
 }

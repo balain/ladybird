@@ -1,0 +1,8 @@
+global: null
+table: null
+tag: null
+exception: null
+Global.value of the main world: true, true
+Global.valueOf() of the main world: true, true
+Table.get() of the main world: true, true
+Exception.getArg() of the main world: true, true

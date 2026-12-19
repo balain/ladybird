@@ -39,7 +39,6 @@ impl Handling {
 /// of a generic opcode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GenericInfo {
-    pub can_throw: bool,
     /// Calls a JS function with call semantics (the runtime's call helper).
     pub is_js_call: bool,
     /// Reads frame slots that are not among its operands (the arguments, or
@@ -49,37 +48,26 @@ pub struct GenericInfo {
 }
 
 const GENERIC: Handling = Handling::Generic(GenericInfo {
-    can_throw: true,
-    is_js_call: false,
-    reads_whole_frame: false,
-});
-
-const GENERIC_NO_THROW: Handling = Handling::Generic(GenericInfo {
-    can_throw: false,
     is_js_call: false,
     reads_whole_frame: false,
 });
 
 const GENERIC_CALL: Handling = Handling::Generic(GenericInfo {
-    can_throw: true,
     is_js_call: true,
     reads_whole_frame: false,
 });
 
 const GENERIC_READS_WHOLE_FRAME: Handling = Handling::Generic(GenericInfo {
-    can_throw: true,
     is_js_call: false,
     reads_whole_frame: true,
 });
 
 const GENERIC_CALL_READS_WHOLE_FRAME: Handling = Handling::Generic(GenericInfo {
-    can_throw: true,
     is_js_call: true,
     reads_whole_frame: true,
 });
 
 const EXPANDED: Handling = Handling::Expanded(GenericInfo {
-    can_throw: true,
     is_js_call: false,
     reads_whole_frame: false,
 });
@@ -94,13 +82,10 @@ pub fn handling(opcode: OpCode) -> Handling {
         | O::Mov
         | O::MovWide
         | O::WideNameIndices
-        | O::MovSrcUndefined
         | O::Jump
-        | O::JumpIf
         | O::JumpTrue
         | O::JumpFalse
         | O::JumpLoop
-        | O::JumpIfLoop
         | O::JumpTrueLoop
         | O::JumpFalseLoop
         | O::JumpNullish
@@ -113,6 +98,16 @@ pub fn handling(opcode: OpCode) -> Handling {
 
         // Truthiness, built from a truthiness branch and a phi.
         O::Not | O::ToBoolean => Handling::Native,
+
+        // Strict equality, which calls a runtime helper instead of a slow path.
+        O::StrictlyEquals
+        | O::StrictlyInequals
+        | O::StrictlyEqualsRhsInt32
+        | O::StrictlyInequalsRhsInt32
+        | O::JumpStrictlyEquals
+        | O::JumpStrictlyEqualsRhsInt32
+        | O::JumpStrictlyEqualsLoop
+        | O::JumpStrictlyEqualsLoopRhsInt32 => Handling::Native,
 
         // Trivial frame field accesses and tag checks without a slow path.
         O::GetLexicalEnvironment
@@ -133,11 +128,14 @@ pub fn handling(opcode: OpCode) -> Handling {
         | O::CallWithArgumentArray
         | O::CallConstructWithArgumentArray
         | O::SuperCallWithArgumentArray
-        | O::SuperCall => GENERIC_CALL,
-        O::BindThisFromSuperCall => GENERIC,
-        O::CallDirectEval | O::CallDirectEvalWithArgumentArray | O::SuperCallWithForwardedArguments => {
-            GENERIC_CALL_READS_WHOLE_FRAME
-        }
+        | O::SuperCall
+        | O::CallFieldInitializer => GENERIC_CALL,
+        O::BindThisFromSuperCall | O::AddPrivateMethods => GENERIC,
+        // NB: CallWithRestArguments passes on the arguments of the frame where the code made no array of them.
+        O::CallDirectEval
+        | O::CallDirectEvalWithArgumentArray
+        | O::SuperCallWithForwardedArguments
+        | O::CallWithRestArguments => GENERIC_CALL_READS_WHOLE_FRAME,
 
         O::CreateArguments | O::CreateRestParams | O::GetArgument | O::Debugger => GENERIC_READS_WHOLE_FRAME,
 
@@ -156,7 +154,7 @@ pub fn handling(opcode: OpCode) -> Handling {
         | O::Typeof
         | O::IsConstructor
         | O::GetNewTarget
-        | O::NewDisposableResourceStack => GENERIC_NO_THROW,
+        | O::NewDisposableResourceStack => GENERIC,
 
         // Comparisons and conditional jumps, built as IR (see `speculation`).
         // The slow paths of the jumps return the next pc.
@@ -164,16 +162,12 @@ pub fn handling(opcode: OpCode) -> Handling {
         | O::LessThanEquals
         | O::GreaterThan
         | O::GreaterThanEquals
-        | O::StrictlyEquals
-        | O::StrictlyInequals
         | O::LooselyEquals
         | O::LooselyInequals
         | O::LessThanRhsInt32
         | O::LessThanEqualsRhsInt32
         | O::GreaterThanRhsInt32
         | O::GreaterThanEqualsRhsInt32
-        | O::StrictlyEqualsRhsInt32
-        | O::StrictlyInequalsRhsInt32
         | O::LooselyEqualsRhsInt32
         | O::LooselyInequalsRhsInt32
         | O::JumpLessThan
@@ -181,33 +175,21 @@ pub fn handling(opcode: OpCode) -> Handling {
         | O::JumpLessThanEquals
         | O::JumpGreaterThanEquals
         | O::JumpLooselyEquals
-        | O::JumpLooselyInequals
-        | O::JumpStrictlyEquals
-        | O::JumpStrictlyInequals
         | O::JumpLessThanRhsInt32
         | O::JumpLessThanEqualsRhsInt32
         | O::JumpGreaterThanRhsInt32
         | O::JumpGreaterThanEqualsRhsInt32
-        | O::JumpStrictlyEqualsRhsInt32
-        | O::JumpStrictlyInequalsRhsInt32
         | O::JumpLooselyEqualsRhsInt32
-        | O::JumpLooselyInequalsRhsInt32
         | O::JumpLessThanLoop
         | O::JumpGreaterThanLoop
         | O::JumpLessThanEqualsLoop
         | O::JumpGreaterThanEqualsLoop
         | O::JumpLooselyEqualsLoop
-        | O::JumpLooselyInequalsLoop
-        | O::JumpStrictlyEqualsLoop
-        | O::JumpStrictlyInequalsLoop
         | O::JumpLessThanLoopRhsInt32
         | O::JumpLessThanEqualsLoopRhsInt32
         | O::JumpGreaterThanLoopRhsInt32
         | O::JumpGreaterThanEqualsLoopRhsInt32
-        | O::JumpStrictlyEqualsLoopRhsInt32
-        | O::JumpStrictlyInequalsLoopRhsInt32
-        | O::JumpLooselyEqualsLoopRhsInt32
-        | O::JumpLooselyInequalsLoopRhsInt32 => EXPANDED,
+        | O::JumpLooselyEqualsLoopRhsInt32 => EXPANDED,
 
         // Arithmetic, built as IR (see `speculation`).
         O::Add
@@ -248,31 +230,22 @@ pub fn handling(opcode: OpCode) -> Handling {
 
         // Named property access through the interpreter's property lookup
         // caches.
-        O::GetById | O::PutById => EXPANDED,
+        O::GetById | O::PutById | O::DefineField => EXPANDED,
 
         // Bindings at static environment coordinates.
-        O::GetBinding
-        | O::GetInitializedBinding
-        | O::GetCalleeAndThisFromEnvironment
-        | O::SetLexicalBinding
-        | O::SetVariableBinding
-        | O::InitializeLexicalBinding
-        | O::InitializeVariableBinding
-        // Bindings that environments of a shape get next.
-        | O::CreateVariable => EXPANDED,
+        O::GetInitializedBinding | O::GetImmutableBinding | O::InitializeLexicalBinding | O::SetInitializedBinding => {
+            Handling::Native
+        }
+        O::GetBinding | O::SetLexicalBinding => EXPANDED,
 
         // Global variables through the interpreter's global variable caches.
         O::GetGlobal | O::SetGlobal => EXPANDED,
 
-        // The next key of a for-in loop over a cached key snapshot.
-        O::ObjectPropertyIteratorNext => EXPANDED,
+        // A for-in loop over a cached key snapshot.
+        O::GetObjectPropertyIterator | O::ObjectPropertyIteratorNext => EXPANDED,
 
         // Iteration over arrays.
-        O::GetIterator | O::IteratorNextUnpack => EXPANDED,
-
-        // The completion a generator resumed with, which the generator
-        // object holds.
-        O::GetCompletionFields => EXPANDED,
+        O::GetIterator | O::IteratorStep | O::IteratorNextUnpack => EXPANDED,
 
         // Closing an iterator, which does nothing if the cache of the site
         // has no return method for it.
@@ -298,20 +271,15 @@ pub fn handling(opcode: OpCode) -> Handling {
         | O::GetImport
         | O::GetSuperConstructor
         | O::DynamicGetBinding
-        | O::DynamicGetInitializedBinding
         | O::DynamicInitializeLexicalBinding
-        | O::DynamicInitializeVariableBinding
         | O::DynamicSetLexicalBinding
-        | O::DynamicSetVariableBinding
         | O::ResolveBinding
         | O::ResolveGlobalBinding
         | O::ResolveSuperBase
         | O::GetResolvedBinding
         | O::SetResolvedBinding
-        | O::TypeofBinding
         | O::DynamicTypeofBinding
         | O::TypeofGlobal
-        | O::VerifyEnvironmentCoordinate
         | O::HasPrivateId
         | O::SetFunctionName
         | O::NewArrayWithLength
@@ -327,14 +295,9 @@ pub fn handling(opcode: OpCode) -> Handling {
         | O::GetByValueWithThis
         | O::PutByValueWithThis
         | O::PutBySpread
-        | O::GetLengthWithThis
         | O::GetMethod
-        | O::GetObjectPropertyIterator
-        | O::IteratorNext
-        | O::IteratorStep
         | O::SetVariableBindingOfBlockFunction
         | O::IteratorToArray
-        | O::CacheObjectShape
         | O::InitObjectLiteralProperty
         | O::NewRegExp
         | O::InstanceOf
@@ -342,12 +305,9 @@ pub fn handling(opcode: OpCode) -> Handling {
         | O::AddPrivateName
         | O::CreateAsyncFromSyncIterator
         | O::CreateDataPropertyOrThrow
-        | O::CreateImmutableBinding
-        | O::CreateMutableBinding
         | O::DeleteById
         | O::DeleteByValue
         | O::DeleteVariable
-        | O::SetCompletionType
         | O::GetTemplateObject
         | O::GetPrivateById
         | O::PutPrivateById
@@ -368,15 +328,23 @@ mod tests {
     }
 
     #[test]
-    fn terminators_are_native_generic_jumps_or_unsupported() {
+    fn generic_terminators_are_jumps_or_throws() {
         for opcode in all_opcodes() {
+            if matches!(
+                opcode,
+                OpCode::Throw | OpCode::ThrowConstAssignment | OpCode::ThrowNotAFunction
+            ) {
+                assert!(opcode.is_terminator());
+                assert!(!opcode.can_fall_through());
+                continue;
+            }
             if !opcode.is_terminator() {
                 continue;
             }
             match handling(opcode) {
                 Handling::Native | Handling::Unsupported(_) => {}
                 Handling::Generic(_) | Handling::Expanded(_) => assert!(
-                    opcode.name().starts_with("Jump") || opcode == OpCode::Throw,
+                    opcode.name().starts_with("Jump"),
                     "{} is a generic terminator",
                     opcode.name()
                 ),

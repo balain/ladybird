@@ -15,7 +15,11 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
+use ak::error::ErrorOr;
+use ak::time::MonotonicTime;
+
 pub use crate::receive_queue::ReceivedMessage;
+use crate::response_router::{ResponseRouter, WaitError};
 #[cfg(target_vendor = "apple")]
 pub use crate::transport_mach_port::{MachPortPair, TransportMachPort};
 #[cfg(all(unix, not(target_vendor = "apple")))]
@@ -31,6 +35,8 @@ pub type Transport = TransportSocket;
 #[cfg(windows)]
 pub type Transport = TransportWindows;
 
+pub type TransportCallback = Box<dyn FnOnce(ErrorOr<Transport>) + Send>;
+
 /// What the IO thread shows every message that arrives, before the transport's owner gets to see it, and empty bytes
 /// once the peer is gone.
 pub type IncomingMessageObserver = Box<dyn Fn(&[u8]) + Send>;
@@ -43,46 +49,9 @@ pub type ArrivalListener = Box<dyn Fn(usize, bool) + Send>;
 /// The bytes of a message that waits to be sent, which it owns, wherever they are.
 pub type OwnedPayload = Box<dyn AsRef<[u8]> + Send>;
 
-/// The time on `CLOCK_MONOTONIC`, which AK's `MonotonicTime` reads, and which keeps counting while the system sleeps.
-#[cfg(unix)]
-#[allow(unsafe_code)]
-pub(crate) fn clock_monotonic_nanoseconds() -> i64 {
-    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // NB: now points to a local that the call writes to, and the clock always exists.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now) };
-    now.tv_sec * 1_000_000_000 + now.tv_nsec
-}
-
-#[cfg(windows)]
-#[allow(unsafe_code)]
-pub(crate) fn clock_monotonic_nanoseconds() -> i64 {
-    use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-    static TICKS_PER_NANOSECOND: std::sync::LazyLock<f64> = std::sync::LazyLock::new(|| {
-        let mut ticks_per_second = 0;
-        unsafe { QueryPerformanceFrequency(&raw mut ticks_per_second) };
-        ticks_per_second as f64 / 1_000_000_000.0
-    });
-    let mut now = 0;
-    unsafe { QueryPerformanceCounter(&raw mut now) };
-    (now as f64 / *TICKS_PER_NANOSECOND) as i64
-}
-
-/// A point in time on `CLOCK_MONOTONIC`, the clock of AK's `MonotonicTime`, which keeps counting while the system
-/// sleeps. A wait checks it again after every wakeup, so that it ends when its caller's deadline passes.
-#[derive(Clone, Copy)]
-pub struct MonotonicDeadline {
-    nanoseconds: i64,
-}
-
-impl MonotonicDeadline {
-    pub fn from_nanoseconds(nanoseconds: i64) -> Self {
-        Self { nanoseconds }
-    }
-
-    fn remaining(self) -> Option<Duration> {
-        let now = clock_monotonic_nanoseconds();
-        (now < self.nanoseconds).then(|| Duration::from_nanos(self.nanoseconds.abs_diff(now)))
-    }
+pub(crate) fn time_remaining_until(deadline: MonotonicTime) -> Option<Duration> {
+    let remaining = deadline - MonotonicTime::now();
+    (remaining > ak::time::Duration::zero()).then(|| remaining.to_std_duration())
 }
 
 /// The bytes of a message to post: owned already, or lent by a caller that hands them over only if the message has to
@@ -189,9 +158,28 @@ pub(crate) struct Incoming<Barrier> {
     read_notification_pending: bool,
     read_notification_pipe: Option<File>,
     arrival_listener: Option<ArrivalListener>,
+    response_router: Option<Arc<ResponseRouter>>,
     // NB: The owner mostly hears of messages through the pipe, so a change wakes the condition variable only when
     //     something waits on it.
     waiter_count: usize,
+}
+
+impl<Barrier> Incoming<Barrier> {
+    fn take_in(&mut self, messages: impl IntoIterator<Item = ReceivedMessage>) {
+        let Some(response_router) = &self.response_router else {
+            self.messages.extend(messages);
+            return;
+        };
+        for message in messages {
+            self.messages.extend(response_router.claim(message));
+        }
+    }
+
+    fn fail_pending_responses(&self) {
+        if let Some(response_router) = &self.response_router {
+            response_router.fail_all();
+        }
+    }
 }
 
 /// The messages a transport's IO thread has taken in for the owner, and how the owner waits for them, which is the
@@ -264,9 +252,12 @@ impl<Barrier> Inbox<Barrier> {
         self.peer_eof.load(Ordering::Acquire)
     }
 
-    #[cfg(all(test, unix, not(target_vendor = "apple")))]
     pub(crate) fn has_waiters(&self) -> bool {
         self.lock().waiter_count > 0
+    }
+
+    pub(crate) fn has_messages(&self) -> bool {
+        !self.lock().messages.is_empty()
     }
 
     pub(crate) fn notify_incoming_message_observer<'a>(&self, messages: impl IntoIterator<Item = &'a [u8]>) {
@@ -297,6 +288,15 @@ impl<Barrier> Inbox<Barrier> {
         );
     }
 
+    /// Sets what takes the responses to synchronous requests out of what arrives from now on.
+    pub(crate) fn set_response_router(&self, response_router: Arc<ResponseRouter>) {
+        let mut incoming = self.lock();
+        incoming.response_router = Some(response_router);
+        if self.peer_eof() || incoming.local_io_is_over {
+            incoming.fail_pending_responses();
+        }
+    }
+
     fn schedule_read_notification(incoming: &mut Incoming<Barrier>) {
         if incoming.read_notification_pending {
             return;
@@ -318,7 +318,7 @@ impl<Barrier> Inbox<Barrier> {
     ) {
         self.update(|incoming| {
             let message_count_before = incoming.messages.len();
-            incoming.messages.extend(messages);
+            incoming.take_in(messages);
             change(incoming);
             if message_count_before == 0 && !incoming.messages.is_empty() {
                 Self::schedule_read_notification(incoming);
@@ -337,7 +337,8 @@ impl<Barrier> Inbox<Barrier> {
         self.notify_incoming_message_observer([&[][..]]);
         self.update(|incoming| {
             let message_count_before = incoming.messages.len();
-            incoming.messages.extend(messages);
+            incoming.take_in(messages);
+            incoming.fail_pending_responses();
             change(incoming);
             self.peer_eof.store(true, Ordering::Release);
             Self::schedule_read_notification(incoming);
@@ -354,6 +355,7 @@ impl<Barrier> Inbox<Barrier> {
     pub(crate) fn end_local_io(&self) {
         self.update(|incoming| {
             incoming.local_io_is_over = true;
+            incoming.fail_pending_responses();
             Self::tell_of_arrival(incoming, 0, true);
         });
     }
@@ -380,8 +382,35 @@ impl<Barrier> Inbox<Barrier> {
         (messages, self.peer_eof())
     }
 
+    /// Takes the first message whose bytes `matches` picks out, of those there to take or arriving before the deadline,
+    /// and leaves the others in order. Fails once the peer is gone or this end's IO is over with no such message left.
+    pub(crate) fn take_first_matching(
+        &self,
+        mut matches: impl FnMut(&[u8]) -> bool,
+        deadline: Option<MonotonicTime>,
+    ) -> Result<ReceivedMessage, WaitError> {
+        let mut incoming = self.lock();
+        loop {
+            if let Some(index) = incoming.messages.iter().position(|message| matches(message.bytes())) {
+                return Ok(incoming.messages.remove(index).expect("the message is in the queue"));
+            }
+            if self.peer_eof() || incoming.local_io_is_over {
+                return Err(WaitError::Disconnected);
+            }
+            match deadline {
+                None => incoming = self.wait(incoming),
+                Some(deadline) => {
+                    let Some(remaining) = time_remaining_until(deadline) else {
+                        return Err(WaitError::TimedOut);
+                    };
+                    incoming = self.wait_for(incoming, remaining);
+                }
+            }
+        }
+    }
+
     /// Waits until there is a message to take, the peer is gone, the wait is interrupted, or the deadline passes.
-    pub(crate) fn wait_until_readable(&self, deadline: Option<MonotonicDeadline>) {
+    pub(crate) fn wait_until_readable(&self, deadline: Option<MonotonicTime>) {
         let mut incoming = self.lock();
         while incoming.messages.is_empty()
             && !self.peer_eof()
@@ -391,7 +420,7 @@ impl<Barrier> Inbox<Barrier> {
             match deadline {
                 None => incoming = self.wait(incoming),
                 Some(deadline) => {
-                    let Some(remaining) = deadline.remaining() else {
+                    let Some(remaining) = time_remaining_until(deadline) else {
                         break;
                     };
                     incoming = self.wait_for(incoming, remaining);

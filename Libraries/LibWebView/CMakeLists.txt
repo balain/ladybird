@@ -34,6 +34,24 @@ set(SOURCES
     CrashReportSubmission.cpp
     DownloadSegmentation.cpp
     DownloadStore.cpp
+    Extension.cpp
+    ExtensionActions.cpp
+    ExtensionBackgroundPage.cpp
+    ExtensionContentScripts.cpp
+    ExtensionCookies.cpp
+    ExtensionDownloads.cpp
+    ExtensionIdentity.cpp
+    ExtensionPlaces.cpp
+    ExtensionPopup.cpp
+    ExtensionPorts.cpp
+    ExtensionRegistry.cpp
+    ExtensionSidebar.cpp
+    ExtensionMenus.cpp
+    ExtensionNativeApplication.cpp
+    ExtensionTabs.cpp
+    ExtensionToolbarIcons.cpp
+    ExtensionWebNavigation.cpp
+    ExtensionWebRequests.cpp
     ExternalURLHandler.cpp
     FaviconStore.cpp
     FetchController.cpp
@@ -62,6 +80,7 @@ set(SOURCES
     NotificationManager.cpp
     NowPlayingInfo.cpp
     PageBackingStores.cpp
+    PageHost.cpp
     PageTranslation.cpp
     PartitionedRequestServerClient.cpp
     PictureInPictureManager.cpp
@@ -71,6 +90,7 @@ set(SOURCES
     PlatformFeatureDecisions.cpp
     Process.cpp
     ProcessManager.cpp
+    ProcessResponsiveness.cpp
     ProcessSnapshot.cpp
     SecurityKey.cpp
     TabDiscarder.cpp
@@ -85,6 +105,15 @@ set(SOURCES
     RequestServerManager.cpp
     RequestServerSiteBindings.cpp
     SearchEngine.cpp
+    ServiceWorkerCacheStorage.cpp
+    ServiceWorkerCacheStore.cpp
+    ServiceWorkerNavigationBody.cpp
+    ServiceWorkerNavigationPreload.cpp
+    ServiceWorkerRegistry.cpp
+    ServiceWorkerScriptFetch.cpp
+    ServiceWorkerStore.cpp
+    ServiceWorkerStoredFiles.cpp
+    ServiceWorkerStoredValues.cpp
     SessionHistory.cpp
     SessionHistoryTraversalQueue.cpp
     Settings.cpp
@@ -118,6 +147,7 @@ set(SOURCES
     WebUI/ApplicationWebUI.cpp
     WebUI/CertificateUI.cpp
     WebUI/CrashReportsUI.cpp
+    WebUI/ExtensionsUI.cpp
     WebUI/SupportUI.cpp
     WebUI/SettingsUI.cpp
     WebWorkerClient.cpp
@@ -144,21 +174,24 @@ endif()
 if (NOT WIN32)
     list(APPEND SOURCES TerminalInputParser.cpp TerminalWebView.cpp)
 else()
-    list(APPEND SOURCES CrashReportWindows.cpp HelperOutputRelay.cpp)
+    list(APPEND SOURCES CrashReportWindows.cpp HelperOutputRelay.cpp MediaSessionPlatformBackendWindows.cpp ZoneIdentifierWindows.cpp)
 endif()
 
 if (LINUX OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
-    # Web notifications reach the desktop's notification daemon over the session bus. On Linux, the passkeys of the
-    # browser reach the keyring of the user over it too, and a passkey ceremony with a phone reaches the Bluetooth
-    # daemon over the system bus.
+    # Web notifications reach the desktop's notification daemon over the session bus, and a sandboxed browser's
+    # positions and external URLs go through the desktop portals on it. On Linux, the passkeys of the browser reach the
+    # keyring of the user over it too, and a passkey ceremony with a phone reaches the Bluetooth daemon over the system
+    # bus.
     pkg_check_modules(DBUS REQUIRED IMPORTED_TARGET dbus-1)
-    list(APPEND SOURCES DBusEventLoopConnection.cpp NotificationBackendFreedesktop.cpp)
+    list(APPEND SOURCES DBusEventLoopConnection.cpp DesktopPortal.cpp GeolocationProviderPortal.cpp NotificationBackendFreedesktop.cpp)
 endif()
 
 set(GENERATED_SOURCES ${CURRENT_LIB_GENERATED})
 
 compile_ipc(UIProcessServer.ipc UIProcessServerEndpoint.h)
 compile_ipc(UIProcessClient.ipc UIProcessClientEndpoint.h)
+compile_ipc(../../Services/VideoDecoderServer/VideoDecoderServerControl.ipc ../../Services/VideoDecoderServer/VideoDecoderServerControlEndpoint.h)
+compile_ipc(../../Services/VideoDecoderServer/VideoDecoderServerControlClient.ipc ../../Services/VideoDecoderServer/VideoDecoderServerControlClientEndpoint.h)
 
 set(GENERATED_SOURCES
     ${GENERATED_SOURCES}
@@ -210,7 +243,7 @@ if (LADYBIRD_ENABLE_UPDATE_CHECK)
 endif()
 
 target_link_libraries(LibWebView PUBLIC LibCompositing LibFetch LibPlatformFeatures LibSandbox LibWebCommon)
-target_link_libraries(LibWebView PRIVATE LibCamera LibCore LibCrypto LibDatabase LibDevTools LibFileSystem LibGfx LibHTTP LibImageDecoderClient LibIPC LibRequests LibMedia LibMediaClient LibUnicode LibURL LibTextCodec LibThreading LibWakeLock)
+target_link_libraries(LibWebView PRIVATE LibAudio LibCamera LibCore LibCrypto LibDatabase LibDevTools LibFileSystem LibGfx LibHTTP LibImageDecoderClient LibIPC LibRequests LibMediaClient LibMediaCodecs LibUnicode LibURL LibTextCodec LibThreading LibWakeLock)
 
 import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebview_rust FEATURES allocator FFI_HEADER RustFFI.h)
 # The crate calls OpenSSL through libcrypto_rust, which leaves linking it to its users.
@@ -249,6 +282,10 @@ endif()
 
 if (LINUX OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
     target_link_libraries(LibWebView PRIVATE PkgConfig::DBUS)
+endif()
+
+if (WIN32)
+    target_link_libraries(LibWebView PRIVATE ntdll.dll runtimeobject)
 endif()
 
 # Third-party

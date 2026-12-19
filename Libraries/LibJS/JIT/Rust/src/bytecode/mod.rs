@@ -22,14 +22,6 @@ pub const EXCEPTION_REGISTER: u32 = 1;
 /// The reserved register holding the frame's `this` value.
 pub const THIS_VALUE_REGISTER: u32 = 2;
 
-/// The `yield_continuation` of a frame whose generator completes
-/// (`ExecutionContext::NO_YIELD_CONTINUATION`).
-pub const NO_YIELD_CONTINUATION: u32 = u32::MAX;
-
-/// The `kind` of a `CreateArguments` that creates a mapped arguments object
-/// (`ArgumentsKind::Mapped` in `Libraries/LibJS/ABI`).
-pub const MAPPED_ARGUMENTS: u8 = 0;
-
 /// The `kind` of a `PutByValue` or `PutById` of a plain assignment
 /// (`PutKind::Normal` in `Libraries/LibJS/ABI`).
 pub const PUT_KIND_NORMAL: u8 = 0;
@@ -186,19 +178,20 @@ pub(crate) mod test_support {
         build: impl Fn(&dyn Fn(usize) -> Label) -> Vec<Instruction<'static>>,
         handlers: &[(usize, usize, usize)],
     ) -> Program {
-        let mut offsets = Vec::new();
-        let mut offset = 0;
-        for instruction in build(&|_| Label(0)) {
-            offsets.push(offset);
-            offset += u32::try_from(instruction.encoded_size()).unwrap();
-        }
-        offsets.push(offset);
-
+        // Labels have a fixed width, so encoding with placeholder targets gives the final offsets.
         let mut bytes = Vec::new();
+        let mut offsets = vec![0];
+        for instruction in build(&|_| Label(0)) {
+            instruction.encode(&mut bytes);
+            offsets.push(u32::try_from(bytes.len()).unwrap());
+        }
+
+        let expected_length = bytes.len();
+        bytes.clear();
         for instruction in build(&|index| Label(offsets[index])) {
             instruction.encode(&mut bytes);
         }
-        assert_eq!(bytes.len(), offset as usize);
+        assert_eq!(bytes.len(), expected_length);
 
         let handlers = handlers
             .iter()

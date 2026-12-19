@@ -234,10 +234,12 @@ fn recompute(context: &PassContext<'_>, node: StyleNodeID) -> Option<Recomputed>
     }
     let mut scratch = Scratch::new(&reference);
     let facts = state.projection.facts(node)?;
-    scratch.enter_parent(&reference, state.projection.parent(node));
+    scratch
+        .ancestors
+        .enter_parent(&state.projection, state.projection.parent(node));
     scratch
         .matcher
-        .match_element(node, facts, &scratch.filter, &mut scratch.matches)
+        .match_element(node, facts, &scratch.ancestors.filter, &mut scratch.matches)
         .ok()?;
     scratch.apply_container_gates(&reference, node, false);
     if !scratch.cascade_element(&reference, node, state.backed_host_pseudo_element(node)) {
@@ -351,10 +353,10 @@ pub(super) mod tests {
         let mut scratch = Scratch::new(&context);
         let (last, first) = nodes.split_last().expect("there are elements to style");
         for &node in first {
-            scratch.style_element(&context, node, None, super::super::PARENT_CHANGED);
+            scratch.style_element(&context, None, node, None, super::super::PARENT_CHANGED);
         }
         poison(&mut scratch, &context);
-        scratch.style_element(&context, *last, None, super::super::PARENT_CHANGED);
+        scratch.style_element(&context, None, *last, None, super::super::PARENT_CHANGED);
         *scratch.cache_audit.take().expect("the scratch audits")
     }
 
@@ -366,8 +368,15 @@ pub(super) mod tests {
             // Seed a candidate the second item agrees with, holding the root's record.
             let state = context.state;
             let facts = state.projection.facts(nodes[2]).unwrap();
-            let key = super::super::super::sharing::key_of(state, context.index, context.records, nodes[2], facts)
-                .expect("the item can share");
+            let key = super::super::super::sharing::key_of(
+                state,
+                context.index,
+                &mut scratch.tested_names,
+                context.records,
+                nodes[2],
+                facts,
+            )
+            .expect("the item can share");
             let wrong = context.records.get_shared(nodes[0]).unwrap().clone();
             scratch.sharing = Default::default();
             scratch.sharing.insert(key, wrong, nodes[1], Default::default());

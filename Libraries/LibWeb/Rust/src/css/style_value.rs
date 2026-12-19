@@ -16,7 +16,7 @@ use crate::css::style_value_arc::StyleValueArc;
 use std::ffi::c_void;
 
 use crate::css::css_tokenizer::{ParserSource, ParserTokenKind, SourcePosition, TokenizerInput};
-use crate::css::parser::arbitrary_substitution::SubstitutionFunctionsPresence;
+use crate::css::parser::arbitrary_substitution::{SubstitutionFunctionsPresence, may_substitute_an_attribute_value};
 use crate::css::parser::component_value::{
     ComponentKind, ComponentSerializationMode, ComponentValue, ComponentValueList,
 };
@@ -466,6 +466,18 @@ impl RetainedStyleValueData {
         }
     }
 
+    pub const fn none_static() -> Self {
+        Self {
+            pointer: std::ptr::null(),
+        }
+    }
+
+    pub const fn from_static(allocation: &'static crate::css::style_value_arc::StyleValueAllocation) -> Self {
+        Self {
+            pointer: std::ptr::from_ref(allocation.data_ref()).cast(),
+        }
+    }
+
     pub(crate) fn from_owned(data: StyleValueData) -> Self {
         Self::from_arc(shared_style_value(data))
     }
@@ -555,6 +567,21 @@ impl Drop for RetainedStyleValueData {
     }
 }
 
+/// Compile-time layout matching [`RetainedStyleValueDataList`]: a `usize` count immediately
+/// followed by `N` retained style values.
+#[repr(C)]
+pub struct StaticRetainedStyleValueDataList<const N: usize> {
+    #[allow(dead_code, reason = "read through the pointer to the values, which it precedes")]
+    length: usize,
+    values: [RetainedStyleValueData; N],
+}
+
+impl<const N: usize> StaticRetainedStyleValueDataList<N> {
+    pub const fn new(values: [RetainedStyleValueData; N]) -> Self {
+        Self { length: N, values }
+    }
+}
+
 /// A retained, Rust-owned array of shared style value data references, held by one pointer to its
 /// first element, with the element count in the word before it (null when empty). A list fits in
 /// the value holding it beside a few small fields.
@@ -565,6 +592,27 @@ pub struct RetainedStyleValueDataList {
 
 impl RetainedStyleValueDataList {
     const HEADER: usize = size_of::<usize>();
+
+    pub const fn empty_static() -> Self {
+        Self {
+            pointer: std::ptr::null_mut(),
+        }
+    }
+
+    /// Creates a list backed by static data inside an immortal [`StyleValueAllocation`].
+    ///
+    /// # Safety
+    /// A non-empty returned list must never be dropped, as it would free `list` (e.g. it must live
+    /// inside a static that holds it for the lifetime of the process).
+    pub const unsafe fn from_static<const N: usize>(list: &'static StaticRetainedStyleValueDataList<N>) -> Self {
+        if N == 0 {
+            Self::empty_static()
+        } else {
+            Self {
+                pointer: std::ptr::from_ref(&list.values[0]).cast_mut(),
+            }
+        }
+    }
 
     fn layout(length: usize) -> std::alloc::Layout {
         const _: () = assert!(align_of::<RetainedStyleValueData>() <= size_of::<usize>());
@@ -707,6 +755,25 @@ macro_rules! retained_list {
     ($list:ident, $element:ty) => {
         #[allow(dead_code, reason = "not every list is both built and read on the Rust side")]
         impl $list {
+            /// Creates a list over static elements.
+            ///
+            /// # Safety
+            /// A non-empty returned list must never be dropped, as it would free `elements` (e.g.
+            /// it must live inside a static that holds it for the lifetime of the process).
+            pub const unsafe fn from_static(elements: &'static [$element]) -> Self {
+                if elements.is_empty() {
+                    Self {
+                        pointer: std::ptr::null_mut(),
+                        length: 0,
+                    }
+                } else {
+                    Self {
+                        pointer: elements.as_ptr().cast_mut(),
+                        length: elements.len(),
+                    }
+                }
+            }
+
             pub(crate) fn from_vec(elements: Vec<$element>) -> Self {
                 if elements.is_empty() {
                     return Self {
@@ -921,23 +988,17 @@ impl RetainedString {
     pub(crate) fn is_fragment(&self) -> bool {
         !self.is_empty() && self.units().code_unit_at(0) == u16::from(b'#')
     }
-
-    fn hash(&self, hasher: &mut impl std::hash::Hasher) {
-        let units = self.units();
-        for index in 0..units.len() {
-            hasher.write_u16(units.code_unit_at(index));
-        }
-    }
 }
 
 impl PartialEq for RetainedString {
     fn eq(&self, other: &Self) -> bool {
-        if self.storage == other.storage {
-            return true;
-        }
-        let left = self.units();
-        let right = other.units();
-        left.len() == right.len() && (0..left.len()).all(|index| left.code_unit_at(index) == right.code_unit_at(index))
+        self.storage == other.storage || self.units() == other.units()
+    }
+}
+
+impl std::hash::Hash for RetainedString {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.units().hash(state);
     }
 }
 
@@ -981,14 +1042,6 @@ pub struct RetainedRequestUrlModifier {
     string_value: CssString,
 }
 
-/// Host input records carry leaked AK string references, never Rust string handles.
-#[repr(C)]
-pub struct FfiRequestUrlModifier {
-    modifier_type: u8,
-    enum_value: u8,
-    string_value: usize,
-}
-
 impl RetainedRequestUrlModifier {
     pub(crate) fn from_enum(modifier_type: u8, enum_value: u8) -> Self {
         Self {
@@ -1026,23 +1079,6 @@ pub struct RetainedRequestUrlModifierList {
     length: usize,
 }
 
-impl RetainedRequestUrlModifierList {
-    /// Copies and releases each modifier's leaked host string reference.
-    unsafe fn from_raw(elements: *const FfiRequestUrlModifier, length: usize) -> Self {
-        let modifiers: Vec<RetainedRequestUrlModifier> = (0..length)
-            .map(|i| {
-                let element = unsafe { &*elements.add(i) };
-                RetainedRequestUrlModifier {
-                    modifier_type: element.modifier_type,
-                    enum_value: element.enum_value,
-                    string_value: unsafe { CssString::from_leaked_raw(element.string_value) },
-                }
-            })
-            .collect();
-        Self::from_vec(modifiers)
-    }
-}
-
 retained_list!(RetainedRequestUrlModifierList, RetainedRequestUrlModifier);
 
 /// A Rust-owned array of bytes, used for lists of C++ u8 enum values.
@@ -1059,9 +1095,9 @@ retained_list!(RetainedByteList, u8);
 #[repr(C)]
 #[derive(Clone, PartialEq)]
 pub struct RetainedCounterDefinition {
-    name: CssString,
-    is_reversed: bool,
-    value: RetainedStyleValueData,
+    pub name: CssString,
+    pub is_reversed: bool,
+    pub value: RetainedStyleValueData,
 }
 
 impl RetainedCounterDefinition {
@@ -1511,9 +1547,9 @@ retained_list!(RetainedShapePointList, RetainedShapePoint);
 #[repr(C)]
 #[derive(Clone, PartialEq)]
 pub struct RetainedNumericRangeByType {
-    value_type: u8,
-    min: f64,
-    max: f64,
+    pub value_type: u8,
+    pub min: f64,
+    pub max: f64,
 }
 
 impl RetainedNumericRangeByType {
@@ -1580,9 +1616,9 @@ impl PartialEq for RetainedGridTrackEntryList {
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
 pub struct ColorBase {
-    pub(crate) has_color_type: bool,
-    pub(crate) color_type: u8,
-    pub(crate) color_syntax: u8,
+    pub has_color_type: bool,
+    pub color_type: u8,
+    pub color_syntax: u8,
 }
 
 /// Fetch context carried by a computed url() image. This is not part of the CSS value's
@@ -1708,6 +1744,18 @@ unsafe impl<T: Send> Send for StyleValueBox<T> {}
 unsafe impl<T: Sync> Sync for StyleValueBox<T> {}
 
 impl<T> StyleValueBox<T> {
+    /// Creates a box pointing to static data inside an immortal [`StyleValueAllocation`].
+    ///
+    /// # Safety
+    /// The returned box must never be dropped, mutated or consumed by `into_inner`, as those free
+    /// or write `payload` (e.g. it must live inside a static that holds it for the lifetime of the
+    /// process). Cloning it makes an owned copy.
+    pub const unsafe fn from_static(payload: &'static T) -> Self {
+        Self {
+            pointer: std::ptr::NonNull::from_ref(payload),
+        }
+    }
+
     pub(crate) fn new(payload: T) -> Self {
         Self {
             pointer: std::ptr::NonNull::from(Box::leak(Box::new(payload))),
@@ -1818,19 +1866,19 @@ pub enum StyleValueData {
     Number { value: f64 },
     /// A CSS `<integer>`.
     Integer { value: i32 },
-    /// A CSS `<angle>`. The unit is the C++ `enum class AngleUnit : u8`, opaque to Rust.
+    /// A CSS `<angle>`. The unit is its index in the corresponding list in Units.json.
     Angle { unit: u8, value: f64 },
-    /// A CSS `<flex>`. The unit is the C++ `enum class FlexUnit : u8`, opaque to Rust.
+    /// A CSS `<flex>`. The unit is its index in the corresponding list in Units.json.
     Flex { unit: u8, value: f64 },
-    /// A CSS `<frequency>`. The unit is the C++ `enum class FrequencyUnit : u8`, opaque to Rust.
+    /// A CSS `<frequency>`. The unit is its index in the corresponding list in Units.json.
     Frequency { unit: u8, value: f64 },
-    /// A CSS `<length>`. The unit is the C++ `enum class LengthUnit : u8`, opaque to Rust.
+    /// A CSS `<length>`. The unit is its index in the corresponding list in Units.json.
     Length { unit: u8, value: f64 },
     /// A CSS `<percentage>`.
     Percentage { value: f64 },
-    /// A CSS `<resolution>`. The unit is the C++ `enum class ResolutionUnit : u8`, opaque to Rust.
+    /// A CSS `<resolution>`. The unit is its index in the corresponding list in Units.json.
     Resolution { unit: u8, value: f64 },
-    /// A CSS `<time>`. The unit is the C++ `enum class TimeUnit : u8`, opaque to Rust.
+    /// A CSS `<time>`. The unit is its index in the corresponding list in Units.json.
     Time { unit: u8, value: f64 },
     /// A basic shape. Kinds: inset (0), xywh (1) and rect (2) use five retained value slots;
     /// circle (3) and ellipse (4) use two; polygon (5) uses the fill rule and points; path (6)
@@ -2208,14 +2256,17 @@ pub struct CounterStylePayload {
 #[derive(Clone, PartialEq)]
 pub struct ColorFunctionPayload {
     pub color_base: ColorBase,
+    // NB: Beside the color base, so that both share the first word rather than each padding one of its own.
+    pub has_name: bool,
     pub channel_0: RetainedStyleValueData,
     pub channel_1: RetainedStyleValueData,
     pub channel_2: RetainedStyleValueData,
     pub alpha: RetainedStyleValueData,
-    pub has_name: bool,
     pub name: CssString,
     pub origin_color: RetainedStyleValueData,
 }
+
+const _: () = assert!(size_of::<ColorFunctionPayload>() == 56);
 
 /// What a [`StyleValueData::ColorMix`] holds, boxed so that a style value stays small.
 #[repr(C)]
@@ -2387,12 +2438,12 @@ pub struct ColorSchemePayload {
 }
 
 /// What an unresolved value's text holds, found once when the value is made from the components it
-/// tokenizes to: which substitution functions it uses (bits 0-5, in the order of
-/// `SubstitutionFunctionsPresence`'s fields), whether it is a lone CSS-wide keyword (bit 6), whether
-/// it calls a tree-counting function (bit 7), whether it references a custom property by name (bit
-/// 8), whether a reference names its property by anything but a plain identifier (bit 9), and
-/// whether the engine serialized the text from tokens, so that its comments only keep tokens apart
-/// (bit 10).
+/// tokenizes to: which substitution functions it uses (bits 0-7, in the order of
+/// `SubstitutionFunctionsPresence`'s fields), whether it is a lone CSS-wide keyword (bit 8), whether
+/// it calls a tree-counting function (bit 9), whether it references a custom property by name (bit
+/// 10), whether a reference names its property by anything but a plain identifier (bit 11), whether
+/// the engine serialized the text from tokens, so that its comments only keep tokens apart (bit 12),
+/// and whether an `attr()` may substitute what its attribute's value holds (bit 13).
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct UnresolvedFacts(u16);
@@ -2400,11 +2451,12 @@ pub struct UnresolvedFacts(u16);
 const _: () = assert!(size_of::<UnresolvedFacts>() == 2);
 
 impl UnresolvedFacts {
-    const LONE_CSS_WIDE_KEYWORD: u16 = 1 << 6;
-    const CALLS_TREE_COUNTING_FUNCTION: u16 = 1 << 7;
-    const NAMES_CUSTOM_PROPERTIES: u16 = 1 << 8;
-    const HIDES_A_REFERENCE: u16 = 1 << 9;
-    const SERIALIZED_BY_THE_ENGINE: u16 = 1 << 10;
+    const LONE_CSS_WIDE_KEYWORD: u16 = 1 << 8;
+    const CALLS_TREE_COUNTING_FUNCTION: u16 = 1 << 9;
+    const NAMES_CUSTOM_PROPERTIES: u16 = 1 << 10;
+    const HIDES_A_REFERENCE: u16 = 1 << 11;
+    const SERIALIZED_BY_THE_ENGINE: u16 = 1 << 12;
+    const SUBSTITUTES_AN_ATTRIBUTE_VALUE: u16 = 1 << 13;
 
     /// The facts of a value whose text tokenizes to `values` and uses the substitution functions
     /// `presence` says, beside those of the custom properties it references.
@@ -2413,8 +2465,10 @@ impl UnresolvedFacts {
             presence.attr,
             presence.dashed_function,
             presence.env,
+            presence.ident,
             presence.if_,
             presence.inherit,
+            presence.random_item,
             presence.var,
         ]
         .iter()
@@ -2426,6 +2480,9 @@ impl UnresolvedFacts {
         }
         if crate::css::parser::value_parser::contains_tree_counting_function(values) {
             bits |= Self::CALLS_TREE_COUNTING_FUNCTION;
+        }
+        if presence.attr && may_substitute_an_attribute_value(values) {
+            bits |= Self::SUBSTITUTES_AN_ATTRIBUTE_VALUE;
         }
         Self(bits)
     }
@@ -2448,10 +2505,17 @@ impl UnresolvedFacts {
             attr: bit(0),
             dashed_function: bit(1),
             env: bit(2),
-            if_: bit(3),
-            inherit: bit(4),
-            var: bit(5),
+            ident: bit(3),
+            if_: bit(4),
+            inherit: bit(5),
+            random_item: bit(6),
+            var: bit(7),
         }
+    }
+
+    /// Whether the text may use substitution functions that the value of an attribute holds.
+    pub(crate) fn may_substitute_an_attribute_value(self) -> bool {
+        self.0 & Self::SUBSTITUTES_AN_ATTRIBUTE_VALUE != 0
     }
 
     /// Whether the text is one CSS-wide keyword, beside whitespace.
@@ -2509,7 +2573,49 @@ pub struct UnresolvedPayload {
 
 const _: () = assert!(size_of::<UnresolvedPayload>() == 16);
 
+/// Compile-time layout matching [`UnresolvedPayload`] followed by `N` Latin-1 bytes,
+/// with no custom property references table.
+#[repr(C)]
+pub struct StaticUnresolvedLatin1<const N: usize> {
+    payload: UnresolvedPayload,
+    #[allow(dead_code, reason = "read through the payload, which the text follows")]
+    text: [u8; N],
+}
+
+impl<const N: usize> StaticUnresolvedLatin1<N> {
+    pub const fn new(
+        parsed_value: RetainedStyleValueData,
+        contains_attr_tainted_values: bool,
+        facts_bits: u16,
+        text: [u8; N],
+    ) -> Self {
+        assert!(N <= u32::MAX as usize);
+        assert!(
+            facts_bits & UnresolvedFacts::NAMES_CUSTOM_PROPERTIES == 0,
+            "a static unresolved value has no custom property references table"
+        );
+        Self {
+            payload: UnresolvedPayload {
+                parsed_value,
+                contains_attr_tainted_values,
+                units_are_latin1: true,
+                facts: UnresolvedFacts(facts_bits),
+                length: N as u32,
+            },
+            text,
+        }
+    }
+}
+
 impl UnresolvedPayload {
+    pub(crate) fn raw_facts_bits(&self) -> u16 {
+        self.facts.0
+    }
+
+    pub(crate) fn has_custom_property_references(&self) -> bool {
+        self.facts.names_custom_properties()
+    }
+
     /// The text the value was written as.
     pub(crate) fn source_text(&self) -> TokenizerInput<'_> {
         let length = self.length as usize;
@@ -2658,6 +2764,18 @@ struct UnresolvedTextShape {
 }
 
 impl UnresolvedBox {
+    /// Creates an `UnresolvedBox` pointing to static data inside an immortal [`StyleValueAllocation`].
+    ///
+    /// # Safety
+    /// The returned box must never be dropped or mutated, as those free or write `payload` (e.g.
+    /// it must live inside a static that holds it for the lifetime of the process). Cloning it
+    /// makes an owned copy.
+    pub const unsafe fn from_static<const N: usize>(payload: &'static StaticUnresolvedLatin1<N>) -> Self {
+        Self {
+            pointer: std::ptr::NonNull::from_ref(&payload.payload),
+        }
+    }
+
     /// The payload of a value written as `source_text`, which need not be well-formed UTF-16, and
     /// made of `components`, which uses the substitution functions `presence` says.
     pub(crate) fn new(
@@ -2808,16 +2926,7 @@ impl Clone for UnresolvedBox {
 
 impl PartialEq for UnresolvedBox {
     fn eq(&self, other: &Self) -> bool {
-        let same_text = match (self.source_text(), other.source_text()) {
-            (TokenizerInput::Latin1(first), TokenizerInput::Latin1(second)) => first == second,
-            (TokenizerInput::Utf16(first), TokenizerInput::Utf16(second)) => first == second,
-            // NB: Text up to U+00FF may be kept as bytes or as UTF-16, whichever it arrived as.
-            (TokenizerInput::Latin1(bytes), TokenizerInput::Utf16(units))
-            | (TokenizerInput::Utf16(units), TokenizerInput::Latin1(bytes)) => {
-                bytes.iter().copied().map(u16::from).eq(units.iter().copied())
-            }
-        };
-        same_text
+        self.source_text() == other.source_text()
             && self.facts == other.facts
             && self.contains_attr_tainted_values == other.contains_attr_tainted_values
             && self.parsed_value == other.parsed_value
@@ -3202,105 +3311,6 @@ pub(crate) fn is_none_keyword(value: &StyleValueData) -> bool {
 // Every value pays for the largest variant, so a variant that does not fit beside the tag in 16
 // bytes holds its payload in a box, and a length takes 16 bytes.
 const _: () = assert!(size_of::<StyleValueData>() <= 16);
-
-/// One entry in a computed font-family list. A generic family carries its Keyword code;
-/// a named family borrows the Rust string retained by the style value.
-#[repr(C)]
-pub struct FfiComputedFontFamilyEntry {
-    pub kind: u8,
-    pub keyword: u16,
-    pub string: *const CssString,
-}
-
-pub const COMPUTED_FONT_FAMILY_GENERIC: u8 = 0;
-pub const COMPUTED_FONT_FAMILY_CUSTOM_IDENT: u8 = 1;
-pub const COMPUTED_FONT_FAMILY_STRING: u8 = 2;
-
-/// Copies the entries of a computed font-family value without constructing C++ StyleValues.
-///
-/// # Safety
-/// When `output` is non-null, it must point at space for at least `capacity` entries.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_value_copy_computed_font_families(
-    value: &StyleValueData,
-    output: *mut FfiComputedFontFamilyEntry,
-    capacity: usize,
-) -> usize {
-    let StyleValueData::ValueList { values, .. } = value else {
-        unreachable!("computed font-family must be a value list");
-    };
-    if output.is_null() {
-        return values.as_slice().len();
-    }
-    assert!(capacity >= values.as_slice().len());
-    for (index, value) in values.as_slice().iter().enumerate() {
-        let entry = match value.data() {
-            StyleValueData::Keyword { keyword } => FfiComputedFontFamilyEntry {
-                kind: COMPUTED_FONT_FAMILY_GENERIC,
-                keyword: *keyword,
-                string: std::ptr::null(),
-            },
-            StyleValueData::CustomIdent { custom_ident } => FfiComputedFontFamilyEntry {
-                kind: COMPUTED_FONT_FAMILY_CUSTOM_IDENT,
-                keyword: 0,
-                string: custom_ident.as_ptr(),
-            },
-            StyleValueData::String { string, .. } => FfiComputedFontFamilyEntry {
-                kind: COMPUTED_FONT_FAMILY_STRING,
-                keyword: 0,
-                string: string.as_ptr(),
-            },
-            _ => unreachable!("computed font-family entry must be a generic or named family"),
-        };
-        unsafe { output.add(index).write(entry) };
-    }
-    values.as_slice().len()
-}
-
-/// Reads the primitive payload of a computed absolute length.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_computed_length_value(value: &StyleValueData) -> f64 {
-    match value {
-        StyleValueData::Length { value, .. } => *value,
-        _ => unreachable!("computed value must be a length"),
-    }
-}
-
-/// Reads the primitive payload of a computed number.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_computed_number(value: &StyleValueData) -> f64 {
-    match value {
-        StyleValueData::Number { value } => *value,
-        _ => unreachable!("computed value must be a number"),
-    }
-}
-
-/// Reads the primitive payload of a computed percentage.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_computed_percentage(value: &StyleValueData) -> f64 {
-    match value {
-        StyleValueData::Percentage { value } => *value,
-        _ => unreachable!("computed value must be a percentage"),
-    }
-}
-
-/// Reads a computed `font-size-adjust` that scales the size fonts are selected at: true, with the
-/// metric (a `font_size_adjust_metric` value) and the number, for one naming a number, and false
-/// for `none` and `from-font`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_computed_font_size_adjust_number(
-    value: &StyleValueData,
-    metric: &mut u8,
-    number: &mut f64,
-) -> bool {
-    let (kind, value_metric, value_number) = crate::css::style::engine_sample::font_size_adjust_of(Some(value));
-    if kind != crate::css::style::bridge::FontSizeAdjustKind::Number {
-        return false;
-    }
-    *metric = value_metric;
-    *number = value_number;
-    true
-}
 
 impl StyleValueData {
     pub(crate) fn basic_shape(&self) -> Option<&BasicShapeData> {
@@ -3937,19 +3947,16 @@ impl StyleValueData {
                     ..
                 } = unresolved_payload;
                 let source_text = unresolved_payload.source_text();
-                let presence_attr = &unresolved_payload.presence().attr;
-                let presence_dashed_function = &unresolved_payload.presence().dashed_function;
-                let presence_env = &unresolved_payload.presence().env;
-                let presence_if = &unresolved_payload.presence().if_;
-                let presence_inherit = &unresolved_payload.presence().inherit;
-                let presence_var = &unresolved_payload.presence().var;
-                hash_string_units(hasher, source_text);
-                write_bool(hasher, *presence_attr);
-                write_bool(hasher, *presence_dashed_function);
-                write_bool(hasher, *presence_env);
-                write_bool(hasher, *presence_if);
-                write_bool(hasher, *presence_inherit);
-                write_bool(hasher, *presence_var);
+                let presence = unresolved_payload.presence();
+                source_text.hash(hasher);
+                write_bool(hasher, presence.attr);
+                write_bool(hasher, presence.dashed_function);
+                write_bool(hasher, presence.env);
+                write_bool(hasher, presence.ident);
+                write_bool(hasher, presence.if_);
+                write_bool(hasher, presence.inherit);
+                write_bool(hasher, presence.random_item);
+                write_bool(hasher, presence.var);
                 write_bool(hasher, *contains_attr_tainted_values);
             }
             StyleValueData::Url(url_payload) => {
@@ -4078,11 +4085,6 @@ pub extern "C" fn rust_style_value_create_keyword(keyword: u16) -> *const StyleV
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_style_value_create_number(value: f64) -> *const StyleValueData {
     StyleValueArc::into_raw(shared_style_value(StyleValueData::Number { value }))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_create_angle(value: f64, unit: u8) -> *const StyleValueData {
-    StyleValueArc::into_raw(StyleValueArc::new(StyleValueData::Angle { value, unit }))
 }
 
 #[unsafe(no_mangle)]
@@ -4267,32 +4269,6 @@ pub unsafe extern "C" fn rust_style_value_create_color_function(
     ))))
 }
 
-/// Copies the borrowed native URL text and takes ownership of each modifier string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_value_create_image(
-    url: crate::css::ffi_support::FfiUtf16View,
-    url_type: u8,
-    url_modifiers: *const FfiRequestUrlModifier,
-    url_modifier_count: usize,
-    resource_base_url: crate::css::ffi_support::FfiUtf16View,
-    has_resource_base_url: bool,
-) -> *const StyleValueData {
-    StyleValueArc::into_raw(StyleValueArc::new(StyleValueData::Image(StyleValueBox::new(
-        ImagePayload {
-            url: RetainedString::from_units(url.units().expect("invalid URL text")),
-            url_type,
-            url_modifiers: unsafe { RetainedRequestUrlModifierList::from_raw(url_modifiers, url_modifier_count) },
-            resource_context: ImageResourceContext {
-                base_url: RetainedString::from_units(resource_base_url.units().expect("invalid base URL text")),
-                has_base_url: has_resource_base_url,
-                has_parent_style_sheet_origin_clean: false,
-                parent_style_sheet_origin_clean: false,
-                should_absolutize_url_for_computed_value: false,
-            },
-        },
-    ))))
-}
-
 pub(crate) unsafe fn release_style_value(value: *const StyleValueData) {
     if value.is_null() {
         return;
@@ -4381,6 +4357,62 @@ pub(crate) unsafe fn retain_style_value(value: *const StyleValueData) -> *const 
         unsafe { StyleValueArc::increment_strong_count(value) };
     }
     value
+}
+
+impl RetainedImageSetOption {
+    /// Whether the option has no type() or one of a supported image MIME type.
+    fn has_supported_type(&self) -> bool {
+        self.type_string().is_none_or(|type_string| {
+            crate::html::source_set::is_supported_image_type(ak::Utf16StringUnits::Utf16(type_string.units()))
+        })
+    }
+}
+
+/// The resolution of an image-set() option, in dots per CSS pixel.
+fn image_set_option_resolution(resolution: &StyleValueData) -> Option<f64> {
+    match resolution {
+        StyleValueData::Resolution { value, unit } => {
+            Some(value * crate::css::calc::RESOLUTION_UNIT_CANONICAL_RATIOS[*unit as usize])
+        }
+        StyleValueData::Calculated { .. } => match crate::css::calc::collapse_calculated_without_context(resolution)? {
+            StyleValueData::Resolution { value, .. } => Some(value),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The option of the image-set() `image_set` that a device with `device_pixels_per_css_pixel` device pixels per CSS
+/// pixel shows: of the options of a supported type, the one of the lowest resolution at least the device's, or else the
+/// one of the highest resolution. Answers the index of the option and its resolution in dots per CSS pixel.
+pub(crate) fn image_set_select_option(
+    image_set: &ImageSetPayload,
+    device_pixels_per_css_pixel: f64,
+) -> Option<(u32, f64)> {
+    let mut best_below: Option<(u32, f64)> = None;
+    let mut best_above: Option<(u32, f64)> = None;
+    for (option_index, option) in image_set.options.as_slice().iter().enumerate() {
+        if !option.has_supported_type() {
+            continue;
+        }
+        let Some(resolution) = image_set_option_resolution(option.resolution.data()) else {
+            continue;
+        };
+        // INTEROP: An option with a resolution of 0 would have an infinite natural size. Other engines never choose it,
+        //          so an image-set() of such options alone is an invalid image.
+        if resolution.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+            continue;
+        }
+        let option_index = u32::try_from(option_index).expect("an image-set() has fewer than 2^32 options");
+        if resolution >= device_pixels_per_css_pixel {
+            if best_above.is_none_or(|(_, best)| resolution < best) {
+                best_above = Some((option_index, resolution));
+            }
+        } else if best_below.is_none_or(|(_, best)| resolution > best) {
+            best_below = Some((option_index, resolution));
+        }
+    }
+    best_above.or(best_below)
 }
 
 #[unsafe(no_mangle)]
@@ -4478,35 +4510,6 @@ mod substitution_clone_tests {
     }
 }
 
-// Both spellings of one text hash alike: each is fed as the same chunks of UTF-16 code units.
-fn hash_string_units(hasher: &mut crate::css::style::fast_hash::FastHasher, units: TokenizerInput<'_>) {
-    use std::hash::Hasher;
-    const CHUNK: usize = 64;
-    fn write_chunk(hasher: &mut crate::css::style::fast_hash::FastHasher, chunk: &[u16]) {
-        let mut bytes = [0u8; CHUNK * 2];
-        for (unit, destination) in chunk.iter().zip(bytes.as_chunks_mut::<2>().0) {
-            *destination = unit.to_ne_bytes();
-        }
-        hasher.write(&bytes[..chunk.len() * 2]);
-    }
-    match units {
-        TokenizerInput::Latin1(units) => {
-            let mut widened = [0u16; CHUNK];
-            for chunk in units.chunks(CHUNK) {
-                for (unit, destination) in chunk.iter().zip(widened.iter_mut()) {
-                    *destination = u16::from(*unit);
-                }
-                write_chunk(hasher, &widened[..chunk.len()]);
-            }
-        }
-        TokenizerInput::Utf16(units) => {
-            for chunk in units.chunks(CHUNK) {
-                write_chunk(hasher, chunk);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod equality_tests {
     use super::*;
@@ -4531,13 +4534,13 @@ mod equality_tests {
 
     #[test]
     fn text_hashes_alike_in_either_spelling() {
-        use std::hash::Hasher;
+        use std::hash::{Hash, Hasher};
         let text = "a text longer than one chunk of the hasher, so that it takes more than one write";
         let utf16: Vec<u16> = text.encode_utf16().collect();
         let mut ascii_hasher = crate::css::style::fast_hash::fast_hasher();
-        hash_string_units(&mut ascii_hasher, TokenizerInput::Latin1(text.as_bytes()));
+        TokenizerInput::Latin1(text.as_bytes()).hash(&mut ascii_hasher);
         let mut utf16_hasher = crate::css::style::fast_hash::fast_hasher();
-        hash_string_units(&mut utf16_hasher, TokenizerInput::Utf16(&utf16));
+        TokenizerInput::Utf16(&utf16).hash(&mut utf16_hasher);
         assert_eq!(ascii_hasher.finish(), utf16_hasher.finish());
     }
 
@@ -4654,18 +4657,6 @@ pub(crate) fn value_depends_on_color_scheme(value: &StyleValueData) -> bool {
     }
 }
 
-/// Whether a retained specified value may read font metrics while computing.
-pub(crate) fn value_may_depend_on_font_metrics(value: &StyleValueData) -> bool {
-    !crate::css::style_compute::value_is_computationally_independent(value)
-        .expect("font dependency requested for an unsupported value")
-}
-
-pub(crate) fn style_value_dependency_flags(value: &StyleValueData) -> u8 {
-    u8::from(value_depends_on_current_color(value))
-        | (u8::from(value_depends_on_color_scheme(value)) << 1)
-        | (u8::from(value_may_depend_on_font_metrics(value)) << 2)
-}
-
 pub(crate) fn retained_value_depends_on_current_color(value: &RetainedStyleValueData) -> bool {
-    style_value_dependency_flags(value.data()) & 1 != 0
+    value_depends_on_current_color(value.data())
 }

@@ -23,10 +23,9 @@ pub(crate) mod callback;
 pub(crate) mod conversions;
 pub(crate) mod cpp_cell;
 pub(crate) mod cpp_steps;
-pub(crate) mod dom_event;
+pub(crate) mod custom_element_prototype;
 pub(crate) mod dom_event_target;
 pub(crate) mod dom_node;
-pub(crate) mod dom_range;
 pub(crate) mod environment_settings_object;
 #[cfg(web_idl_bindings)]
 pub(crate) mod event_handlers;
@@ -35,11 +34,14 @@ pub(crate) mod event_target;
 pub(crate) mod generated;
 pub(crate) mod global_object;
 pub(crate) mod interface;
+pub(crate) mod intrinsics;
 pub(crate) mod iterable;
 pub(crate) mod lent_string;
 pub(crate) mod location;
 pub(crate) mod maplike;
 pub(crate) mod new_global_object;
+pub(crate) mod pending_exception;
+pub(crate) mod platform_object;
 pub(crate) mod promise;
 pub(crate) mod realm_data;
 #[cfg(web_idl_bindings)]
@@ -47,16 +49,19 @@ pub(crate) mod reflection;
 pub(crate) mod services;
 pub(crate) mod setlike;
 pub(crate) mod structured_data;
-
-use core::ptr::NonNull;
+pub(crate) mod testing;
+pub(crate) mod world;
+pub(crate) mod world_boundary;
+pub(crate) mod world_realms;
+mod world_value;
+pub(crate) mod wrapper;
 
 use ak::Utf16String;
-use libjs_rust::api::{ErrorKind, Gc, Object, Realm, Throw, ThrowCompletionOr, Value, Vm};
+use libjs_rust::api::{ErrorKind, Gc, Realm, Throw, ThrowCompletionOr, Value, Vm};
+use libweb_rust::dom::bindings::OnMainThreadByContract;
 
-use crate::bindings::services::{
-    web_bindings_create_dom_exception, web_bindings_pop_element_queue_and_invoke_reactions,
-    web_bindings_push_element_queue,
-};
+use crate::bindings::world::BrandedCallContext;
+use crate::webidl::dom_exception;
 
 /// Runs the steps of a [CEReactions] construct, https://html.spec.whatwg.org/multipage/custom-elements.html#cereactions
 /// An exception of the steps is in the result, which the caller rethrows after the reactions ran.
@@ -65,28 +70,16 @@ use crate::bindings::services::{
     allow(dead_code, reason = "only the generated bindings use the function")
 )]
 pub(crate) fn with_custom_element_reactions<R>(original_steps: impl FnOnce() -> R) -> R {
-    // 1. Push a new element queue onto this object's relevant agent's custom element reactions stack.
     // SAFETY: The bindings run on the main thread.
-    let reactions_stack = unsafe { web_bindings_push_element_queue() };
+    let cx = unsafe { OnMainThreadByContract::new() };
 
-    // 2. Run the originally-specified steps for this construct, catching any exceptions. If the steps return a value,
-    //    let value be the returned value. If they throw an exception, let exception be the thrown exception.
-    let value_or_exception = original_steps();
-
-    // 3. Let queue be the result of popping from this object's relevant agent's custom element reactions stack.
-    // 4. Invoke custom element reactions in queue.
-    // SAFETY: The bindings run on the main thread, and the queue is the one this function pushed.
-    unsafe { web_bindings_pop_element_queue_and_invoke_reactions(reactions_stack) };
-
-    // 5. If an exception exception was thrown by the original steps, rethrow exception.
-    // 6. If a value value was returned from the original steps, return value.
-    value_or_exception
+    libweb_rust::dom::bindings::with_custom_element_reactions(cx, original_steps)
 }
 
 /// What the bindings pass the implementation of an interface: the VM, and the realm that the implementation creates
 /// its results in. For an attribute or an operation, that is the realm of the object it runs on; for a constructor,
 /// the current realm.
-pub(crate) struct CallContext<'vm> {
+pub(in crate::bindings) struct CallContext<'vm> {
     vm: &'vm Vm,
     realm: Gc<Realm>,
 }
@@ -142,28 +135,22 @@ impl Exception {
     /// https://webidl.spec.whatwg.org/#es-exceptions
     pub(crate) fn throw_in_current_realm(self, vm: &Vm) -> Throw {
         let realm = vm.current_realm().expect("a native function runs in a realm");
-        self.throw(&CallContext::new(vm, realm))
+        CallContext::new(vm, realm).with_brand(|cx| self.throw(cx))
     }
 
-    pub(crate) fn throw(self, cx: &CallContext) -> Throw {
+    /// The exception as a completion of the realm of the context. A value that script of another wrapper world threw is
+    /// converted for the world of the realm, as StoredValue::load() converts a value.
+    pub(crate) fn throw(self, cx: &BrandedCallContext<'_>) -> Throw {
         let vm = cx.vm();
         match self {
-            Self::Thrown(throw) => throw,
+            Self::Thrown(throw) => Throw::new(world::value_for_world_of_realm(vm, cx.realm(), throw.value())),
             Self::TypeError(message) => thrown(vm.throw_completion_with_utf16_message(ErrorKind::TypeError, message)),
             Self::RangeError(message) => thrown(vm.throw_completion_with_utf16_message(ErrorKind::RangeError, message)),
-            Self::Dom(name, message) => {
-                // SAFETY: The realm is live, and the name and the message are lent for the call.
-                let exception = unsafe {
-                    web_bindings_create_dom_exception(
-                        cx.realm().as_ptr().cast(),
-                        ak::Span::new(name.as_bytes()),
-                        message.raw_identity(),
-                    )
-                };
-                let exception = NonNull::new(exception.cast::<Object>()).expect("LibWeb returns the DOMException");
-                // SAFETY: LibWeb returns a live wrapper.
-                Throw::new(Value::from_object(unsafe { Gc::from_non_null(exception) }))
-            }
+            Self::Dom(name, message) => Throw::new(Value::from_object(dom_exception::create(
+                cx.realm(),
+                Utf16String::from_utf8(name),
+                message,
+            ))),
         }
     }
 }

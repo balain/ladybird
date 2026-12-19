@@ -17,7 +17,6 @@
 #include <AK/Utf16String.h>
 #include <AK/Utf16View.h>
 #include <LibCompositing/DisplayList/DisplayListResources.h>
-#include <LibCompositing/Scrolling/SmoothScrollAnimation.h>
 #include <LibCore/Forward.h>
 #include <LibCore/StatsLog.h>
 #include <LibGC/RootVector.h>
@@ -74,6 +73,30 @@ enum class ClockAnimations : u8;
 class PendingDocument;
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#navigable
+// What the scrolls of a navigable have to do, which the cell of them keeps current. Laid out as ScrollingWork in
+// Bindings/Rust/src/html/navigable_scrolling/mod.rs.
+struct ScrollingWork {
+    enum Flag : u16 {
+        RunsScrollsForRenderingUpdate = 1 << 0,
+        AdoptsEveryUpdate = 1 << 1,
+        SnapsGesturesAfterLayout = 1 << 2,
+        HasUnsentScrollRequests = 1 << 3,
+        HasUserScrollGesture = 1 << 4,
+        HasUserScrollInFlight = 1 << 5,
+        HasWheelUserScrollGestureHold = 1 << 6,
+        HasHeldScrollKey = 1 << 7,
+        HasAutoScroll = 1 << 8,
+        HasMiddleButtonScroll = 1 << 9,
+        MiddleButtonScrollLeftDeadZone = 1 << 10,
+    };
+    u16 flags;
+    u32 held_scroll_key;
+    u64 compositor_user_input_scroll_count;
+    bool has_wheel_latched_scroller;
+    Web::AsyncScrollNodeStableID wheel_latched_scroller;
+    CSSPixelPoint middle_button_scroll_origin;
+};
+
 class WEB_API LocalNavigable : public Navigable {
     GC_CELL(LocalNavigable, Navigable);
     GC_DECLARE_ALLOCATOR(LocalNavigable);
@@ -201,6 +224,8 @@ public:
     // The navigation keeps delaying load events while it is the ongoing navigation.
     void navigation_params_creation_started(Utf16String const& navigation_id);
     void adopt_navigation_started_in_ui_process(Utf16String navigation_id);
+    void adopt_navigation_held_in_ui_process(Utf16String navigation_id);
+    bool is_superseded_by_newer_navigation(Utf16String const& navigation_id) const;
     void navigate_to_a_javascript_url_from_ui_process(URL::URL const&, HistoryHandlingBehavior, URL::Origin const& initiator_origin, NavigationSourceSnapshot const&, UserNavigationInvolvement, ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id);
     void navigate_to_a_fragment(URL::URL const&, HistoryHandlingBehavior, UserNavigationInvolvement, GC::Ptr<DOM::Element> source_element, Optional<StorageSerializationRecord> navigation_api_state, Utf16String navigation_id, GC::Ptr<NavigationAPIMethodTracker> api_method_tracker, Optional<URL::Origin> initiator_origin);
     void deliver_posted_message_from_another_process(MessageDescriptor);
@@ -253,31 +278,43 @@ public:
     // viewport's coordinates, as its embedder last reported. None of it until then.
     Optional<CSSPixelRect> viewport_intersection() const;
     void set_viewport_intersection(CSSPixelRect);
-    bool store_scroll_offset(Web::AsyncScrollNodeStableID, CSSPixelPoint, Painting::CompositorScrollRequest);
-    bool zoom_visual_viewport(CSSPixelPoint position, double scale_delta);
-    u64 compositor_user_input_scroll_count() const { return m_compositor_context_user_input_scroll_count; }
-    void adopt_pending_async_scroll_offsets(Compositing::AsyncScrollUpdateFreshness = Compositing::AsyncScrollUpdateFreshness::Pushed);
-    void adopt_started_user_scroll(DOM::Document&, Compositing::StartedUserScroll const&);
-    void process_main_thread_smooth_scrolls();
-    void wait_for_async_scroll_operation(Compositing::AsyncScrollOperationID, GC::Ref<WebIDL::Promise>);
-    // The input that started the operation is still being handled, and whoever handed it in waits for the operation
-    // once it is. An operation that ends before then is remembered until the wait begins.
-    void expect_wait_for_async_scroll_operation(Compositing::AsyncScrollOperationID);
-    void forget_expected_wait_for_async_scroll_operation(Compositing::AsyncScrollOperationID);
-    void wait_for_wheel_scrolls(Vector<GC::Ref<WebIDL::Promise>>&);
-    // Answers whether a scroll of the user's is still moving, which updates the hover once it stops.
-    bool leave_hover_update_to_end_of_user_scroll();
     void clamp_viewport_scroll_offset();
+    // The viewport's part of storing a scroll offset of it, which answers whether the offset moved the viewport.
+    bool store_viewport_scroll_offset(DOM::Document&, CSSPixelPoint);
+    void decode_images_of_shown_documents_at_sizes_drawn();
+    bool store_scroll_offset(Web::AsyncScrollNodeStableID, CSSPixelPoint, Painting::CompositorScrollRequest);
+    // The scrolls of the boxes of this navigable, a cell of Bindings/Rust/src/html/navigable_scrolling.
+    GC::ForeignCell& scrolling();
+    bool has_scrolling_work(ScrollingWork::Flag flag) const { return m_scrolling_work && (m_scrolling_work->flags & flag); }
+    bool holds_scroll_key(u32 key) const { return has_scrolling_work(ScrollingWork::HasHeldScrollKey) && m_scrolling_work->held_scroll_key == key; }
+    void release_held_scroll_key();
+    Optional<CSSPixelPoint> middle_button_scroll_origin() const
+    {
+        if (!has_scrolling_work(ScrollingWork::HasMiddleButtonScroll))
+            return {};
+        return m_scrolling_work->middle_button_scroll_origin;
+    }
+    u64 compositor_user_input_scroll_count() const { return m_scrolling_work ? m_scrolling_work->compositor_user_input_scroll_count : 0; }
+    Optional<Web::AsyncScrollNodeStableID> wheel_latched_scroller() const
+    {
+        if (!m_scrolling_work || !m_scrolling_work->has_wheel_latched_scroller)
+            return {};
+        return m_scrolling_work->wheel_latched_scroller;
+    }
+    void adopt_pending_async_scroll_offsets(Compositing::AsyncScrollUpdateFreshness = Compositing::AsyncScrollUpdateFreshness::Pushed);
+    void run_scrolls_for_rendering_update();
+    void note_wheel_event(bool notes_phase, Web::ScrollGesturePhase, Compositing::SnapSelectionStrategy::Type intent);
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity
     [[nodiscard]] bool has_a_rendering_opportunity() const;
 
     Utf16String selected_text() const;
     Utf16String selected_html_for_clipboard() const;
-    Utf16String cut_selected_text() const;
+    void copy_selection();
+    void cut_selection();
     void select_all();
     void paste(Utf16View);
-    void paste_from_clipboard(Vector<Clipboard::SystemClipboardItem> const&);
+    void paste_from_clipboard(Vector<Clipboard::SystemClipboardItem>);
     void undo();
     void redo();
     void set_marked_text_from_input_method(Utf16View text);
@@ -323,9 +360,10 @@ public:
     bool take_recording_in_flight_in(TakeIn);
     bool has_recording_in_flight() const { return m_recording_in_flight; }
 
-    // Paints into the target, which must be a shareable bitmap, then calls the callback. The target's top left corner is
-    // at origin, in device pixels from the viewport's.
-    void render_screenshot(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig, Function<void(Compositor::ScreenshotResult)>&& callback, Gfx::IntPoint origin = {});
+    // Paints the frame of the screenshot the Browser asked for, which is of the area of the given size whose top left
+    // corner is at origin, in device pixels from the viewport's. Calls the callback once the frame has been named to the
+    // compositor, or once it won't be, which the Browser is told of.
+    void render_screenshot(Compositing::ScreenshotRequestId, Gfx::IntSize, PaintConfig, Function<void(Compositor::ScreenshotResult)>&& callback, Gfx::IntPoint origin = {});
 
     // Tells the clock lanes of the active document whether a task begins or the event loop goes idle: a task that begins
     // lets them sample the animations they held, at once. Answers whether the navigable still has lanes to tell.
@@ -352,7 +390,12 @@ public:
             record_rendering_invalidation();
     }
     bool needs_to_record_display_list() const { return m_needs_to_record_display_list; }
-    void set_needs_to_record_display_list() { m_needs_to_record_display_list = true; }
+    void set_needs_to_record_display_list()
+    {
+        m_needs_to_record_display_list = true;
+        invalidate_cached_background_darkness();
+    }
+    void invalidate_cached_background_darkness() { m_cached_document_is_already_dark = {}; }
     void repaint_after_compositor_process_reconnect();
 
     [[nodiscard]] bool has_inclusive_ancestor_with_visibility_hidden() const;
@@ -368,6 +411,9 @@ public:
         return *m_compositor_context;
     }
     bool has_compositor_context() const { return m_compositor_context; }
+    // The scale the compositor rasters the navigable at where another navigable draws it, once it reported one.
+    Optional<double> raster_scale_of_embedding() const { return m_raster_scale_of_embedding; }
+    void adopt_compositor_raster_scale_of_embedding(double raster_scale);
     // The context, for the page to retire when the navigable stops hosting the tab's document.
     OwnPtr<Compositor::CompositorContextHandle> take_compositor_context();
 
@@ -388,53 +434,12 @@ public:
     template<typename T>
     bool fast_is() const = delete;
 
-    enum class ScrollTrigger {
-        Programmatic,
-        UserInput,
-        // The scroll to the snap position a user's gesture ends at, which goes on with the gesture as the user's own.
-        GestureEndSnap,
-    };
-
-    // Whether the snap position a gesture ends at is selected as each of its scrolls runs, or once from the offsets
-    // the whole gesture traveled between.
-    enum class SnapPositionSelection {
-        AtGestureEnd,
-        PerScroll,
-    };
-
-    bool scroll_scrolling_box_by_delta(Layout::Node&, CSSPixelPoint delta, Painting::ScrollKind, Compositing::ScrollAnimationKind = Compositing::ScrollAnimationKind::SmoothScroll);
-    bool continued_scroll_step_moves(Layout::Node&, CSSPixelPoint delta, Compositing::ScrollAnimationKind);
-    bool scroll_viewport_by_delta(CSSPixelPoint delta, Bindings::ScrollBehavior, Painting::ScrollKind, Compositing::ScrollAnimationKind = Compositing::ScrollAnimationKind::SmoothScroll);
-    GC::Ref<WebIDL::Promise> perform_a_scroll_of_the_viewport(CSSPixelPoint position, Bindings::ScrollBehavior = Bindings::ScrollBehavior::Auto, ScrollTrigger = ScrollTrigger::Programmatic, Optional<CSSPixelPoint> relative_displacement = {}, Painting::ScrollKind = Painting::ScrollKind::Absolute, Compositing::ScrollAnimationKind = Compositing::ScrollAnimationKind::SmoothScroll);
-    GC::Ref<WebIDL::Promise> perform_a_scroll_of_an_element(DOM::Element&, CSSPixelPoint position, Bindings::ScrollBehavior, Optional<CSSPixelPoint> relative_displacement = {});
-    bool perform_a_snapped_relative_user_scroll(Layout::Node&, CSSPixelPoint delta, Compositing::SnapSelectionStrategy::Type, Painting::ScrollKind = Painting::ScrollKind::Relative);
-    bool perform_a_scroll_step_for_key_input(Layout::Node&, CSSPixelPoint delta, Compositing::SnapSelectionStrategy::Type);
     void re_snap_scroll_containers_after_layout_change(Layout::BegunRead const& read);
-    void abort_in_flight_smooth_scrolls(Web::AsyncScrollNodeStableID);
-    void abort_in_flight_smooth_scrolls_taken_over_by_user_input(Web::AsyncScrollNodeStableID, CSSPixelPoint scroll_offset_at_gesture_start);
-    // Whether the user input a box's gesture is noted for has moved the box already, or only started a scroll of it.
-    enum class UserScrollMovedBox {
-        No,
-        Yes,
-    };
-    void note_user_scroll_gesture_of(Web::AsyncScrollNodeStableID, Optional<CSSPixelPoint> scroll_offset_at_gesture_start, UserScrollMovedBox, SnapPositionSelection = SnapPositionSelection::AtGestureEnd);
-    void note_user_scroll_input_intent(Compositing::SnapSelectionStrategy::Type);
     // The element whose scrollbar the compositor drags, or the element generating the pseudo-element whose scrollbar
     // it drags, as long as the box the compositor scrolls is still there.
     DOM::Element* element_whose_scrollbar_is_dragged_by_compositor(Layout::BegunRead const& read, Web::ScrollbarDraggedByCompositor const&);
     // Returns false if the scroller is not in this navigable's active document.
     bool set_overlay_scrollbar_hidden(Web::AsyncScrollNodeStableID, bool vertical, bool hidden);
-    void note_user_scroll_gesture_phase(Web::ScrollGesturePhase);
-    // A gesture that lasts until its fingers lift is held until their lift arrives, not until its events pause.
-    void did_handle_wheel_event(bool gesture_lasts_until_fingers_lift);
-    void extend_user_scroll_gesture_of(Web::AsyncScrollNodeStableID);
-    void extend_wheel_user_scroll_gesture();
-    void snap_user_scroll_gestures_that_awaited_layout();
-    void end_scroll_sequences_that_completed_since_the_last_frame();
-    // The boxes that user input scrolls on this thread while the returned change is alive are held by the hold.
-    [[nodiscard]] TemporaryChange<UserScrollGestureHold*> hold_boxes_user_input_scrolls_with(UserScrollGestureHold&);
-    void begin_user_scroll_gesture_hold(Badge<UserScrollGestureHold>, Web::AsyncScrollNodeStableID);
-    void end_user_scroll_gesture_hold(Badge<UserScrollGestureHold>, Web::AsyncScrollNodeStableID);
     void reset_zoom();
 
 protected:
@@ -452,8 +457,20 @@ protected:
     Variant<Empty, Traversal, Utf16String> m_ongoing_navigation;
 
 private:
-    void render_screenshot_once(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig, Gfx::IntPoint origin, Function<void(Compositor::ScreenshotResult)>&& callback);
-    void render_screenshot_of_painted_subtree(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig, Gfx::IntPoint origin, Function<void(Compositor::ScreenshotResult)>&& callback);
+    // The hooks of the scrolls in Rust store scroll offsets and ask for repaints as the navigable does.
+    friend struct NavigableScrollingHooks;
+    static Badge<LocalNavigable> scrolling_hooks_badge() { return {}; }
+
+    struct ScreenshotFrame {
+        Compositing::ScreenshotRequestId request_id;
+        Gfx::IntSize size;
+        PaintConfig paint_config;
+        Gfx::IntPoint origin;
+    };
+    void render_screenshot_frame(ScreenshotFrame, Function<void(Compositor::ScreenshotResult)>);
+    void commit_screenshot_frame(ScreenshotFrame const&, Function<void(Compositor::ScreenshotResult)>);
+    void render_screenshot_frame_once_compositor_reconnects(ScreenshotFrame const&, Function<void(Compositor::ScreenshotResult)>);
+    static void fail_screenshot_frame(Page&, Compositing::ScreenshotRequestId, Function<void(Compositor::ScreenshotResult)>);
     void record_rendering_invalidation();
 
     // A rendering update's recording that flies beside the event loop, with what its frame is finished with.
@@ -464,7 +481,7 @@ private:
     Compositor::SealedPresentation seal_presentation(Layout::BegunRead const&, DOM::Document&, PaintConfig const&, bool records_display_list);
     void finish_recording_in_flight(RecordingInFlight&, Layout::RustFFI::FfiRecordingLanding, bool presented_other_scroll_offsets);
 
-    Optional<CSSPixelPoint> to_local_root_viewport_position(CSSPixelPoint);
+    Optional<CSSPixelRect> to_local_root_viewport_rect(CSSPixelRect);
 
     // A navigation the UI process is to continue: it checks unloading, then creates the navigation params.
     struct NavigationParkedForPopulation {
@@ -476,113 +493,12 @@ private:
     void park_navigation_for_population(Utf16String navigation_id);
     void clear_parked_navigations();
     Optional<NavigationParkedForPopulation> take_navigation_parked_for_population(Utf16String const& navigation_id);
-    void navigate_to_a_javascript_url(NonnullRefPtr<Fetch::Infrastructure::Request>, HistoryHandlingBehavior, URL::Origin const& initiator_origin, UserNavigationInvolvement, ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, InitialInsertion, Utf16String navigation_id);
+    void navigate_to_a_javascript_url(NonnullRefPtr<Fetch::Infrastructure::Request>, SourceSnapshotParams const&, HistoryHandlingBehavior, URL::Origin const& initiator_origin, UserNavigationInvolvement, ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, InitialInsertion, Utf16String navigation_id);
 
     void reset_cursor_blink_cycle();
 
-    void did_store_scroll_offset(Web::AsyncScrollNodeStableID, Painting::CompositorScrollRequest);
     void clear_parent_compositor_context();
     void destroy_compositor_context();
-
-    // A request toward the position a scroll is already headed for joins that scroll rather than restarting it, so one
-    // scroll can owe more than one promise.
-    using ScrollPromises = Vector<GC::Ref<WebIDL::Promise>, 1>;
-
-    void resolve_async_scroll_operation(Compositing::AsyncScrollOperationID);
-    void resolve_all_pending_async_scroll_operations();
-    void resolve_pending_smooth_scrolls(Web::AsyncScrollNodeStableID);
-    // Whether a programmatic scroll still needs a snap position selected for its destination, or was given a
-    // destination that snap position selection already produced.
-    enum class DestinationSnapping {
-        SelectSnapPosition,
-        DestinationIsSnapPosition,
-    };
-    // Who asks the compositor for the instant part of a scroll: the scroll itself, or a caller that asks for several
-    // scrolls as one.
-    enum class InstantScrollRequester {
-        ThisScroll,
-        Caller,
-    };
-    struct ScrollOfScrollingBox {
-        CSSPixelPoint position;
-        Bindings::ScrollBehavior behavior;
-        ScrollTrigger trigger;
-        GC::Ptr<DOM::Element> associated_element {};
-        Optional<CSSPixelPoint> relative_displacement {};
-        DestinationSnapping destination_snapping { DestinationSnapping::SelectSnapPosition };
-        Compositing::ScrollAnimationKind animation_kind { Compositing::ScrollAnimationKind::SmoothScroll };
-        Painting::ScrollKind scroll_kind { Painting::ScrollKind::Absolute };
-        InstantScrollRequester instant_scroll_requester { InstantScrollRequester::ThisScroll };
-    };
-    struct PerformedScroll {
-        GC::Ref<WebIDL::Promise> promise;
-        // Whether the scroll went to a snap position, which a scroll by a distance then goes to as an offset.
-        bool destination_is_a_snap_position { false };
-    };
-    PerformedScroll perform_a_scroll_of_a_scrolling_box(Web::AsyncScrollNodeStableID, ScrollOfScrollingBox const&);
-    PerformedScroll perform_a_scroll_of_the_layout_viewport(CSSPixelPoint delta, Bindings::ScrollBehavior, ScrollTrigger, Optional<CSSPixelPoint> relative_displacement, Painting::ScrollKind, Compositing::ScrollAnimationKind, InstantScrollRequester);
-    bool adopt_compositor_visual_viewport_scale(Optional<float> scale);
-    Gfx::FloatPoint device_scroll_offset(CSSPixelPoint) const;
-    GC::Ptr<WebIDL::Promise> continue_in_flight_user_smooth_scroll(Web::AsyncScrollNodeStableID, CSSPixelPoint position, Optional<CSSPixelPoint> relative_displacement, Compositing::ScrollAnimationKind);
-    Optional<CSSPixelPoint> scroll_offset_for(Web::AsyncScrollNodeStableID) const;
-    bool store_scroll_offset_in_scroll_range(Web::AsyncScrollNodeStableID, CSSPixelPoint, Painting::CompositorScrollRequest);
-    void resolve_promises_of_finished_scroll(ReadonlySpan<GC::Ref<WebIDL::Promise>>);
-    ScrollPromises* promises_of_smooth_scroll_in_flight_toward(Web::AsyncScrollNodeStableID, CSSPixelPoint position, ScrollTrigger, Compositing::ScrollAnimationKind);
-    // The scroll a new input to a scrolling box would interact with; a scroll driven by user input is reported over
-    // any programmatic scroll also in flight.
-    struct InFlightScroll {
-        ScrollTrigger trigger { ScrollTrigger::Programmatic };
-        Optional<CSSPixelPoint> destination_scroll_offset;
-        Compositing::ScrollAnimationKind animation_kind { Compositing::ScrollAnimationKind::SmoothScroll };
-    };
-    Optional<InFlightScroll> in_flight_scroll_for(Optional<Web::AsyncScrollNodeStableID> const&) const;
-    Optional<CSSPixelPoint> in_flight_user_scroll_destination(Web::AsyncScrollNodeStableID, Compositing::ScrollAnimationKind) const;
-    // The part user input plays in a scroll sequence, which the box snaps at the end of.
-    struct UserScrollGesture {
-        Optional<CSSPixelPoint> scroll_offset_at_gesture_start;
-        Optional<CSSPixelPoint> unsnapped_scroll_destination;
-        Compositing::SnapSelectionStrategy::Type intent { Compositing::SnapSelectionStrategy::Type::EndPosition };
-        bool travels_under_momentum { false };
-        SnapPositionSelection snap_position_selection { SnapPositionSelection::AtGestureEnd };
-        // A programmatic scroll of the box decides where the box comes to rest instead.
-        bool snaps_at_its_end { true };
-        bool awaits_layout_for_snapping { false };
-        bool waited_for_layout_for_snapping { false };
-        // The input goes on until then, unless the release of a hold on the box ends it first.
-        Optional<MonotonicTime> input_deadline;
-    };
-    // https://drafts.csswg.org/cssom-view-1/#scroll-completed
-    // Scroll is completed when the scroll position has no more pending updates or translations and the user has
-    // completed their gesture.
-    // NB: The scrolls of a box run from the first of them until none is left in progress, and the box's scrollend
-    //     event is fired once at the end, if any of them moved it.
-    struct ScrollSequence {
-        GC::Ref<DOM::EventTarget> target;
-        Web::AsyncScrollNodeStableID stable_node_id;
-        bool moved { false };
-        // Which of the boxes' moves was the last of this one, which the sequences end in the order of.
-        u64 last_moved_ordinal { 0 };
-        Optional<UserScrollGesture> user_gesture;
-    };
-    ScrollSequence* scroll_sequence_for(Web::AsyncScrollNodeStableID);
-    ScrollSequence* begin_scroll_sequence(Web::AsyncScrollNodeStableID);
-    void note_scroll_sequence_moved(Web::AsyncScrollNodeStableID);
-    void mark_scroll_sequence_moved(ScrollSequence&);
-    UserScrollGesture* user_scroll_gesture_for(Web::AsyncScrollNodeStableID);
-    // Whether the user scrolls a box of this navigable: a gesture of theirs goes on.
-    bool has_user_scroll_gesture() const;
-    bool has_scroll_in_progress(ScrollSequence const&, MonotonicTime now) const;
-    void note_scroll_sequences_may_have_completed();
-    void end_completed_scroll_sequences();
-    bool snap_at_end_of_user_scroll_gesture(ScrollSequence&, Layout::BegunRead const&, bool can_snap);
-    void schedule_end_of_user_scroll_gesture_input();
-    void abandon_snapping_of_user_scroll_gesture(Web::AsyncScrollNodeStableID);
-    void note_user_scroll_gesture_input_ended(Web::AsyncScrollNodeStableID);
-    void release_wheel_user_scroll_gesture_hold();
-    void cancel_scroll_sequences();
-    void schedule_hover_update_after_async_scroll();
-    void update_hover_after_async_scroll_stops();
-    void cancel_hover_update_after_async_scroll();
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#nav-current-history-entry
     RefPtr<SessionHistoryEntry> m_current_session_history_entry;
@@ -600,7 +516,7 @@ private:
     void replace_input_method_marked_text(Utf16View text);
     bool apply_input_method_commit_replacement(Utf16View text, i32 replacement_start, i32 replacement_length);
     bool dispatch_composition_event(Utf16FlyString const& event_name, Utf16View data);
-    bool dispatch_input_method_replacement_events(DOM::Document&, InputEventsTarget const* target, Utf16View text);
+    bool dispatch_input_method_replacement_events(DOM::Document&, DOM::Node const* target, Utf16View text);
     void end_input_method_composition(Optional<Utf16View> final_text);
     void forget_input_method_composition_session();
     GC::Ptr<DOM::Node> m_input_method_composition_node;
@@ -660,6 +576,7 @@ private:
 
     bool m_should_show_line_box_borders { false };
     bool m_force_dark_enabled { false };
+    mutable Optional<bool> m_cached_document_is_already_dark;
     bool m_force_dark_default { false };
     HashMap<String, bool> m_force_dark_per_host;
     i32 m_force_dark_foreground_threshold { default_force_dark_foreground_threshold };
@@ -670,115 +587,62 @@ private:
     NonnullOwnPtr<Compositor::NavigablePresenter> m_presenter { make<Compositor::NavigablePresenter>() };
     u64 m_committed_generation { 0 };
     OwnPtr<Compositor::CompositorContextHandle> m_compositor_context;
-    RefPtr<Core::Timer> m_async_scroll_hover_update_timer;
-    Vector<ScrollSequence> m_scroll_sequences;
-    u64 m_last_scroll_move_ordinal { 0 };
-    RefPtr<Core::Timer> m_user_scroll_gesture_input_timer;
-    OwnPtr<UserScrollGestureHold> m_compositor_user_scroll_gesture_hold;
-    OwnPtr<UserScrollGestureHold> m_wheel_user_scroll_gesture_hold;
-    RefPtr<Core::Timer> m_wheel_user_scroll_gesture_hold_expiry_timer;
-    HashMap<Web::AsyncScrollNodeStableID, size_t> m_user_scroll_gesture_hold_counts;
-    UserScrollGestureHold* m_user_scroll_gesture_hold_of_current_input { nullptr };
-    Optional<Web::AsyncScrollNodeStableID> m_compositor_wheel_latched_scroller;
-    bool m_scroll_sequences_may_have_completed { false };
-    Compositing::SnapSelectionStrategy::Type m_user_scroll_input_intent { Compositing::SnapSelectionStrategy::Type::EndPosition };
-    bool m_user_scroll_gesture_travels_under_momentum { false };
+    Optional<double> m_raster_scale_of_embedding;
+    GC::Ptr<GC::ForeignCell> m_scrolling;
+    ScrollingWork const* m_scrolling_work { nullptr };
     bool m_is_re_snapping_scroll_containers { false };
-
-    struct PendingAsyncScrollOperation {
-        Compositing::AsyncScrollOperationID operation_id { 0 };
-        ScrollPromises promises;
-        Optional<Web::AsyncScrollNodeStableID> stable_node_id;
-        Optional<CSSPixelPoint> destination_scroll_offset;
-        ScrollTrigger trigger { ScrollTrigger::Programmatic };
-        Compositing::ScrollAnimationKind animation_kind { Compositing::ScrollAnimationKind::SmoothScroll };
-    };
-    Vector<PendingAsyncScrollOperation> m_pending_async_scroll_operations;
-    // The operations whose wait is expected to begin, and whether each has ended already.
-    HashMap<Compositing::AsyncScrollOperationID, bool> m_async_scroll_operations_with_expected_wait;
-    // A script's instant scroll, which ends once the compositor answers its request with where the box went.
-    struct InstantScrollAwaitingAnswer {
-        Web::AsyncScrollNodeStableID stable_node_id;
-        u64 request_id { 0 };
-        GC::Ref<WebIDL::Promise> promise;
-    };
-    Vector<InstantScrollAwaitingAnswer> m_instant_scrolls_awaiting_answers;
-    void finish_instant_scrolls_answered_by(Compositing::AppliedScrollRequest const&);
-    // The registry entry of an operation, whether the scroll was registered when it was started or is first heard of
-    // from the compositor's report of it.
-    PendingAsyncScrollOperation& ensure_pending_async_scroll_operation(Compositing::AsyncScrollOperationID);
-    // The scrolls this navigable asks the compositor for, per scrolling box: the request still to go with the next frame,
-    // and the id of the last request made, which the compositor's reports of the box are older than until it applies it.
-    struct ScrollRequestState {
-        u64 last_request_id { 0 };
-        Optional<Compositing::ScrollRequest> unsent_request;
-    };
-    HashMap<Web::AsyncScrollNodeStableID, ScrollRequestState> m_scroll_request_states;
-    u64 m_last_scroll_request_id { 0 };
-    Compositing::AsyncScrollOperationID m_last_requested_operation_id { Compositing::first_operation_id_the_main_thread_requests };
-    // How many times the compositor reported having scrolled each box for its own user input.
-    HashMap<Web::AsyncScrollNodeStableID, u64> m_compositor_user_input_scroll_counts;
-    u64 m_compositor_context_user_input_scroll_count { 0 };
-    // Set while this navigable changes an offset it asks for in a request of its own making, or takes the compositor's,
-    // which it asks for nothing about.
-    Compositing::ScrollRequest& unsent_scroll_request_for(Web::AsyncScrollNodeStableID);
-    u64 last_scroll_request_id_for(Web::AsyncScrollNodeStableID) const;
-    void request_scroll_jump(Web::AsyncScrollNodeStableID, ScrollTrigger);
-    void request_relative_scroll(Web::AsyncScrollNodeStableID, CSSPixelPoint displacement, ScrollTrigger);
-    void request_viewport_scroll_by_a_distance(CSSPixelPoint displacement, double visual_viewport_max_x, double visual_viewport_max_y, ScrollTrigger);
-    void request_smooth_scroll(Web::AsyncScrollNodeStableID, Compositing::RequestedSmoothScroll);
-    void request_abort_of_smooth_scroll(Web::AsyncScrollNodeStableID);
-    void drop_unsent_smooth_scroll(Compositing::ScrollRequest&);
-    Vector<Compositing::ScrollRequest> take_unsent_scroll_requests();
-    void give_back_unsent_scroll_requests(Vector<Compositing::ScrollRequest>);
-
-    struct MainThreadSmoothScroll {
-        Web::AsyncScrollNodeStableID stable_node_id;
-        Compositing::SmoothScrollAnimation animation;
-        MonotonicTime last_tick;
-        AK::Duration elapsed;
-        CSSPixelPoint destination_scroll_offset;
-        ScrollPromises promises;
-        ScrollTrigger trigger { ScrollTrigger::Programmatic };
-    };
-    Vector<MainThreadSmoothScroll> m_main_thread_smooth_scrolls;
-
-    // A scroll taken out of the lists of scrolls in progress, which visit_edges() traces, to be reported. Reporting a
-    // scroll allocates, so its promises stay rooted until it is reported.
-    struct FinishedScroll {
-        GC::RootVector<GC::Ref<WebIDL::Promise>> promises;
-    };
-    static FinishedScroll finished_scroll(PendingAsyncScrollOperation const&);
-    static FinishedScroll finished_scroll(MainThreadSmoothScroll const&);
 };
 
-// Held user input, such as a pressed key or a scrollbar thumb the compositor drags, keeps the gesture of each box it
-// holds going until it is released.
-class WEB_API UserScrollGestureHold {
-    AK_MAKE_NONCOPYABLE(UserScrollGestureHold);
-    AK_MAKE_NONMOVABLE(UserScrollGestureHold);
+extern "C" {
 
-public:
-    AK_ALLOC_WITH_KMALLOC;
-
-    // Whether the held input ends the momentum scrolling a box it scrolls, as a key does.
-    enum class TakesOverMomentum {
-        No,
-        Yes,
-    };
-    explicit UserScrollGestureHold(LocalNavigable&, TakesOverMomentum = TakesOverMomentum::No);
-    ~UserScrollGestureHold();
-
-    void hold(Web::AsyncScrollNodeStableID);
-    void release(Web::AsyncScrollNodeStableID);
-    ReadonlySpan<Web::AsyncScrollNodeStableID> held_boxes() const { return m_held_boxes; }
-    bool takes_over_momentum() const { return m_takes_over_momentum == TakesOverMomentum::Yes; }
-
-private:
-    GC::Weak<LocalNavigable> m_navigable;
-    TakesOverMomentum m_takes_over_momentum { TakesOverMomentum::No };
-    Vector<Web::AsyncScrollNodeStableID, 1> m_held_boxes;
+// Defined in Bindings/Rust/src/html/navigable_scrolling/exports.rs.
+GC::ForeignCell* web_navigable_scrolling_create(LocalNavigable&, DOM::Document* active_document, GC::ForeignCell* visual_viewport, ScrollingWork const** work);
+void web_navigable_scrolling_set_active_document(GC::ForeignCell&, DOM::Document*, GC::ForeignCell* visual_viewport);
+bool web_navigable_scrolling_store_scroll_offset(GC::ForeignCell&, Web::AsyncScrollNodeStableID, CSSPixelPoint, Painting::CompositorScrollRequest);
+void web_navigable_scrolling_did_store_viewport_scroll_offset(GC::ForeignCell&, Web::AsyncScrollNodeStableID, Painting::CompositorScrollRequest, bool moved);
+bool web_navigable_scrolling_re_snap(GC::ForeignCell&, DOM::Document&, u32 slot, DOM::Node const* focused_node, DOM::Element const* targeted_element);
+void web_navigable_scrolling_extend_user_scroll_gesture_of(GC::ForeignCell&, Web::AsyncScrollNodeStableID);
+void web_navigable_scrolling_note_user_scroll_gesture_phase(GC::ForeignCell&, Web::ScrollGesturePhase);
+void web_navigable_scrolling_did_handle_wheel_event(GC::ForeignCell&, bool gesture_lasts_until_fingers_lift);
+void web_navigable_scrolling_note_wheel_step_let_through(GC::ForeignCell&, Web::AsyncScrollNodeStableID const* scroll_chain, u64* last_scroll_request_ids, size_t count);
+void web_navigable_scrolling_follow_async_scroll_operation(GC::ForeignCell&, Compositing::AsyncScrollOperationID, GC::ForeignCell* followed_before, Compositing::AsyncScrollOperationID followed_operation_id);
+void web_navigable_scrolling_wait_for_async_scroll_operation(GC::ForeignCell&, Compositing::AsyncScrollOperationID, WebIDL::Promise*, bool navigable_is_gone);
+void web_navigable_scrolling_wait_for_wheel_scrolls(GC::ForeignCell&, void* receiver, void (*append)(void*, WebIDL::Promise*));
+void web_navigable_scrolling_snap_user_scroll_gestures_that_awaited_layout(GC::ForeignCell&);
+bool web_navigable_scrolling_leave_hover_update_to_end_of_user_scroll(GC::ForeignCell&);
+enum class ScrollingTeardown : u8 {
+    HoverUpdate,
+    Destroyed,
+    RemovedFromAllLocalNavigables,
+    DocumentReplaced,
+    CompositorProcessReconnected,
+    HeldScrollKey,
+    AutoScroll,
+    MiddleButtonScroll,
 };
+void web_navigable_scrolling_tear_down(GC::ForeignCell&, ScrollingTeardown);
+void web_navigable_scrolling_take_unsent_scroll_requests(GC::ForeignCell&, u8 const** bytes, size_t* size);
+void web_navigable_scrolling_give_back_unsent_scroll_requests(GC::ForeignCell&, u8 const*, size_t);
+// Performs a scroll of the element, or of the viewport for none.
+// The default action of a key that scrolls, a DOM::RustFFI::KeyScroll, from the scroll target.
+void web_navigable_scrolling_scroll_for_key(GC::ForeignCell&, DOM::Document&, DOM::Node const* scroll_target, u32 key, u8 scroll);
+double web_navigable_scrolling_viewport_page_step(DOM::Document&);
+void web_navigable_scrolling_scroll_by_wheel_step(GC::ForeignCell&, DOM::Document&, u32 slot, double delta_x, double delta_y, bool& performed_default_action);
+void web_navigable_scrolling_start_auto_scroll(GC::ForeignCell&, DOM::Document&, u32 caret_slot);
+// Moves `mouse` to where the pointer of the selection the auto scroll scrolls for goes.
+void web_navigable_scrolling_move_auto_scroll_pointer(GC::ForeignCell&, CSSPixelPoint* mouse);
+bool web_navigable_scrolling_auto_scroll_scrollport(GC::ForeignCell&, CSSPixelRect*);
+// Runs a tick of the auto scroll and the middle button scroll, and answers whether to extend the selection to
+// `selection_point` after the auto scroll scrolled.
+bool web_navigable_scrolling_run_auto_scrolls(GC::ForeignCell&, double frame_timestamp, bool is_handling_mouse_selection, CSSPixelPoint* selection_point);
+bool web_navigable_scrolling_start_middle_button_scroll(GC::ForeignCell&, DOM::Document&, u32 hit_slot, CSSPixelPoint const* origin, CSSPixelPoint const* screen_origin);
+void web_navigable_scrolling_move_middle_button_scroll_pointer(GC::ForeignCell&, CSSPixelPoint const* screen_position);
+enum class VisualViewportZoom : u8 {
+    Reset,
+    ByPinch,
+};
+void web_navigable_scrolling_zoom_visual_viewport(GC::ForeignCell&, VisualViewportZoom, CSSPixelPoint position, double scale_delta);
+}
 
 // A fresh window can own its Document during population. A reused initial window stays associated
 // with its displayed document until unload finishes.
@@ -826,6 +690,6 @@ bool navigation_must_be_a_replace(URL::URL const& url, DOM::Document const& docu
 void finalize_a_cross_document_navigation(GC::Ref<LocalNavigable>, UserNavigationInvolvement, RefPtr<SessionHistoryEntry>, GC::Ptr<PendingDocument> pending_document, Utf16String navigation_id, bool is_javascript_url = false);
 
 WEB_API void check_if_unloading_is_canceled(Page&, Vector<GC::Root<LocalNavigable>> navigables_that_need_before_unload, GC::Ptr<LocalTraversableNavigable> owner, GC::Ptr<LocalTraversableNavigable> traversable, RefPtr<SessionHistoryEntry> target_entry, Optional<UserNavigationInvolvement> user_involvement_for_navigate_events, UnloadPromptShown, GC::Ref<GC::Function<void(CheckIfUnloadingIsCanceledResult, UnloadPromptShown)>> callback);
-void perform_url_and_history_update_steps(DOM::Document& document, URL::URL new_url, Optional<StorageSerializationRecord> = {}, HistoryHandlingBehavior history_handling = HistoryHandlingBehavior::Replace);
+void perform_url_and_history_update_steps(DOM::Document& document, URL::URL new_url, Optional<StorageSerializationRecord> = {}, HistoryHandlingBehavior history_handling = HistoryHandlingBehavior::Replace, SameDocumentNavigationKind = SameDocumentNavigationKind::URLAndHistoryUpdate);
 
 }

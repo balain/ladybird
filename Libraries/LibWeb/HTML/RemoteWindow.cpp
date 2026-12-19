@@ -38,14 +38,6 @@ void RemoteWindow::visit_edges(Cell::Visitor& visitor)
     Base::visit_edges(visitor);
     visitor.visit(m_navigable);
     visitor.visit(m_location);
-    visitor.visit(m_cross_origin_property_descriptor_map);
-}
-
-CrossOriginPropertyDescriptorMap& RemoteWindow::cross_origin_property_descriptor_map()
-{
-    if (!m_cross_origin_property_descriptor_map)
-        m_cross_origin_property_descriptor_map = heap().allocate<CrossOriginPropertyDescriptorMap>();
-    return *m_cross_origin_property_descriptor_map;
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-navigable
@@ -122,21 +114,17 @@ GC::Ptr<WindowProxy const> RemoteWindow::top() const
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-opener
-JS::Value RemoteWindow::opener() const
+GC::Ptr<WindowProxy> RemoteWindow::opener() const
 {
     // 1. Let current be this's browsing context.
     // 2. If current is null, then return null.
     auto navigable = this->navigable();
     if (!navigable)
-        return JS::js_null();
+        return nullptr;
 
     // 3. If current's opener browsing context is null, then return null.
-    auto opener_window_proxy = navigable->active_browsing_context_opener_window_proxy();
-    if (!opener_window_proxy)
-        return JS::js_null();
-
     // 4. Return current's opener browsing context's WindowProxy object.
-    return &opener_window_proxy->object();
+    return navigable->active_browsing_context_opener_window_proxy();
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-parent

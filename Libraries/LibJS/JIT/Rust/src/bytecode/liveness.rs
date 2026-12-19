@@ -29,13 +29,10 @@ use ak::ZoneVec;
 /// instructions in between are computed again from it when asked for.
 const CHECKPOINT_INTERVAL: usize = 64;
 
-/// The block of instructions in no block.
-const NO_BLOCK: u32 = u32::MAX;
-
 #[derive(Debug, Clone)]
 pub struct Liveness<'w> {
     transfers: Transfers<'w>,
-    /// The block of each instruction, or `NO_BLOCK`.
+    /// The block of each instruction.
     block_of_instruction: ZoneVec<'w, u32>,
     /// For each instruction, the index into `checkpoints` of the nearest one at or after it in its block, which holds
     /// the instruction index and the slots live out of it.
@@ -106,19 +103,15 @@ impl<'w> Liveness<'w> {
         // Iterate to a fixed point, visiting blocks in post order so that most
         // successors are processed before their predecessors.
         let mut block_live_in = ZoneVec::from_elem_in(always_live.clone(), cfg.blocks.len(), work);
-        let post_order = ZoneVec::from_iter_in(
-            cfg.reverse_post_order
-                .iter()
-                .rev()
-                .copied()
-                .chain((0..cfg.blocks.len()).filter(|block| cfg.blocks[*block].rpo_number.is_none())),
-            work,
-        );
+        let mut unreachable = ZoneVec::new_in(work);
+        if cfg.reverse_post_order.len() != cfg.blocks.len() {
+            unreachable.extend((0..cfg.blocks.len()).filter(|&block| cfg.blocks[block].rpo_number.is_none()));
+        }
         let mut live_in = ZoneBitSet::new_in(slot_count, work);
         let mut changed = true;
         while changed {
             changed = false;
-            for &block_index in &post_order {
+            for &block_index in cfg.reverse_post_order.iter().rev().chain(unreachable.iter()) {
                 let block = &cfg.blocks[block_index];
                 block_live_out(block, &block_live_in, &always_live, &mut live_in);
                 live_in.subtract(&block_definitions[block_index]);
@@ -127,7 +120,14 @@ impl<'w> Liveness<'w> {
                     live_in.union_with(&block_live_in[handler]);
                 }
                 live_in.union_with(&always_live);
-                changed |= block_live_in[block_index].union_with(&live_in);
+                // In postorder a successor comes before its predecessors except at
+                // a back edge. Only a change at the head of one can make us
+                // revisit a block. Unreachable blocks have no such order.
+                if block_live_in[block_index].union_with(&live_in)
+                    && (block.is_loop_header() || block.rpo_number.is_none())
+                {
+                    changed = true;
+                }
             }
         }
 
@@ -140,19 +140,25 @@ impl<'w> Liveness<'w> {
             slots,
             slot_starts,
         };
-        let mut block_of_instruction = ZoneVec::from_elem_in(NO_BLOCK, instructions.len(), work);
+        let mut block_of_instruction = ZoneVec::from_elem_in(0, instructions.len(), work);
         let mut checkpoint_of_instruction = ZoneVec::from_elem_in(0, instructions.len(), work);
         let mut checkpoints = ZoneVec::new_in(work);
         let mut live = live_in;
         for (block_index, block) in cfg.blocks.iter().enumerate() {
             block_live_out(block, &transfers.block_live_in, &transfers.always_live, &mut live);
-            for (offset, index) in block.instructions.clone().rev().enumerate() {
-                block_of_instruction[index] = block_index as u32;
-                if offset % CHECKPOINT_INTERVAL == 0 {
-                    checkpoints.push((index, live.clone()));
+            let mut end = block.instructions.end;
+            while end > block.instructions.start {
+                let start = block.instructions.start.max(end.saturating_sub(CHECKPOINT_INTERVAL));
+                let range = start..end;
+                block_of_instruction[range.clone()].fill(block_index as u32);
+                checkpoint_of_instruction[range.clone()].fill(checkpoints.len() as u32);
+                checkpoints.push((end - 1, live.clone()));
+                // Only walk these instructions if we need the live set for an earlier checkpoint.
+                if start == block.instructions.start {
+                    break;
                 }
-                checkpoint_of_instruction[index] = (checkpoints.len() - 1) as u32;
-                transfers.transfer(index, block_index, &mut live);
+                transfers.transfer(range, block_index, &mut live);
+                end = start;
             }
         }
         Self {
@@ -166,10 +172,13 @@ impl<'w> Liveness<'w> {
     /// Makes `live` the slots live before the instruction with the given index executes. `live` keeps its memory where
     /// they fit.
     pub fn live_in(&self, instruction_index: usize, live: &mut ZoneBitSet<'w>) {
-        self.live_out(instruction_index, live);
         let block = self.block_of_instruction[instruction_index];
-        if block != NO_BLOCK {
-            self.transfers.transfer(instruction_index, block as usize, live);
+        if instruction_index != 0 && self.block_of_instruction[instruction_index - 1] == block {
+            // Within a block one instruction's live inputs are the previous instruction's live outputs.
+            self.live_out(instruction_index - 1, live);
+        } else {
+            // We already computed the live set at the start of the block.
+            live.clone_from(&self.transfers.block_live_in[block as usize]);
         }
     }
 
@@ -177,28 +186,21 @@ impl<'w> Liveness<'w> {
     /// exception handler. `live` keeps its memory where they fit.
     pub fn live_out(&self, instruction_index: usize, live: &mut ZoneBitSet<'w>) {
         let block = self.block_of_instruction[instruction_index];
-        if block == NO_BLOCK {
-            // NB: The set of always live slots has the capacity of every set.
-            live.clone_from(&self.transfers.always_live);
-            live.clear();
-            return;
-        }
         let (checkpoint_index, checkpoint) =
             &self.checkpoints[self.checkpoint_of_instruction[instruction_index] as usize];
         live.clone_from(checkpoint);
         if instruction_index < *checkpoint_index {
-            for index in (instruction_index + 1..=*checkpoint_index).rev() {
-                self.transfers.transfer_slots(index, live);
-            }
-            self.transfers.add_slots_live_throughout(block as usize, live);
+            self.transfers
+                .transfer(instruction_index + 1..*checkpoint_index + 1, block as usize, live);
         }
     }
 }
 
 impl<'w> Transfers<'w> {
-    /// Turns the slots live out of an instruction into those live into it.
-    fn transfer(&self, index: usize, block: usize, live: &mut ZoneBitSet<'w>) {
-        self.transfer_slots(index, live);
+    fn transfer(&self, instructions: core::ops::Range<usize>, block: usize, live: &mut ZoneBitSet<'w>) {
+        for index in instructions.rev() {
+            self.transfer_slots(index, live);
+        }
         self.add_slots_live_throughout(block, live);
     }
 
@@ -377,10 +379,9 @@ mod tests {
     fn if_else() {
         let program = assemble(|label| {
             vec![
-                Instruction::JumpIf {
+                Instruction::JumpFalse {
                     condition: r(5),
-                    true_target: label(1),
-                    false_target: label(3),
+                    target: label(3),
                 },
                 Instruction::Mov { dst: l(0), src: r(6) },
                 Instruction::Jump { target: label(4) },
@@ -402,6 +403,26 @@ mod tests {
         assert_eq!(analysis.live_in(3), [r(7), l(1)]);
         assert_eq!(analysis.live_in(4), [l(0), l(1)]);
         assert_eq!(analysis.live_out(4), [r(5)]);
+    }
+
+    #[test]
+    fn liveness_propagates_through_unreachable_blocks() {
+        let program = assemble(|label| {
+            vec![
+                Instruction::Jump { target: label(4) },
+                Instruction::Jump { target: label(2) },
+                Instruction::Jump { target: label(3) },
+                Instruction::Return { value: r(5) },
+                Instruction::Return { value: r(6) },
+            ]
+        });
+        let analysis = Analysis::new(&program);
+        assert_eq!(analysis.live_in(0), [r(6)]);
+        assert_eq!(analysis.live_in(1), [r(5)]);
+        assert_eq!(analysis.live_out(1), [r(5)]);
+        assert_eq!(analysis.live_in(2), [r(5)]);
+        assert_eq!(analysis.live_in(3), [r(5)]);
+        assert_eq!(analysis.live_in(4), [r(6)]);
     }
 
     #[test]

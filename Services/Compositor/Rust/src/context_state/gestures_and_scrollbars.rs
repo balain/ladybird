@@ -268,13 +268,9 @@ impl ContextState {
         self.smooth_scroll_animations.push(ActiveSmoothScrollAnimation {
             stable_node_id: node.stable_node_id,
             operation_id,
-            animation: SmoothScrollAnimation::new(
-                old_scroll_offset,
-                destination,
-                self.async_scroll_tree.device_pixels_per_css_pixel(),
-                ScrollAnimationKind::SmoothScroll,
-            ),
+            animation: self.user_scroll_animation(old_scroll_offset, destination, ScrollAnimationKind::SmoothScroll),
             started_at: now,
+            last_sampled_at: now,
             is_user_scroll: true,
             heads_to_end_of_scroll_range: false,
         });
@@ -288,20 +284,6 @@ impl ContextState {
         );
         self.scrollbar_press_scroll_operation = Some(operation_id);
         Some(PendingFrame::within(self.async_scrolling_viewport_rect))
-    }
-
-    // https://source.chromium.org/chromium/chromium/src/+/main:cc/input/scroll_utils.cc
-    // INTEROP: A page is most of the scrollport, keeping as much of the last page in view as Chromium does.
-    fn scrollbar_page_step(scrollport_length: f32, device_pixels_per_css_pixel: f32) -> f32 {
-        const MIN_FRACTION_TO_STEP_WHEN_PAGING: f32 = 0.875;
-        const MAX_OVERLAP_BETWEEN_PAGES: f32 = 40.0;
-        max(
-            1.0,
-            max(
-                scrollport_length * MIN_FRACTION_TO_STEP_WHEN_PAGING,
-                scrollport_length - MAX_OVERLAP_BETWEEN_PAGES * device_pixels_per_css_pixel,
-            ),
-        )
     }
 
     /// Pages the scroller of the captured scrollbar once toward the pointer, from where a page scroll in flight goes,
@@ -340,10 +322,7 @@ impl ContextState {
         } else {
             Orientation::Horizontal
         };
-        let step = Self::scrollbar_page_step(
-            node.scrollport_rect.primary_size_for_orientation(orientation) as f32,
-            self.async_scroll_tree.device_pixels_per_css_pixel() as f32,
-        );
+        let step = node.page_step.primary_offset_for_orientation(orientation);
         let mut destination = step_start;
         destination.set_primary_offset_for_orientation(
             orientation,
@@ -356,7 +335,7 @@ impl ContextState {
             return None;
         }
         if let Some(index) = running_animation {
-            self.retarget_user_scroll(index, destination, now);
+            self.retarget_user_scroll(index, destination);
             let operation_id = self.smooth_scroll_animations[index].operation_id;
             self.report_started_user_scroll(
                 operation_id,
@@ -415,7 +394,7 @@ impl ContextState {
             if self.smooth_scroll_animations[index].animation.destination_offset() == destination {
                 return None;
             }
-            self.retarget_user_scroll(index, destination, now);
+            self.retarget_user_scroll(index, destination);
             let operation_id = self.smooth_scroll_animations[index].operation_id;
             self.report_started_user_scroll(
                 operation_id,

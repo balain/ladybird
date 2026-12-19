@@ -27,8 +27,16 @@ use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::global_object::{GlobalObject, set_default_global_bindings};
 use crate::runtime::intrinsics::Intrinsics;
 use crate::runtime::object::allocate_object;
-use crate::runtime::realm_watchpoints::WatchedCondition;
+use crate::runtime::realm_watchpoints::{DefaultArrayPrototypeChain, WatchedCondition};
 use crate::runtime::shape::Shape;
+use crate::runtime::weak_map::WeakMap;
+
+/// Whether to install the global property for %SharedArrayBuffer%. The intrinsic itself is always available.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SharedArrayBufferBinding {
+    Exposed,
+    Hidden,
+}
 
 /// The parts of a realm the interpreter does not read.
 #[derive(Default)]
@@ -46,9 +54,15 @@ pub struct RealmStorage {
     /// Whether %Array.prototype% and %Object.prototype% have no @@isConcatSpreadable (see
     /// `runtime::realm_watchpoints`).
     pub(crate) array_prototypes_without_is_concat_spreadable: WatchedCondition,
+    /// Whether %Array.prototype% and %Object.prototype% have no indexed properties (see `runtime::realm_watchpoints`).
+    pub(crate) default_array_prototype_chain: DefaultArrayPrototypeChain,
     /// Whether ToPrimitive of a String object that inherits from %String.prototype% gives its [[StringData]] (see
     /// `runtime::realm_watchpoints`).
     pub(crate) string_objects_convert_to_their_string_data: WatchedCondition,
+    /// The stack strings that the stack getter built for objects of the realm whose error data the objects of several
+    /// realms share, keyed weakly by the object. The stack getter creates the map on the first such read (see
+    /// `ErrorData::cached_string()`).
+    pub(crate) stack_strings_of_objects_with_shared_error_data: Cell<Option<Gc<WeakMap>>>,
     /// Whether this is the VM's empty realm, which nothing may fill (see `Vm::empty_realm()`).
     empty: bool,
 }
@@ -71,6 +85,10 @@ unsafe impl Trace for Realm {
             .array_prototypes_without_is_concat_spreadable
             .trace(visitor);
         self.storage.string_objects_convert_to_their_string_data.trace(visitor);
+        self.storage.default_array_prototype_chain.trace(visitor);
+        self.storage
+            .stack_strings_of_objects_with_shared_error_data
+            .trace(visitor);
         // NB: JIT code reads the sets through these fields, so they are visited in place, where a collection that
         //     moves the sets rewrites them.
         self.array_iterator_next_watchpoint_set.trace(visitor);
@@ -190,7 +208,13 @@ impl Realm {
     ) -> ThrowCompletionOr<OwnedExecutionContext> {
         // 7. Let newContext be a new execution context.
         let new_context = OwnedExecutionContext::create(0, 0, 0);
-        Self::initialize_host_defined_realm_in(vm, &new_context, create_global_object, create_global_this_value)?;
+        Self::initialize_host_defined_realm_in(
+            vm,
+            &new_context,
+            create_global_object,
+            create_global_this_value,
+            SharedArrayBufferBinding::Exposed,
+        )?;
         Ok(new_context)
     }
 
@@ -202,6 +226,7 @@ impl Realm {
         new_context: &ExecutionContext,
         create_global_object: Option<&dyn Fn(Gc<Realm>) -> Gc<Object>>,
         create_global_this_value: Option<&dyn Fn(Gc<Realm>) -> Gc<Object>>,
+        shared_array_buffer: SharedArrayBufferBinding,
     ) -> ThrowCompletionOr<Gc<Realm>> {
         // 1. Let realm be a new Realm Record
         let realm = Realm::create(vm);
@@ -259,11 +284,15 @@ impl Realm {
         // 16. Set realm.[[GlobalObject]] to global.
         realm.global_object.set(Some(global));
 
+        // OPTIMIZATION: No other object has the properties of the global object, so it gets a shape of its own. The JIT
+        //               only treats global variables that are never assigned as constants in an object with such a shape.
+        global.start_with_dictionary_shape(vm);
+
         // 17. Set realm.[[GlobalEnv]] to NewGlobalEnvironment(global, thisValue).
         realm.set_global_environment(GlobalEnvironment::create(vm, global, this_value));
 
         // 18. Perform ? SetDefaultGlobalBindings(realm).
-        set_default_global_bindings(vm, realm);
+        set_default_global_bindings(vm, realm, shared_array_buffer);
 
         // 19. Create any host-defined global object properties on global.
         global.initialize(vm, realm);
@@ -277,6 +306,25 @@ impl Realm {
     pub fn create_object<T: GcCell + Extends<Object>>(&self, vm: &Vm, build: impl FnOnce(&DeferGc<'_>) -> T) -> Gc<T> {
         let object = allocate_object(vm, build);
         object.upcast::<Object>().initialize(vm, self.as_gc());
+        object
+    }
+
+    /// create_object() for a prototype object of the builtins.
+    ///
+    /// OPTIMIZATION: The object gets its properties in a dictionary shape and then the shape of a prototype, which
+    ///               are two shapes where a transition for each property makes one for each. No other object has
+    ///               either, so the functions of its methods are made when first used (see
+    ///               Object::define_native_function()).
+    pub fn create_prototype_object<T: GcCell + Extends<Object>>(
+        &self,
+        vm: &Vm,
+        build: impl FnOnce(&DeferGc<'_>) -> T,
+    ) -> Gc<T> {
+        let object = allocate_object(vm, build);
+        let base = object.upcast::<Object>();
+        base.start_with_dictionary_shape(vm);
+        base.initialize(vm, self.as_gc());
+        base.convert_to_prototype_if_needed(vm);
         object
     }
 
@@ -298,11 +346,6 @@ impl Realm {
         self.global_object.get().expect("the realm has a global object")
     }
 
-    pub fn set_global_object(&self, global: Gc<Object>) {
-        self.assert_not_empty();
-        self.global_object.set(Some(global));
-    }
-
     pub fn global_environment(&self) -> Gc<GlobalEnvironment> {
         self.global_environment
             .get()
@@ -319,6 +362,17 @@ impl Realm {
     /// [[HostDefined]]
     pub fn host_defined(&self) -> Option<NonNull<c_void>> {
         self.host_defined.get()
+    }
+
+    /// Sets [[HostDefined]] to null or a cell, which the realm keeps alive from then on.
+    ///
+    /// # Safety
+    ///
+    /// `host_defined` must be null or a live cell of the heap the realm is in.
+    pub unsafe fn set_host_defined(&self, host_defined: Option<NonNull<c_void>>) {
+        self.assert_not_empty();
+        // SAFETY: Guaranteed by the caller.
+        unsafe { self.host_defined.set(host_defined) };
     }
 
     /// The data of the realm that an embedder written in Rust set, if it is a cell of the embedder's type.

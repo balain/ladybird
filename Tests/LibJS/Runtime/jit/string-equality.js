@@ -21,6 +21,52 @@ function made(...parts) {
 }
 
 describe("String equality in JIT code", () => {
+    test("strict comparisons with string literals never coerce the other value", () => {
+        function dispatch(value) {
+            switch (value) {
+                case "1":
+                    return 1;
+                case "a longer string":
+                    return 2;
+                default:
+                    return 0;
+            }
+        }
+        function differsFromLiteral(value) {
+            return "a longer string" !== value;
+        }
+        for (let i = 0; i < iterations; ++i) {
+            const text = made("a longer ", "string");
+            expect(dispatch(text)).toBe(2);
+            expect(dispatch("1")).toBe(1);
+            expect(differsFromLiteral(text)).toBeFalse();
+        }
+        const object = {
+            [Symbol.toPrimitive]() {
+                throw new Error("unexpected conversion");
+            },
+        };
+        for (const other of [1, 1n, true, null, undefined, Symbol(), object, new String("1")]) {
+            expect(dispatch(other)).toBe(0);
+            expect(differsFromLiteral(other)).toBeTrue();
+        }
+    });
+
+    test("literal comparison preserves values live across content comparisons", () => {
+        function compare(text, a, b, c, d) {
+            const product = a * b;
+            const sum = c + d;
+            const matched = text === "a long string" || "a wide string" === text;
+            return (matched ? product : -product) + sum;
+        }
+        for (let i = 0; i < iterations; ++i) {
+            const suffix = i % 2 ? " string" : " strong";
+            const text = made(i % 3 ? "a long" : "a wide", suffix);
+            const product = (i + 0.5) * 1.5;
+            expect(compare(text, i + 0.5, 1.5, i, 7)).toBe((i % 2 ? product : -product) + (i + 7));
+        }
+    });
+
     test("strings made at run time", () => {
         for (let i = 0; i < iterations; ++i) {
             const short = made("a", "b", String(i % 10));
@@ -34,6 +80,12 @@ describe("String equality in JIT code", () => {
             expect(equals(long, "a longer string " + i)).toBeTrue();
             expect(equals(long, "a longer strinG " + i)).toBeFalse();
             expect(equals(long, "a longer string " + i + "!")).toBeFalse();
+            expect(differs(long, "a longer strinG " + i)).toBeTrue();
+            expect(looselyEquals(long, "a longer string " + i)).toBeTrue();
+
+            const wide = made("🚲", String(i), " bicycle");
+            expect(equals(wide, "🚲" + i + " bicycle")).toBeTrue();
+            expect(differs(wide, "🚲" + i + " bicyclE")).toBeTrue();
 
             const rope = "left part " + i + " right part";
             expect(equals(rope, made("left part ", String(i), " right part"))).toBeTrue();

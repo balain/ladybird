@@ -8,6 +8,8 @@
 //! the engine and comparing every record against a cold pass over the same document, and what that pass
 //! matched against the reference matcher.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::super::bridge::element_adjustment_fact;
 use super::super::*;
 use super::counters::StyleCounter;
@@ -33,6 +35,25 @@ fn seeds() -> u64 {
         .unwrap_or(SEEDS)
 }
 const STEPS: usize = 48;
+
+/// Run `run` for each seed below `seeds`, spread over as many threads as there are cores.
+fn for_each_seed(seeds: u64, run: impl Fn(u64) + Sync) {
+    let next_seed = AtomicU64::new(0);
+    let threads = std::thread::available_parallelism().map_or(1, |count| count.get() as u64);
+    std::thread::scope(|scope| {
+        for _ in 0..threads.min(seeds) {
+            scope.spawn(|| {
+                loop {
+                    let seed_index = next_seed.fetch_add(1, Ordering::Relaxed);
+                    if seed_index >= seeds {
+                        break;
+                    }
+                    run(seed_index);
+                }
+            });
+        }
+    });
+}
 
 struct Lcg(u64);
 
@@ -550,51 +571,41 @@ fn run_seed(seed_index: u64, rule_source: fn(usize) -> String) {
 
 #[test]
 fn seeded_transactions_restyle_live_as_a_cold_pass_does() {
-    for seed_index in 0..seeds() {
-        run_seed(seed_index, rule_source);
-    }
+    for_each_seed(seeds(), |seed_index| run_seed(seed_index, rule_source));
 }
 
 #[test]
 fn seeded_transactions_restyle_rules_that_lose_as_a_cold_pass_does() {
-    for seed_index in 0..seeds() {
-        run_seed(seed_index, losing_rule_source);
-    }
+    for_each_seed(seeds(), |seed_index| run_seed(seed_index, losing_rule_source));
 }
 
 #[test]
 fn seeded_transactions_restyle_what_matched_declarations_read_as_a_cold_pass_does() {
-    for seed_index in 0..seeds() {
-        run_seed(seed_index, matched_declarations_rule_source);
-    }
+    for_each_seed(seeds(), |seed_index| {
+        run_seed(seed_index, matched_declarations_rule_source)
+    });
 }
 
 #[test]
 fn seeded_transactions_restyle_what_matched_declarations_read_alike_on_one_thread_and_on_several() {
-    for seed_index in 0..seeds() {
-        run_seed_on_one_thread_and_on_several(seed_index, matched_declarations_rule_source);
-    }
+    for_each_seed(seeds(), |seed_index| {
+        run_seed_on_one_thread_and_on_several(seed_index, matched_declarations_rule_source)
+    });
 }
 
 #[test]
 fn seeded_transactions_restyle_has_anchors_as_a_cold_pass_does() {
-    for seed_index in 0..seeds() {
-        run_seed(seed_index, has_rule_source);
-    }
+    for_each_seed(seeds(), |seed_index| run_seed(seed_index, has_rule_source));
 }
 
 #[test]
 fn seeded_transactions_restyle_compounds_testing_attributes_as_a_cold_pass_does() {
-    for seed_index in 0..seeds() {
-        run_seed(seed_index, attribute_rule_source);
-    }
+    for_each_seed(seeds(), |seed_index| run_seed(seed_index, attribute_rule_source));
 }
 
 #[test]
 fn seeded_transactions_restyle_nested_combinators_as_a_cold_pass_does() {
-    for seed_index in 0..seeds() {
-        run_seed(seed_index, nested_rule_source);
-    }
+    for_each_seed(seeds(), |seed_index| run_seed(seed_index, nested_rule_source));
 }
 
 // A document wide enough that each pass on several threads hands most of its elements to the pool.
@@ -672,30 +683,28 @@ fn run_seed_on_one_thread_and_on_several(seed_index: u64, rule_source: fn(usize)
 
 #[test]
 fn seeded_transactions_restyle_alike_on_one_thread_and_on_several() {
-    for seed_index in 0..THREAD_SEEDS {
-        run_seed_on_one_thread_and_on_several(seed_index, rule_source);
-    }
+    for_each_seed(THREAD_SEEDS, |seed_index| {
+        run_seed_on_one_thread_and_on_several(seed_index, rule_source)
+    });
 }
 
 #[test]
 fn seeded_transactions_restyle_has_anchors_alike_on_one_thread_and_on_several() {
-    for seed_index in 0..THREAD_SEEDS {
-        run_seed_on_one_thread_and_on_several(seed_index, has_rule_source);
-    }
+    for_each_seed(THREAD_SEEDS, |seed_index| {
+        run_seed_on_one_thread_and_on_several(seed_index, has_rule_source)
+    });
 }
 
 #[test]
 fn seeded_transactions_restyle_compounds_with_no_key_as_a_cold_pass_does() {
-    for seed_index in 0..seeds() {
-        run_seed(seed_index, keyless_rule_source);
-    }
+    for_each_seed(seeds(), |seed_index| run_seed(seed_index, keyless_rule_source));
 }
 
 #[test]
 fn seeded_transactions_restyle_nested_combinators_alike_on_one_thread_and_on_several() {
-    for seed_index in 0..THREAD_SEEDS {
-        run_seed_on_one_thread_and_on_several(seed_index, nested_rule_source);
-    }
+    for_each_seed(THREAD_SEEDS, |seed_index| {
+        run_seed_on_one_thread_and_on_several(seed_index, nested_rule_source)
+    });
 }
 
 #[test]
@@ -1516,6 +1525,43 @@ fn an_input_no_rule_tests_restyles_nothing_and_one_a_rule_tests_restyles() {
 }
 
 #[test]
+fn declaration_changes_reuse_matches_and_still_follow_selector_changes() {
+    use super::super::bridge::FfiElementDeclarationDelta;
+    let (mut engine, nodes) = linear_document();
+    let node = nodes[1];
+    let sheet = add_sheet(&mut engine, TreeScopeID::DOCUMENT);
+    add_rules(&mut engine, sheet, "div { width: 3px; } .dim { opacity: 0.1; }");
+    let set_opacity = |engine: &mut StyleEngine, value, old_block| {
+        let rules = super::test_support::parse_rules(&format!("div {{ opacity: {value}; }}"));
+        let declarations = rules[0].declarations.properties().iter();
+        engine.set_element_declared_properties(
+            node,
+            ElementDeclarationKind::SvgPresentationAttribute,
+            super::super::specified_value::element_declared_properties(declarations),
+        );
+        engine.record_element_declaration_deltas(&[FfiElementDeclarationDelta {
+            node: node.raw(),
+            old_block,
+            new_block: 1,
+        }]);
+    };
+    set_opacity(&mut engine, 0.5, 0);
+    start_live(&mut engine, nodes[0]);
+    let matched = |engine: &StyleEngine| engine.retained.live_counters.get(StyleCounter::MatchedElements as u32);
+    let before = matched(&engine);
+    set_opacity(&mut engine, 0.7, 1);
+    run_style_update(&mut engine, nodes[0]);
+    assert_eq!(styled_by_a_targeted_pass(&mut engine, nodes[0]), vec![node]);
+    assert_eq!(matched(&engine), before);
+    assert_live_matches_cold(&mut engine, nodes[0]);
+
+    set_opacity(&mut engine, 0.8, 1);
+    add_class(&mut engine, node, "dim");
+    run_style_update(&mut engine, nodes[0]);
+    assert_live_matches_cold(&mut engine, nodes[0]);
+}
+
+#[test]
 fn only_a_transaction_that_hints_an_element_runs_a_pass() {
     let (mut engine, nodes) = linear_document();
     let sheet = add_sheet(&mut engine, TreeScopeID::DOCUMENT);
@@ -1618,7 +1664,7 @@ fn a_document_finds_the_user_agent_index_the_process_built_ahead() {
         add_rules(engine, sheet, ".x { width: 1px; }");
     });
     process
-        .index_user_agent_sheet_ahead(source, &[])
+        .index_user_agent_sheet_ahead(source, &[], crate::css::style_sheet::UserAgentIndexThread::OfItsOwn)
         .expect("the sheet is published")
         .join()
         .expect("the index builds");

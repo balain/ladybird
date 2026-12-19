@@ -10,13 +10,9 @@
 #include <LibCore/System.h>
 #include <LibFetch/Loader/LoaderConfig.h>
 #include <LibGC/Heap.h>
-#include <LibJS/HostClassBuilder.h>
 #include <LibWeb/Bindings/Wrappable.h>
-#include <LibWeb/Clipboard/Clipboard.h>
-#include <LibWeb/CredentialManagement/CredentialsContainer.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
-#include <LibWeb/Geolocation/Geolocation.h>
 #include <LibWeb/HTML/Navigator.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
@@ -24,8 +20,6 @@
 #include <LibWeb/MediaCapture/MediaDevices.h>
 #include <LibWeb/MediaSession/MediaSession.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/PermissionsAPI/Permissions.h>
-#include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/WebIDL/Promise.h>
@@ -37,18 +31,8 @@ extern "C" {
 
 // The objects of a Navigator that web_html_navigator_object() reads.
 enum class NavigatorObject : u8 {
-    Clipboard,
-    Geolocation,
-    UserActivation,
-    ServiceWorker,
-    MediaCapabilities,
     MediaSession,
     MediaDevices,
-    Credentials,
-    Permissions,
-    Plugins,
-    MimeTypes,
-    BatteryPromise,
 };
 
 // The booleans of a Navigator that web_html_navigator_boolean() reads.
@@ -57,13 +41,13 @@ enum class NavigatorBoolean : u8 {
     Webdriver,
 };
 
+// Defined in Bindings/Rust/src/webidl/promise.rs.
+void web_webidl_react_to_promise_with_callbacks(WebIDL::Promise&, WebIDL::CallbackType& on_fulfilled, WebIDL::CallbackType& on_rejected);
+
 // Called by Bindings/Rust/src/html/navigator.rs.
-Window* web_html_navigator_window(JSObject* navigator_wrapper);
-Window* web_html_navigator_window_and_current_window(JSObject* navigator_wrapper, Window** current_window);
-void* web_html_navigator_object(JSObject* navigator_wrapper, NavigatorObject);
-bool web_html_navigator_boolean(JSObject* navigator_wrapper, NavigatorBoolean);
-void web_html_navigator_set_battery_promise(JSObject* navigator_wrapper, WebIDL::Promise*);
-bool web_html_navigator_send_beacon(DOM::RustFFI::HookException*, JSObject* navigator_wrapper, FlatPtr url, Fetch::BodyInitABI const* data, bool* result);
+Window* web_html_navigator_window(Navigator&);
+void* web_html_navigator_object(Navigator&, NavigatorObject);
+bool web_html_navigator_boolean(Navigator&, NavigatorBoolean);
 
 // Called by Bindings/Rust/src/html/navigator_mixins.rs.
 void web_html_environment_default_user_agent_value(EnvironmentSettingsObject*, void* context, void (*on_value)(void*, ReadonlyBytes));
@@ -72,8 +56,6 @@ void web_html_preferred_languages(void* context, void (*on_language)(void*, Read
 bool web_html_global_privacy_control_enabled();
 u32 web_html_hardware_concurrency();
 u64 web_html_physical_memory_bytes();
-StorageAPI::StorageManager* web_html_environment_settings_object_storage_manager(EnvironmentSettingsObject*);
-WebLocks::LockManager* web_html_environment_settings_object_lock_manager(EnvironmentSettingsObject*);
 }
 
 GC_DEFINE_ALLOCATOR(Navigator);
@@ -112,81 +94,8 @@ void Navigator::visit_edges(GC::Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(m_window);
-    visitor.visit(m_battery_promise);
-    visitor.visit(m_mime_type_array);
-    visitor.visit(m_plugin_array);
-    visitor.visit(m_clipboard);
-    visitor.visit(m_geolocation);
-    visitor.visit(m_user_activation);
-    visitor.visit(m_service_worker_container);
-    visitor.visit(m_media_capabilities);
     visitor.visit(m_media_session);
     visitor.visit(m_media_devices);
-    visitor.visit(m_credentials);
-    visitor.visit(m_permissions);
-}
-
-GC::Ref<MimeTypeArray> Navigator::mime_types()
-{
-    if (!m_mime_type_array)
-        m_mime_type_array = MimeTypeArray::create(*m_window);
-    return *m_mime_type_array;
-}
-
-GC::Ref<PluginArray> Navigator::plugins()
-{
-    if (!m_plugin_array)
-        m_plugin_array = PluginArray::create(*m_window);
-    return *m_plugin_array;
-}
-
-GC::Ref<Clipboard::Clipboard> Navigator::clipboard()
-{
-    if (!m_clipboard)
-        m_clipboard = Clipboard::Clipboard::create(relevant_realm(*m_window));
-    return *m_clipboard;
-}
-
-GC::Ref<Geolocation::Geolocation> Navigator::geolocation()
-{
-    if (!m_geolocation)
-        m_geolocation = Geolocation::Geolocation::create(*m_window);
-    return *m_geolocation;
-}
-
-GC::Ref<UserActivation> Navigator::user_activation()
-{
-    if (!m_user_activation)
-        m_user_activation = UserActivation::create(*m_window);
-    return *m_user_activation;
-}
-
-GC::Ref<CredentialManagement::CredentialsContainer> Navigator::credentials()
-{
-    if (!m_credentials)
-        m_credentials = CredentialManagement::CredentialsContainer::create();
-    return *m_credentials;
-}
-
-// https://w3c.github.io/pointerevents/#dom-navigator-maxtouchpoints
-WebIDL::Long Navigator::max_touch_points()
-{
-    // FIXME: Implement this for touch-capable devices.
-    return 0;
-}
-
-GC::Ref<ServiceWorker::ServiceWorkerContainer> Navigator::service_worker()
-{
-    if (!m_service_worker_container)
-        m_service_worker_container = ServiceWorker::ServiceWorkerContainer::create(relevant_settings_object(*m_window));
-    return *m_service_worker_container;
-}
-
-GC::Ref<MediaCapabilitiesAPI::MediaCapabilities> Navigator::media_capabilities()
-{
-    if (!m_media_capabilities)
-        m_media_capabilities = MediaCapabilitiesAPI::MediaCapabilities::create();
-    return *m_media_capabilities;
 }
 
 // https://w3c.github.io/mediasession/#dom-navigator-mediasession
@@ -214,90 +123,35 @@ void Navigator::webkit_get_user_media(MediaCapture::MediaStreamConstraints const
 
     // 4. Run the steps specified by the getUserMedia() algorithm with constraints as the argument, and let p be the
     //    resulting promise.
-    auto promise = WebIDL::create_promise(relevant_realm(*m_window));
+    auto promise = WebIDL::create_promise_for(*m_window);
     media_devices()->get_user_media(constraints, promise);
 
     // 5. Upon fulfillment of p with value stream, run the following step:
-    auto on_fulfilled = GC::create_function<WebIDL::ExceptionOr<JS::Value>(JS::Value)>(GC::Heap::the(), GC::captures(success_callback), [](WebIDL::CallbackType& success_callback, JS::Value stream) -> WebIDL::ExceptionOr<JS::Value> {
-        // 1. Invoke successCallback with stream as the argument.
-        WebIDL::web_webidl_invoke_callback_and_report(success_callback, JS::js_special_empty_value(), &stream, 1);
-        return JS::js_undefined();
-    });
-
+    //     1. Invoke successCallback with stream as the argument.
     // 6. Upon rejection of p with reason r, run the following step:
-    auto on_rejected = GC::create_function<WebIDL::ExceptionOr<JS::Value>(JS::Value)>(GC::Heap::the(), GC::captures(error_callback), [](WebIDL::CallbackType& error_callback, JS::Value reason) -> WebIDL::ExceptionOr<JS::Value> {
-        // 1. Invoke errorCallback with r as the argument.
-        WebIDL::web_webidl_invoke_callback_and_report(error_callback, JS::js_special_empty_value(), &reason, 1);
-        return JS::js_undefined();
-    });
-
-    WebIDL::react_to_promise(promise, on_fulfilled, on_rejected);
+    //     1. Invoke errorCallback with r as the argument.
+    // NB: The Rust bindings react to the promise, and invoke the callbacks with "report".
+    web_webidl_react_to_promise_with_callbacks(*promise, *success_callback, *error_callback);
 }
 
-GC::Ref<PermissionsAPI::Permissions> Navigator::permissions()
+Window* web_html_navigator_window(Navigator& navigator)
 {
-    if (!m_permissions)
-        m_permissions = PermissionsAPI::Permissions::create();
-    return *m_permissions;
+    return &navigator.window();
 }
 
-static Navigator& navigator_of(JSObject* navigator_wrapper)
+void* web_html_navigator_object(Navigator& navigator, NavigatorObject which)
 {
-    return *Bindings::impl_from<Navigator>(JS::HostABI::object_from_abi(navigator_wrapper));
-}
-
-Window* web_html_navigator_window(JSObject* navigator_wrapper)
-{
-    return &navigator_of(navigator_wrapper).window();
-}
-
-Window* web_html_navigator_window_and_current_window(JSObject* navigator_wrapper, Window** current_window)
-{
-    *current_window = &HTML::current_window();
-    return &navigator_of(navigator_wrapper).window();
-}
-
-void* web_html_navigator_object(JSObject* navigator_wrapper, NavigatorObject which)
-{
-    auto& navigator = navigator_of(navigator_wrapper);
     switch (which) {
-    case NavigatorObject::Clipboard:
-        return navigator.clipboard().ptr();
-    case NavigatorObject::Geolocation:
-        return navigator.geolocation().ptr();
-    case NavigatorObject::UserActivation:
-        return navigator.user_activation().ptr();
-    case NavigatorObject::ServiceWorker:
-        return navigator.service_worker().ptr();
-    case NavigatorObject::MediaCapabilities:
-        return navigator.media_capabilities().ptr();
     case NavigatorObject::MediaSession:
         return navigator.media_session().ptr();
     case NavigatorObject::MediaDevices:
         return navigator.media_devices().ptr();
-    case NavigatorObject::Credentials:
-        return navigator.credentials().ptr();
-    case NavigatorObject::Permissions:
-        return navigator.permissions().ptr();
-    case NavigatorObject::Plugins:
-        return navigator.plugins().ptr();
-    case NavigatorObject::MimeTypes:
-        return navigator.mime_types().ptr();
-    case NavigatorObject::BatteryPromise:
-        // NB: This is null until getBattery() sets it.
-        return navigator.battery_promise().ptr();
     }
     VERIFY_NOT_REACHED();
 }
 
-void web_html_navigator_set_battery_promise(JSObject* navigator_wrapper, WebIDL::Promise* promise)
+bool web_html_navigator_boolean(Navigator& navigator, NavigatorBoolean which)
 {
-    navigator_of(navigator_wrapper).set_battery_promise(*promise);
-}
-
-bool web_html_navigator_boolean(JSObject* navigator_wrapper, NavigatorBoolean which)
-{
-    auto& navigator = navigator_of(navigator_wrapper);
     switch (which) {
     case NavigatorBoolean::PdfViewerEnabled:
         return navigator.pdf_viewer_enabled();
@@ -305,16 +159,6 @@ bool web_html_navigator_boolean(JSObject* navigator_wrapper, NavigatorBoolean wh
         return navigator.webdriver();
     }
     VERIFY_NOT_REACHED();
-}
-
-bool web_html_navigator_send_beacon(DOM::RustFFI::HookException* exception, JSObject* navigator_wrapper, FlatPtr url, Fetch::BodyInitABI const* data, bool* result)
-{
-    *result = false;
-    auto sent = navigator_of(navigator_wrapper).send_beacon(Utf16String::from_raw(url), data);
-    if (!DOM::completed_normally(*exception, sent))
-        return false;
-    *result = sent.release_value();
-    return true;
 }
 
 void web_html_environment_default_user_agent_value(EnvironmentSettingsObject* settings, void* context, void (*on_value)(void*, ReadonlyBytes))
@@ -348,16 +192,6 @@ u32 web_html_hardware_concurrency()
 u64 web_html_physical_memory_bytes()
 {
     return Core::System::physical_memory_bytes();
-}
-
-StorageAPI::StorageManager* web_html_environment_settings_object_storage_manager(EnvironmentSettingsObject* settings)
-{
-    return settings->storage_manager().ptr();
-}
-
-WebLocks::LockManager* web_html_environment_settings_object_lock_manager(EnvironmentSettingsObject* settings)
-{
-    return settings->lock_manager().ptr();
 }
 
 }

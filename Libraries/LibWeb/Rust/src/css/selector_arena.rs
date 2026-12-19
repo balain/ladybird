@@ -27,6 +27,7 @@ use crate::css::selector::{
     pseudo_class_from_ffi,
 };
 use crate::css::selector_tree as tree;
+use crate::css::static_data::StaticSlice;
 use crate::css::style::AtomLeases;
 use crate::css::style::index::StyleAtomID;
 
@@ -34,9 +35,17 @@ use crate::css::style::index::StyleAtomID;
 /// takes: what a cache keyed by a selector names its arena by, where an address could be reused
 /// by the arena of a later parse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct SelectorArenaSerial(u64);
+pub struct SelectorArenaSerial(u64);
 
 impl SelectorArenaSerial {
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
     /// The next serial of the process, from `next`, the counter of its process style.
     pub(crate) fn next(next: &std::sync::atomic::AtomicU64) -> Self {
         Self(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
@@ -45,7 +54,7 @@ impl SelectorArenaSerial {
 
 /// Where a selector list starts in its arena.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct ListStart(u32);
+pub struct ListStart(pub u32);
 
 /// A component's position in its arena.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -116,9 +125,9 @@ impl NestingTarget {
 
 /// A run of entries in one of an arena's pools.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct PoolRange {
-    start: u32,
-    length: u32,
+pub struct PoolRange {
+    pub start: u32,
+    pub length: u32,
 }
 
 impl PoolRange {
@@ -226,7 +235,7 @@ const COMPOUND_LENGTH_BITS: u32 = 0xf << COMPOUND_LENGTH_SHIFT;
 /// The kind, relation and flags of a component, in 32 bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(transparent)]
-struct ComponentBits(u32);
+pub struct ComponentBits(pub u32);
 
 impl ComponentBits {
     fn new(kind: ComponentKind) -> Self {
@@ -302,10 +311,10 @@ impl ComponentBits {
 /// relation to the compound left of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(C)]
-struct Component {
-    bits: ComponentBits,
+pub struct Component {
+    pub bits: ComponentBits,
     /// What `bits` says it is: an atom, a list start, an inline `an+b`, or an index in a pool.
-    data: u32,
+    pub data: u32,
 }
 const _: () = assert!(size_of::<Component>() == 8);
 
@@ -314,31 +323,31 @@ const NONE: u32 = u32::MAX;
 
 /// A name written with an explicit namespace prefix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct QualifiedRare {
-    prefix: StyleAtomID,
-    local: StyleAtomID,
+pub struct QualifiedRare {
+    pub prefix: StyleAtomID,
+    pub local: StyleAtomID,
 }
 
 /// `[x op v]`. The operator and case live in the component's pseudo bits, the namespace in its
 /// namespace bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct AttributeRare {
-    name: QualifiedRare,
-    value: StyleAtomID,
-    text: PoolRange,
+pub struct AttributeRare {
+    pub name: QualifiedRare,
+    pub value: StyleAtomID,
+    pub text: PoolRange,
 }
 
 /// `:nth-*()` outside the inline range, or with `of S`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct NthRare {
-    a: i32,
-    b: i32,
-    of: u32,
+pub struct NthRare {
+    pub a: i32,
+    pub b: i32,
+    pub of: u32,
 }
 
 /// The arguments of a pseudo-class that takes something other than selectors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ArgumentRare {
+pub enum ArgumentRare {
     /// `:dir()`, `:state()` and the other pseudo-classes taking one identifier.
     Ident {
         text: PoolRange,
@@ -355,14 +364,14 @@ const STRING_BIT: u32 = 1 << 31;
 
 /// What a pseudo-element names beside its kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PseudoElementRare {
-    serialized_name: Option<PoolRange>,
-    value: PseudoElementRareValue,
-    identifier_identities: PoolRange,
+pub struct PseudoElementRare {
+    pub serialized_name: Option<PoolRange>,
+    pub value: PseudoElementRareValue,
+    pub identifier_identities: PoolRange,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PseudoElementRareValue {
+pub enum PseudoElementRareValue {
     None,
     CompoundSelector(ListStart),
     /// Ranges into the arena's text ranges.
@@ -410,6 +419,29 @@ impl<'a> SheetNamespaces<'a> {
             .iter()
             .find(|declared| declared[0] == prefix)
             .map(|declared| declared[1])
+    }
+
+    /// The name an element matching an attribute selector carries, after any folding of the local
+    /// name. `[*|x]` uses the any-namespace name every attribute called `x` publishes. A named
+    /// prefix bound to the empty namespace tests the same unqualified name as `[x]`.
+    pub(crate) fn attribute_name(
+        self,
+        namespace_type: NamespaceType,
+        prefix: StyleAtomID,
+        local: StyleAtomID,
+    ) -> Option<StyleAtomID> {
+        let namespace = match namespace_type {
+            NamespaceType::Default | NamespaceType::None => return Some(local),
+            NamespaceType::Any => StyleAtomID::NONE,
+            NamespaceType::Named => {
+                let namespace = self.namespace_of(prefix)?;
+                if namespace.is_none() {
+                    return Some(local);
+                }
+                namespace
+            }
+        };
+        crate::css::style::process_atoms().lookup_qualified(namespace, local)
     }
 }
 
@@ -465,41 +497,107 @@ impl NamespaceDeclarations {
     }
 }
 
+#[derive(Debug)]
+enum ArenaLeases {
+    Dynamic(AtomLeases),
+    Static(&'static [StyleAtomID]),
+}
+
+impl ArenaLeases {
+    fn atoms(&self) -> &[StyleAtomID] {
+        match self {
+            Self::Dynamic(leases) => leases.atoms(),
+            Self::Static(atoms) => atoms,
+        }
+    }
+}
+
 /// The selectors of one parsed list and the lists nested in it. Immutable once built, and shared
 /// by every document and thread that reaches the list.
 #[derive(Debug)]
-pub(crate) struct SelectorArena {
-    components: Box<[Component]>,
-    qualified: Box<[QualifiedRare]>,
-    attributes: Box<[AttributeRare]>,
-    nths: Box<[NthRare]>,
-    arguments: Box<[ArgumentRare]>,
-    pseudo_elements: Box<[PseudoElementRare]>,
-    atoms: Box<[StyleAtomID]>,
-    numbers: Box<[i64]>,
-    text_ranges: Box<[PoolRange]>,
-    text: Box<[u16]>,
+pub struct SelectorArena {
+    pub(crate) components: StaticSlice<Component>,
+    pub(crate) qualified: StaticSlice<QualifiedRare>,
+    pub(crate) attributes: StaticSlice<AttributeRare>,
+    pub(crate) nths: StaticSlice<NthRare>,
+    pub(crate) arguments: StaticSlice<ArgumentRare>,
+    pub(crate) pseudo_elements: StaticSlice<PseudoElementRare>,
+    pub(crate) atoms: StaticSlice<StyleAtomID>,
+    pub(crate) numbers: StaticSlice<i64>,
+    pub(crate) text_ranges: StaticSlice<PoolRange>,
+    pub(crate) text: StaticSlice<u16>,
     /// Where the selectors of each style rule the arena holds start, by the rule's ordinal: what a
     /// `&` naming the rule reads.
-    rule_lists: Box<[ListStart]>,
+    pub(crate) rule_lists: StaticSlice<ListStart>,
     /// The `@namespace` declarations of the sheet the selectors are of: the default namespace, and
     /// the prefixes, each followed by the namespace it names, in `atoms`.
-    default_namespace: Option<StyleAtomID>,
-    namespace_prefixes: PoolRange,
-    serial: SelectorArenaSerial,
+    pub(crate) default_namespace: Option<StyleAtomID>,
+    pub(crate) namespace_prefixes: PoolRange,
+    pub(crate) serial: SelectorArenaSerial,
     /// The dispatch bloom bits of each compound, as [`compound_bloom`](Self::compound_bloom) says, by where the
     /// compound starts, in the order of the components. Matching reads these far more often than the shapes, so they
     /// are in an array of their own.
-    compound_blooms: Box<[u64]>,
+    pub(crate) compound_blooms: StaticSlice<u64>,
     /// The shape of each compound's own tests, as [`compound_shape`](Self::compound_shape) says, or
     /// [`NO_SHAPE`], numbered as `compound_blooms` is.
-    compound_shapes: Box<[u32]>,
+    pub(crate) compound_shapes: StaticSlice<u32>,
     /// Which components start a compound, a bit each, which the compounds are numbered by.
-    compound_starts: Box<[u64]>,
+    pub(crate) compound_starts: StaticSlice<u64>,
     /// How many compounds start before each word of `compound_starts`, so that a compound's bloom
     /// and shape are found from where it starts without a search.
-    compound_ranks: Box<[u32]>,
-    _leases: AtomLeases,
+    pub(crate) compound_ranks: StaticSlice<u32>,
+    _leases: ArenaLeases,
+}
+
+impl SelectorArena {
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new_static(
+        components: &'static [Component],
+        qualified: &'static [QualifiedRare],
+        attributes: &'static [AttributeRare],
+        nths: &'static [NthRare],
+        arguments: &'static [ArgumentRare],
+        pseudo_elements: &'static [PseudoElementRare],
+        atoms: &'static [StyleAtomID],
+        numbers: &'static [i64],
+        text_ranges: &'static [PoolRange],
+        text: &'static [u16],
+        rule_lists: &'static [ListStart],
+        default_namespace: Option<StyleAtomID>,
+        namespace_prefixes: PoolRange,
+        serial: SelectorArenaSerial,
+        compound_blooms: &'static [u64],
+        compound_shapes: &'static [u32],
+        compound_starts: &'static [u64],
+        compound_ranks: &'static [u32],
+        leased_atoms: &'static [StyleAtomID],
+    ) -> Self {
+        Self {
+            components: StaticSlice::from_static(components),
+            qualified: StaticSlice::from_static(qualified),
+            attributes: StaticSlice::from_static(attributes),
+            nths: StaticSlice::from_static(nths),
+            arguments: StaticSlice::from_static(arguments),
+            pseudo_elements: StaticSlice::from_static(pseudo_elements),
+            atoms: StaticSlice::from_static(atoms),
+            numbers: StaticSlice::from_static(numbers),
+            text_ranges: StaticSlice::from_static(text_ranges),
+            text: StaticSlice::from_static(text),
+            rule_lists: StaticSlice::from_static(rule_lists),
+            default_namespace,
+            namespace_prefixes,
+            serial,
+            compound_blooms: StaticSlice::from_static(compound_blooms),
+            compound_shapes: StaticSlice::from_static(compound_shapes),
+            compound_starts: StaticSlice::from_static(compound_starts),
+            compound_ranks: StaticSlice::from_static(compound_ranks),
+            _leases: ArenaLeases::Static(leased_atoms),
+        }
+    }
+
+    pub(crate) fn leased_atoms_slice(&self) -> &[StyleAtomID] {
+        self._leases.atoms()
+    }
 }
 
 /// The classes and attribute names the elements a relative selector is matched by carry, as their bits in the Bloom
@@ -608,30 +706,52 @@ impl SelectorArena {
         }
     }
 
+    #[inline]
+    fn qualified_name(&self, bits: ComponentBits, data: u32) -> QualifiedName {
+        let namespace = bits.namespace();
+        match namespace {
+            NamespaceType::Named => {
+                let rare = self.qualified[data as usize];
+                QualifiedName {
+                    namespace_type: namespace,
+                    namespace: rare.prefix,
+                    name: rare.local,
+                    name_is_ascii_lowercase: bits.has(ASCII_LOWERCASE),
+                }
+            }
+            _ => QualifiedName {
+                namespace_type: namespace,
+                namespace: StyleAtomID::NONE,
+                name: StyleAtomID(data),
+                name_is_ascii_lowercase: bits.has(ASCII_LOWERCASE),
+            },
+        }
+    }
+
+    #[inline]
+    fn attribute_selector(&self, bits: ComponentBits, data: u32) -> AttributeSelector<'_> {
+        let rare = &self.attributes[data as usize];
+        let namespace_type = bits.namespace();
+        AttributeSelector {
+            match_type: attribute_operator(bits.pseudo() & 0b111),
+            qualified_name: QualifiedName {
+                namespace_type,
+                namespace: rare.name.prefix,
+                name: rare.name.local,
+                name_is_ascii_lowercase: bits.has(ASCII_LOWERCASE),
+            },
+            value: self.text(rare.text),
+            value_identity: rare.value,
+            case_type: attribute_case(bits.pseudo() >> 3),
+            names_a_legacy_case_insensitive_attribute: bits.has(LEGACY_CASE_INSENSITIVE),
+        }
+    }
+
     fn decode(&self, at: usize) -> SimpleSelector<'_> {
         let Component { bits, data } = self.components[at];
-        let qualified = |namespace: NamespaceType| -> QualifiedName {
-            match namespace {
-                NamespaceType::Named => {
-                    let rare = self.qualified[data as usize];
-                    QualifiedName {
-                        namespace_type: namespace,
-                        namespace: rare.prefix,
-                        name: rare.local,
-                        name_is_ascii_lowercase: bits.has(ASCII_LOWERCASE),
-                    }
-                }
-                _ => QualifiedName {
-                    namespace_type: namespace,
-                    namespace: StyleAtomID::NONE,
-                    name: StyleAtomID(data),
-                    name_is_ascii_lowercase: bits.has(ASCII_LOWERCASE),
-                },
-            }
-        };
         match bits.kind() {
-            ComponentKind::Universal => SimpleSelector::Universal(qualified(bits.namespace())),
-            ComponentKind::Tag => SimpleSelector::TagName(qualified(bits.namespace())),
+            ComponentKind::Universal => SimpleSelector::Universal(self.qualified_name(bits, data)),
+            ComponentKind::Tag => SimpleSelector::TagName(self.qualified_name(bits, data)),
             ComponentKind::Id => SimpleSelector::Id(NameSelector {
                 name: StyleAtomID(data),
                 is_ascii_lowercase: bits.has(ASCII_LOWERCASE),
@@ -640,23 +760,7 @@ impl SelectorArena {
                 name: StyleAtomID(data),
                 is_ascii_lowercase: bits.has(ASCII_LOWERCASE),
             }),
-            ComponentKind::Attribute => {
-                let rare = &self.attributes[data as usize];
-                let namespace_type = bits.namespace();
-                SimpleSelector::Attribute(AttributeSelector {
-                    match_type: attribute_operator(bits.pseudo() & 0b111),
-                    qualified_name: QualifiedName {
-                        namespace_type,
-                        namespace: rare.name.prefix,
-                        name: rare.name.local,
-                        name_is_ascii_lowercase: bits.has(ASCII_LOWERCASE),
-                    },
-                    value: self.text(rare.text),
-                    value_identity: rare.value,
-                    case_type: attribute_case(bits.pseudo() >> 3),
-                    names_a_legacy_case_insensitive_attribute: bits.has(LEGACY_CASE_INSENSITIVE),
-                })
-            }
+            ComponentKind::Attribute => SimpleSelector::Attribute(self.attribute_selector(bits, data)),
             ComponentKind::PseudoClass => self.decode_pseudo_class(bits, data),
             ComponentKind::PseudoElement => self.decode_pseudo_element(bits, data),
             ComponentKind::Nesting => SimpleSelector::Nesting(match bits.pseudo() {
@@ -857,6 +961,22 @@ pub struct CompoundRef<'a> {
     pub simple_selectors: SimpleSelectors<'a>,
 }
 
+impl<'a> CompoundRef<'a> {
+    /// Components are stored in matching order. Unless this is the leftmost compound, the next
+    /// selector starts just past the last simple selector we tested.
+    #[must_use]
+    #[inline]
+    pub(crate) fn left(self) -> Option<(Combinator, Selector<'a>)> {
+        (self.combinator != Combinator::None).then_some((
+            self.combinator,
+            Selector {
+                arena: self.simple_selectors.arena,
+                at: ComponentOffset(self.simple_selectors.end),
+            },
+        ))
+    }
+}
+
 /// The simple selectors of a compound, decoded from their components as they are read.
 #[derive(Clone, Copy, Debug)]
 pub struct SimpleSelectors<'a> {
@@ -921,12 +1041,8 @@ impl<'a> SimpleSelectors<'a> {
             match bits.kind() {
                 ComponentKind::Id => SimpleView::Id(name()),
                 ComponentKind::Class => SimpleView::Class(name()),
-                ComponentKind::Tag if bits.namespace() != NamespaceType::Named => SimpleView::TagName(QualifiedName {
-                    namespace_type: bits.namespace(),
-                    namespace: StyleAtomID::NONE,
-                    name: StyleAtomID(data),
-                    name_is_ascii_lowercase: bits.has(ASCII_LOWERCASE),
-                }),
+                ComponentKind::Tag => SimpleView::TagName(arena.qualified_name(bits, data)),
+                ComponentKind::Universal => SimpleView::Universal(arena.qualified_name(bits, data)),
                 ComponentKind::PseudoClass => SimpleView::PseudoClass {
                     kind: pseudo_class_from_ffi(bits.pseudo()),
                     is_search_text_filter: bits.has(SEARCH_TEXT_FILTER),
@@ -943,8 +1059,9 @@ impl<'a> SimpleSelectors<'a> {
 pub(crate) enum SimpleView<'a> {
     Id(NameSelector),
     Class(NameSelector),
-    /// A type selector naming no namespace prefix.
+    /// A type selector with its namespace and local name.
     TagName(QualifiedName),
+    Universal(QualifiedName),
     /// A pseudo-class, by its kind as the component says it, which needs no decode to tell a state or a structural
     /// test taking no argument, with the component to decode for the rest.
     PseudoClass {
@@ -969,6 +1086,20 @@ pub(crate) enum IdOrClass {
 pub(crate) struct ComponentRef<'a> {
     arena: &'a SelectorArena,
     index: usize,
+}
+
+impl<'a> ComponentRef<'a> {
+    /// An attribute test, read directly from the attribute pool.
+    #[inline]
+    pub(crate) fn attribute(self) -> Option<AttributeSelector<'a>> {
+        let Component { bits, data } = self.arena.components[self.index];
+        (bits.kind() == ComponentKind::Attribute).then(|| self.arena.attribute_selector(bits, data))
+    }
+
+    #[must_use]
+    pub(crate) fn decode(self) -> SimpleSelector<'a> {
+        self.arena.decode(self.index)
+    }
 }
 
 impl<'a> SimpleSelector<'a> {
@@ -996,7 +1127,8 @@ impl<'a> SimpleView<'a> {
             Self::Id(name) => SimpleSelector::Id(name),
             Self::Class(name) => SimpleSelector::Class(name),
             Self::TagName(name) => SimpleSelector::TagName(name),
-            Self::Other(other) | Self::PseudoClass { component: other, .. } => other.arena.decode(other.index),
+            Self::Universal(name) => SimpleSelector::Universal(name),
+            Self::Other(other) | Self::PseudoClass { component: other, .. } => other.decode(),
         }
     }
 }
@@ -1071,10 +1203,7 @@ impl<'a> Selector<'a> {
     /// The `@namespace` declarations of the sheet the selector is of.
     #[must_use]
     pub(crate) fn namespaces(self) -> SheetNamespaces<'a> {
-        SheetNamespaces::new(
-            self.arena.default_namespace,
-            PoolRange::of(&self.arena.atoms, self.arena.namespace_prefixes),
-        )
+        self.arena.namespaces()
     }
 
     /// Where the first compound ends, past its last component, with that component's relation.
@@ -1086,6 +1215,7 @@ impl<'a> Selector<'a> {
 
     /// The first compound, the subject's, as the matcher reads it.
     #[must_use]
+    #[inline]
     pub(crate) fn first_compound(self) -> CompoundRef<'a> {
         let start = self.at.0 as usize;
         let (end, relation) = self.first_compound_end();
@@ -1323,12 +1453,55 @@ impl<'a> Selector<'a> {
         }
     }
 
+    /// The name the argument of the pseudo-element this selector ends in gives: the custom highlight name of a
+    /// `::highlight()`, or the view transition name of a named view transition pseudo-element.
     #[must_use]
-    pub fn target_highlight_name_text(self) -> Option<&'a [u16]> {
-        match self.target_highlight()?.value {
-            PseudoElementValue::Identifiers(names) => names.iter().next(),
-            _ => None,
+    pub fn target_name_argument_text(self) -> Option<&'a [u16]> {
+        if let Some(selector) = self.target_highlight() {
+            return match selector.value {
+                PseudoElementValue::Identifiers(names) => names.iter().next(),
+                _ => None,
+            };
         }
+        match self.target_view_transition_argument()?.0.name? {
+            TransitionNameSelector::Name(name) => Some(name),
+            TransitionNameSelector::Universal => None,
+        }
+    }
+
+    /// The argument of the named view transition pseudo-element this selector ends in, with the process style atoms of
+    /// the name and then of each class it gives.
+    fn target_view_transition_argument(self) -> Option<(TransitionNameAndClassSelector<'a>, &'a [StyleAtomID])> {
+        self.target_pseudo_element()?;
+        let SimpleSelector::PseudoElement(selector) = self.first_compound().simple_selectors.first()? else {
+            return None;
+        };
+        let PseudoElementValue::TransitionName(argument) = selector.value else {
+            return None;
+        };
+        Some((argument, selector.identifier_identities))
+    }
+
+    /// Whether the named view transition pseudo-element this selector ends in is one whose view transition name is
+    /// `name`, and whose captured element has the class list `classes`.
+    #[must_use]
+    pub fn targets_view_transition(self, name: StyleAtomID, classes: &[StyleAtomID]) -> bool {
+        let Some((argument, identities)) = self.target_view_transition_argument() else {
+            return true;
+        };
+        // https://drafts.csswg.org/css-view-transitions-1/#typedef-pt-name-selector
+        let (name_matches, selector_classes) = match argument.name {
+            Some(TransitionNameSelector::Name(_)) => match identities.split_first() {
+                Some((&identity, selector_classes)) => (identity == name, selector_classes),
+                None => (false, identities),
+            },
+            Some(TransitionNameSelector::Universal) | None => (true, identities),
+        };
+        // https://drafts.csswg.org/css-view-transitions-2/#pseudo-element-class-additions
+        // A named view transition pseudo-element selector which has one or more <custom-ident> values in its
+        // <pt-class-selector> would only match an element if the class list value in named elements for the
+        // pseudo-element's view-transition-name contains all of those values.
+        name_matches && selector_classes.iter().all(|class| classes.contains(class))
     }
 
     #[must_use]
@@ -1598,7 +1771,8 @@ pub struct PseudoElementSelector<'a> {
     pub pseudo_element: PseudoElementType,
     pub serialized_name: Option<&'a [u16]>,
     pub value: PseudoElementValue<'a>,
-    /// The process style atom of each name in `value`, when it holds identifiers.
+    /// The process style atom of each name in `value`, when it holds identifiers, or of the name and then of each class
+    /// of a named view transition pseudo-element.
     pub identifier_identities: &'a [StyleAtomID],
 }
 
@@ -1633,12 +1807,35 @@ pub fn search_text_match_filter(simple: &SimpleSelector<'_>) -> Option<SearchTex
 
 /// The arena a sheet's selectors go into as its parse finishes them, which every handle to them
 /// holds from the start and reads once the parse froze it.
-type SharedArena = Arc<std::sync::OnceLock<SelectorArena>>;
+#[derive(Clone, Debug)]
+enum SharedArena {
+    Dynamic(Arc<std::sync::OnceLock<SelectorArena>>),
+    Static(&'static SelectorArena),
+}
+
+impl SharedArena {
+    fn ptr_eq(first: &Self, second: &Self) -> bool {
+        match (first, second) {
+            (Self::Dynamic(first), Self::Dynamic(second)) => Arc::ptr_eq(first, second),
+            (Self::Static(first), Self::Static(second)) => std::ptr::eq(*first, *second),
+            _ => false,
+        }
+    }
+}
+
+impl Default for SharedArena {
+    fn default() -> Self {
+        Self::Dynamic(Arc::default())
+    }
+}
 
 fn frozen(arena: &SharedArena) -> &SelectorArena {
-    arena
-        .get()
-        .expect("a sheet's selectors are read once its parse has finished them")
+    match arena {
+        SharedArena::Dynamic(arena) => arena
+            .get()
+            .expect("a sheet's selectors are read once its parse has finished them"),
+        SharedArena::Static(arena) => arena,
+    }
 }
 
 /// Packs the selector lists of one parse, a whole sheet's or one list's, into one arena, which it
@@ -1665,19 +1862,22 @@ impl SheetSelectorsBuilder {
         let start = self.builder.push_list(list, nesting);
         self.names.extend(names);
         SelectorListRef {
-            arena: Arc::clone(&self.arena),
+            arena: self.arena.clone(),
             start,
         }
     }
 
     /// The arena the lists are packed into, which finds a list again by where it starts.
     pub(crate) fn arena(&self) -> SelectorArenaHandle {
-        SelectorArenaHandle(Arc::clone(&self.arena))
+        SelectorArenaHandle(self.arena.clone())
     }
 
     /// Where `list`, a list packed here, starts in the arena.
     pub(crate) fn start_of(&self, list: &SelectorListRef) -> Option<ListStart> {
-        assert!(Arc::ptr_eq(&self.arena, &list.arena), "the list is of another arena");
+        assert!(
+            SharedArena::ptr_eq(&self.arena, &list.arena),
+            "the list is of another arena"
+        );
         list.start
     }
 
@@ -1724,13 +1924,21 @@ impl SheetSelectorsBuilder {
 /// The arena of the selector lists of one parse, which finds a list by where it starts. A sheet holds its arena once,
 /// so that each of its rules holds no more than where its list starts.
 #[derive(Clone)]
-pub(crate) struct SelectorArenaHandle(SharedArena);
+pub struct SelectorArenaHandle(SharedArena);
 
 impl SelectorArenaHandle {
+    pub const fn from_static(arena: &'static SelectorArena) -> Self {
+        Self(SharedArena::Static(arena))
+    }
+
+    pub(crate) fn frozen(&self) -> &SelectorArena {
+        frozen(&self.0)
+    }
+
     /// The list of the arena that starts at `start`.
     pub(crate) fn list(&self, start: Option<ListStart>) -> SelectorListRef {
         SelectorListRef {
-            arena: Arc::clone(&self.0),
+            arena: self.0.clone(),
             start,
         }
     }
@@ -1750,7 +1958,10 @@ type CompoundShapeKey = smallvec::SmallVec<[(u32, u32); 6]>;
 impl Drop for SheetSelectorsBuilder {
     fn drop(&mut self) {
         let arena = std::mem::take(&mut self.builder).finish();
-        assert!(self.arena.set(arena).is_ok(), "a sheet's selectors are frozen once");
+        let SharedArena::Dynamic(cell) = &self.arena else {
+            unreachable!("SheetSelectorsBuilder always owns a dynamic arena")
+        };
+        assert!(cell.set(arena).is_ok(), "a sheet's selectors are frozen once");
     }
 }
 
@@ -1844,7 +2055,7 @@ impl SelectorListRef {
     pub(crate) fn list_at_offset(&self, offset: u32) -> Self {
         assert!(offset < self.arena_len(), "a list starts inside its arena");
         Self {
-            arena: Arc::clone(&self.arena),
+            arena: self.arena.clone(),
             start: Some(ListStart(offset)),
         }
     }
@@ -1892,7 +2103,7 @@ impl SelectorListRef {
     /// Each selector of the list, holding the arena.
     pub fn owned(&self) -> impl Iterator<Item = SelectorRef> + '_ {
         self.iter().map(|selector| SelectorRef {
-            arena: Arc::clone(&self.arena),
+            arena: self.arena.clone(),
             at: selector.at,
         })
     }
@@ -2341,25 +2552,27 @@ impl Builder {
             .chain(self.namespace_prefixes)
             .chain(qualified_names.iter().map(crate::css::style::AtomLease::atom));
         let mut arena = SelectorArena {
-            components: self.components.into_boxed_slice(),
-            qualified: self.qualified.into_boxed_slice(),
-            attributes: self.attributes.into_boxed_slice(),
-            nths: self.nths.into_boxed_slice(),
-            arguments: self.arguments.into_boxed_slice(),
-            pseudo_elements: self.pseudo_elements.into_boxed_slice(),
-            atoms: self.atoms.into_boxed_slice(),
-            numbers: self.numbers.into_boxed_slice(),
-            text_ranges: self.text_ranges.into_boxed_slice(),
-            text: self.text.into_boxed_slice(),
-            rule_lists: self.rule_lists.into_boxed_slice(),
-            _leases: crate::css::style::process_atoms().lease(self.leased.into_iter().chain(namespace_atoms)),
+            components: self.components.into(),
+            qualified: self.qualified.into(),
+            attributes: self.attributes.into(),
+            nths: self.nths.into(),
+            arguments: self.arguments.into(),
+            pseudo_elements: self.pseudo_elements.into(),
+            atoms: self.atoms.into(),
+            numbers: self.numbers.into(),
+            text_ranges: self.text_ranges.into(),
+            text: self.text.into(),
+            rule_lists: self.rule_lists.into(),
+            _leases: ArenaLeases::Dynamic(
+                crate::css::style::process_atoms().lease(self.leased.into_iter().chain(namespace_atoms)),
+            ),
             default_namespace: self.default_namespace,
             namespace_prefixes,
             serial: crate::render_state::process_style().next_selector_arena_serial(),
-            compound_blooms: Box::default(),
-            compound_shapes: Box::default(),
-            compound_starts: Box::default(),
-            compound_ranks: Box::default(),
+            compound_blooms: StaticSlice::empty(),
+            compound_shapes: StaticSlice::empty(),
+            compound_starts: StaticSlice::empty(),
+            compound_ranks: StaticSlice::empty(),
         };
         arena.mark_selector_facts();
         arena
@@ -2367,6 +2580,13 @@ impl Builder {
 }
 
 impl SelectorArena {
+    fn namespaces(&self) -> SheetNamespaces<'_> {
+        SheetNamespaces::new(
+            self.default_namespace,
+            PoolRange::of(&self.atoms, self.namespace_prefixes),
+        )
+    }
+
     /// Write what matching asks of each selector as a whole on its first component, once, as the arena freezes.
     fn mark_selector_facts(&mut self) {
         fn names_the_scope(selector: Selector<'_>) -> bool {
@@ -2401,7 +2621,7 @@ impl SelectorArena {
             })
             .collect();
         for at in search_text_filters {
-            self.components[at].bits.0 |= SEARCH_TEXT_FILTER;
+            self.components.as_mut_slice()[at].bits.0 |= SEARCH_TEXT_FILTER;
         }
         // NB: Every component is of one selector, which its last component, the one ending the leftmost compound,
         //     ends.
@@ -2439,7 +2659,7 @@ impl SelectorArena {
             start = index + 1;
         }
         for (start, flags) in facts {
-            self.components[start].bits.0 |= flags;
+            self.components.as_mut_slice()[start].bits.0 |= flags;
         }
         self.mark_compound_lengths();
         self.note_compound_facts();
@@ -2473,23 +2693,24 @@ impl SelectorArena {
         let mut numbers = std::mem::take(&mut self.numbers).into_vec();
         numbers.reserve_exact(noted.len() * 2);
         for (anchor, keys, folds) in noted {
-            self.components[anchor].data = ((index_u32(numbers.len()) + 1) << 1) | u32::from(folds);
+            self.components.as_mut_slice()[anchor].data = ((index_u32(numbers.len()) + 1) << 1) | u32::from(folds);
             numbers.extend([keys.chain.cast_signed(), keys.subject.cast_signed()]);
         }
-        self.numbers = numbers.into_boxed_slice();
+        self.numbers = numbers.into();
     }
 
     /// Write the length of each compound shorter than 16 components on its first component.
     fn mark_compound_lengths(&mut self) {
+        let components = self.components.as_mut_slice();
         let mut start = 0;
-        for index in 0..self.components.len() {
-            if self.components[index].bits.relation() == Relation::SubSelector {
+        for index in 0..components.len() {
+            if components[index].bits.relation() == Relation::SubSelector {
                 continue;
             }
             let length = index + 1 - start;
             if length < 16 {
-                debug_assert_eq!(self.components[start].bits.0 & COMPOUND_LENGTH_BITS, 0);
-                self.components[start].bits.0 |= (length as u32) << COMPOUND_LENGTH_SHIFT;
+                debug_assert_eq!(components[start].bits.0 & COMPOUND_LENGTH_BITS, 0);
+                components[start].bits.0 |= (length as u32) << COMPOUND_LENGTH_SHIFT;
             }
             start = index + 1;
         }
@@ -2508,6 +2729,14 @@ impl SelectorArena {
             ends.push(index_u32(end));
             start = end;
         }
+        let mut ranks = Vec::with_capacity(words);
+        let mut before = 0;
+        for &word in &starts {
+            ranks.push(before);
+            before += word.count_ones();
+        }
+        self.compound_starts = starts.into();
+        self.compound_ranks = ranks.into();
         let mut shapes: crate::css::style::fast_hash::FastMap<CompoundShapeKey, u32> = Default::default();
         let mut blooms = Vec::with_capacity(ends.len());
         let mut compound_shapes = Vec::with_capacity(ends.len());
@@ -2515,25 +2744,17 @@ impl SelectorArena {
         for end in ends {
             let end = end as usize;
             compound_shapes.push(self.compound_shape(start..end, &mut shapes));
-            blooms.push(self.compound_bloom(start..end));
+            blooms.push(self.compound_bloom(start..end, &blooms));
             start = end;
         }
-        let mut ranks = Vec::with_capacity(words);
-        let mut before = 0;
-        for &word in &starts {
-            ranks.push(before);
-            before += word.count_ones();
-        }
-        self.compound_blooms = blooms.into_boxed_slice();
-        self.compound_shapes = compound_shapes.into_boxed_slice();
-        self.compound_starts = starts.into_boxed_slice();
-        self.compound_ranks = ranks.into_boxed_slice();
+        self.compound_blooms = blooms.into();
+        self.compound_shapes = compound_shapes.into();
     }
 
     /// The dispatch bloom bits of the ids, classes, types and attributes written in ASCII lowercase and states the
     /// compound of `components` tests: what an element has to carry to match it, which a walk up across a descendant
     /// combinator rejects ancestors on and a bucket's candidates are rejected on.
-    fn compound_bloom(&self, components: std::ops::Range<usize>) -> u64 {
+    fn compound_bloom(&self, components: std::ops::Range<usize>, earlier: &[u64]) -> u64 {
         use crate::css::style::index::{DispatchKey, dispatch_bloom_bit};
         self.components[components]
             .iter()
@@ -2547,22 +2768,63 @@ impl SelectorArena {
                 {
                     bloom | dispatch_bloom_bit(DispatchKey::TagName(StyleAtomID(component.data)))
                 }
-                // NB: An attribute written in ASCII lowercase in no namespace is carried under that name by every
-                //     element matching it, as one of the name forms of the attribute it holds.
-                ComponentKind::Attribute
-                    if component.bits.has(ASCII_LOWERCASE)
-                        && matches!(component.bits.namespace(), NamespaceType::Default | NamespaceType::None) =>
-                {
-                    let name = self.attributes[component.data as usize].name.local;
-                    bloom | dispatch_bloom_bit(DispatchKey::AttributeName(name))
+                // NB: The arena leases the qualified forms of attribute names as well as their
+                //     local names. Use the same name as the matcher.
+                ComponentKind::Attribute if component.bits.has(ASCII_LOWERCASE) => {
+                    let attribute = &self.attributes[component.data as usize];
+                    let namespace = component.bits.namespace();
+                    let Some(name) =
+                        self.namespaces()
+                            .attribute_name(namespace, attribute.name.prefix, attribute.name.local)
+                    else {
+                        return bloom;
+                    };
+                    let bloom = bloom | dispatch_bloom_bit(DispatchKey::AttributeName(name));
+                    // A value bit is recorded only under the actual name of the attribute.
+                    if namespace != NamespaceType::Any
+                        && attribute_operator(component.bits.pseudo() & 0b111) == AttributeMatchType::ExactValue
+                    {
+                        let value = crate::css::css_tokenizer::TokenizerInput::Utf16(self.text(attribute.text));
+                        return bloom | crate::css::style::index::attribute_value_bloom(name, Some(value));
+                    }
+                    bloom
+                }
+                ComponentKind::Nesting if component.bits.pseudo() == NESTING_RULE => {
+                    // A nested rule's `&` requires all the keys of its parent if that rule has a single
+                    // compound and no alternatives. Its Bloom is already available in sheet order.
+                    let start = self.rule_lists[component.data as usize].0;
+                    let last = self.components[self.compound_end(start as usize) - 1].bits;
+                    if last.relation() != Relation::Leftmost || !last.has(LAST_IN_LIST) {
+                        return bloom;
+                    }
+                    let parent = Selector {
+                        arena: self,
+                        at: ComponentOffset(start),
+                    };
+                    bloom
+                        | parent
+                            .compound_index()
+                            .and_then(|i| earlier.get(i))
+                            .copied()
+                            .unwrap_or(0)
                 }
                 ComponentKind::PseudoClass => {
-                    match crate::css::style::component_matching::state_tested_by(pseudo_class_from_ffi(
-                        component.bits.pseudo(),
-                    )) {
-                        Some(fact) => bloom | dispatch_bloom_bit(DispatchKey::State(fact)),
-                        None => bloom,
+                    let kind = pseudo_class_from_ffi(component.bits.pseudo());
+                    if let Some(fact) = crate::css::style::component_matching::state_tested_by(kind) {
+                        return bloom | dispatch_bloom_bit(DispatchKey::State(fact));
                     }
+                    // A single alternative must match this same element. Its compound was
+                    // frozen before the pseudo-class, just like the parent of a nested rule.
+                    if matches!(
+                        kind,
+                        PseudoClassType::Host | PseudoClassType::Is | PseudoClassType::Where
+                    ) && let Some(argument) = self.list_at(component.data).single()
+                        && argument.describes_its_subject()
+                        && let Some(bits) = argument.compound_index().and_then(|i| earlier.get(i))
+                    {
+                        return bloom | *bits;
+                    }
+                    bloom
                 }
                 _ => bloom,
             })
@@ -2774,13 +3036,13 @@ impl SelectorListRef {
     /// Whether both are the same list of the same arena, not only equal ones.
     #[cfg(test)]
     pub(crate) fn is_same_list(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.arena, &other.arena) && self.start == other.start
+        SharedArena::ptr_eq(&self.arena, &other.arena) && self.start == other.start
     }
 }
 
 impl PartialEq for SelectorListRef {
     fn eq(&self, other: &Self) -> bool {
         self.start == other.start
-            && (Arc::ptr_eq(&self.arena, &other.arena) || frozen(&self.arena) == frozen(&other.arena))
+            && (SharedArena::ptr_eq(&self.arena, &other.arena) || frozen(&self.arena) == frozen(&other.arena))
     }
 }

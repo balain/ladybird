@@ -282,11 +282,27 @@ def read_directory_files(directory: pathlib.Path) -> dict[str, bytes]:
     }
 
 
-def read_git_tree(repository: pathlib.Path, tree: str) -> dict[str, bytes]:
-    archive = subprocess.run(
-        ["git", "-C", str(repository), "archive", "--format=tar", tree], check=True, stdout=subprocess.PIPE
+# Git applies core.autocrlf to the files in an archive, and Git for Windows turns it on by default.
+def git_archive(repository: pathlib.Path, tree: str, prefix: str = "") -> bytes:
+    return subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repository),
+            "-c",
+            "core.autocrlf=false",
+            "archive",
+            "--format=tar",
+            f"--prefix={prefix}",
+            tree,
+        ],
+        check=True,
+        stdout=subprocess.PIPE,
     ).stdout
-    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+
+
+def read_git_tree(repository: pathlib.Path, tree: str) -> dict[str, bytes]:
+    with tarfile.open(fileobj=io.BytesIO(git_archive(repository, tree))) as tar:
         return {
             member.name: file.read()
             for member in tar.getmembers()
@@ -534,11 +550,7 @@ def fetch_git_source(source: dict[str, Any], work_dir: pathlib.Path) -> tuple[st
         raise RuntimeError(f"{source['url']} has {commit} at {reference}, not {source['commit']}")
     name = source["url"].rstrip("/").removesuffix(".git").rpartition("/")[2]
     root = f"{name}-{source.get('tag') or commit}"
-    archive = subprocess.run(
-        ["git", "-C", str(repository), "archive", "--format=tar", f"--prefix={root}/", commit],
-        check=True,
-        stdout=subprocess.PIPE,
-    ).stdout
+    archive = git_archive(repository, commit, f"{root}/")
     shutil.rmtree(repository)
     return f"{root}.{GIT_SOURCE_FORMAT}", lzma.compress(archive, preset=9 | lzma.PRESET_EXTREME)
 
@@ -771,6 +783,10 @@ def generate(args: argparse.Namespace) -> str:
 
     output = ["\n".join(introduction) + "\n"]
     output.append(section("Ladybird", read_text(args.source_dir / "LICENSE")))
+    if args.noto_emoji_license:
+        output.append(
+            section("Noto Color Emoji", "Copyright 2022 Google Inc.\n\n" + read_text(args.noto_emoji_license))
+        )
 
     for port in ports:
         output.append(section(f"{port.name} {port.version}", port.copyright))
@@ -790,6 +806,7 @@ def main() -> int:
         description="Collects the licenses of Ladybird and of the third-party software a build of it includes"
     )
     parser.add_argument("--output", "-o", type=pathlib.Path)
+    parser.add_argument("--noto-emoji-license", type=pathlib.Path)
     parser.add_argument("--source-dir", type=pathlib.Path, default=LADYBIRD_SOURCE_DIR)
     parser.add_argument("--vcpkg-installed-dir", type=pathlib.Path)
     parser.add_argument("--vcpkg-triplet")

@@ -95,6 +95,8 @@ pub struct AlignmentValues {
     pub align_items_is_last_baseline: bool,
     pub align_self_is_last_baseline: bool,
     pub align_content_is_last_baseline: bool,
+    pub justify_items_is_last_baseline: bool,
+    pub justify_self_is_last_baseline: bool,
     pub justify_content: u8,
     pub justify_items: u8,
     pub justify_self: u8,
@@ -219,6 +221,7 @@ pub struct BoxValues {
     pub column_count_has_value: bool,
     pub column_count: i32,
     pub continue_: u8,
+    pub text_box_trim: u8,
     pub max_lines: i32,
     pub has_z_index: bool,
     pub z_index: i32,
@@ -439,6 +442,8 @@ pub struct InheritedListTableValues {
     pub quotes: ComputedStyleValueHandle,
     pub border_spacing_horizontal: i32,
     pub border_spacing_vertical: i32,
+    pub ruby_align: u8,
+    pub ruby_position: u8,
 }
 
 /// One physical overflow-clip-margin side.
@@ -581,6 +586,14 @@ pub struct InheritedTextLayoutFacts {
     pub text_indent: ComputedTextIndent,
 }
 
+/// A computed text-box-edge: its over and under edge codes.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ComputedTextBoxEdge {
+    pub over: u8,
+    pub under: u8,
+}
+
 /// A computed text-underline-position pair.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -622,6 +635,7 @@ pub struct InheritedTextValues {
     pub text_wrap_style: u8,
     pub text_decoration_skip_ink: u8,
     pub text_underline_position: ComputedTextUnderlinePosition,
+    pub text_box_edge: ComputedTextBoxEdge,
     pub text_underline_offset: ComputedTextUnderlineOffset,
     pub overflow_wrap: u8,
     pub block_ellipsis: ComputedStyleValueHandle,
@@ -1079,7 +1093,7 @@ pub struct ComputedFilter {
     pub operations: RetainedComputedFilterOperationList,
 }
 
-/// Layout-compatible with CSS::ShadowData.
+/// One computed shadow layer, whose color may be `currentcolor`.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
 pub struct ComputedShadow {
@@ -1235,10 +1249,13 @@ pub const SVG_PAINT_URL: u8 = 2;
 pub struct ComputedSvgPaint {
     /// One of `SVG_PAINT_NONE`, `SVG_PAINT_COLOR`, `SVG_PAINT_URL`.
     pub kind: u8,
-    pub url: ComputedStyleValueHandle,
     pub has_color: bool,
     pub color: StyleColor,
+    pub url: ComputedStyleValueHandle,
 }
+
+// The bytes and the color lead the handle so that they share its first eight bytes.
+const _: () = assert!(size_of::<ComputedSvgPaint>() == 24);
 
 /// One computed stroke-dasharray item: either a plain SVG number or a
 /// retained length-percentage value.
@@ -1260,18 +1277,23 @@ pub struct RetainedComputedSvgDashList {
 #[repr(C)]
 #[derive(Clone, PartialEq)]
 pub struct InheritedSVGValues {
+    // NB: The pointer-sized fields lead, then the four-byte ones, then the bytes, so that the group packs without padding.
     pub fill: ComputedSvgPaint,
     pub stroke: ComputedSvgPaint,
-    pub fill_rule: u8,
-    pub clip_rule: u8,
-    pub fill_opacity: f32,
-    pub stroke_opacity: f32,
-    pub stroke_linecap: u8,
-    pub stroke_linejoin: u8,
+    pub marker_start: ComputedStyleValueHandle,
+    pub marker_mid: ComputedStyleValueHandle,
+    pub marker_end: ComputedStyleValueHandle,
     pub stroke_dasharray: RetainedComputedSvgDashList,
     pub stroke_dashoffset: ComputedStyleValueHandle,
-    pub stroke_miterlimit: f64,
     pub stroke_width: ComputedStyleValueHandle,
+    pub fill_opacity: f32,
+    pub stroke_opacity: f32,
+    /// Held as the f32 its one reader, the stroke style, uses.
+    pub stroke_miterlimit: f32,
+    pub fill_rule: u8,
+    pub clip_rule: u8,
+    pub stroke_linecap: u8,
+    pub stroke_linejoin: u8,
     pub color_interpolation: u8,
     pub color_interpolation_filters: u8,
     pub paint_order: [u8; 3],
@@ -1282,6 +1304,8 @@ pub struct InheritedSVGValues {
     pub dominant_baseline: u8,
     pub shape_rendering: u8,
 }
+
+const _: () = assert!(size_of::<InheritedSVGValues>() == 136);
 
 // Registered indices of the style groups the computed-values view reads,
 // pinned to the C++ StyleGroupIndex enum by static_asserts in

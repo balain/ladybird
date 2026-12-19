@@ -18,7 +18,6 @@ use crate::css::style::rule_writes::{PublishedRules, RuleWrite};
 use crate::css::style::style_job::{SealedStyleInputs, StyleJobAnswer};
 use crate::css::style::tree::StyleNodeID;
 use crate::css::transition::HoverTransitions;
-use crate::layout::node_data::NodeSlotId;
 use crate::layout::row_reads::{MeasuredOverflow, RowIdentities, RowSnapshot, RowStyles};
 use crate::layout::tree_update_marks::{LayoutTreeUpdateMarkWrite, LayoutTreeUpdateMarks};
 use crate::layout::{FlownRound, HostTables, RowsVersion};
@@ -83,6 +82,9 @@ pub struct DocumentHost {
     compositor_animations: RefCell<Vec<VisualAnimation>>,
     /// Whether the visual context tree currently holds any published compositor animations.
     has_published_compositor_animations: Cell<bool>,
+    /// Whether the host scrolled a box since the last layout update, in a document that may have boxes laid out with
+    /// position options.
+    scrolled_since_layout_update: Cell<bool>,
     /// Where the document's boxes are scrolled to, as the host refreshed it last: what its queries map through, and its
     /// frames take to the compositor. It is handed out by reference count, as the rows are.
     scroll_state: RefCell<Rc<ScrollStateSnapshot>>,
@@ -117,6 +119,10 @@ pub struct DocumentHost {
     marks: RefCell<HostMarks>,
     /// The rules the host published to each of its document's style sheets.
     published_rules: PublishedRules,
+    /// The compiled programs the document's sheets share.
+    shared_compiled_sheets: crate::css::style::shared_sheets::SharedCompiledSheets,
+    non_author_sheets: crate::css::style::non_author_sheets::NonAuthorSheets,
+    sheet_inputs: crate::css::style::sheet_input::SheetInputs,
     /// What the host learned of its document's style engine.
     engine_memo: crate::css::style::engine_calls::EngineMemo,
     /// The facts of the render state as the host's last job or frame left it, which a frame in flight forgets.
@@ -127,8 +133,6 @@ pub struct DocumentHost {
     selector_tested_attribute_names: RefCell<crate::css::style::SelectorAttributeNames>,
     /// What an arrival has to carry to reach a `:has()` anchor, as its last job left it.
     relational_arrival_keys: RefCell<std::sync::Arc<crate::css::style::RelationalArrivalKeys>>,
-    /// The keys the host was last told of, kept alive for as long as it reads them.
-    lent_relational_arrival_keys: RefCell<std::sync::Arc<crate::css::style::RelationalArrivalKeys>>,
     /// The ticks the render clock hands the lanes of the document's presented frames.
     ticks: Arc<ClockTicks>,
     /// The steps the hover of the lanes decided that the last rendering update took in, which the host runs as the lanes
@@ -159,6 +163,9 @@ pub struct DocumentHost {
     lanes_taken_in: Cell<Option<u64>>,
     /// Whether the last plan the host sealed was one, which the lanes may still follow: with none, they do nothing.
     lanes_planned: Cell<bool>,
+    /// How large the recording the document took in last draws the images that the host decodes at the size their
+    /// draws need.
+    image_draw_scales_of_landed_recording: RefCell<Arc<[crate::painting::record::image_draw_scales::ImageDrawScale]>>,
 }
 
 /// Writes the host streamed to the render state, with what the state is made from where they are the first.
@@ -214,6 +221,7 @@ impl DocumentHost {
             absolute_rects: RefCell::default(),
             compositor_animations: RefCell::default(),
             has_published_compositor_animations: Cell::new(false),
+            scrolled_since_layout_update: Cell::new(false),
             scroll_state: RefCell::default(),
             viewport_mapping_trees: RefCell::default(),
             vector_images: RefCell::default(),
@@ -232,12 +240,14 @@ impl DocumentHost {
                 written_beside_flight: Vec::new(),
             }),
             published_rules: PublishedRules::default(),
+            shared_compiled_sheets: Default::default(),
+            non_author_sheets: Default::default(),
+            sheet_inputs: Default::default(),
             engine_memo: Default::default(),
             facts: Cell::new(None),
             selector_value_text_names: RefCell::default(),
             selector_tested_attribute_names: RefCell::default(),
             relational_arrival_keys: RefCell::default(),
-            lent_relational_arrival_keys: RefCell::default(),
             ticks: ClockTicks::new(document),
             lane_transitions: RefCell::default(),
             adopts_lane_transitions: Cell::default(),
@@ -249,7 +259,32 @@ impl DocumentHost {
             lane_move: Cell::default(),
             lanes_taken_in: Cell::default(),
             lanes_planned: Cell::default(),
+            image_draw_scales_of_landed_recording: RefCell::default(),
         }
+    }
+
+    /// Takes in the output of a recording that the host published or that presented itself: queues it for the render
+    /// state, and keeps how large it draws images for the host.
+    pub(crate) fn take_in_recording(
+        &self,
+        output: Arc<crate::painting::record::RecordingOutput>,
+        publishes_recording: bool,
+    ) {
+        *self.image_draw_scales_of_landed_recording.borrow_mut() = Arc::clone(&output.image_draw_scales);
+        self.queue_change(ArenaChange::Paint(
+            crate::painting::paint_changes::PaintChange::TakeInRecording {
+                output,
+                publishes_recording,
+            },
+        ));
+    }
+
+    /// How large the recording the document took in last draws the images that the host decodes at the size their
+    /// draws need.
+    pub(crate) fn image_draw_scales_of_landed_recording(
+        &self,
+    ) -> Arc<[crate::painting::record::image_draw_scales::ImageDrawScale]> {
+        Arc::clone(&self.image_draw_scales_of_landed_recording.borrow())
     }
 
     /// A host with a render state, for a unit test.
@@ -271,6 +306,18 @@ impl DocumentHost {
     /// The rules the host published to each of its document's style sheets, which it reads in place of the engine's.
     pub(crate) fn published_rules(&self) -> &PublishedRules {
         &self.published_rules
+    }
+
+    pub(crate) fn shared_compiled_sheets(&self) -> &crate::css::style::shared_sheets::SharedCompiledSheets {
+        &self.shared_compiled_sheets
+    }
+
+    pub(crate) fn non_author_sheets(&self) -> &crate::css::style::non_author_sheets::NonAuthorSheets {
+        &self.non_author_sheets
+    }
+
+    pub(crate) fn sheet_inputs(&self) -> &crate::css::style::sheet_input::SheetInputs {
+        &self.sheet_inputs
     }
 
     /// The style atoms of the process, which the host interns names in.
@@ -460,7 +507,30 @@ impl DocumentHost {
 
     /// Writes `write` to the document's style sheets in its style engine, behind the writes queued before it.
     pub(crate) fn write_rules(&self, write: RuleWrite) {
-        self.queue_change(ArenaChange::Rule(write));
+        let may_move_selectors = !self.knows_selectors_ask_the_same_after(&write);
+        self.queue_change(ArenaChange::Rule {
+            write,
+            may_move_selectors,
+        });
+    }
+
+    /// Whether the host knows what the engine's selectors ask of it, and that they ask the same once the engine has
+    /// applied `write`.
+    ///
+    /// OPTIMIZATION: Only the selector lists the engine publishes add to what its selectors ask, by what each asks. The
+    ///               sheets of a component often ask nothing new, so the host that publishes them as the first instance
+    ///               arrives still knows which attributes nothing reads for the instances that follow.
+    fn knows_selectors_ask_the_same_after(&self, write: &RuleWrite) -> bool {
+        let Some(facts) = self.facts_where(|moves| !moves.selectors) else {
+            return false;
+        };
+        !write.may_ask_more_of_selectors_than(&crate::css::style::selector_analysis::KnownSelectorAsks {
+            tested_attribute_names: &self.selector_tested_attribute_names.borrow(),
+            attribute_value_text_names: &self.selector_value_text_names.borrow(),
+            test_local_link: facts.selectors_test_local_link,
+            test_validity: facts.selectors_test_validity,
+            relational_arrival_keys: &self.relational_arrival_keys.borrow(),
+        })
     }
 
     /// Takes the writes the host queued, for a frame that flies with them to the render owner. The style writes queued
@@ -790,24 +860,38 @@ impl DocumentHost {
     /// queued since may have moved what `holds` says they read.
     fn facts_where(&self, holds: impl FnOnce(Moves) -> bool) -> Option<StateFacts> {
         let facts = self.facts.get()?;
-        let mut moves = self.changes.moves();
-        // NB: What the host wrote of its elements and has yet to publish moves the engine's facts as a queued write does.
-        moves.engine_facts |= self.engine_memo.has_unpublished_writes();
-        (!self.in_job.get() && holds(moves)).then_some(facts)
+        (!self.in_job.get() && holds(self.changes.moves())).then_some(facts)
     }
 
     /// The facts of the style engine, where the host knows them: it wrote nothing that may move them since its last job
     /// or frame left them, and none runs. A write to the layout boxes alone leaves them known.
     pub(crate) fn known_engine_facts(&self) -> Option<EngineFacts> {
-        self.facts_where(|moves| !moves.engine_facts).map(|facts| facts.engine)
+        // Unpublished element writes can change the engine's facts, but not the selectors, layout or row identities.
+        self.known_engine_facts_ignoring_unpublished_writes()
+            .filter(|_| !self.engine_memo.has_unpublished_writes())
     }
 
     /// The facts of the style engine as the host's last job or frame left it, ignoring unpublished writes in
     /// `engine_memo` (which the caller inspects separately).
     pub(crate) fn known_engine_facts_ignoring_unpublished_writes(&self) -> Option<EngineFacts> {
-        let facts = self.facts.get()?;
-        let moves = self.changes.moves();
-        (!self.in_job.get() && !moves.engine_facts).then_some(facts.engine)
+        self.facts_where(|moves| !moves.engine_facts).map(|facts| facts.engine)
+    }
+
+    /// Consumes any style input still deferred for an element whose identity is retiring.
+    pub(crate) fn consume_element_style_input(&self, node: StyleNodeID) {
+        use crate::css::style::boundary::StyleChange;
+
+        // Unpublished element writes cannot defer an input ahead of this write. A held write,
+        // however, may join the queue after one the host has not seen applied yet.
+        if !self.changes.holds_style.get()
+            && !self.changes.sets_writes_aside()
+            && self
+                .known_engine_facts_ignoring_unpublished_writes()
+                .is_some_and(|facts| !facts.has_deferred_element_style_inputs)
+        {
+            return;
+        }
+        self.queue_change(ArenaChange::Style(StyleChange::ConsumeElementStyleInput { node }));
     }
 
     /// The facts of the arena, where the host knows them: it wrote nothing that may move them since its last job or
@@ -829,14 +913,14 @@ impl DocumentHost {
     }
 
     /// Where the engine's selectors' requirements of attribute value text are, where the host knows: none runs, and it
-    /// queued no rule since its last job or frame, which is all that compiles a selector.
+    /// queued no rule since its last job or frame whose selectors may ask more than those before it.
     pub(crate) fn known_selector_attribute_value_text_requirements_version(&self) -> Option<u64> {
         self.facts_where(|moves| !moves.selectors)
             .map(|facts| facts.selector_attribute_value_text_requirements_version)
     }
 
     /// What an arrival has to carry to reach a `:has()` anchor, with where it is, where the host knows: none runs, and it
-    /// queued no rule since its last job or frame, which is all that compiles a selector.
+    /// queued no rule since its last job or frame whose selectors may ask more than those before it.
     pub(crate) fn known_relational_arrival_keys(
         &self,
     ) -> Option<(u64, std::sync::Arc<crate::css::style::RelationalArrivalKeys>)> {
@@ -844,15 +928,6 @@ impl DocumentHost {
             .facts_where(|moves| !moves.selectors)?
             .relational_arrival_keys_version;
         Some((version, std::sync::Arc::clone(&self.relational_arrival_keys.borrow())))
-    }
-
-    /// Keeps `keys` alive until the host next asks, and answers them.
-    pub(crate) fn lend_relational_arrival_keys(
-        &self,
-        keys: std::sync::Arc<crate::css::style::RelationalArrivalKeys>,
-    ) -> std::cell::Ref<'_, crate::css::style::RelationalArrivalKeys> {
-        *self.lent_relational_arrival_keys.borrow_mut() = keys;
-        std::cell::Ref::map(self.lent_relational_arrival_keys.borrow(), |keys| &**keys)
     }
 
     /// Whether the engine's selectors read the value text of an attribute that answers to any of `keys`, where the host
@@ -1123,6 +1198,12 @@ impl DocumentHost {
         &self.begun_read
     }
 
+    /// The read the host began, which a script call that needs a current answer spends as C++'s scope of a forced read
+    /// does, for the entries it calls about its document.
+    pub(crate) fn begun_read_of_script_call(&self, _: super::ScriptForcedRead) -> &BegunRead {
+        &self.begun_read
+    }
+
     /// A fresh identity for an element-sourced declaration block's contents.
     pub(crate) fn next_declaration_block_version(&self) -> u32 {
         crate::css::style::next_declaration_block_version(&self.shared.declaration_block_versions)
@@ -1197,6 +1278,12 @@ impl DocumentHost {
         self.take_frame_in(wait);
         self.publish_element_writes();
         self.take_back_streams();
+        // A write of what a row is, or of the row a node is bound to, leaves no read of the rows the host holds, so the
+        // host lets go of them before the job applies it, which then writes the chunks in place rather than copying
+        // them for rows nobody reads again.
+        if self.changes.moves().rows == RowWrite::Identities {
+            self.let_go_of_rows();
+        }
         let job = Waited(job);
         let (answer, marks) = self.changes.drain(|changes| {
             let (document, seed, marks) = (self.document, self.seed.take(), self.lend_marks());
@@ -1394,31 +1481,40 @@ impl DocumentHost {
         ))
     }
 
-    /// Answers `read` from the rows as of every write the host made, as [`Self::read_rows`] does, handing it the text
-    /// rows that do not carry the text they render as well, by slot index.
-    pub(crate) fn read_rows_with_rendered_text<R>(
+    /// Reads the snapshot and its paint data as of every write the host made, without measuring overflow.
+    pub(crate) fn read_rows_with_snapshot<R>(
         &self,
         wait: impl RenderWait,
-        read: impl FnOnce(&PaintSource<'_>, &[NodeSlotId]) -> R,
+        read: impl FnOnce(&RowSnapshot, &PaintSource<'_>) -> R,
     ) -> R {
         let rows = self.rows_as_of_writes(wait, MeasuredOverflow::None);
-        read(
-            &PaintSource::over_rows(&rows.paintable, &self.absolute_rects),
-            rows.text_awaiting_render(),
-        )
+        read(&rows, &PaintSource::over_rows(&rows.paintable, &self.absolute_rects))
     }
 
     /// The rows as of every write the host made: the ones the host has where it knows they still read as the arena,
     /// and otherwise those the render state answers, spending `wait`, which are the ones the host has where they still
     /// read as the arena once the owner has applied the host's writes.
     fn rows_as_of_writes(&self, wait: impl RenderWait, overflow_to_measure: MeasuredOverflow) -> Rc<RowSnapshot> {
-        let held = self
-            .rows
-            .borrow()
-            .clone()
+        // NB: The host lets go of the rows it holds before it applies a write of what a row is, see `run`, and the
+        //     rows are published again after that write.
+        let held = (self.changes.moves().rows != RowWrite::Identities)
+            .then(|| self.rows.borrow().clone())
+            .flatten()
             .filter(|rows| rows.measured_overflow() >= overflow_to_measure);
         if let Some(rows) = held.as_ref().filter(|rows| self.knows_rows_read_as_arena(rows)) {
             return Rc::clone(rows);
+        }
+        // Where the owner publishes rows anew for certain, the host lets go of the ones it has first, so that the
+        // owner writes the chunks nothing else holds in place rather than copying them. Rows an outer call still
+        // reads stay with it.
+        let held = held.filter(|rows| {
+            !self
+                .facts
+                .get()
+                .is_some_and(|facts| facts.rows_version.is_past(rows.version()))
+        });
+        if held.is_none() {
+            self.let_go_of_rows();
         }
         let held_version = held.as_ref().map(|rows| rows.version());
         let published = self.ask(wait, |state| {
@@ -1431,7 +1527,11 @@ impl DocumentHost {
                 *self.rows.borrow_mut() = Some(Rc::clone(&rows));
                 rows
             }
-            None => held.expect("the owner keeps only rows the host holds"),
+            None => {
+                let rows = held.expect("the owner keeps only rows the host holds");
+                *self.rows.borrow_mut() = Some(Rc::clone(&rows));
+                rows
+            }
         }
     }
 
@@ -1560,6 +1660,20 @@ impl DocumentHost {
     /// Ends the current update pass of the document's compositor animations, answering what its effects published.
     pub(crate) fn take_compositor_animations(&self) -> Vec<VisualAnimation> {
         self.compositor_animations.take()
+    }
+
+    pub(crate) fn note_scrolled_since_layout_update(&self) {
+        if self
+            .known_arena_facts()
+            .is_some_and(|facts| !facts.may_have_position_options)
+        {
+            return;
+        }
+        self.scrolled_since_layout_update.set(true);
+    }
+
+    pub(crate) fn take_scrolled_since_layout_update(&self) -> bool {
+        self.scrolled_since_layout_update.take()
     }
 
     pub(crate) fn has_published_compositor_animations(&self) -> bool {
@@ -1692,6 +1806,12 @@ pub extern "C" fn document_host_read_scope_view(host: &DocumentHost) -> FfiReadS
         waits_for_frame: host.waits_for_frame.as_ptr(),
         read: std::ptr::from_ref(&host.begun_read),
     }
+}
+
+/// The last pointer input the host took in, excluding moves only the render clock has heard of.
+#[unsafe(no_mangle)]
+pub extern "C" fn document_host_last_handled_pointer_input_event(host: &DocumentHost) -> u64 {
+    host.newest_pointer_input_event.get()
 }
 
 /// Whether the frame of `host`'s document flies, where the host has not taken it in yet, whether or not it landed.
@@ -1885,6 +2005,19 @@ mod tests {
     }
 
     #[test]
+    fn assigning_a_first_identity_clears_old_marks_without_rebinding_rows() {
+        let (host, _) = host_with_fresh_layout();
+        let id = StyleNodeID::element(5);
+        host.write_marks(LayoutTreeUpdateMarkWrite::Merge(id, true, 0));
+        assert!(host.read_marks(|marks| marks.needs(id)));
+
+        crate::layout::layout_changes::style_node_changed(&host, None, Some(id), &[]);
+        assert!(!host.read_marks(|marks| marks.needs(id)));
+        assert!(host.changes.is_empty());
+        assert_eq!(host.known_layout_up_to_date_unless_built(), Some(true));
+    }
+
+    #[test]
     fn writes_of_the_paint_state_alone_leave_fresh_layout_known() {
         use crate::layout::layout_changes::LayoutChange;
         use crate::painting::paint_changes::PaintChange;
@@ -1906,18 +2039,52 @@ mod tests {
     #[test]
     fn clearing_paint_facts_the_rows_never_held_queues_nothing() {
         let (host, viewport) = host_with_fresh_layout();
-        // SAFETY: The host is live, on its document's thread.
-        unsafe {
-            crate::painting::paint_changes::render_state_set_layer_image_paint_facts(
-                &host,
-                viewport,
-                std::ptr::null(),
-                0,
-            );
-            crate::painting::paint_changes::render_state_clear_search_text(&host);
-        }
+        crate::painting::paint_changes::set_layer_image_paint_facts(&host, viewport, Vec::new());
+        crate::painting::paint_changes::render_state_clear_search_text(&host);
         assert!(host.changes.is_empty());
         assert_eq!(host.known_layout_up_to_date_unless_built(), Some(true));
+    }
+
+    #[test]
+    fn only_consume_an_input_that_may_have_been_deferred() {
+        let host = DocumentHost::for_test();
+        let [node] = style_nodes(&host);
+        host.queue_change(ArenaChange::Style(StyleChange::UnlinkStyleNodeFromDomOrder {
+            node,
+            parent: None,
+        }));
+        let queued = host.changes.len();
+        host.consume_element_style_input(node);
+        assert_eq!(host.changes.len(), queued);
+
+        record_input(&host, node);
+        host.consume_element_style_input(node);
+        host.ask(ScriptForcedRead::for_test(), |state| {
+            assert!(!state.engine_mut().has_deferred_element_style_input(node));
+        });
+
+        record_input(&host, node);
+        host.ask(ScriptForcedRead::for_test(), |state| {
+            assert!(state.engine_mut().has_deferred_element_style_input(node));
+        });
+        host.consume_element_style_input(node);
+        host.ask(ScriptForcedRead::for_test(), |state| {
+            assert!(!state.engine_mut().has_deferred_element_style_input(node));
+        });
+    }
+
+    #[test]
+    fn a_held_style_write_can_defer_an_input_before_it_is_consumed() {
+        let host = DocumentHost::for_test();
+        let [node] = style_nodes(&host);
+        assert!(host.take_queued_changes_for_flight(true).is_empty());
+        record_input(&host, node);
+        host.consume_element_style_input(node);
+        begin_drain(&host);
+        host.end_style_drain();
+        host.ask(ScriptForcedRead::for_test(), |state| {
+            assert!(!state.engine_mut().has_deferred_element_style_input(node));
+        });
     }
 
     #[test]

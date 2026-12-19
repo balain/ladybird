@@ -12,7 +12,8 @@
 
 use crate::font::{CaseLanguage, CaseMapping, FfiShapeFeature, FfiShapingFont, FontHandle};
 use crate::harfbuzz::{self, HbBuffer, HbFeature, HbFont, HbGlyphInfo, HbGlyphPosition};
-use crate::text_layout::{JoiningContext, ShapedGlyph, TextType};
+use crate::text_layout::{JoiningContext, ShapedGlyph, ShapingLanguage, TextType};
+use ak::unicode_utils::code_point_at;
 use std::ffi::{c_int, c_uint, c_void};
 
 /// HarfBuzz positions glyphs in 1/64ths of a pixel, as `Gfx::text_shaping_resolution` says.
@@ -242,6 +243,7 @@ fn shape_into_buffer(
     letter_spacing: f32,
     joining_context: JoiningContext,
     vertical_forms: bool,
+    language: ShapingLanguage,
 ) -> (ShapingBuffer, Vec<u32>) {
     // SAFETY: hb_buffer_create() gives a buffer that only this call refers to, or HarfBuzz's inert empty one, which
     //         every call below takes too.
@@ -278,6 +280,9 @@ fn shape_into_buffer(
             ShapingText::Utf16(text) => {
                 harfbuzz::hb_buffer_add_utf16(buffer.0, text.as_ptr(), text.len() as c_int, 0, -1);
             }
+        }
+        if language != ShapingLanguage::default() {
+            harfbuzz::hb_buffer_set_language(buffer.0, language.as_raw());
         }
         if let ShapingText::Ascii(_) = text {
             // Fast path for ASCII: we know it's Latin script, LTR direction.
@@ -369,6 +374,9 @@ fn is_word_separator(code_point: u32) -> bool {
 
 // https://drafts.csswg.org/css-text-3/#cursive-script
 fn is_cursive_script(code_point: u32) -> bool {
+    if code_point <= 0x7f {
+        return false;
+    }
     // SAFETY: The default Unicode functions are HarfBuzz's immutable built-in ones, which any thread may use.
     let script = unsafe { harfbuzz::hb_unicode_script(harfbuzz::hb_unicode_funcs_get_default(), code_point) };
     match script {
@@ -392,46 +400,10 @@ fn is_cursive_script(code_point: u32) -> bool {
     }
 }
 
-fn is_utf16_high_surrogate(code_unit: u16) -> bool {
-    (0xD800..=0xDBFF).contains(&code_unit)
-}
-
-fn is_utf16_low_surrogate(code_unit: u16) -> bool {
-    (0xDC00..=0xDFFF).contains(&code_unit)
-}
-
-fn decode_utf16_surrogate_pair(high_surrogate: u16, low_surrogate: u16) -> u32 {
-    ((u32::from(high_surrogate) - 0xD800) << 10) + (u32::from(low_surrogate) - 0xDC00) + 0x10000
-}
-
-/// The code point at `index`, as `Utf16View::code_point_at()` gives it: a lone surrogate stands for itself.
-fn code_point_at(text: &[u16], index: usize) -> u32 {
-    let code_unit = text[index];
-    if !is_utf16_high_surrogate(code_unit) || index + 1 == text.len() {
-        return u32::from(code_unit);
-    }
-    let second = text[index + 1];
-    if !is_utf16_low_surrogate(second) {
-        return u32::from(code_unit);
-    }
-    decode_utf16_surrogate_pair(code_unit, second)
-}
-
 /// The code points of the text, as a `Utf16View` iterates them: a lone surrogate stands for itself.
 fn code_points(text: &[u16]) -> impl Iterator<Item = u32> + '_ {
-    let mut index = 0;
-    std::iter::from_fn(move || {
-        let &code_unit = text.get(index)?;
-        if is_utf16_high_surrogate(code_unit)
-            && let Some(&next_code_unit) = text.get(index + 1)
-            && is_utf16_low_surrogate(next_code_unit)
-        {
-            index += 2;
-            return Some(decode_utf16_surrogate_pair(code_unit, next_code_unit));
-        }
-        index += 1;
-        Some(u32::from(code_unit))
-    })
+    char::decode_utf16(text.iter().copied())
+        .map(|decoded| decoded.map_or_else(|error| u32::from(error.unpaired_surrogate()), u32::from))
 }
 
 // Whether letter-spacing goes after the last glyph of the cluster starting at cluster_start: Every cluster takes it but
@@ -481,6 +453,7 @@ pub(crate) struct Shape {
     pub(crate) requires_context_for_breaks: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn shape_text(
     font: &FontHandle,
     text: &[u16],
@@ -489,6 +462,7 @@ pub(crate) fn shape_text(
     word_spacing: f32,
     joining_context: JoiningContext,
     vertical_forms: bool,
+    language: ShapingLanguage,
 ) -> Shape {
     let ascent = font.facts().ascent;
     let (buffer, case_mapped_text_offsets) = shape_into_buffer(
@@ -498,6 +472,7 @@ pub(crate) fn shape_text(
         letter_spacing,
         joining_context,
         vertical_forms,
+        language,
     );
     // The clusters HarfBuzz shaped, which tell the typographic character units apart, and the glyphs with the offsets
     // of the code units they stand for as their clusters, which everything else goes by.
@@ -548,21 +523,15 @@ pub(crate) fn shape_text(
         }
     };
 
-    let glyph_length_in_code_units = |index: usize| -> usize {
-        if index > 0 && glyph_info[index - 1].cluster == glyph_info[index].cluster {
-            return 0;
-        }
-        cluster_length_in_code_units(index)
-    };
-
     // A glyph is left unpainted only when everything in its cluster is default-ignorable. A cluster that merely starts
     // with one, such as a Hangul syllable whose initial is the choseong filler, still shows its other characters.
-    let should_paint_glyph = |index: usize| -> bool {
+    let should_paint_glyph = |index: usize, cluster_length: usize| -> bool {
         let starting_offset = glyph_info[index].cluster as usize;
-        if starting_offset >= text_length {
+        // No ASCII character is default-ignorable. One such character makes the whole cluster visible.
+        if starting_offset >= text_length || text[starting_offset] <= 0x7f {
             return true;
         }
-        let cluster = &text[starting_offset..starting_offset + cluster_length_in_code_units(index)];
+        let cluster = &text[starting_offset..starting_offset + cluster_length];
         let mut has_hangul_filler = false;
         for code_point in code_points(cluster) {
             if is_hangul_filler(code_point) {
@@ -583,15 +552,20 @@ pub(crate) fn shape_text(
     // NB: HarfBuzz positions glyphs in font space, where y grows upward, so its y offsets and advances are negated
     //     for our coordinates, where y grows downward.
     // NB: The arithmetic is that of Gfx::FloatPoint, operation by operation, so that every position has the same bits.
+    let has_spacing = letter_spacing != 0.0 || word_spacing != 0.0;
     let mut should_paint = true;
     for i in 0..glyph_count {
         let info = &glyph_info[i];
         let position = &positions[i];
-        // Every glyph of a cluster gets the same answer, so it's worked out once, at the cluster's first glyph.
-        if i == 0 || glyph_info[i - 1].cluster != info.cluster {
-            should_paint = should_paint_glyph(i);
-        }
-        let glyph_length = glyph_length_in_code_units(i);
+        // A cluster's first glyph accounts for all its code units. Use that same range to
+        // decide whether to paint the cluster, including the glyphs with zero length.
+        let glyph_length = if i == 0 || glyph_info[i - 1].cluster != info.cluster {
+            let length = cluster_length_in_code_units(i);
+            should_paint = should_paint_glyph(i, length);
+            length
+        } else {
+            0
+        };
         requires_context_for_breaks |=
             glyph_length > 1 || (harfbuzz::glyph_info_glyph_flags(info) & harfbuzz::GLYPH_FLAG_UNSAFE_TO_BREAK) != 0;
         let x = (point_x - 0.0) + position.x_offset as f32 / TEXT_SHAPING_RESOLUTION;
@@ -606,15 +580,16 @@ pub(crate) fn shape_text(
         // NB: The clusters are those HarfBuzz shaped, so the letters that a small caps variant shapes for one letter in
         //     another case, such as the "SS" of U+00DF LATIN SMALL LETTER SHARP S, are each a typographic character
         //     unit, with the marks among them in the unit of their base.
-        let is_last_glyph_of_cluster =
-            i + 1 == glyph_count || shaped_clusters[i + 1].cluster != shaped_clusters[i].cluster;
         let mut extra_advance = 0.0f32;
-        if is_last_glyph_of_cluster {
+        if has_spacing && (i + 1 == glyph_count || shaped_clusters[i + 1].cluster != shaped_clusters[i].cluster) {
             if letter_spacing != 0.0 && cluster_takes_letter_spacing(text, info.cluster) {
                 extra_advance = letter_spacing;
             }
             let starting_offset = info.cluster as usize;
-            if starting_offset < text_length && is_word_separator(code_point_at(text, starting_offset)) {
+            if word_spacing != 0.0
+                && starting_offset < text_length
+                && is_word_separator(code_point_at(text, starting_offset))
+            {
                 extra_advance += word_spacing;
             }
         }
@@ -667,7 +642,15 @@ pub(crate) fn shape_text(
 
 /// The advance of the text shaped as a whole, without any spacing.
 fn measure_text_width(font: ShapingFont, text: ShapingText) -> f32 {
-    let (buffer, _) = shape_into_buffer(font, text, TextType::Common, 0.0, JoiningContext::default(), false);
+    let (buffer, _) = shape_into_buffer(
+        font,
+        text,
+        TextType::Common,
+        0.0,
+        JoiningContext::default(),
+        false,
+        ShapingLanguage::default(),
+    );
     // NB: The advances are added up in a double, which holds their sum exactly.
     let point_x: f64 = buffer
         .glyph_positions()

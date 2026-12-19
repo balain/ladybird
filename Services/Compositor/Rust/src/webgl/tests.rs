@@ -31,6 +31,8 @@ const GL_SYNC_GPU_COMMANDS_COMPLETE: u32 = 0x9117;
 fn options(webgl2: bool) -> ContextOptions {
     ContextOptions {
         webgl2,
+        alpha: true,
+        premultiplied_alpha: true,
         depth: true,
         stencil: false,
         antialias: true,
@@ -160,6 +162,7 @@ fn the_object_id_0_of_a_framebuffer_is_the_drawing_buffer() {
     host.defaults.set(super::host::DefaultBuffers {
         framebuffer: 101,
         renderbuffer: 201,
+        resolve_framebuffer: 0,
     });
     replay(&mut contexts, &host, canvas_id, &records[1..], &[]).unwrap();
     assert_eq!(
@@ -780,6 +783,8 @@ fn the_errors_of_the_compositor_are_collected_before_those_of_gl() {
         objects: &mut context.objects,
         stashed_errors: &mut context.stashed_errors,
         defaults: host.defaults.get(),
+        alpha: context.alpha,
+        page_color_mask: &mut context.page_color_mask,
         image_sources: &[],
         payload_in_shared_memory: None,
     };
@@ -887,6 +892,7 @@ fn a_held_video_frame_is_copied_on_the_gpu_where_it_can_be() {
             "host.make_current",
             "host.held_video_frame(4, 2)",
             "host.can_copy",
+            "glGetString(7939)",
             "host.video_frame_image(4)",
             "glGetError()",
             "glGetString(7939)",
@@ -901,12 +907,60 @@ fn a_held_video_frame_is_copied_on_the_gpu_where_it_can_be() {
     *host.conversion.borrow_mut() = Some(ImageConversionOutcome::Failed);
     replay(&mut contexts, &host, canvas_id, &[tex_image(0, GL_RGBA, None)], &video).unwrap();
     let calls = take_calls();
-    assert_eq!(calls[8], "host.copy(4, 8x6)");
+    assert_eq!(calls[9], "host.copy(4, 8x6)");
     assert_eq!(
-        calls[9],
+        calls[10],
         "host.convert(HeldVideoFrame { sink_handle: VideoSinkHandle(4), generation: 2 }, RGBA8888)"
     );
-    assert_eq!(calls.len(), 10);
+    assert_eq!(calls.len(), 11);
+
+    host.copy_succeeds.set(true);
+    *host.conversion.borrow_mut() = Some(ImageConversionOutcome::Failed);
+    replay(
+        &mut contexts,
+        &host,
+        canvas_id,
+        &[tex_image(0, GL_RGBA, Some((1, 1)))],
+        &video,
+    )
+    .unwrap();
+    let calls = take_calls();
+    assert!(calls.iter().all(|call| !call.starts_with("host.copy")));
+    assert_eq!(
+        calls.last().unwrap(),
+        "host.convert(HeldVideoFrame { sink_handle: VideoSinkHandle(4), generation: 2 }, RGBA8888)"
+    );
+}
+
+#[test]
+fn a_2d_canvas_is_copied_on_the_gpu_where_it_can_be() {
+    let host = FakeHost::default();
+    let (mut contexts, canvas_id) = contexts_with_one(&host, false);
+    let canvas = [ImageSource::Canvas2D(CanvasId(5))];
+    host.can_copy_images_into_textures.set(true);
+    replay(&mut contexts, &host, canvas_id, &[tex_image(0, GL_RGBA, None)], &canvas).unwrap();
+    assert_eq!(
+        take_calls(),
+        [
+            "host.make_current",
+            "host.canvas_2d_image(5)",
+            "host.can_copy",
+            "glGetString(7939)",
+            "glGetError()",
+            "glGetString(7939)",
+            "glTexImage2DRobustANGLE(3553, 0, 6408, 2, 2, 0, 6408, 5121, 0, \"null\")",
+            "glGetError()",
+            "host.copy(5, 2x2)",
+            "glGetError()",
+        ]
+    );
+
+    host.can_copy_images_into_textures.set(false);
+    *host.conversion.borrow_mut() = Some(ImageConversionOutcome::Failed);
+    replay(&mut contexts, &host, canvas_id, &[tex_image(0, GL_RGBA, None)], &canvas).unwrap();
+    let calls = take_calls();
+    assert_eq!(calls[3], "host.convert(Canvas2D(CanvasId(5)), RGBA8888)");
+    assert_eq!(calls.len(), 4);
 }
 
 #[test]
@@ -1027,4 +1081,103 @@ fn a_context_is_named_by_its_client_and_canvas() {
     contexts.destroy(&host, CLIENT, canvas_id);
     record("end".into());
     assert_eq!(take_calls(), ["end"]);
+}
+
+thread_local! {
+    static BOUND_READ_FRAMEBUFFER: core::cell::Cell<i32> = const { core::cell::Cell::new(0) };
+    static READ_BUFFER: core::cell::Cell<i32> = const { core::cell::Cell::new(0x8CE0) };
+}
+
+unsafe extern "system" fn get_integerv_answering_the_read_framebuffer(name: u32, value: *mut i32) {
+    record(format!("glGetIntegerv({name})"));
+    let answer = if name == GL_READ_BUFFER {
+        READ_BUFFER.get()
+    } else {
+        BOUND_READ_FRAMEBUFFER.get()
+    };
+    // SAFETY: The replayer passes room for one value.
+    unsafe { value.write(answer) };
+}
+
+#[test]
+fn copies_from_a_multisampled_default_framebuffer_read_its_resolved_copy() {
+    let host = FakeHost::default();
+    reset();
+    let mut gl = recording::functions();
+    gl.get_integerv = get_integerv_answering_the_read_framebuffer;
+    let mut contexts = WebGLContexts::with_gl_functions(gl);
+    let canvas_id = contexts
+        .create(&host, CLIENT, options(true))
+        .expect("the context is created")
+        .canvas_id;
+    host.defaults.set(super::host::DefaultBuffers {
+        framebuffer: 100,
+        renderbuffer: 200,
+        resolve_framebuffer: 300,
+    });
+    take_calls();
+    let copy = record_of(
+        &commands::CopyTexImage2D {
+            target: GL_TEXTURE_2D,
+            level: 0,
+            internalformat: 0x1908,
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+            border: 0,
+        },
+        InlineData::NONE,
+    );
+
+    BOUND_READ_FRAMEBUFFER.set(100);
+    replay(&mut contexts, &host, canvas_id, std::slice::from_ref(&copy), &[]).unwrap();
+    assert_eq!(
+        take_calls(),
+        [
+            "host.make_current",
+            "glGetIntegerv(36010)",
+            "glGetIntegerv(3074)",
+            "host.resolve",
+            "glBindFramebuffer(36008, 300)",
+            "glCopyTexImage2D(3553, 0, 6408, 0, 0, 4, 4, 0)",
+            "glBindFramebuffer(36008, 100)",
+        ]
+    );
+
+    READ_BUFFER.set(0);
+    replay(&mut contexts, &host, canvas_id, std::slice::from_ref(&copy), &[]).unwrap();
+    assert_eq!(
+        take_calls(),
+        [
+            "host.make_current",
+            "glGetIntegerv(36010)",
+            "glGetIntegerv(3074)",
+            "glCopyTexImage2D(3553, 0, 6408, 0, 0, 4, 4, 0)",
+        ]
+    );
+    READ_BUFFER.set(0x8CE0);
+
+    BOUND_READ_FRAMEBUFFER.set(5);
+    replay(&mut contexts, &host, canvas_id, std::slice::from_ref(&copy), &[]).unwrap();
+    assert_eq!(
+        take_calls(),
+        [
+            "host.make_current",
+            "glGetIntegerv(36010)",
+            "glCopyTexImage2D(3553, 0, 6408, 0, 0, 4, 4, 0)",
+        ]
+    );
+
+    host.defaults.set(super::host::DefaultBuffers {
+        framebuffer: 100,
+        renderbuffer: 200,
+        resolve_framebuffer: 0,
+    });
+    BOUND_READ_FRAMEBUFFER.set(100);
+    replay(&mut contexts, &host, canvas_id, std::slice::from_ref(&copy), &[]).unwrap();
+    assert_eq!(
+        take_calls(),
+        ["host.make_current", "glCopyTexImage2D(3553, 0, 6408, 0, 0, 4, 4, 0)"]
+    );
 }

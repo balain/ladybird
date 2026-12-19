@@ -28,6 +28,12 @@ namespace Requests {
 
 class RequestClient;
 
+enum class StopReason : u8 {
+    Stopped,
+    // The client follows the redirect that is the response of the request.
+    RedirectIsFollowed,
+};
+
 class ResponseData {
 public:
     // A slice of a whole body, delivered with that whole body.
@@ -100,7 +106,7 @@ public:
     // The URL that RequestServer requested, which is the response's URL, as RequestServer follows no redirects. It is
     // known once the response's headers have been received.
     Optional<URL::URL> const& response_url() const { return m_response_url; }
-    bool stop();
+    bool stop(StopReason = StopReason::Stopped);
     void set_body_delivery_paused(bool);
     void resume_body_delivery();
     void resume_body_delivery_up_to(size_t);
@@ -152,9 +158,15 @@ public:
 private:
     Request(RequestClient&, u64 request_id, Optional<RequestTransferLeaseKey>);
 
+    class CallbackScope;
+
     void attach_read_stream();
     void set_up_internal_stream_data(DataReceived on_data_available);
-    void defer_teardown();
+    void tear_down();
+    void tear_down_and_report(TeardownReason);
+    void finish_teardown();
+    void enter_callback();
+    void leave_callback();
     void account_body_delivery(size_t byte_count);
     [[nodiscard]] bool has_undelivered_file_backed_bytes() const;
     void deliver_file_backed_payload();
@@ -218,6 +230,8 @@ private:
     Optional<NetworkError> m_body_delivery_error;
     bool m_body_delivery_paused { false };
     bool m_finished { false };
+    u32 m_callback_depth { 0 };
+    bool m_teardown_pending { false };
     ByteString m_http_version;
     Optional<URL::URL> m_response_url;
 };

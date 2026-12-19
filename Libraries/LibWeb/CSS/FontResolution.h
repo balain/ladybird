@@ -30,6 +30,7 @@ struct AK::Traits<Web::CSS::ComputedFontCacheKey> : public AK::DefaultTraits<Web
         }
 
         hash = pair_int_hash(hash, to_underlying(key.font_optical_sizing));
+        hash = pair_int_hash(hash, to_underlying(key.generic_font_language));
         hash = pair_int_hash(hash, Traits<Web::CSSPixels>::hash(key.font_size));
         if (key.font_size_adjust.has_value())
             hash = pair_int_hash(hash, pair_int_hash(to_underlying(key.font_size_adjust->metric), Traits<double>::hash(key.font_size_adjust->value)));
@@ -52,6 +53,10 @@ namespace Web::CSS {
 // The @font-feature-values a resolution reads for a family, in the tree scope the request comes from.
 using FontFeatureValuesProvider = Function<FontFeatureValues const&(Utf16FlyString const&)>;
 
+#ifdef AK_OS_MACOS
+[[nodiscard]] bool generic_font_uses_feature_values_for_family(ComputedFontCacheKey const&, Utf16FlyString const&);
+#endif
+
 // Resolve a font cascade from the @font-face snapshot and the process-wide font services alone. It starts no load: a web
 // face it selects waits in the cascade until a rendered code point or a font-relative length wants it.
 [[nodiscard]] NonnullRefPtr<Gfx::FontCascadeList const> resolve_font_cascade(FontFaceSnapshot const&, ComputedFontCacheKey const&, FontFeatureValuesProvider const&);
@@ -61,10 +66,6 @@ using FontFeatureValuesProvider = Function<FontFeatureValues const&(Utf16FlyStri
 
 using FontResolutionFeatureInput = StyleEngineFFI::FontResolutionFeatureInput;
 static_assert(font_resolution_feature_input_count == StyleEngineFFI::FONT_RESOLUTION_FEATURE_INPUT_COUNT);
-
-// Resolve a request against a document's @font-face table, through the cascades it has resolved before. Outside a
-// style update, the web faces the resolution selects start loading here.
-[[nodiscard]] NonnullRefPtr<Gfx::FontCascadeList const> resolve_font_for_style_values(FontComputer const&, ComputedFontCacheKey);
 
 // The cascades already resolved for a document, by request: a memo of a pure function of the snapshot and the request,
 // which the document forgets entries of when a change to its @font-face table makes them stale.
@@ -76,18 +77,13 @@ public:
 
     // NB: A memo of a pure function, so filling it does not change what it answers.
     [[nodiscard]] NonnullRefPtr<Gfx::FontCascadeList const> resolve(FontFaceSnapshot const&, ComputedFontCacheKey const&, FontFeatureValuesProvider const&) const;
-    // Resolves as resolve() does for a fork of a document's render state, which holds a reference to every cascade it
-    // names: an answer against an older table than the memo's that the memo does not keep is the fork's alone, which
-    // neither the retired cascades nor the bookkeeping of answers against older tables take in.
+    // Resolves as resolve() does for a fork of a document's render state: an answer against an older table than the
+    // memo's that the memo does not keep is the fork's alone, which the bookkeeping of answers against older tables
+    // does not take in.
     [[nodiscard]] NonnullRefPtr<Gfx::FontCascadeList const> resolve_for_fork(FontFaceSnapshot const&, ComputedFontCacheKey const&, FontFeatureValuesProvider const&) const;
-    // NB: Only under a font environment generation newer than any resolved against: the style engine names the memo's
-    //     cascades without holding a reference to them for as long as a generation stands, so the forgotten ones are
-    //     retired, not released, as a style update that flew may still name them.
+    // NB: Only under a font environment generation newer than any resolved against. Whoever names a forgotten cascade
+    //     holds a reference to it.
     void forget_matching(u64 environment_generation, Function<bool(ComputedFontCacheKey const&, NonnullRefPtr<Gfx::FontCascadeList const> const&)> const&);
-    // Releases the retired cascades, on the document thread, where the engine is about to resolve against the newest
-    // table: what it named from older ones is never read again. An element holding one keeps it alive, and the answers
-    // against older tables stay to be taken in.
-    void release_retired() const;
 
     struct ResolutionAgainstOlderTable {
         ComputedFontCacheKey key;
@@ -115,15 +111,13 @@ private:
         u64 resolved_at_generation { 0 };
     };
 
-    // Guards the four members below. A resolution runs under it, so a cascade is resolved once however many threads
+    // Guards the three members below. A resolution runs under it, so a cascade is resolved once however many threads
     // want it.
     mutable Mutex m_mutex;
     mutable HashMap<ComputedFontCacheKey, MemoizedCascade> m_cascades;
     // The newest snapshot generation resolved against or forgotten under. An older one would write a stale cascade
     // where every later request reads it.
     mutable u64 m_generation { 0 };
-    // The cascades forgotten, or resolved against an older table, that the engine may still name.
-    mutable Vector<NonnullRefPtr<Gfx::FontCascadeList const>> m_retired;
     mutable Vector<ResolutionAgainstOlderTable> m_resolutions_against_older_tables;
 };
 

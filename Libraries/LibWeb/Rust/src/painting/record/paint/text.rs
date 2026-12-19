@@ -5,6 +5,7 @@
  */
 
 use crate::painting::paint_read::{GeometryRead, PaintRead};
+use crate::painting::record::paint::text_decoration::TextDecorationSet;
 use crate::painting::record::trace::Observer;
 
 use crate::css::css_pixels::{CssPixelRect, CssPixels};
@@ -183,8 +184,8 @@ fn highlight_offsets_for_fragment<O: Observer>(
                 .iter()
                 .filter(|&&(run_layer, start, end)| {
                     run_layer == layer
-                        && end >= fragment.dom_start_offset_in_node
-                        && start <= fragment.dom_end_offset_with_trailing_whitespace
+                        && end >= fragment.dom_start_offset_in_node()
+                        && start <= fragment.dom_end_offset_with_trailing_whitespace()
                 })
                 .filter_map(|&(_, start, end)| {
                     text_fragment::compute_selection_offsets(
@@ -196,8 +197,8 @@ fn highlight_offsets_for_fragment<O: Observer>(
                     )
                 })
                 .map(|offsets| SelectionOffsets {
-                    start: offsets.start.min(fragment.length_in_code_units),
-                    end: offsets.end.min(fragment.length_in_code_units),
+                    start: offsets.start.min(fragment.length_in_code_units()),
+                    end: offsets.end.min(fragment.length_in_code_units()),
                 })
                 .filter(|offsets| offsets.start != offsets.end)
                 .collect();
@@ -250,8 +251,8 @@ fn highlight_offsets_for_fragment<O: Observer>(
             // A run that ends before the fragment starts, or starts after it ends, has no part in it.
             runs.iter()
                 .filter(|&&(start, end)| {
-                    end >= fragment.dom_start_offset_in_node
-                        && start <= fragment.dom_end_offset_with_trailing_whitespace
+                    end >= fragment.dom_start_offset_in_node()
+                        && start <= fragment.dom_end_offset_with_trailing_whitespace()
                 })
                 .filter_map(|&(start, end)| {
                     text_fragment::compute_selection_offsets(
@@ -301,9 +302,9 @@ pub(crate) fn search_text_matches_touching_fragment<'a>(
     let offsets_in_node =
         |&(match_index, state): &(u32, u8)| highlights.matches[match_index as usize].offsets_in_node(state);
     // A match that ends before the fragment starts, or starts after it ends, has no part in it.
-    let first = touching.partition_point(|entry| offsets_in_node(entry).1 < fragment.dom_start_offset_in_node);
-    let end =
-        touching.partition_point(|entry| offsets_in_node(entry).0 <= fragment.dom_end_offset_with_trailing_whitespace);
+    let first = touching.partition_point(|entry| offsets_in_node(entry).1 < fragment.dom_start_offset_in_node());
+    let end = touching
+        .partition_point(|entry| offsets_in_node(entry).0 <= fragment.dom_end_offset_with_trailing_whitespace());
     &touching[first..end.max(first)]
 }
 
@@ -389,7 +390,7 @@ fn compute_render_spans<O: Observer>(
             spans.push(RenderSpan {
                 fragment_index,
                 start_code_unit: 0,
-                end_code_unit: fragment.length_in_code_units,
+                end_code_unit: fragment.length_in_code_units(),
                 text_color,
                 shadow_layers: base_shadows(),
                 highlights: Vec::new(),
@@ -398,7 +399,7 @@ fn compute_render_spans<O: Observer>(
             continue;
         }
 
-        let mut boundaries = vec![0, fragment.length_in_code_units];
+        let mut boundaries = vec![0, fragment.length_in_code_units()];
         for (_, ranges, _) in &highlights {
             boundaries.extend(ranges.iter().flat_map(|offsets| [offsets.start, offsets.end]));
         }
@@ -540,7 +541,7 @@ pub(crate) fn glyph_run_emission(
     scale: f64,
 ) -> GlyphRunEmission {
     let bounds = run.bounding_box;
-    let baseline_start = FloatPoint {
+    let mut baseline_start = FloatPoint {
         x: (fragment_absolute_rect.x.to_float() as f64 * scale) as f32,
         y: ((fragment_absolute_rect.y.to_float() + fragment.baseline.to_float()) as f64 * scale) as f32,
     };
@@ -551,6 +552,28 @@ pub(crate) fn glyph_run_emission(
         crate::css::css_enums::writing_mode::SIDEWAYS_LR => GlyphRunOrientation::VerticalCounterclockwise,
         _ => GlyphRunOrientation::Vertical,
     };
+    // NB: The player turns a vertical run about the corners of the fragment's device rect, which is rounded out to
+    //     whole pixels. Offset the run by the rounding, so that its glyphs land where the fragment's exact rect puts
+    //     them, and a run that a fragment boundary splits lines up with the unsplit one.
+    let exact = |value: CssPixels| (value.to_float() as f64 * scale) as f32;
+    let (exact_x, exact_y) = (exact(fragment_absolute_rect.x), exact(fragment_absolute_rect.y));
+    let (exact_width, exact_height) = (
+        exact(fragment_absolute_rect.width),
+        exact(fragment_absolute_rect.height),
+    );
+    let (device_x, device_y) = (fragment_device_rect.x as f32, fragment_device_rect.y as f32);
+    let (device_width, device_height) = (fragment_device_rect.width as f32, fragment_device_rect.height as f32);
+    match orientation {
+        GlyphRunOrientation::Horizontal => {}
+        GlyphRunOrientation::Vertical => {
+            baseline_start.x += (exact_y - device_y) - (exact_x - device_x);
+            baseline_start.y += (device_x + device_width + device_y) - (exact_x + exact_width + exact_y);
+        }
+        GlyphRunOrientation::VerticalCounterclockwise => {
+            baseline_start.x += (device_y + device_height + device_x) - (exact_y + exact_height + exact_x);
+            baseline_start.y += (exact_x - device_x) - (exact_y - device_y);
+        }
+    }
     let horizontal_bounds = IntRect::new(
         (bounds.x * scale as f32 + baseline_start.x).round_ties_even() as i32,
         (bounds.y * scale as f32 + baseline_start.y).round_ties_even() as i32,
@@ -607,7 +630,7 @@ pub(crate) fn paint_fragments<O: Observer>(recorder: &mut PaintRecorder<'_, O>, 
         let normal_span = RenderSpan {
             fragment_index: span.fragment_index,
             start_code_unit: 0,
-            end_code_unit: fragment.length_in_code_units,
+            end_code_unit: fragment.length_in_code_units(),
             text_color: text.webkit_text_fill_color,
             shadow_layers: Vec::new(),
             highlights: Vec::new(),
@@ -635,6 +658,14 @@ pub(crate) fn paint_fragments<O: Observer>(recorder: &mut PaintRecorder<'_, O>, 
             });
             highlight_path.close();
         }
+        for other in fragment_spans.iter().filter(|other| other.highlights.is_empty()) {
+            let sets = crate::painting::record::paint::text_decoration::decoration_sets_for_span(
+                recorder.source,
+                block,
+                other,
+            );
+            paint_decorations(recorder, block, other, &sets, TextDecorationSet::lines_under_text);
+        }
         let clip = PendingInlineClip::subtracting_path(&highlight_path, WindingRule::Nonzero);
         let clip_depth = recorder.recorder.ambient_inline_clip_depth();
         recorder.recorder.push_ambient_inline_clips(&[clip]);
@@ -643,16 +674,14 @@ pub(crate) fn paint_fragments<O: Observer>(recorder: &mut PaintRecorder<'_, O>, 
         stroked_highlights.insert(span.fragment_index);
     }
     for span in spans.iter().filter(|span| span.highlights.is_empty()) {
-        let sets =
+        let mut sets =
             crate::painting::record::paint::text_decoration::decoration_sets_for_span(recorder.source, block, span);
-        paint_text_fragment(
-            recorder,
-            block,
-            span,
-            &sets,
-            !stroked_highlights.contains(&span.fragment_index),
-            None,
-        );
+        // NB: The glyphs of a stroked fragment were painted above, with its underlines and overlines under them.
+        let glyphs_were_painted = stroked_highlights.contains(&span.fragment_index);
+        if glyphs_were_painted {
+            sets = sets.iter().filter_map(TextDecorationSet::lines_over_text).collect();
+        }
+        paint_text_fragment(recorder, block, span, &sets, !glyphs_were_painted, None);
     }
 
     let highlight_backdrop = recorder
@@ -1039,7 +1068,7 @@ fn paint_text_shadow<O: Observer>(
 
     // If this is a partial span, slice the glyph run to only include the relevant glyphs.
     let mut span_glyphs = 0..run.glyphs.len();
-    if span.start_code_unit != 0 || span.end_code_unit != fragment.length_in_code_units {
+    if span.start_code_unit != 0 || span.end_code_unit != fragment.length_in_code_units() {
         let mut start_glyph = 0usize;
         let mut glyph_count = 0usize;
         let mut code_unit_offset = 0usize;
@@ -1221,8 +1250,8 @@ fn fragment_text(
     let Some(rendered_text) = source.rendered_text(fragment.layout_node) else {
         return String::new();
     };
-    let end = (fragment.start + offsets.end.min(fragment.length_in_code_units)).min(rendered_text.text.len());
-    let start = (fragment.start + offsets.start).min(end);
+    let end = (fragment.start() + offsets.end.min(fragment.length_in_code_units())).min(rendered_text.text.len());
+    let start = (fragment.start() + offsets.start).min(end);
     String::from_utf16_lossy(&rendered_text.text[start..end])
 }
 
@@ -1326,9 +1355,25 @@ fn paint_text_fragment<O: Observer>(
         .recorder
         .notes_record_origins()
         .then(|| fragment_text(recorder.source, fragment, span.start_code_unit..span.end_code_unit));
+    // https://drafts.csswg.org/css-text-decor-4/#painting-order
+    // As in [CSS2], text decorations are drawn immediately over/under the text they decorate, in the following order
+    // (bottommost first):
+    // - shadows (text-shadow)
+    // - underlines (text-decoration)
+    // - overlines (text-decoration)
+    // - text
+    // - emphasis marks (text-emphasis)
+    // - line-through (text-decoration)
+    paint_decorations(
+        recorder,
+        block,
+        span,
+        decoration_sets,
+        TextDecorationSet::lines_under_text,
+    );
     recorder.recorder.set_glyph_run_text(text);
     // Paint text, clipped to span range if not full fragment.
-    let is_full_fragment = span.start_code_unit == 0 && span.end_code_unit == fragment.length_in_code_units;
+    let is_full_fragment = span.start_code_unit == 0 && span.end_code_unit == fragment.length_in_code_units();
     if is_full_fragment {
         if draw_glyphs {
             paint_glyphs(&mut recorder.recorder);
@@ -1355,14 +1400,32 @@ fn paint_text_fragment<O: Observer>(
 
     recorder.recorder.set_glyph_run_text(None);
 
+    paint_decorations(
+        recorder,
+        block,
+        span,
+        decoration_sets,
+        TextDecorationSet::lines_over_text,
+    );
+}
+
+fn paint_decorations<O: Observer>(
+    recorder: &mut PaintRecorder<'_, O>,
+    block: NodeSlotId,
+    span: &RenderSpan,
+    decoration_sets: &[TextDecorationSet],
+    lines: fn(&TextDecorationSet) -> Option<TextDecorationSet>,
+) {
+    let side = recorder.source.committed_side_data(block);
+    let fragment = &side.fragments()[span.fragment_index as usize];
     let decoration_box = span_decoration_box(recorder.source, fragment, span);
-    for set in decoration_sets {
+    for set in decoration_sets.iter().filter_map(lines) {
         crate::painting::record::paint::text_decoration::paint_decoration_lines(
             recorder,
             block,
             span.fragment_index,
             decoration_box,
-            set,
+            &set,
             IntPoint::default(),
             ForceDarkRole::Foreground,
         );
@@ -1372,7 +1435,7 @@ fn paint_text_fragment<O: Observer>(
 /// The part of a fragment that the decorations of `span` run along: the whole fragment, or the span's range of it.
 fn span_decoration_box(source: &impl PaintRead, fragment: &FragmentRecord, span: &RenderSpan) -> CssPixelRect {
     let mut decoration_box = text_fragment::absolute_rect(source, fragment);
-    if span.start_code_unit == 0 && span.end_code_unit == fragment.length_in_code_units {
+    if span.start_code_unit == 0 && span.end_code_unit == fragment.length_in_code_units() {
         return decoration_box;
     }
     let offsets = SelectionOffsets {

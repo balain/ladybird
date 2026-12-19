@@ -33,8 +33,8 @@ public:
 
     virtual ~CSSStyleProperties() override;
 
-    virtual size_t length() const override;
-    virtual Utf16String item(size_t index) const override;
+    size_t length() const;
+    Utf16String item(size_t index) const;
 
     Optional<StyleProperty> get_property(PropertyID) const;
 
@@ -44,29 +44,22 @@ public:
     WebIDL::ExceptionOr<void> set_property(PropertyID, Utf16View css_text, Utf16View priority = u""sv);
     WebIDL::ExceptionOr<Utf16String> remove_property(PropertyID);
 
-    virtual WebIDL::ExceptionOr<void> set_property(Utf16FlyString const& property_name, Utf16View css_text, Utf16View priority) override;
-    virtual WebIDL::ExceptionOr<Utf16String> remove_property(Utf16FlyString const& property_name) override;
-
-    virtual Utf16String get_property_value(Utf16FlyString const& property_name) const override;
-    virtual Utf16String get_property_priority(Utf16FlyString const& property_name) const override;
+    Utf16String get_property_value(Utf16FlyString const& property_name) const;
+    Utf16String get_property_value(PropertyID) const;
 
     Vector<StyleProperty> const& properties() const { return m_declarations.properties(); }
     OrderedHashMap<Utf16FlyString, StyleProperty> const& custom_properties() const { return m_declarations.custom_properties(); }
     RustDeclarationBlock const& declaration_block() const { return m_declarations; }
     u64 identity() const { return m_declarations.identity(); }
-    u64 revision() const { return m_declarations.revision(); }
 
-    virtual Utf16FlyString owner_highlight_name() const override { return m_owner_highlight_name; }
+    virtual Utf16FlyString owner_name_argument() const override { return m_owner_name_argument; }
 
-    virtual bool has_property(PropertyNameAndID const&) const override;
     bool has_property(PropertyID) const;
 
-    virtual RefPtr<StyleValue const> get_property_style_value(PropertyNameAndID const&) const override;
-    RefPtr<StyleValue const> get_property_style_value(PropertyID) const;
-    virtual WebIDL::ExceptionOr<void> set_property_style_value(PropertyNameAndID const&, NonnullRefPtr<StyleValue const>) override;
-
     virtual Utf16String serialized() const final override;
-    virtual WebIDL::ExceptionOr<void> set_css_text(Utf16View) override;
+
+    // Updates the style attribute and invalidates the style of the owners, after the declarations changed.
+    void declarations_changed();
 
     void set_computed_properties(OrderedHashMap<PropertyNameAndID, NonnullRefPtr<StyleValue const>> const&);
     void set_declarations_from_text(Utf16View);
@@ -76,7 +69,7 @@ public:
     bool has_valid_cached_transient_pseudo_style(DOM::AbstractElement) const;
 
 protected:
-    CSSStyleProperties(Computed, Readonly, RustDeclarationBlock, Optional<DOM::AbstractElement>);
+    CSSStyleProperties(Computed, RustDeclarationBlock, Optional<DOM::AbstractElement>);
 
     virtual void create_owner() override;
 
@@ -87,15 +80,14 @@ private:
     Optional<Utf16String> serialized_computed_value_from_stored_handle(PropertyID) const;
     Optional<StyleProperty> get_property_internal(PropertyNameAndID const&) const;
     Optional<StyleProperty> get_direct_property(PropertyNameAndID const&) const;
-    WebIDL::ExceptionOr<void> set_property_internal(PropertyNameAndID const&, Utf16View css_text, Utf16View priority);
-    WebIDL::ExceptionOr<Utf16String> remove_property_internal(Optional<PropertyNameAndID> const&);
+    Utf16String get_supported_property_value(PropertyNameAndID const&) const;
 
     void invalidate_owners();
 
     Vector<Utf16FlyString> const& computed_custom_property_names() const;
 
     RustDeclarationBlock m_declarations;
-    Utf16FlyString m_owner_highlight_name;
+    Utf16FlyString m_owner_name_argument;
     mutable Vector<Utf16FlyString> m_cached_computed_custom_property_names;
     mutable GC::Weak<DOM::Document> m_cached_computed_custom_property_document;
     mutable RefPtr<CustomPropertyData const> m_cached_computed_custom_property_data;

@@ -4,11 +4,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/BuiltinWrappers.h>
 #include <AK/Checked.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/System.h>
 #include <LibGC/PrimitiveStorage.h>
+#include <stdlib.h>
 
 extern "C" {
 GC_API FlatPtr js_primitive_storage_cage_base = 0;
@@ -59,6 +61,17 @@ ErrorOr<void> PrimitiveStorage::ensure_cage()
     return m_allocator.ensure_cage();
 }
 
+// LIBGC_PRIMITIVE_STORAGE_CAGE_GIB=<n> caps the cage at n GiB, rounded down to a power of two and up to the minimum, so
+// that tests can run with the smaller cage of a small address space.
+static size_t largest_cage_size()
+{
+    char const* env = getenv("LIBGC_PRIMITIVE_STORAGE_CAGE_GIB");
+    if (!env || !*env)
+        return PrimitiveStorage::default_cage_size;
+    auto gibibytes = clamp<u64>(strtoull(env, nullptr, 10), PrimitiveStorage::minimum_cage_size / GiB, PrimitiveStorage::default_cage_size / GiB);
+    return 1ull << (63 - count_leading_zeroes(gibibytes * GiB));
+}
+
 size_t PrimitiveStorage::Allocator::page_size()
 {
     return static_cast<size_t>(PAGE_SIZE);
@@ -72,19 +85,24 @@ ErrorOr<void> PrimitiveStorage::Allocator::ensure_cage()
     if constexpr (sizeof(FlatPtr) < sizeof(u64))
         return Error::from_errno(ENOMEM);
 
-    m_cage_size = PrimitiveStorage::default_cage_size;
-    Checked<size_t> reservation_size = m_cage_size;
-    reservation_size += PrimitiveStorage::cage_guard_size;
-    if (reservation_size.has_overflow())
-        return Error::from_errno(ENOMEM);
-
     // Leave inaccessible memory after the logical cage, so that neither a
     // masked fixed-width access at the top edge nor a JIT access at a masked
     // offset plus a scaled 32-bit index can reach an unrelated mapping.
-    auto mapping = TRY(Core::System::reserve_address_space(reservation_size.value(), Core::System::MemoryTag::GarbageCollector));
-    m_cage_base = static_cast<u8*>(mapping);
-    js_primitive_storage_cage_base = bit_cast<FlatPtr>(m_cage_base);
-    return {};
+    // NB: An address space too small for the whole cage, such as the 512 GiB of a 39-bit one, gets the largest cage that
+    //     fits, down to the minimum. Offsets are masked with the size of the cage reserved, so the guard after it holds
+    //     for every size.
+    for (size_t cage_size = largest_cage_size();; cage_size /= 2) {
+        auto mapping = Core::System::reserve_address_space(cage_size + PrimitiveStorage::cage_guard_size, Core::System::MemoryTag::GarbageCollector);
+        if (mapping.is_error()) {
+            if (cage_size <= PrimitiveStorage::minimum_cage_size)
+                return mapping.release_error();
+            continue;
+        }
+        m_cage_size = cage_size;
+        m_cage_base = static_cast<u8*>(mapping.value());
+        js_primitive_storage_cage_base = bit_cast<FlatPtr>(m_cage_base);
+        return {};
+    }
 }
 
 ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::allocate(size_t size, size_t capacity, ZeroFillNewBytes zero_fill_new_bytes, size_t guard_size, bool force_large)
@@ -428,7 +446,7 @@ u8* PrimitiveStorage::Allocator::data(Allocation const& allocation, size_t byte_
 {
     VERIFY(m_cage_base);
     VERIFY(allocation.offset != invalid_offset);
-    return m_cage_base + PrimitiveStorage::mask_offset(allocation.offset + byte_offset);
+    return m_cage_base + ((allocation.offset + byte_offset) & (m_cage_size - 1));
 }
 
 ErrorOr<PrimitiveStorageHandle> PrimitiveStorage::try_allocate(size_t size, ZeroFillNewBytes zero_fill_new_bytes)

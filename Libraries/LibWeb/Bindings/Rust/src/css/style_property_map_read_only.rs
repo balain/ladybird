@@ -13,38 +13,39 @@ use ak::Utf16String;
 use libjs_rust::api::{
     Array, DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, MarkedVec, Object, Trace, Value, Vm,
 };
-use libweb_rust::typed_om::RetainedStyleValue;
+use libweb_rust::typed_om::{RetainedStyleValue, property_from_name};
 
+use super::css_style_declaration::CSSStyleDeclaration;
+use super::css_style_properties::CSSStyleProperties;
 use super::css_style_value::{AnyCSSStyleValue, CSSStyleValue};
-use super::typed_om::{append_style_value, reify, to_rust_string};
+use super::typed_om::{append_style_value, reify, subdivide_into_iterations, to_rust_string};
 use crate::bindings::conversions::{ToJs, UsvString};
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, implementation_if, implementation_of};
 use crate::bindings::iterable::{IterationKind, PairIterable};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::{BrandedCallContext, StoredValue};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::css::style_property_map::StylePropertyMap;
 
 unsafe extern "C" {
-    fn web_css_style_map_property(name: usize, id: *mut u16, canonical_name: *mut usize) -> bool;
     fn web_css_style_map_iterations(
-        is_computed: bool,
-        source: *mut c_void,
+        element: *mut c_void,
         name: usize,
         values: *mut c_void,
         append: unsafe extern "C" fn(*mut c_void, *const c_void),
     ) -> u8;
-    fn web_css_style_map_has(is_computed: bool, source: *mut c_void, name: usize) -> bool;
+    fn web_css_style_map_has(element: *mut c_void, name: usize) -> bool;
     fn web_css_style_map_property_names(
-        is_computed: bool,
-        source: *mut c_void,
+        element: *mut c_void,
         names: *mut c_void,
         append: unsafe extern "C" fn(*mut c_void, usize),
     );
-    fn web_css_style_map_property_count(is_computed: bool, source: *mut c_void) -> usize;
+    fn web_css_style_map_property_count(element: *mut c_void) -> usize;
 }
 
 /// The numeric value of SerializationMode::Normal of C++.
 pub(super) const SERIALIZATION_MODE_NORMAL: u8 = 0;
+pub(super) const SERIALIZATION_MODE_NORMAL_FOR_REPARSE: u8 = 3;
 /// The numeric value of SerializationMode::ResolvedValue of C++.
 const SERIALIZATION_MODE_RESOLVED_VALUE: u8 = 1;
 
@@ -63,21 +64,13 @@ impl Property {
     /// 1. If property is not a custom property name string, set property to property ASCII lowercased.
     /// 2. If property is not a valid CSS property, throw a TypeError.
     pub(crate) fn from_name(name: &Utf16String) -> WebIdlResult<Self> {
-        let (mut id, mut canonical_name) = (0, 0);
-        // SAFETY: This hands over a reference to the string, and the results are lent for the call.
-        let is_valid =
-            unsafe { web_css_style_map_property(name.clone().into_raw(), &raw mut id, &raw mut canonical_name) };
-        if !is_valid {
-            return Err(Exception::TypeError(Utf16String::from_utf8(&format!(
+        let (name, id) = property_from_name(name).ok_or_else(|| {
+            Exception::TypeError(Utf16String::from_utf8(&format!(
                 "'{}' is not a valid CSS property",
                 to_rust_string(name)
-            ))));
-        }
-        Ok(Self {
-            id,
-            // SAFETY: C++ hands over a reference to a string.
-            name: unsafe { Utf16String::from_raw_owned(canonical_name) },
-        })
+            )))
+        })?;
+        Ok(Self { id, name })
     }
 }
 
@@ -87,14 +80,14 @@ impl Property {
 enum Declarations {
     /// The Element whose computed style this reflects.
     ComputedStyle(CppCell),
-    /// The CSSStyleDeclaration that this reflects.
-    Declared(CppCell),
+    /// The CSSStyleProperties that this reflects.
+    Declared(Ref<CSSStyleProperties>),
 }
 
 /// The value pairs of a style map when an iteration started.
 #[derive(Trace)]
 pub(crate) struct ValuePairs {
-    pairs: Vec<(Value, Value)>,
+    pairs: Vec<(StoredValue, StoredValue)>,
 }
 
 static VALUE_PAIRS_CLASS: EmbedderClass<ValuePairs> = EmbedderClass::new("StylePropertyMapReadOnly value pairs");
@@ -118,12 +111,12 @@ impl Inherits<StylePropertyMapReadOnly> for StylePropertyMapReadOnly {
 }
 
 impl PairIterable for StylePropertyMapReadOnly {
-    type Key = Value;
-    type Value = Value;
+    type Key = StoredValue;
+    type Value = StoredValue;
     type Target = Gc<EmbedderCell<ValuePairs>>;
 
     /// INTEROP: Snapshot the entry list when iteration starts, matching Chrome and Safari.
-    fn iteration_target(cx: &CallContext, wrapper: Gc<Object>, kind: IterationKind) -> Self::Target {
+    fn iteration_target(cx: &BrandedCallContext<'_>, wrapper: Gc<Object>, kind: IterationKind) -> Self::Target {
         let pairs = if let Some(map) = implementation_if::<StylePropertyMap>(wrapper) {
             map.parent().value_pairs(cx, kind)
         } else {
@@ -135,16 +128,18 @@ impl PairIterable for StylePropertyMapReadOnly {
     }
 
     // https://drafts.css-houdini.org/css-typed-om-1/#stylepropertymapreadonly
-    fn value_pairs_to_iterate_over(target: &Self::Target) -> impl core::ops::Deref<Target = [(Value, Value)]> + '_ {
+    fn value_pairs_to_iterate_over(
+        target: &Self::Target,
+    ) -> impl core::ops::Deref<Target = [(StoredValue, StoredValue)]> + '_ {
         target.pairs.as_slice()
     }
 }
 
 /// The keys and values of value pairs, one after the other, which stay alive while more of them are created.
-struct MarkedValuePairs<'vm>(MarkedVec<'vm, Value>);
+struct MarkedValuePairs<'vm>(MarkedVec<'vm, StoredValue>);
 
 impl MarkedValuePairs<'_> {
-    fn to_pairs(&self, _: &DeferGc<'_>) -> Vec<(Value, Value)> {
+    fn to_pairs(&self, _: &DeferGc<'_>) -> Vec<(StoredValue, StoredValue)> {
         let values = self.0.to_vec();
         let (pairs, _) = values.as_chunks::<2>();
         pairs.iter().map(|&[key, value]| (key, value)).collect()
@@ -152,7 +147,7 @@ impl MarkedValuePairs<'_> {
 }
 
 impl StylePropertyMapReadOnly {
-    pub(crate) fn new_declared(declaration: CppCell) -> Self {
+    pub(crate) fn new_declared(declaration: Ref<CSSStyleProperties>) -> Self {
         Self {
             declarations: Declarations::Declared(declaration),
         }
@@ -164,37 +159,44 @@ impl StylePropertyMapReadOnly {
         })
     }
 
-    /// The CSSStyleDeclaration of a map that reflects one.
-    pub(crate) fn declaration(&self) -> *mut c_void {
+    /// The declarations of a map that reflects a CSSStyleProperties.
+    pub(crate) fn declared(&self) -> &CSSStyleDeclaration {
         match &self.declarations {
-            Declarations::Declared(declaration) => declaration.as_ptr(),
+            Declarations::Declared(properties) => &properties.declaration,
             Declarations::ComputedStyle(_) => {
-                unreachable!("writable StylePropertyMaps are backed by a CSSStyleDeclaration")
+                unreachable!("writable StylePropertyMaps are backed by a CSSStyleProperties")
             }
         }
     }
 
-    fn source(&self) -> (bool, *mut c_void) {
+    /// The cell of the CSSStyleProperties of a map that reflects one.
+    pub(crate) fn declaration(&self) -> *mut c_void {
+        self.declared().cell()
+    }
+
+    /// The value of the property in the declarations of a map that reflects a CSSStyleProperties.
+    pub(crate) fn declared_value(&self, property: &Property) -> Option<RetainedStyleValue> {
+        let block = self.declared().block().expect("a CSSStyleProperties has declarations");
+        Some(block.cssom_declaration(property.id, &property.name)?.0)
+    }
+
+    /// The element of a map that reflects its computed style.
+    fn element(&self) -> Option<*mut c_void> {
         match &self.declarations {
-            Declarations::ComputedStyle(element) => (true, element.as_ptr()),
-            Declarations::Declared(declaration) => (false, declaration.as_ptr()),
+            Declarations::ComputedStyle(element) => Some(element.as_ptr()),
+            Declarations::Declared(_) => None,
         }
     }
 
     /// INTEROP: Computed border-image values represent all four sides or both axes, even when their serialization
     ///          collapses to a single numeric value or keyword.
-    fn reify_property_value(
-        vm: &Vm,
-        value: &RetainedStyleValue,
-        property: &Property,
-        is_computed: bool,
-    ) -> AnyCSSStyleValue {
+    fn reify_property_value(vm: &Vm, value: &RetainedStyleValue, property: &Property) -> AnyCSSStyleValue {
         let name = to_rust_string(&property.name);
         let is_border_image_value = matches!(
             name.as_str(),
             "border-image-width" | "border-image-outset" | "border-image-slice" | "border-image-repeat"
         );
-        if is_computed && is_border_image_value {
+        if is_border_image_value {
             return AnyCSSStyleValue::CSSStyleValue(CSSStyleValue::create(
                 vm,
                 property.name.clone(),
@@ -212,13 +214,23 @@ impl StylePropertyMapReadOnly {
         property: &Property,
         limit: usize,
     ) -> MarkedVec<'vm, AnyCSSStyleValue> {
-        let (is_computed, source) = self.source();
+        let Some(element) = self.element() else {
+            let results = MarkedVec::new(vm);
+            for value in self
+                .declared_value(property)
+                .map_or_else(Vec::new, |value| subdivide_into_iterations(value, property.id))
+                .iter()
+                .take(limit)
+            {
+                results.push(reify(vm, value, &property.name));
+            }
+            return results;
+        };
         let mut iterations: Vec<RetainedStyleValue> = Vec::new();
-        // SAFETY: The source is live, this hands over a reference to the string, and the values are lent for the call.
+        // SAFETY: The element is live, this hands over a reference to the string, and the values are lent for the call.
         let kind = unsafe {
             web_css_style_map_iterations(
-                is_computed,
-                source,
+                element,
                 property.name.clone().into_raw(),
                 (&raw mut iterations).cast(),
                 append_style_value,
@@ -239,13 +251,17 @@ impl StylePropertyMapReadOnly {
             return results;
         }
         for value in iterations.iter().take(limit) {
-            results.push(Self::reify_property_value(vm, value, property, is_computed));
+            results.push(Self::reify_property_value(vm, value, property));
         }
         results
     }
 
     // https://drafts.css-houdini.org/css-typed-om-1/#dom-stylepropertymapreadonly-get
-    pub(crate) fn get(&self, cx: &mut CallContext, property: UsvString) -> WebIdlResult<Option<AnyCSSStyleValue>> {
+    pub(crate) fn get(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        property: UsvString,
+    ) -> WebIdlResult<Option<AnyCSSStyleValue>> {
         // The get(property) method, when called on a StylePropertyMapReadOnly this, must perform the following steps:
 
         // 1. If property is not a custom property name string, set property to property ASCII lowercased.
@@ -262,7 +278,7 @@ impl StylePropertyMapReadOnly {
     // https://drafts.css-houdini.org/css-typed-om-1/#dom-stylepropertymapreadonly-getall
     pub(crate) fn get_all<'vm>(
         &self,
-        cx: &mut CallContext<'vm>,
+        cx: &BrandedCallContext<'vm>,
         property: UsvString,
     ) -> WebIdlResult<MarkedVec<'vm, AnyCSSStyleValue>> {
         // The getAll(property) method, when called on a StylePropertyMap this, must perform the following steps:
@@ -279,7 +295,7 @@ impl StylePropertyMapReadOnly {
     }
 
     // https://drafts.css-houdini.org/css-typed-om-1/#dom-stylepropertymapreadonly-has
-    pub(crate) fn has(&self, _: &mut CallContext, property: UsvString) -> WebIdlResult<bool> {
+    pub(crate) fn has(&self, _: &BrandedCallContext<'_>, property: UsvString) -> WebIdlResult<bool> {
         // The has(property) method, when called on a StylePropertyMapReadOnly this, must perform the following steps:
 
         // 1. If property is not a custom property name string, set property to property ASCII lowercased.
@@ -288,19 +304,23 @@ impl StylePropertyMapReadOnly {
 
         // 3. Let props be the value of this’s [[declarations]] internal slot.
         // 4. If props[property] exists, return true. Otherwise, return false.
-        let (is_computed, source) = self.source();
-        // SAFETY: The source is live, and this hands over a reference to the string.
-        Ok(unsafe { web_css_style_map_has(is_computed, source, property.name.into_raw()) })
+        let Some(element) = self.element() else {
+            return Ok(self.declared_value(&property).is_some());
+        };
+        // SAFETY: The element is live, and this hands over a reference to the string.
+        Ok(unsafe { web_css_style_map_has(element, property.name.into_raw()) })
     }
 
     // https://drafts.css-houdini.org/css-typed-om-1/#dom-stylepropertymapreadonly-size
-    pub(crate) fn size(&self, _: &mut CallContext) -> WebIdlResult<u32> {
+    pub(crate) fn size(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
         // The size attribute, on getting from a StylePropertyMapReadOnly this, must perform the following steps:
 
         // 1. Return the size of the value of this’s [[declarations]] internal slot.
-        let (is_computed, source) = self.source();
-        // SAFETY: The source is live.
-        let size = unsafe { web_css_style_map_property_count(is_computed, source) };
+        let size = match self.element() {
+            // SAFETY: The element is live.
+            Some(element) => unsafe { web_css_style_map_property_count(element) },
+            None => self.declared().block().expect("declared").cssom_length(),
+        };
         Ok(u32::try_from(size).expect("a map has fewer than 2^32 properties"))
     }
 
@@ -311,39 +331,39 @@ impl StylePropertyMapReadOnly {
             unsafe { (*names.cast::<Vec<Utf16String>>()).push(Utf16String::from_raw_owned(name)) };
         }
 
-        let (is_computed, source) = self.source();
-        let mut names: Vec<Utf16String> = Vec::new();
-        // SAFETY: The source is live, and the names are lent for the call.
-        unsafe { web_css_style_map_property_names(is_computed, source, (&raw mut names).cast(), append_name) };
-
         // INTEROP: Inline and declared maps preserve declaration order.
-        if is_computed {
-            // Unless otherwise stated, the initial ordering of the [[declarations]] internal slot is based on the key
-            // of each entry:
-            // 1. Standardized properties (not custom properties or vendor-prefixed properties), ASCII lowercased and
-            //    then sorted in increasing code-point order.
-            // 2. Vendor-prefixed/experimental properties (those whose name starts with a single dash), ASCII lowercased
-            //    and then sorted in increasing code-point order.
-            // 3. Custom properties, sorted in increasing code-point order. (These are never lower-cased; they are
-            //    preserved exactly as written.)
-            names.sort_by_cached_key(|name| {
-                let name = name.to_utf16();
-                let category = match name.as_ref() {
-                    [0x2d, 0x2d, ..] => 2,
-                    [0x2d, ..] => 1,
-                    _ => 0,
-                };
-                let code_points: Vec<u32> = char::decode_utf16(name.iter().copied())
-                    .map(|unit| unit.map_or_else(|error| u32::from(error.unpaired_surrogate()), u32::from))
-                    .collect();
-                (category, code_points)
-            });
-        }
+        let Some(element) = self.element() else {
+            let block = self.declared().block().expect("declared");
+            return (0..block.cssom_length()).map(|index| block.cssom_item(index)).collect();
+        };
+        let mut names: Vec<Utf16String> = Vec::new();
+        // SAFETY: The element is live, and the names are lent for the call.
+        unsafe { web_css_style_map_property_names(element, (&raw mut names).cast(), append_name) };
+        // Unless otherwise stated, the initial ordering of the [[declarations]] internal slot is based on the key
+        // of each entry:
+        // 1. Standardized properties (not custom properties or vendor-prefixed properties), ASCII lowercased and
+        //    then sorted in increasing code-point order.
+        // 2. Vendor-prefixed/experimental properties (those whose name starts with a single dash), ASCII lowercased
+        //    and then sorted in increasing code-point order.
+        // 3. Custom properties, sorted in increasing code-point order. (These are never lower-cased; they are
+        //    preserved exactly as written.)
+        names.sort_by_cached_key(|name| {
+            let name = name.to_utf16();
+            let category = match name.as_ref() {
+                [0x2d, 0x2d, ..] => 2,
+                [0x2d, ..] => 1,
+                _ => 0,
+            };
+            let code_points: Vec<u32> = char::decode_utf16(name.iter().copied())
+                .map(|unit| unit.map_or_else(|error| u32::from(error.unpaired_surrogate()), u32::from))
+                .collect();
+            (category, code_points)
+        });
         names
     }
 
     // https://drafts.css-houdini.org/css-typed-om-1/#stylepropertymapreadonly
-    fn value_pairs<'vm>(&self, cx: &CallContext<'vm>, kind: IterationKind) -> MarkedValuePairs<'vm> {
+    fn value_pairs<'vm>(&self, cx: &BrandedCallContext<'vm>, kind: IterationKind) -> MarkedValuePairs<'vm> {
         // The value pairs to iterate over for a StylePropertyMapReadOnly object this are obtained as follows:
         // 1. Let declarations be this’s [[declarations]] slot.
         // 2. Let value pairs be an empty list.
@@ -352,11 +372,11 @@ impl StylePropertyMapReadOnly {
         // 3. For each prop → value in declarations:
         for name in self.property_names() {
             let key = name.clone().to_js(cx).expect("a string converts to a JS value");
-            value_pairs.push(key);
+            value_pairs.push(StoredValue::from(key));
 
             // NB: An iteration over the keys does not read the values.
             if matches!(kind, IterationKind::Key) {
-                value_pairs.push(Value::UNDEFINED);
+                value_pairs.push(StoredValue::UNDEFINED);
                 continue;
             }
 
@@ -373,7 +393,7 @@ impl StylePropertyMapReadOnly {
                 wrappers.push(object.to_js(cx).expect("an object converts to a JS value"));
             }
             let array = Array::create_from_list(cx.vm(), cx.realm(), &wrappers);
-            value_pairs.push(Value::from_object(array.upcast::<Object>()));
+            value_pairs.push(StoredValue::from(Value::from_object(array.upcast::<Object>())));
         }
 
         // 4. Return value pairs.

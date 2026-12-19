@@ -14,29 +14,28 @@ use crate::painting::node_painting;
 use crate::painting::paint_read::{GeometryRead, PaintRead};
 use crate::painting::paintable_data::*;
 
-pub(crate) fn committed_offset(arena: &impl GeometryRead, slot: NodeSlotId) -> used_values::FfiCssPixelPoint {
+/// The first fragment's content rect, relative to its containing block.
+#[inline]
+fn committed_content_rect(arena: &impl GeometryRead, slot: NodeSlotId) -> CssPixelRect {
     // NB: An inline box without pieces keeps the geometry its link gives it.
     if node_painting::is_fragmented_inline(arena, slot)
         && let Some(unions) = crate::painting::inline_box_geometry::unions(arena, slot)
     {
-        return unions.content.location().into();
+        return unions.content;
     }
     arena.with_committed_fragment_link(slot, |link| {
-        link.map_or_else(used_values::FfiCssPixelPoint::default, |link| link.offset)
+        link.map_or_else(CssPixelRect::default, |link| {
+            CssPixelRect::from_location_and_size(link.offset.into(), link.fragment.sides.content_size.into())
+        })
     })
 }
 
+pub(crate) fn committed_offset(arena: &impl GeometryRead, slot: NodeSlotId) -> used_values::FfiCssPixelPoint {
+    committed_content_rect(arena, slot).location().into()
+}
+
 pub(crate) fn committed_content_size(arena: &impl GeometryRead, slot: NodeSlotId) -> used_values::FfiCssPixelSize {
-    if node_painting::is_fragmented_inline(arena, slot)
-        && let Some(unions) = crate::painting::inline_box_geometry::unions(arena, slot)
-    {
-        return unions.content.size().into();
-    }
-    arena.with_committed_fragment_link(slot, |link| {
-        link.map_or_else(used_values::FfiCssPixelSize::default, |link| {
-            link.fragment.sides.content_size
-        })
-    })
+    committed_content_rect(arena, slot).size().into()
 }
 
 pub(crate) fn committed_margin(arena: &impl GeometryRead, slot: NodeSlotId) -> FfiPixelBox {
@@ -69,11 +68,13 @@ pub(crate) fn committed_uses_collapsing_borders_model(arena: &impl GeometryRead,
     })
 }
 
-/// For a table cell: whether every column it spans has 'visibility: collapse', which removes the cell from the display
-/// along with the columns (CSS 2.2 §17.5.5).
-pub(crate) fn committed_hidden_by_collapsed_columns(arena: &impl GeometryRead, slot: NodeSlotId) -> bool {
+/// Whether layout removed the box from the display along with its contents: a table cell every column of which has
+/// 'visibility: collapse' (CSS 2.2 §17.5.5), or an absolutely positioned box its position-visibility hides.
+pub(crate) fn committed_hidden_from_display(arena: &impl GeometryRead, slot: NodeSlotId) -> bool {
     arena.with_committed_fragment_link(slot, |link| {
-        link.is_some_and(|link| link.placement.hidden_by_collapsed_columns())
+        link.is_some_and(|link| {
+            link.placement.hidden_by_collapsed_columns() || link.placement.hidden_by_position_visibility()
+        })
     })
 }
 
@@ -309,6 +310,14 @@ pub(crate) fn committed_svg_mask_area_in_target_user_space(
     })
 }
 
+/// The mask layers of the CSS box that a mask box was laid out for that paint the mask, one bit per layer.
+pub(crate) fn committed_svg_css_mask_layers(arena: &impl GeometryRead, slot: NodeSlotId) -> u32 {
+    arena.with_committed_fragment_link(slot, |link| {
+        link.and_then(|link| link.fragment.svg().map(|svg| svg.facts.css_mask_layers))
+            .unwrap_or_default()
+    })
+}
+
 /// The object bounding box of the element that a mask, clip path or pattern box was laid out for, as the box committed
 /// it, in that element's user space.
 pub(crate) fn committed_object_bounding_box_of_svg_resource_target(
@@ -341,6 +350,13 @@ pub(crate) fn committed_svg_geometry(
     arena.with_committed_fragment_link(slot, |link| link.and_then(|link| Some(link.fragment.svg()?.geometry)))
 }
 
+/// A marker's viewport in user units, before its size is rounded for layout.
+pub(crate) fn svg_marker_viewport(arena: &impl GeometryRead, marker: NodeSlotId) -> libgfx_rust::FloatRect {
+    committed_svg_geometry(arena, marker)
+        .expect("a referenced marker has committed SVG geometry")
+        .object_bounding_box
+}
+
 /// The `pathLength` the box of a geometry element committed, where its element has one.
 pub(crate) fn committed_svg_author_path_length(arena: &impl GeometryRead, slot: NodeSlotId) -> Option<f32> {
     arena.with_committed_fragment_link(slot, |link| {
@@ -361,16 +377,13 @@ pub(crate) fn absolute_rect(arena: &impl GeometryRead, slot: NodeSlotId) -> CssP
         return rect;
     }
     let data = arena.paintable_data(slot);
-    let mut rect = CssPixelRect::from_location_and_size(
-        committed_offset(arena, slot).into(),
-        committed_content_size(arena, slot).into(),
-    );
+    let mut rect = committed_content_rect(arena, slot);
     if arena.node_kind_if_live(slot).is_some_and(node_painting::is_svg) {
         arena.memoize_absolute_rect(slot, rect);
         return rect;
     }
     let mut block = data.containing_block;
-    let mut block_fragment = containing_block_fragment(arena, slot);
+    let mut block_fragment = containing_block_fragment(arena, slot, data);
     while !block.is_invalid() && arena.paintable_row_is_populated(block) {
         if block_fragment != 0 {
             rect = rect.translated_by(absolute_fragment_rect(arena, block, block_fragment as usize).location());
@@ -393,18 +406,15 @@ pub(crate) fn absolute_rect(arena: &impl GeometryRead, slot: NodeSlotId) -> CssP
             break;
         }
         rect = rect.translated_by(committed_offset(arena, block).into());
-        block_fragment = containing_block_fragment(arena, block);
+        block_fragment = containing_block_fragment(arena, block, block_data);
         block = block_data.containing_block;
     }
     arena.memoize_absolute_rect(slot, rect);
     rect
 }
 
-fn containing_block_fragment(arena: &impl GeometryRead, slot: NodeSlotId) -> u32 {
-    if !arena
-        .paintable_data(slot)
-        .has_flag(crate::painting::paintable_data::PaintableFlag::InLaterContainingBlockFragment)
-    {
+fn containing_block_fragment(arena: &impl GeometryRead, slot: NodeSlotId, data: &PaintableData) -> u32 {
+    if !data.has_flag(PaintableFlag::InLaterContainingBlockFragment) {
         return 0;
     }
     arena.committed_side_data(slot).containing_block_fragment
@@ -608,10 +618,11 @@ pub(crate) fn absolute_position(arena: &impl GeometryRead, slot: NodeSlotId) -> 
 
 pub(crate) fn absolute_padding_box_rect(arena: &impl GeometryRead, slot: NodeSlotId) -> CssPixelRect {
     let mut rect = first_fragment_padding_box_rect(arena, slot);
-    if node_painting::is_fragmented_inline(arena, slot) {
+    let count = fragment_count(arena, slot);
+    if count == 1 || node_painting::is_fragmented_inline(arena, slot) {
         return rect;
     }
-    for index in 1..fragment_count(arena, slot) {
+    for index in 1..count {
         rect.unite(absolute_fragment_padding_box_rect(arena, slot, index));
     }
     rect
@@ -639,13 +650,7 @@ pub(crate) fn first_fragment_padding_box_rect(arena: &impl GeometryRead, slot: N
         return inline_box_union_at(arena, slot, absolute, |unions| unions.padding);
     }
     let padding = committed_padding(arena, slot);
-    let content_size = committed_content_size(arena, slot);
-    CssPixelRect::new(
-        absolute.x - padding.left,
-        absolute.y - padding.top,
-        content_size.width + padding.left + padding.right,
-        content_size.height + padding.top + padding.bottom,
-    )
+    absolute.inflated(padding.top, padding.right, padding.bottom, padding.left)
 }
 
 /// The border widths that lie within the box's border box. In the collapsing borders model, a collapsed border is
@@ -664,10 +669,11 @@ pub(crate) fn committed_border_box_edges(arena: &impl GeometryRead, slot: NodeSl
 
 pub(crate) fn absolute_border_box_rect(arena: &impl GeometryRead, slot: NodeSlotId) -> CssPixelRect {
     let mut rect = first_fragment_border_box_rect(arena, slot);
-    if node_painting::is_fragmented_inline(arena, slot) {
+    let count = fragment_count(arena, slot);
+    if count == 1 || node_painting::is_fragmented_inline(arena, slot) {
         return rect;
     }
-    for index in 1..fragment_count(arena, slot) {
+    for index in 1..count {
         rect.unite(absolute_fragment_border_box_rect(arena, slot, index));
     }
     rect
@@ -679,7 +685,7 @@ pub(crate) fn absolute_border_box_rects_of_fragments(
 ) -> smallvec::SmallVec<[CssPixelRect; 1]> {
     let count = fragment_count(arena, slot);
     if count == 1 || node_painting::is_fragmented_inline(arena, slot) {
-        return smallvec::smallvec![absolute_border_box_rect(arena, slot)];
+        return smallvec::smallvec![first_fragment_border_box_rect(arena, slot)];
     }
     (0..count)
         .map(|index| absolute_fragment_border_box_rect(arena, slot, index))
@@ -687,17 +693,15 @@ pub(crate) fn absolute_border_box_rects_of_fragments(
 }
 
 pub(crate) fn first_fragment_border_box_rect(arena: &impl GeometryRead, slot: NodeSlotId) -> CssPixelRect {
+    let absolute = absolute_rect(arena, slot);
     if node_painting::is_fragmented_inline(arena, slot) {
-        return inline_box_union_at(arena, slot, absolute_rect(arena, slot), |unions| unions.border);
+        return inline_box_union_at(arena, slot, absolute, |unions| unions.border);
     }
-    let padded = first_fragment_padding_box_rect(arena, slot);
-    let border = committed_border_box_edges(arena, slot);
-    CssPixelRect::new(
-        padded.x - border.left,
-        padded.y - border.top,
-        padded.width + border.left + border.right,
-        padded.height + border.top + border.bottom,
-    )
+    arena.with_committed_fragment_link(slot, |link| {
+        link.map_or(absolute, |link| {
+            crate::layout::fragment_overflow::physical_border_box_around(absolute, &link.fragment)
+        })
+    })
 }
 
 /// The scrollable overflow of the box in `slot`, united over its fragments, where its committed fragments hold one. An

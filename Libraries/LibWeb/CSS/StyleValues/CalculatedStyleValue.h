@@ -9,16 +9,11 @@
 
 #pragma once
 
-#include <LibWeb/CSS/Angle.h>
-#include <LibWeb/CSS/Flex.h>
-#include <LibWeb/CSS/Frequency.h>
 #include <LibWeb/CSS/Length.h>
 #include <LibWeb/CSS/NumericRange.h>
 #include <LibWeb/CSS/NumericType.h>
 #include <LibWeb/CSS/Percentage.h>
-#include <LibWeb/CSS/Resolution.h>
 #include <LibWeb/CSS/StyleValues/StyleValue.h>
-#include <LibWeb/CSS/Time.h>
 
 namespace Web::CSS {
 
@@ -36,15 +31,11 @@ public:
     bool equals(StyleValue const& other) const;
     CalculationContext calculation_context() const;
 
-    Optional<Angle> resolve_angle(CalculationResolutionContext const&) const;
-
     bool resolves_to_length() const { return resolved_type().matches_length(calculation_context().percentages_resolve_as); }
     Optional<Length> resolve_length(CalculationResolutionContext const&) const;
 
     bool resolves_to_percentage() const { return resolved_type().matches_percentage(); }
     Optional<Percentage> resolve_percentage(CalculationResolutionContext const&) const;
-
-    Optional<Resolution> resolve_resolution(CalculationResolutionContext const&) const;
 
     bool resolves_to_number() const { return resolved_type().matches_number(calculation_context().percentages_resolve_as); }
     Optional<double> resolve_number(CalculationResolutionContext const&) const;

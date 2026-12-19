@@ -51,8 +51,10 @@ mod shape_flag {
     pub const HAS_WATCHED_SLOTS: u8 = 1 << 2;
     /// See `Shape::is_non_extensible()`.
     pub const NON_EXTENSIBLE: u8 = 1 << 3;
+    /// At least one property of the shape was added or reconfigured with `configurable: false`.
+    pub const HAS_NON_CONFIGURABLE_PROPERTIES: u8 = 1 << 4;
     /// The flags a shape gets from the shape it comes from.
-    pub const INHERITED: u8 = HAS_PARAMETER_MAP | NON_EXTENSIBLE;
+    pub const INHERITED: u8 = HAS_PARAMETER_MAP | NON_EXTENSIBLE | HAS_NON_CONFIGURABLE_PROPERTIES;
     /// An object may have left the shape (see `Shape::is_stable()`).
     pub const UNSTABLE: u8 = 1 << 6;
     /// JIT code depends on the shape staying stable.
@@ -121,7 +123,12 @@ struct RareData {
     delete_transitions: HashMap<PropertyKey, GcWeak<Shape>, RandomState>,
     child_prototype_shapes: Vec<GcWeak<Shape>>,
     own_string_keys: Option<OwnStringKeys>,
-    assign_copy: Option<AssignCopy>,
+    /// The shape a new object gets when it takes a copy of the properties of an object of this shape (see
+    /// `Object::copy_properties_to_new_object()`).
+    copy_shape: Option<Gc<Shape>>,
+    /// The destination prototype chains under which [[Set]] of the properties of this shape creates them
+    /// (see `Object::set_of_properties_of_creates_them()`).
+    set_creates_properties: SetCreatesPropertiesCache,
     /// The shapes that sealing and freezing objects of this shape give them, by integrity level.
     integrity_level_shapes: [Option<Gc<Shape>>; 2],
     /// The shape that preventing extensions gives objects of this shape.
@@ -133,22 +140,62 @@ struct RareData {
     replaced_slots: Vec<u32>,
 }
 
+/// Keep the usual single destination inline. Object.assign() can copy properties of the same
+/// source to objects with different prototypes.
+#[derive(Default)]
+struct SetCreatesPropertiesCache {
+    first: Option<GcWeak<WatchpointSet>>,
+    #[expect(
+        clippy::box_collection,
+        reason = "Only allocate the table for shapes copied under several prototype chains"
+    )]
+    others: Option<Box<HashMap<usize, GcWeak<WatchpointSet>, RandomState>>>,
+}
+
+impl SetCreatesPropertiesCache {
+    // Keep the table lookup out of the hot path for a single destination prototype.
+    #[inline(never)]
+    fn contains_other(&self, validity: Gc<WatchpointSet>) -> bool {
+        self.others
+            .as_ref()
+            .and_then(|others| others.get(&validity.as_ptr().addr()))
+            .and_then(GcWeak::get)
+            == Some(validity)
+    }
+
+    fn insert(&mut self, vm: &Vm, validity: Gc<WatchpointSet>) {
+        let weak = GcWeak::new(vm.heap(), validity);
+        if self
+            .first
+            .as_ref()
+            .and_then(GcWeak::get)
+            .is_none_or(|first| !first.is_valid())
+        {
+            self.first = Some(weak);
+            return;
+        }
+
+        // NB: The address is only a key. Check the weak reference on lookup in case the
+        //     address was reused, and discard entries for chains that changed, died or moved.
+        let others = self.others.get_or_insert_with(Box::default);
+        if others.len() == others.capacity() {
+            others.retain(|address, entry| {
+                entry
+                    .get()
+                    .is_some_and(|set| set.as_ptr().addr() == *address && set.is_valid())
+            });
+            others.reserve(others.len() / 2);
+        }
+        others.insert(validity.as_ptr().addr(), weak);
+    }
+}
+
 /// What a prototype shape knows of the replacement of the value in one of the slots of its object.
 enum WatchedSlot {
     /// The set fires when the value changes.
     Watched(Gc<WatchpointSet>),
     /// A property lookup cache may write to the slot, without telling anything.
     WrittenByCaches,
-}
-
-/// What Object.assign of an object with a shape onto an empty object makes, as set_cached_assign_copy() keeps it.
-#[derive(Clone, Copy)]
-pub struct AssignCopy {
-    /// The validity of the shape of the prototype of the empty object when the copy was found to be right, which stops
-    /// being valid when that prototype changes its properties.
-    pub prototype_validity: Gc<WatchpointSet>,
-    /// The shape the empty object ends up with.
-    pub copy_shape: Gc<Shape>,
 }
 
 /// A shape and its dictionary generation, which changes when a dictionary shape changes its properties in place. Shapes
@@ -174,7 +221,9 @@ struct OwnStringKeys {
     /// place changes its generation.
     generation: u32,
     keys: Box<[Value]>,
-    enumerable: Box<[bool]>,
+    /// The enumerable subset of `keys` when at least one string property is non-enumerable, or `None` when every entry
+    /// in `keys` is enumerable.
+    enumerable_keys: Option<Box<[Value]>>,
 }
 
 /// The parts of a shape the interpreter does not read: one word that is null, a forward transition (an owned GcWeak)
@@ -292,12 +341,16 @@ unsafe impl Trace for OwnStringKeys {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         // SAFETY: The keys are the shape's own, which only with_own_string_keys() replaces, and nothing writes them.
         unsafe { visitor.visit_owned_values(&self.keys) };
+        if let Some(enumerable_keys) = &self.enumerable_keys {
+            // SAFETY: As above.
+            unsafe { visitor.visit_owned_values(enumerable_keys) };
+        }
     }
 }
 
-// SAFETY: Visits the keys of delete transitions, the own string keys, the assign copy, the shapes of integrity levels and
-// the watchpoint sets of slots. The shapes of transitions and child prototype shapes are weak, and so are the keys of
-// prototype transitions, which are only compared.
+// SAFETY: Visits the keys of delete transitions, the own string keys, the copy shape, the shapes of integrity levels and
+//         the watchpoint sets of slots. Transition targets, child prototype shapes and cached destination prototype
+//         chains are weak. Addresses used as keys are only compared.
 unsafe impl Trace for RareData {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         // FIXME: The delete transition keys should be weak, but we have to mark them for now in case they go stale.
@@ -309,13 +362,7 @@ unsafe impl Trace for RareData {
         //     them here rather than keeping them where they are.
         // SAFETY: The rare data is the shape's own, which only the shape's own methods change, and only its destructor
         //         frees.
-        if let Some(assign_copy) = &self.assign_copy {
-            // SAFETY: See above.
-            unsafe {
-                visitor.visit_owned(&assign_copy.prototype_validity);
-                visitor.visit_owned(&assign_copy.copy_shape);
-            }
-        }
+        unsafe { visitor.visit_owned_option(&self.copy_shape) };
         for shape in &self.integrity_level_shapes {
             // SAFETY: See above.
             unsafe { visitor.visit_owned_option(shape) };
@@ -633,7 +680,7 @@ impl Shape {
             ShapeStorageState::Extra(extra) => return extra,
             ShapeStorageState::Empty | ShapeStorageState::PutTransition(None) => {}
             ShapeStorageState::PutTransition(Some(target)) => {
-                let (property_key, attributes) = target
+                let (property_key, PropertyMetadata { attributes, .. }) = target
                     .descriptors()
                     .expect("the target of a transition has descriptors")
                     .property_at_enum_index(self.property_count());
@@ -833,6 +880,9 @@ impl Shape {
         let new_shape = vm
             .heap()
             .allocate(|defer_gc| Self::new_from_previous_shape(defer_gc, self, PropertyCountChange::Increment));
+        if !attributes.is_configurable() {
+            new_shape.set_has_non_configurable_properties();
+        }
 
         let property_count = self.property_count();
         let metadata = PropertyMetadata {
@@ -874,6 +924,9 @@ impl Shape {
         let new_shape = vm
             .heap()
             .allocate(|defer_gc| Self::new_from_previous_shape(defer_gc, self, PropertyCountChange::Preserve));
+        if !attributes.is_configurable() {
+            new_shape.set_has_non_configurable_properties();
+        }
         let descriptors = self.copy_descriptors(vm);
         new_shape.set_descriptors(Some(descriptors));
         descriptors.set_attributes(vm, property_key, attributes, self.property_count());
@@ -1009,12 +1062,12 @@ impl Shape {
             return DescriptorArray::create_copy(vm, &descriptors, self.property_count());
         }
 
-        let descriptors = DescriptorArray::create(vm);
-        self.for_each_property_in_insertion_order(|property_key, metadata| {
-            descriptors.set(vm, property_key, metadata, descriptors.size());
-            ControlFlow::Continue(())
-        });
-        descriptors
+        DescriptorArray::create_from_properties(vm, self.property_count(), |add| {
+            self.for_each_property_in_insertion_order(|property_key, metadata| {
+                add(property_key, metadata);
+                ControlFlow::Continue(())
+            });
+        })
     }
 
     fn copy_properties_to_dictionary_shape(&self, vm: &Vm, shape: &Shape) {
@@ -1033,6 +1086,9 @@ impl Shape {
 
     pub fn add_property_without_transition(&self, vm: &Vm, property_key: &PropertyKey, attributes: PropertyAttributes) {
         self.invalidate_prototype_if_needed_for_change_without_transition(vm);
+        if !attributes.is_configurable() {
+            self.set_has_non_configurable_properties();
+        }
         let property_count = self.property_count();
         let metadata = PropertyMetadata {
             offset: property_count,
@@ -1072,6 +1128,9 @@ impl Shape {
     ) {
         self.invalidate_prototype_if_needed_for_change_without_transition(vm);
         assert!(self.is_dictionary());
+        if !attributes.is_configurable() {
+            self.set_has_non_configurable_properties();
+        }
         self.with_property_table(vm, |property_table| {
             property_table
                 .get_mut(property_key)
@@ -1100,10 +1159,17 @@ impl Shape {
         self.increment_dictionary_generation();
     }
 
-    /// Calls `callback` with the string keys of the properties of this shape in insertion order, as string values, and
-    /// whether each of the properties is enumerable. They are made the first time they are asked for, and kept on the
+    pub fn cached_enumerable_string_key_count(&self) -> Option<usize> {
+        let rare_data = self.rare_data()?;
+        let keys = rare_data.own_string_keys.as_ref()?;
+        (keys.generation == self.dictionary_generation())
+            .then(|| keys.enumerable_keys.as_deref().unwrap_or(&keys.keys).len())
+    }
+
+    /// Calls `callback` with all own string keys of this shape in insertion order, and the enumerable subset of those
+    /// string keys, both as slices of string values. They are made the first time they are asked for, and kept on the
     /// shape until its properties change. The callback must not allocate cells.
-    pub fn with_own_string_keys<R>(&self, vm: &Vm, callback: impl FnOnce(&[Value], &[bool]) -> R) -> R {
+    pub fn with_own_string_keys<R>(&self, vm: &Vm, callback: impl FnOnce(&[Value], &[Value]) -> R) -> R {
         let generation = self.dictionary_generation();
         let is_cached = self.rare_data().is_some_and(|rare_data| {
             rare_data
@@ -1113,11 +1179,14 @@ impl Shape {
         });
         if !is_cached {
             let mut property_keys = Vec::with_capacity(self.property_count() as usize);
+            let mut all_enumerable = true;
             self.for_each_property_in_insertion_order(|property_key, metadata| {
                 if property_key.is_string() {
+                    let is_enumerable = metadata.attributes.is_enumerable();
+                    all_enumerable &= is_enumerable;
                     property_keys.push((
                         NonSymbolPropertyKey::from(property_key.as_string().clone()),
-                        metadata.attributes.is_enumerable(),
+                        is_enumerable,
                     ));
                 }
                 ControlFlow::Continue(())
@@ -1130,7 +1199,17 @@ impl Shape {
                 rare_data.own_string_keys = Some(OwnStringKeys {
                     generation,
                     keys: keys.values().iter().copied().collect(),
-                    enumerable: property_keys.iter().map(|(_, enumerable)| *enumerable).collect(),
+                    enumerable_keys: if all_enumerable {
+                        None
+                    } else {
+                        Some(
+                            keys.values()
+                                .iter()
+                                .zip(&property_keys)
+                                .filter_map(|(&key, &(_, is_enumerable))| is_enumerable.then_some(key))
+                                .collect(),
+                        )
+                    },
                 });
             });
         }
@@ -1139,17 +1218,44 @@ impl Shape {
             .own_string_keys
             .as_ref()
             .expect("the shape has its own string keys");
-        callback(&own_string_keys.keys, &own_string_keys.enumerable)
+        let enumerable_keys = own_string_keys
+            .enumerable_keys
+            .as_deref()
+            .unwrap_or(&own_string_keys.keys);
+        callback(&own_string_keys.keys, enumerable_keys)
     }
 
-    /// What Object.assign of an object with this shape onto an empty object made, if it was kept.
-    pub fn cached_assign_copy(&self) -> Option<AssignCopy> {
-        self.rare_data().and_then(|rare_data| rare_data.assign_copy)
+    /// The shape a new object gets when it takes a copy of the properties of an object of this shape, if it was kept.
+    pub fn cached_copy_shape(&self) -> Option<Gc<Shape>> {
+        self.rare_data().and_then(|rare_data| rare_data.copy_shape)
     }
 
-    pub fn set_cached_assign_copy(&self, vm: &Vm, assign_copy: AssignCopy) {
+    pub fn set_cached_copy_shape(&self, vm: &Vm, copy_shape: Gc<Shape>) {
         assert!(!self.is_dictionary());
-        self.with_rare_data(vm, |rare_data| rare_data.assign_copy = Some(assign_copy));
+        self.with_rare_data(vm, |rare_data| rare_data.copy_shape = Some(copy_shape));
+    }
+
+    /// Whether [[Set]] of the properties of this shape was found to create them under the prototype chain that has
+    /// `validity`.
+    pub fn set_of_properties_was_found_to_create_them(&self, validity: Gc<WatchpointSet>) -> bool {
+        self.rare_data().is_some_and(|rare_data| {
+            let cache = &rare_data.set_creates_properties;
+            cache.first.as_ref().and_then(GcWeak::get) == Some(validity) || cache.contains_other(validity)
+        })
+    }
+
+    pub fn note_set_of_properties_creates_them(&self, vm: &Vm, validity: Gc<WatchpointSet>) {
+        assert!(!self.is_dictionary());
+        self.with_rare_data(vm, |rare_data| rare_data.set_creates_properties.insert(vm, validity));
+    }
+
+    /// The key and the metadata of the property that objects of this shape, which is not a dictionary, got as their
+    /// `enum_index`th.
+    pub fn property_at_enum_index(&self, enum_index: u32) -> (PropertyKey, PropertyMetadata) {
+        assert!(enum_index < self.property_count());
+        self.descriptors()
+            .expect("a shape with properties has descriptors")
+            .property_at_enum_index(enum_index)
     }
 
     /// The shape that SetIntegrityLevel with `level` gave objects of this shape that have no accessor properties, if
@@ -1331,6 +1437,16 @@ impl Shape {
     /// that caches of additions to objects of the shape it had no longer apply to it.
     pub fn is_non_extensible(&self) -> bool {
         self.flags.get() & shape_flag::NON_EXTENSIBLE != 0
+    }
+
+    #[inline]
+    pub fn has_non_configurable_properties(&self) -> bool {
+        self.flags.get() & shape_flag::HAS_NON_CONFIGURABLE_PROPERTIES != 0
+    }
+
+    fn set_has_non_configurable_properties(&self) {
+        self.flags
+            .set(self.flags.get() | shape_flag::HAS_NON_CONFIGURABLE_PROPERTIES);
     }
 
     pub fn has_parameter_map(&self) -> bool {

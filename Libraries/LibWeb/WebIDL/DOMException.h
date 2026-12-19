@@ -10,9 +10,8 @@
 #include <AK/String.h>
 #include <AK/Utf16FlyString.h>
 #include <AK/Utf16String.h>
-#include <LibJS/Forward.h>
-#include <LibJS/Runtime/ErrorData.h>
-#include <LibWeb/Bindings/Wrappable.h>
+#include <LibWeb/Bindings/DOMException.h>
+#include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -56,59 +55,28 @@ namespace Web::WebIDL {
     __ENUMERATE(NotAllowedError)
 
 // https://webidl.spec.whatwg.org/#idl-DOMException
-// NB: The Rust bindings run its constructor and the getters of its attributes, see
-//     Bindings/Rust/src/webidl/dom_exception.rs.
-class WEB_API DOMException : public Bindings::GCAllocatedWrappable {
-    WEB_WRAPPABLE(DOMException, Bindings::GCAllocatedWrappable);
-    GC_DECLARE_ALLOCATOR(DOMException);
+// The C++ side of a DOMException, which is implemented in Rust (Libraries/LibWeb/Bindings/Rust/src/webidl): what C++
+// throws and reads. A DOMException that C++ holds can be an object of an interface that inherits from it.
+class WEB_API DOMException : public Bindings::RustInterfaceCell {
+    WEB_RUST_INTERFACE(DOMException, dom_exception)
 
 public:
-    static GC::Ref<DOMException> create(Utf16FlyString name, Utf16String const& message);
+    [[nodiscard]] static GC::Ref<DOMException> create(Utf16FlyString name, Utf16String const& message);
 
-    virtual ~DOMException() override;
-
-    Utf16FlyString const& name() const { return m_name; }
-    Utf16FlyString const& message() const { return m_message; }
-
-    JS::ErrorData& error_data() { return m_error_data->error_data(); }
-    JS::ErrorData const& error_data() const { return m_error_data->error_data(); }
-
-protected:
-    DOMException(Utf16FlyString name, Utf16String const& message);
-
-    virtual void visit_edges(GC::Cell::Visitor&) override;
-
-    GC::Ref<JS::ErrorDataCell> m_error_data;
-    Utf16FlyString m_name;
-    Utf16FlyString m_message;
+    Utf16String name() const;
+    Utf16String message() const;
 };
 
-#define __ENUMERATE(ErrorName)                                                      \
-    class ErrorName final {                                                         \
-    public:                                                                         \
-        static GC::Ref<DOMException> create(Utf16String const& message)             \
-        {                                                                           \
-            return DOMException::create(#ErrorName##_utf16_fly_string, message);    \
-        }                                                                           \
-        static GC::Ref<DOMException> create(JS::Realm&, Utf16String const& message) \
-        {                                                                           \
-            return DOMException::create(#ErrorName##_utf16_fly_string, message);    \
-        }                                                                           \
+#define __ENUMERATE(ErrorName)                                                   \
+    class ErrorName final {                                                      \
+    public:                                                                      \
+        static GC::Ref<DOMException> create(Utf16String const& message)          \
+        {                                                                        \
+            return DOMException::create(#ErrorName##_utf16_fly_string, message); \
+        }                                                                        \
     };
 ENUMERATE_DOM_EXCEPTION_ERROR_NAMES
 #undef __ENUMERATE
-
-}
-
-namespace Web {
-
-WEB_API JS::Completion throw_completion(JS::Realm&, GC::Ref<WebIDL::DOMException> exception);
-
-}
-
-namespace Web::Bindings {
-
-WEB_API WebIDL::DOMException* dom_exception_from_object(JS::Object&);
 
 }
 

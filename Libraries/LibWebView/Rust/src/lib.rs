@@ -25,3 +25,4 @@ pub mod passkey_vault;
 pub mod qr_code;
 pub mod security_key;
 pub mod sync_crypto;
+pub mod web_extensions;

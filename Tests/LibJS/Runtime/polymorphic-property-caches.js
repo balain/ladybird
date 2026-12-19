@@ -13,6 +13,31 @@ describe("polymorphic property caches", () => {
         expect(objects.map(readValue)).toEqual([1, 2, "getter", 4]);
     });
 
+    test("an inherited getter uses the receiver for the shape we hit", () => {
+        const read = object => object.size;
+        const map = new Map([[1, 2]]);
+        const set = new Set([1, 2, 3]);
+        const prototype = {
+            get size() {
+                return this.count;
+            },
+        };
+        const object = Object.create(prototype);
+        object.count = 5;
+        const invalidReceiver = Object.create(Map.prototype);
+
+        for (let round = 0; round < 4; ++round) {
+            expect(read(map)).toBe(1);
+            expect(read(set)).toBe(3);
+            expect(read(object)).toBe(5);
+            expect(() => read(invalidReceiver)).toThrow(TypeError);
+        }
+
+        Object.defineProperty(prototype, "size", { get: () => 7 });
+        expect(read(object)).toBe(7);
+        expect(read(set)).toBe(3);
+    });
+
     test("prototype chains that change after being cached", () => {
         const base = { value: "base" };
         const middle = Object.create(base);
@@ -35,7 +60,7 @@ describe("polymorphic property caches", () => {
             },
         };
         const dictionary = {};
-        for (let i = 0; i < 100; ++i) dictionary["p" + i] = i;
+        for (let i = 0; i < 200; ++i) dictionary["p" + i] = i;
         dictionary.value = "dictionary";
         const objects = [{ value: 1 }, withGetter, { missing: true }, dictionary];
         for (let round = 0; round < 3; ++round) {

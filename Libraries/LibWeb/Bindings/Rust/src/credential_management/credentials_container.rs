@@ -7,19 +7,18 @@
 
 //! CredentialsContainer, https://w3c.github.io/webappsec-credential-management/#credentialscontainer
 
-use core::ffi::c_void;
-
 use ak::Utf16String;
-use libjs_rust::api::{ErrorKind, ErrorType, Trace, Value, Vm};
+use libjs_rust::api::{ErrorKind, ErrorType, Trace, Vm};
 
 use super::credential::{AnyCredential, CredentialMediationRequirement};
 use super::federated_credential::{FederatedCredentialInit, FederatedCredentialRequestOptions};
 use super::password_credential::PasswordCredentialInit;
 use crate::bindings::environment_settings_object::current_settings_object;
 use crate::bindings::global_object::window_from_global_object;
-use crate::bindings::interface::{Ref, Wrappable, allocate, cell_into_abi};
-use crate::bindings::promise::{WebIdlPromise, reject_promise, reject_promise_with_exception, resolve_promise};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::interface::{Ref, Wrappable};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::{self, StoredPromise};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::abort_signal::AbortSignal;
 use crate::permissions_policy::permissions_policy::PolicyControlledFeature;
 use crate::web_authentication::ceremony::{
@@ -52,11 +51,11 @@ pub(crate) struct CredentialsContainer;
 
 impl Wrappable for CredentialsContainer {}
 
-fn reject_not_implemented_promise(vm: &Vm, promise: WebIdlPromise, operation: &str) {
+fn reject_not_implemented_promise(vm: &Vm, promise: StoredPromise, operation: &str) {
     let throw = vm
         .throw_completion::<()>(ErrorKind::InternalError, ErrorType::NotImplemented, &[&operation])
         .expect_err("throwing a completion throws");
-    reject_promise_with_exception(vm, promise, Exception::from(throw));
+    promise.reject_with_exception(vm, Exception::from(throw));
 }
 
 fn not_supported_error(message: &str) -> Exception {
@@ -67,8 +66,8 @@ impl CredentialsContainer {
     // https://w3c.github.io/webappsec-credential-management/#dom-credentialscontainer-get
     pub(crate) fn get(
         &self,
-        cx: &mut CallContext,
-        promise: WebIdlPromise,
+        cx: &BrandedCallContext<'_>,
+        promise: StoredPromise,
         options: CredentialRequestOptions<'_>,
     ) -> WebIdlResult<()> {
         // https://w3c.github.io/webappsec-credential-management/#abstract-opdef-request-a-credential
@@ -99,7 +98,7 @@ impl CredentialsContainer {
         if let Some(signal) = &options.signal
             && signal.aborted()
         {
-            reject_promise(vm, promise, signal.reason());
+            promise.reject(vm, signal.reason());
             return Ok(());
         }
 
@@ -149,7 +148,7 @@ impl CredentialsContainer {
         // NB: PublicKeyCredential's [[CollectFromCredentialStore]] returns an empty set.
         //     4. If options' mediation is "silent", resolve p with null, and skip the remaining steps.
         if matches!(options.mediation, CredentialMediationRequirement::Silent) {
-            resolve_promise(vm, promise, Value::NULL);
+            promise.resolve(vm, world::Value::NULL);
             return Ok(());
         }
         //     5. Let result be the result of asking the user to choose a Credential, given options and credentials.
@@ -165,8 +164,8 @@ impl CredentialsContainer {
     // https://w3c.github.io/webappsec-credential-management/#dom-credentialscontainer-store
     pub(crate) fn store(
         &self,
-        cx: &mut CallContext,
-        promise: WebIdlPromise,
+        cx: &BrandedCallContext<'_>,
+        promise: StoredPromise,
         credential: AnyCredential,
     ) -> WebIdlResult<()> {
         // https://w3c.github.io/webauthn/#sctn-storeCredential
@@ -184,8 +183,8 @@ impl CredentialsContainer {
     // https://w3c.github.io/webappsec-credential-management/#dom-credentialscontainer-create
     pub(crate) fn create(
         &self,
-        cx: &mut CallContext,
-        promise: WebIdlPromise,
+        cx: &BrandedCallContext<'_>,
+        promise: StoredPromise,
         options: CredentialCreationOptions<'_>,
     ) -> WebIdlResult<()> {
         // https://w3c.github.io/webappsec-credential-management/#abstract-opdef-create-a-credential
@@ -218,7 +217,7 @@ impl CredentialsContainer {
         if let Some(signal) = &options.signal
             && signal.aborted()
         {
-            reject_promise(vm, promise, signal.reason());
+            promise.reject(vm, signal.reason());
             return Ok(());
         }
 
@@ -280,15 +279,13 @@ impl CredentialsContainer {
     }
 
     // https://w3c.github.io/webappsec-credential-management/#dom-credentialscontainer-preventsilentaccess
-    pub(crate) fn prevent_silent_access(&self, cx: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
+    pub(crate) fn prevent_silent_access(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        promise: StoredPromise,
+    ) -> WebIdlResult<()> {
         ak::warnln!("FIXME: Unimplemented CredentialsContainer::prevent_silent_access()");
         reject_not_implemented_promise(cx.vm(), promise, "prevent silent access");
         Ok(())
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_credentials_container_create() -> *mut c_void {
-    let vm = Vm::of_this_thread();
-    cell_into_abi(allocate(vm, |_| CredentialsContainer))
 }

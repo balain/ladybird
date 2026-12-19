@@ -303,6 +303,15 @@ fn verify_nodes<'w>(graph: &Graph, places: &[Option<Place>], work: &'w Zone) -> 
                         graph.node(*input).repr
                     );
                 }
+                // NB: A phi of data addresses would hide them from the check
+                //     of their uses below.
+                if graph.node(*input).op == Op::TypedArrayDataAddress {
+                    write!(
+                        errors,
+                        "phi v{} of b{index} uses the typed array data address v{}, which keeps no typed array alive",
+                        phi.0, input.0
+                    );
+                }
                 let end = graph.block_nodes(*predecessor).count();
                 if !is_defined_before(*input, *predecessor, end) {
                     write!(
@@ -444,6 +453,77 @@ fn verify_nodes<'w>(graph: &Graph, places: &[Option<Place>], work: &'w Zone) -> 
                     node_id.0,
                     node.op.name()
                 );
+            }
+            // NB: A data address keeps no typed array alive, and the garbage
+            //     collector knows no such address, so nothing but the
+            //     accesses that take the typed array with it may use one.
+            let accesses_typed_array = matches!(
+                node.op,
+                Op::LoadElementAt {
+                    kind: ElementsKind::TypedArray(_),
+                } | Op::StoreElementAt {
+                    kind: ElementsKind::TypedArray(_),
+                }
+            );
+            for (index, input) in node.inputs.iter().enumerate() {
+                if graph.node(*input).op == Op::TypedArrayDataAddress && !(accesses_typed_array && index == 0) {
+                    write!(
+                        errors,
+                        "v{} ({}) uses the typed array data address v{}, which keeps no typed array alive",
+                        node_id.0,
+                        node.op.name(),
+                        input.0
+                    );
+                }
+            }
+            if let Op::LoadElementAt {
+                kind: ElementsKind::TypedArray(_),
+            }
+            | Op::StoreElementAt {
+                kind: ElementsKind::TypedArray(_),
+            } = node.op
+                && let Some(&array) = node.inputs.last()
+            {
+                // NB: The typed array an address is of: the value it is the
+                //     cell address of, whatever refines it, or the constant
+                //     address itself.
+                let typed_array_at = |address: NodeId| match graph.node(address).op {
+                    Op::CellAddress => Some(graph.unrefined(graph.node(address).inputs[0])),
+                    Op::Constant(_) => Some(address),
+                    _ => None,
+                };
+                let same_typed_array = |a: NodeId, b: NodeId| {
+                    a == b
+                        || graph
+                            .constant_value(a)
+                            .is_some_and(|bits| graph.constant_value(b) == Some(bits))
+                };
+                // NB: The data address is of a storage offset, which is
+                //     loaded from the typed array (see the check below).
+                let data = graph.node(node.inputs[0]);
+                let accessed = (data.op == Op::TypedArrayDataAddress)
+                    .then(|| graph.node(graph.unrefined(data.inputs[0])))
+                    .filter(|offset| offset.op == Op::LoadTypedArrayDataOffset)
+                    .and_then(|offset| typed_array_at(offset.inputs[0]));
+                match (typed_array_at(array), accessed) {
+                    (None, _) => {
+                        write!(
+                            errors,
+                            "v{} ({}) takes no typed array to keep alive",
+                            node_id.0,
+                            node.op.name()
+                        );
+                    }
+                    (Some(kept), Some(accessed)) if !same_typed_array(kept, accessed) => {
+                        write!(
+                            errors,
+                            "v{} ({}) keeps another typed array alive than the one it accesses",
+                            node_id.0,
+                            node.op.name()
+                        );
+                    }
+                    _ => {}
+                }
             }
             if node.op == Op::TypedArrayDataAddress
                 && !matches!(

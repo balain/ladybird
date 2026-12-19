@@ -5,10 +5,16 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibWeb/CSS/ComputedStyleWorkingSet.h>
+#include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/Parser/Parser.h>
+#include <LibWeb/CSS/PropertyName.h>
+#include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleValues/CalculatedStyleValue.h>
 #include <LibWeb/CSS/StyleValues/ComputationContext.h>
+#include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/Layout/RenderDocument.h>
 #include <LibWeb/SVG/SVGElement.h>
 #include <LibWeb/SVG/SVGLength.h>
 
@@ -52,10 +58,45 @@ static SVGLengthValue from_rust(RustSVGLengthValue const& value)
 extern "C" {
 // Called by Bindings/Rust/src/svg/svg_length.rs.
 u8 web_svg_length_parse(size_t text, RustSVGLengthValue* out_value, size_t* out_serialization);
-void web_svg_length_list_parse(size_t text, void* context, void (*callback)(void*, RustSVGLengthValue const*));
+size_t web_svg_animated_length(SVGElement&, size_t name);
 bool web_svg_length_value(SVGElement* element, SVGLength::Directionality directionality, RustSVGLengthValue const* scalar_value, size_t text, float* out_value);
 bool web_svg_length_convert_px_to_specified_units(SVGElement* element, SVGLength::Directionality directionality, float value, RustSVGLengthValue const* target, RustSVGLengthValue* out_value);
 size_t web_svg_length_serialize_non_scalar_value(size_t text);
+}
+
+size_t web_svg_animated_length(SVGElement& element, size_t name)
+{
+    if (!element.has_associated_animations())
+        return 0;
+    auto property = CSS::property_id_from_string(Utf16FlyString::from_raw(name));
+    if (!property.has_value())
+        return 0;
+    element.document().update_style();
+    auto style = element.computed_style();
+    if (!style || !style->animated_properties())
+        return 0;
+    auto id = *property;
+    if (!CSS::ComputedValuesFFI::rust_animated_overlay_effective_value(style->animated_properties()->overlay(), to_underlying(id), style->is_property_important(id)))
+        return 0;
+    auto animations = element.associated_animations_in_composite_order();
+    Vector<Animations::EffectRef, 2> smil_effects;
+    for (auto animation : animations) {
+        if (Animations::RustFFI::animations_animation_is_smil(&animation.record())) {
+            if (auto effect = animation.effect(); effect.has_value())
+                smil_effects.append(effect.release_value());
+        }
+    }
+    if (smil_effects.is_empty())
+        return 0;
+    if (smil_effects.size() == animations.size())
+        return style->animated_properties()->property(id).to_utf16_string(CSS::SerializationMode::Normal).into_raw();
+
+    Layout::ForcedReadScope read { element.document() };
+    auto sample = element.document().style_computer().compute_style_for_animation_commit(read, { element, {} }, smil_effects.span());
+    auto const* value = CSS::ComputedValuesFFI::rust_animation_working_set_animated_value(sample.ptr(), to_underlying(id));
+    if (!value)
+        return 0;
+    return CSS::wrap_computed_longhand_slot(value)->to_utf16_string(CSS::SerializationMode::Normal).into_raw();
 }
 
 static double percentage_resolution_basis_for_attribute_reflecting_length(SVGElement* element, SVGLength::Directionality directionality)
@@ -143,52 +184,6 @@ static RefPtr<CSS::StyleValue const> parse_css_length_value(Utf16View const& val
     return nullptr;
 }
 
-Optional<SVGLengthValue> SVGLength::parse_scalar_value(Utf16View value)
-{
-    auto parsed_value = parse_css_length_value(value);
-    if (!parsed_value)
-        return {};
-    return SVGLengthValue::from_style_value(*parsed_value);
-}
-
-// Parses a list of lengths, percentages and numbers that are separated by commas and/or whitespace.
-Vector<SVGLengthValue> SVGLength::parse_list(Utf16View input)
-{
-    Vector<SVGLengthValue> values;
-    auto is_separator = [](char16_t code_unit) { return code_unit == ',' || code_unit == ' ' || code_unit == '\t' || code_unit == '\n' || code_unit == '\r' || code_unit == '\f'; };
-
-    size_t position = 0;
-    auto length = input.length_in_code_units();
-    while (true) {
-        // Skip whitespace, and at most one comma.
-        bool seen_comma = false;
-        while (position < length && is_separator(input.code_unit_at(position))) {
-            if (input.code_unit_at(position) == ',') {
-                // A comma must separate two values.
-                if (seen_comma || values.is_empty())
-                    return {};
-                seen_comma = true;
-            }
-            ++position;
-        }
-        if (position >= length) {
-            // A trailing comma is invalid.
-            if (seen_comma)
-                return {};
-            break;
-        }
-
-        auto start = position;
-        while (position < length && !is_separator(input.code_unit_at(position)))
-            ++position;
-        auto value = parse_scalar_value(input.substring_view(start, position - start));
-        if (!value.has_value())
-            return {};
-        values.append(*value);
-    }
-    return values;
-}
-
 // The value of an SVGLength, which is a scalar value or the text of a non-scalar value.
 // NB: The text of a non-scalar value always parses.
 using InternalValue = Variant<SVGLengthValue, NonnullRefPtr<CSS::StyleValue const>>;
@@ -268,18 +263,8 @@ u8 web_svg_length_parse(size_t text, RustSVGLengthValue* out_value, size_t* out_
         return 1;
     }
     if (out_serialization)
-        *out_serialization = parsed_value->to_utf16_string(CSS::SerializationMode::Normal).into_raw();
+        *out_serialization = parsed_value->to_utf16_string(CSS::SerializationMode::NormalForReparse).into_raw();
     return 2;
-}
-
-// Stores the values of the list that the text, which is lent for the call, holds, as SVGLength::parse_list() parses
-// it.
-void web_svg_length_list_parse(size_t text, void* context, void (*callback)(void*, RustSVGLengthValue const*))
-{
-    for (auto const& value : SVGLength::parse_list(Utf16String::from_raw(text))) {
-        auto rust_value = to_rust(value);
-        callback(context, &rust_value);
-    }
 }
 
 // https://w3c.github.io/svgwg/svg2-draft/types.html#__svg__SVGLength__value, from step 3 on, given the scalar value of
@@ -401,7 +386,7 @@ bool web_svg_length_convert_px_to_specified_units(SVGElement* element, SVGLength
 // The serialization of the non-scalar value whose text is lent for the call, an AK::Utf16String that the caller adopts.
 size_t web_svg_length_serialize_non_scalar_value(size_t text)
 {
-    Utf16String serialization = internal_value_from_rust(nullptr, text).visit([](SVGLengthValue const& value) { return value.to_utf16_string(); }, [](NonnullRefPtr<CSS::StyleValue const> const& style_value) { return style_value->to_utf16_string(CSS::SerializationMode::Normal); });
+    Utf16String serialization = internal_value_from_rust(nullptr, text).visit([](SVGLengthValue const& value) { return value.to_utf16_string(); }, [](NonnullRefPtr<CSS::StyleValue const> const& style_value) { return style_value->to_utf16_string(CSS::SerializationMode::NormalForReparse); });
     return move(serialization).into_raw();
 }
 

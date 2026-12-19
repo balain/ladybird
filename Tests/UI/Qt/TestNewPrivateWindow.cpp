@@ -43,7 +43,7 @@ struct BrowserSession {
         TRY(settings.complete_first_run());
         settings.set_background_networking_enabled(false);
         settings.set_restore_previous_session(restore_previous_session);
-        settings.set_new_tab_page_url(ak_url_from_qurl(QUrl(page_url + "new-tab")));
+        settings.set_new_tab_page_url(ak_url_from_qurl(QUrl(page_url + "new-tab")).release_value());
 
         auto environment = QProcessEnvironment::systemEnvironment();
         for (auto variable : { "XDG_DATA_HOME", "XDG_CACHE_HOME", "LOCALAPPDATA" })
@@ -106,10 +106,8 @@ struct BrowserSession {
     void wait_for_exit()
     {
         EXPECT(QTest::qWaitFor([&] { return browser.state() == QProcess::NotRunning; }, 5'000));
-#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
         // The Hub releases the profile after it learns the UI is gone.
         EXPECT(QTest::qWaitFor([&] { return !QFileInfo::exists(profile.filePath("runtime/Ladybird.pid")); }, 5'000));
-#endif
     }
 
     ~BrowserSession()

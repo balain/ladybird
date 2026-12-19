@@ -14,7 +14,6 @@ use libgfx_rust::{
     scale_matrix, translation_matrix,
 };
 use std::cell::RefCell;
-use std::rc::Rc;
 use std::sync::Arc;
 
 /// A spatial node whose subtree a table maps into the node's own coordinates times `raster_scale`, under the root's
@@ -35,13 +34,14 @@ pub const MINIMUM_PROJECTION_W: f32 = 0.0001;
 /// `draw_space` redirects the marker to the parent's entry. A table filled without a root parent matrix is in the
 /// layout viewport's space, and the queries below add the visual viewport transform where asked.
 ///
-/// Scroll, sticky and anchor scroll shift translations under no transform but identities round to whole device pixels
-/// of the layout viewport, so scrolled content never lands on subpixel positions. Under a transform they stay exact.
+/// Scroll, sticky and anchor scroll shift translations under no transform but translations by whole device pixels
+/// round to whole device pixels of the layout viewport, so scrolled content never lands on subpixel positions. Under
+/// any other transform they stay exact.
 pub struct WorldTransforms {
     entry_by_spatial_index: Vec<EntryOfSpatialNode>,
 }
 
-/// The translation by `offset` of a scroll, sticky or anchor scroll shift node under no transform, on whole device
+/// The translation by `offset` of a scroll, sticky or anchor scroll shift node whose translations snap, on whole device
 /// pixels. A sticky offset carries the fraction of the box's own position, which replay rounds the box by already, so
 /// for a sticky box recorded at `sticky_box_origin` where the box lands is rounded, not the offset, or a box at a half
 /// pixel would round twice.
@@ -63,6 +63,9 @@ pub fn translation_on_whole_device_pixels(offset: FloatPoint, sticky_box_origin:
 pub struct EntryOfSpatialNode {
     local: FloatMatrix4x4,
     to_root: FloatMatrix4x4,
+    /// The to-root matrix the node would have if no raster root mapped its subtree, which back faces are tested with:
+    /// a raster of a subtree in its own coordinates culls what the frame culls.
+    to_root_outside_raster_root: FloatMatrix4x4,
     draw_space: SpatialNodeIndex,
     flattens_inherited_transform: bool,
     backface_culled: bool,
@@ -76,6 +79,7 @@ impl EntryOfSpatialNode {
         Self {
             local: FloatMatrix4x4::identity(),
             to_root: FloatMatrix4x4::identity(),
+            to_root_outside_raster_root: FloatMatrix4x4::identity(),
             draw_space: node,
             flattens_inherited_transform: false,
             backface_culled: false,
@@ -120,15 +124,16 @@ fn entry_of_spatial_node(
         entry_worked_out_before(tree.spatial_nodes[node.0 as usize].parent)
     };
     let raster_root_here = raster_root.filter(|raster_root| raster_root.anchor == node);
+    let local_outside_raster_root = raster_root_here.map(|_| local);
     if let Some(raster_root) = raster_root_here {
         let scale = scale_matrix(raster_root.raster_scale, raster_root.raster_scale, 1.0);
         local.matrix = scale;
         local.flattens_inherited_transform = false;
     }
-    let has_non_identity_transform = raster_root_here.is_some()
-        || (local.is_transform_or_perspective() && local.matrix != FloatMatrix4x4::identity());
+    let keeps_content_on_whole_device_pixels =
+        raster_root_here.is_none() && local.keeps_content_on_whole_device_pixels();
     let translations_snap_to_device_pixels =
-        is_visual_viewport_node || (parent.translations_snap_to_device_pixels && !has_non_identity_transform);
+        is_visual_viewport_node || (parent.translations_snap_to_device_pixels && keeps_content_on_whole_device_pixels);
     if let LocalTransformKind::Translation(offset) = local.kind
         && translations_snap_to_device_pixels
     {
@@ -145,6 +150,11 @@ fn entry_of_spatial_node(
         _ if raster_root_here.is_some() => local.applied_to(root_parent_matrix.unwrap_or(FloatMatrix4x4::identity())),
         _ => local.applied_to(parent.to_root),
     };
+    let to_root_outside_raster_root = match local_outside_raster_root {
+        Some(local_outside_raster_root) => local_outside_raster_root.applied_to(parent.to_root_outside_raster_root),
+        None if is_visual_viewport_node => to_root,
+        None => local.applied_to(parent.to_root_outside_raster_root),
+    };
     let mut draw_space = node;
     let mut backface_culled = !is_visual_viewport_node && parent.backface_culled;
     // https://drafts.csswg.org/css-transforms-2/#3d-rendering-contexts
@@ -160,12 +170,16 @@ fn entry_of_spatial_node(
     }
     if let Some(plane_root) = local.backface_plane_root {
         draw_space = parent.draw_space;
-        backface_culled =
-            backface_culled || should_cull_back_face(to_root, entry_worked_out_before(plane_root).to_root);
+        backface_culled = backface_culled
+            || should_cull_back_face(
+                to_root_outside_raster_root,
+                entry_worked_out_before(plane_root).to_root_outside_raster_root,
+            );
     }
     EntryOfSpatialNode {
         local: local.matrix,
         to_root,
+        to_root_outside_raster_root,
         draw_space,
         flattens_inherited_transform: local.flattens_inherited_transform,
         backface_culled,
@@ -313,10 +327,6 @@ pub trait SpatialNodeTransforms {
         self.entry_of(entry.draw_space).to_root
     }
 
-    fn draw_matrix_if_known(&self, space: SpatialNodeIndex) -> Option<FloatMatrix4x4> {
-        ((space.0 as usize) < self.spatial_node_count()).then(|| self.draw_matrix(space))
-    }
-
     /// Where content drawn within `rect` in `space` lands in the root's space.
     fn map_rect_to_root(&self, space: SpatialNodeIndex, rect: FloatRect) -> FloatRect {
         map_rect_through(self.draw_matrix(space), rect)
@@ -364,8 +374,7 @@ pub trait SpatialNodeTransforms {
     }
 
     fn bounds_in_space_of_root_rect(&self, space: SpatialNodeIndex, rect: FloatRect) -> Option<FloatRect> {
-        let corners = corners_on_plane_projecting_onto(self.draw_matrix(space), corners_of(rect))?;
-        Some(bounds_of_corners(corners)).filter(|bounds| is_finite_rect(*bounds))
+        bounds_on_plane_of_rect_it_projects_onto(self.draw_matrix(space), rect)
     }
 }
 
@@ -427,7 +436,7 @@ impl From<Arc<VisualContextTree>> for TreeRead<'_> {
 
 pub enum ScrollOffsetsRead<'a> {
     Borrowed(&'a [FloatPoint]),
-    Shared(Rc<[FloatPoint]>),
+    Shared(Arc<[FloatPoint]>),
 }
 
 impl<'a> From<&'a [FloatPoint]> for ScrollOffsetsRead<'a> {
@@ -436,8 +445,8 @@ impl<'a> From<&'a [FloatPoint]> for ScrollOffsetsRead<'a> {
     }
 }
 
-impl From<Rc<[FloatPoint]>> for ScrollOffsetsRead<'_> {
-    fn from(scroll_offsets: Rc<[FloatPoint]>) -> Self {
+impl From<Arc<[FloatPoint]>> for ScrollOffsetsRead<'_> {
+    fn from(scroll_offsets: Arc<[FloatPoint]>) -> Self {
         Self::Shared(scroll_offsets)
     }
 }
@@ -480,6 +489,10 @@ impl<'a> WorldTransformsWorkedOutAsRead<'a> {
             raster_root,
             worked_out: RefCell::new(storage),
         }
+    }
+
+    pub(crate) fn raster_inputs(&self) -> (Option<FloatMatrix4x4>, Option<RasterRoot>) {
+        (self.root_parent_matrix, self.raster_root)
     }
 
     pub fn into_storage(self) -> EntriesWorkedOutAsRead {
@@ -614,6 +627,13 @@ pub(crate) fn bounds_of_projected_rect_if_corners_in_front_of_eye(
     corners_projected_if_in_front_of_eye(matrix, corners_of(rect)).map(bounds_of_corners)
 }
 
+/// The bounds of the points of the z = 0 plane that `matrix` projects into `rect`, if each corner of the rect is where a
+/// point of the plane in front of the eye projects.
+pub(crate) fn bounds_on_plane_of_rect_it_projects_onto(matrix: FloatMatrix4x4, rect: FloatRect) -> Option<FloatRect> {
+    let corners = corners_on_plane_projecting_onto(matrix, corners_of(rect))?;
+    Some(bounds_of_corners(corners)).filter(|bounds| is_finite_rect(*bounds))
+}
+
 /// The points of the z = 0 plane that project through `matrix` onto `points`, if each is where a point in front of the
 /// eye projects. The points of the plane then bound every point that projects into the quad of `points`.
 fn corners_on_plane_projecting_onto(matrix: FloatMatrix4x4, points: [(f32, f32); 4]) -> Option<[(f32, f32); 4]> {
@@ -664,5 +684,37 @@ impl RectMapping {
             Self::Affine(affine) => affine.map_rect(rect),
             Self::Projective(matrix) => map_rect_through_matrix(*matrix, rect, MINIMUM_PROJECTION_W),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_nodes::{backface_visibility, transform};
+    use super::*;
+
+    #[test]
+    fn a_raster_of_a_subtree_in_its_own_coordinates_culls_the_back_faces_the_frame_culls() {
+        let mut tree = VisualContextTree::create(transform(FloatMatrix4x4::identity()));
+        let flipped = tree.append_spatial(
+            SpatialData::Transform(transform(scale_matrix(-1.0, 1.0, -1.0))),
+            VISUAL_VIEWPORT_NODE_INDEX,
+        );
+        let marker = tree.append_spatial(backface_visibility(VISUAL_VIEWPORT_NODE_INDEX), flipped);
+        let world_with_raster_root = |raster_root| {
+            WorldTransformsWorkedOutAsRead::new(
+                &tree,
+                &[] as &[FloatPoint],
+                Some(FloatMatrix4x4::identity()),
+                raster_root,
+                EntriesWorkedOutAsRead::default(),
+            )
+        };
+        assert!(world_with_raster_root(None).is_backface_culled(marker));
+        let raster = world_with_raster_root(Some(RasterRoot {
+            anchor: flipped,
+            raster_scale: 2.0,
+        }));
+        assert!(raster.draw_matrix(marker) == scale_matrix(2.0, 2.0, 1.0));
+        assert!(raster.is_backface_culled(marker));
     }
 }

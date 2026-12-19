@@ -1,0 +1,10 @@
+This page:
+WebContent#0
+  iframe#0: remote WebContent#1
+    iframe#0: remote WebContent#2
+The extension page:
+WebContent#0
+  iframe#0: remote WebContent#0
+    iframe#0: remote WebContent#1
+The extension page in a tab shares the process of the embedded one: true
+That process is not this page's: true

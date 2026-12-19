@@ -9,7 +9,7 @@
 #include <LibFetch/ContentSecurityPolicy/Directives/DirectiveOperations.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Responses.h>
-#include <LibFetch/SRI/SRI.h>
+#include <LibFetch/RustFFI.h>
 #include <LibWebCommon/ContentSecurityPolicy/Directives/KeywordSources.h>
 #include <LibWebCommon/ContentSecurityPolicy/Directives/Names.h>
 #include <LibWebCommon/ContentSecurityPolicy/Directives/SourceExpression.h>
@@ -84,6 +84,12 @@ Optional<Utf16FlyString> get_the_effective_directive_for_request(NonnullRefPtr<F
 {
     // Each fetch directive controls a specific destination of request. Given a request request, the following algorithm
     // returns either null or the name of the request’s effective directive:
+    // AD-HOC: A download has the empty string as its destination, which would make connect-src control it. Pages
+    //         whose policy only lists 'self' save the blob: and data: URLs they generate through a link with a
+    //         download attribute, so no fetch directive controls a download.
+    if (request->initiator() == Fetch::Infrastructure::Request::Initiator::Download)
+        return {};
+
     // 1. If request’s initiator is "prefetch" or "prerender", return default-src.
     if (request->initiator() == Fetch::Infrastructure::Request::Initiator::Prefetch || request->initiator() == Fetch::Infrastructure::Request::Initiator::Prerender)
         return Names::DefaultSrc;
@@ -582,19 +588,23 @@ MatchResult does_url_match_expression_in_origin_with_redirect_count(URL::URL con
         return MatchResult::Matches;
     }
 
-    // 4. If expression is an ASCII case-insensitive match for "'self'", return "Matches" if one or more of the
-    //    following conditions is met:
+    // 4. If expression is an ASCII case-insensitive match for "'self'", then:
     // Spec Note: Like the scheme-part logic above, the "'self'" matching algorithm allows upgrades to secure schemes
     //            when it is safe to do so. We limit these upgrades to endpoints running on the default port for a
     //            particular scheme or a port that matches the origin of the protected resource, as this seems
     //            sufficient to deal with upgrades that can be reasonably expected to succeed.
     if (expression.equals_ignoring_ascii_case(KeywordSources::Self.view())) {
-        // 1. origin is the same as url’s origin
+        // 1. If url’s scheme is "blob", return "Does Not Match".
+        if (url.scheme() == "blob"sv)
+            return MatchResult::DoesNotMatch;
+
+        // 2. Return "Matches" if one or more of the following conditions is met:
+        //    1. origin and url’s origin are same origin
         if (origin.is_same_origin(url.origin()))
             return MatchResult::Matches;
 
-        // 2. origin’s host is the same as url’s host, origin’s port and url’s port are either the same or the default
-        //    ports for their respective schemes, and one or more of the following conditions is met:
+        //    2. origin’s host is the same as url’s host, origin’s port and url’s port are either the same or the
+        //       default ports for their respective schemes, and one or more of the following conditions is met:
         auto origin_default_port = URL::default_port_for_scheme(origin_scheme);
         auto url_default_port = URL::default_port_for_scheme(url.scheme());
 
@@ -707,7 +717,17 @@ MatchResult does_nonce_match_source_list(Utf16View nonce, Vector<Utf16String> co
 // Spec Note: Here, we verify only whether the integrity metadata is a non-empty subset of the hash-source sources in
 //            source list. We rely on the browser’s enforcement of Subresource Integrity [SRI] to block non-matching
 //            resources upon response.
-static MatchResult does_integrity_metadata_match_source_list(Utf16View integrity_metadata, Vector<Utf16String> const& source_list)
+struct IntegritySource {
+    ByteString algorithm;
+    ByteString base64_value;
+};
+
+static void append_integrity_source(void* integrity_sources, ReadonlyBytes algorithm, ReadonlyBytes base64_value)
+{
+    static_cast<Vector<IntegritySource>*>(integrity_sources)->append({ ByteString { algorithm }, ByteString { base64_value } });
+}
+
+static MatchResult does_integrity_metadata_match_source_list(Utf16String const& integrity_metadata, Vector<Utf16String> const& source_list)
 {
     // 1. Assert: source list is not null.
     // NOTE: This is already done by passing in source_list by reference.
@@ -726,7 +746,8 @@ static MatchResult does_integrity_metadata_match_source_list(Utf16View integrity
 
     // 4. Let integrity sources be the result of executing the algorithm defined in SRI § 3.3.3 Parse metadata. on
     //    integrity metadata. [SRI]
-    auto integrity_sources = MUST(SRI::parse_metadata(integrity_metadata));
+    Vector<IntegritySource> integrity_sources;
+    Fetch::RustFFI::fetch_sri_parse_metadata(integrity_metadata.raw_identity(), &integrity_sources, append_integrity_source);
 
     // 5. If integrity sources is "no metadata" or an empty set, return "Does Not Match".
     // FIXME: File a spec issue stating that this is targetting an older version of the SRI spec, which does not return

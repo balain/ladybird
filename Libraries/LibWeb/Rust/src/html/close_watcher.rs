@@ -22,6 +22,7 @@
 //! The state of the window itself and the cancel event of dialogs are C++'s, which the algorithms here reach through
 //! hooks.
 
+use crate::stage::OnMainThread;
 use core::cell::Cell;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -30,6 +31,7 @@ use core::ptr::NonNull;
 use libgc_api::Trace;
 use libgc_api::capi::GCVisitor;
 
+use crate::dom::dispatch::{CANCEL, EVENT_INIT_CANCELABLE, fire_an_event};
 use crate::dom::event_target::EventTargetCell;
 use crate::dom::event_target::EventTargetRef;
 use crate::dom::hooks;
@@ -263,7 +265,10 @@ fn run_cancel_action(main_thread: &mut MainThread<'_>, action: HeldAction, can_p
         HeldAction::Popover(_) => true,
         // - cancelAction given canPreventClose being to return the result of firing an event named cancel at dialog,
         //   with the cancelable attribute initialized to canPreventClose.
-        HeldAction::Dialog(dialog) => hooks::fire_cancel_event(main_thread, dialog, can_prevent_close),
+        HeldAction::Dialog(dialog) => {
+            let init = if can_prevent_close { EVENT_INIT_CANCELABLE } else { 0 };
+            fire_an_event(main_thread, dialog, CANCEL, init)
+        }
         // - cancelAction given canPreventClose being to return the result of firing an event named cancel at this, with
         //   the cancelable attribute initialized to canPreventClose.
         // SAFETY: The object is live, held on the stack.
@@ -563,14 +568,14 @@ unsafe fn window_from_bindings(window: NonNull<c_void>, main_thread: &MainThread
 ///
 /// # Safety
 ///
-/// `window` and `object` must be live, and the call must be made on the main thread.
+/// `window` and `object` must be live.
 pub unsafe fn establish_for_script(
+    cx: impl OnMainThread,
     window: NonNull<c_void>,
     object: NonNull<c_void>,
     ops: &'static CloseWatcherScriptOps,
 ) -> Result<CloseWatcherId, CloseWatcherException> {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
+    let mut main_thread = MainThread::of(cx);
     // SAFETY: Guaranteed by the caller.
     let window = unsafe { window_from_bindings(window, &main_thread) };
     SCRIPT_OPS.0.set(Some(ops));
@@ -607,10 +612,9 @@ pub unsafe fn establish_for_script(
 ///
 /// # Safety
 ///
-/// `window` must be live, and the call must be made on the main thread.
-pub unsafe fn request_to_close_for_script(window: NonNull<c_void>, id: CloseWatcherId) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
+/// `window` must be live.
+pub unsafe fn request_to_close_for_script(cx: impl OnMainThread, window: NonNull<c_void>, id: CloseWatcherId) {
+    let mut main_thread = MainThread::of(cx);
     // SAFETY: Guaranteed by the caller.
     let window = unsafe { window_from_bindings(window, &main_thread) };
     request_to_close(&mut main_thread, window, id, false);
@@ -621,10 +625,9 @@ pub unsafe fn request_to_close_for_script(window: NonNull<c_void>, id: CloseWatc
 ///
 /// # Safety
 ///
-/// `window` must be live, and the call must be made on the main thread.
-pub unsafe fn close_for_script(window: NonNull<c_void>, id: CloseWatcherId) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
+/// `window` must be live.
+pub unsafe fn close_for_script(cx: impl OnMainThread, window: NonNull<c_void>, id: CloseWatcherId) {
+    let mut main_thread = MainThread::of(cx);
     // SAFETY: Guaranteed by the caller.
     let window = unsafe { window_from_bindings(window, &main_thread) };
     let Some(close_watcher) = manager_of(&mut main_thread, window).find(id) else {
@@ -639,27 +642,17 @@ pub unsafe fn close_for_script(window: NonNull<c_void>, id: CloseWatcherId) {
 ///
 /// # Safety
 ///
-/// `window` must be live, and the call must be made on the main thread.
-pub unsafe fn destroy_for_script(window: NonNull<c_void>, id: CloseWatcherId) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
+/// `window` must be live.
+pub unsafe fn destroy_for_script(cx: impl OnMainThread, window: NonNull<c_void>, id: CloseWatcherId) {
+    let mut main_thread = MainThread::of(cx);
     // SAFETY: Guaranteed by the caller.
     let window = unsafe { window_from_bindings(window, &main_thread) };
     destroy(&mut main_thread, window, id);
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#process-close-watchers
-///
-/// # Safety
-///
-/// `window` must be a live Window, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_process_close_watchers(window: &EventTargetCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The window is live.
-    let window = unsafe { EventTargetRef::from_cell(window, &main_thread) };
-    let Some(manager) = existing_manager_of(&mut main_thread, window) else {
+pub(crate) fn process_close_watchers(main_thread: &mut MainThread<'_>, window: EventTargetRef) -> bool {
+    let Some(manager) = existing_manager_of(main_thread, window) else {
         // NB: A window without a manager has no groups, and its allowed number of groups is 1.
         return false;
     };
@@ -702,7 +695,7 @@ pub unsafe extern "C" fn rust_html_process_close_watchers(window: &EventTargetCe
                     // 1. If the result of running closeWatcher's get enabled state is true, set processedACloseWatcher
                     //    to true.
                     let enabled = match dialog {
-                        Some(index) => get_enabled_state(&main_thread, HeldAction::Dialog(elements.get(index))),
+                        Some(index) => get_enabled_state(main_thread, HeldAction::Dialog(elements.get(index))),
                         None => true,
                     };
                     if enabled {
@@ -710,7 +703,7 @@ pub unsafe extern "C" fn rust_html_process_close_watchers(window: &EventTargetCe
                     }
 
                     // 2. Let shouldProceed be the result of requesting to close closeWatcher with true.
-                    let should_proceed = request_to_close(&mut main_thread, window, id, true);
+                    let should_proceed = request_to_close(main_thread, window, id, true);
 
                     // 3. If shouldProceed is false, then break.
                     if !should_proceed {

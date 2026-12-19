@@ -438,6 +438,9 @@ impl LayoutStyle {
             target.z_index = box_values.z_index;
             target.vertical_align = box_values.vertical_align.clone();
             target.baseline_source = box_values.baseline_source;
+            // NB: The wrapper contains the paint of the table in place of the table box, since the captions are
+            //     children of the table box that lie outside it, and are clipped along with the table.
+            target.paint_containment = box_values.paint_containment;
         });
         self.set_reset_bits(self.with_position_float_clear_of(source.payloads.reset_bits()));
         let misc_layout = source.group::<MiscLayoutValues>();
@@ -446,6 +449,8 @@ impl LayoutStyle {
             target.break_before = misc_layout.break_before;
             target.break_after = misc_layout.break_after;
             target.break_inside = misc_layout.break_inside;
+            // NB: The clip of the paint containment the wrapper takes from the table extends as far as the table's.
+            target.overflow_clip_margin = misc_layout.overflow_clip_margin.clone();
         });
         self.copy_table_properties(source);
     }
@@ -489,6 +494,8 @@ impl LayoutStyle {
             target.justify_self = alignment.justify_self;
             target.align_self_overflow = alignment.align_self_overflow;
             target.justify_self_overflow = alignment.justify_self_overflow;
+            target.align_self_is_last_baseline = alignment.align_self_is_last_baseline;
+            target.justify_self_is_last_baseline = alignment.justify_self_is_last_baseline;
             target.order = alignment.order;
             // https://drafts.csswg.org/css-flexbox-1/#flex-items
             // "In the case of flex items with display: table, the table wrapper box becomes the flex item"
@@ -502,8 +509,17 @@ impl LayoutStyle {
         });
         // INTEROP: Like other engines, transform the table wrapper box, so the captions move with the table and
         //          the transform origin is relative to the wrapper.
+        // NB: The perspective stays with the table box, whose rows it applies to, and so does transform-style: the
+        //     wrapper takes it as well, so that a 3D rendering context carries through both boxes into the rows.
         let transform = source.group::<TransformValues>();
-        self.edit::<TransformValues>(|target| *target = transform.clone());
+        self.edit::<TransformValues>(|target| {
+            let own = target.clone();
+            *target = transform.clone();
+            target.has_perspective = own.has_perspective;
+            target.perspective_px = own.perspective_px;
+            target.perspective_origin_x = own.perspective_origin_x;
+            target.perspective_origin_y = own.perspective_origin_y;
+        });
         self.edit::<EffectsValues>(|target| {
             let source = source.group::<EffectsValues>();
             target.clip_is_rect = source.clip_is_rect;
@@ -526,8 +542,11 @@ impl LayoutStyle {
             target.z_index = initial.z_index;
             target.vertical_align = initial.vertical_align.clone();
             target.baseline_source = initial.baseline_source;
+            target.paint_containment = initial.paint_containment;
         });
+        let transform_style = self.group::<TransformValues>().transform_style;
         self.copy_table_properties(&defaults);
+        self.edit::<TransformValues>(|target| target.transform_style = transform_style);
     }
 
     pub(crate) fn anonymous(
@@ -604,6 +623,15 @@ impl LayoutStyle {
                     });
                 }
                 style.set_overflow(overrides.overflow_x, overrides.overflow_y);
+                style.edit::<MiscInteractionValues>(|target| {
+                    let source = source.group::<MiscInteractionValues>();
+                    target.overscroll_behavior_x = source.overscroll_behavior_x;
+                    target.overscroll_behavior_y = source.overscroll_behavior_y;
+                    target.scrollbar_width = source.scrollbar_width;
+                    target.scroll_snap_axis = source.scroll_snap_axis;
+                    target.scroll_snap_strictness = source.scroll_snap_strictness;
+                    target.scroll_padding = source.scroll_padding.clone();
+                });
             }
             AnonymousStyleKind::InlineStyleWrapper | AnonymousStyleKind::WritingSuggestion => style.set_display(
                 FfiDisplay::outside_and_inside(display_outside::INLINE, display_inside::FLOW, false),

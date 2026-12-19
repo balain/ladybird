@@ -12,11 +12,10 @@ use core::ffi::c_void;
 use ak::Span;
 
 use crate::cache::{
-    CacheLifetimeStatus, CacheMode, cache_lifetime_status, calculate_age, calculate_freshness_lifetime,
+    CacheLifetimeStatus, cache_lifetime_status, calculate_age, calculate_freshness_lifetime,
     can_freshen_stored_response, compute_maximum_disk_cache_size, contains_cache_control_directive, create_vary_key,
-    extract_cache_control_directive, has_preconditions, is_cacheable_request, is_cacheable_response,
-    is_header_exempted_from_storage, remove_connection_specific_fields, request_permits_stale_responses,
-    update_header_fields, vary_field_names,
+    extract_cache_control_directive, is_cacheable_request, is_cacheable_response, is_header_exempted_from_storage,
+    remove_connection_specific_fields, update_header_fields,
 };
 use crate::cookie::{
     CookieToValidate, ParsedCookie, SameSite, cookie_contains_invalid_control_character, default_path, domain_matches,
@@ -25,13 +24,12 @@ use crate::cookie::{
 use crate::header::Header;
 use crate::header::{
     convert_header_names_to_a_sorted_lowercase_set, extract_header_values, get_decode_and_split_header_value,
-    get_decode_and_split_link_header_value, is_forbidden_request_header, is_forbidden_response_header_name,
-    parse_single_range_header_value,
+    is_forbidden_request_header, is_forbidden_response_header_name, parse_single_range_header_value,
 };
 use crate::header_list::{ExtractedHeaderListValues, ExtractedLength, HeaderList, HeaderListView};
 use crate::http::{is_header_name, is_header_value, normalize_header_value};
 use crate::rust_panic::abort_on_panic;
-use crate::time::{Duration, UnixDateTime};
+use ak::time::{Duration, UnixDateTime};
 
 /// A header whose name and value its lender keeps alive.
 #[repr(C)]
@@ -154,8 +152,7 @@ pub extern "C" fn http_is_forbidden_response_header_name(name: Span<'_, u8>) -> 
     abort_on_panic(|| is_forbidden_response_header_name(name.as_slice()))
 }
 
-/// Calls `on_value` with each string that getting, decoding and splitting the header value gives, as UTF-8. The value
-/// is split as that of a link header if `is_link_header_value` is set.
+/// Calls `on_value` with each string that getting, decoding and splitting the header value gives, as UTF-8.
 ///
 /// # Safety
 ///
@@ -163,17 +160,11 @@ pub extern "C" fn http_is_forbidden_response_header_name(name: Span<'_, u8>) -> 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn http_get_decode_and_split_header_value(
     value: Span<'_, u8>,
-    is_link_header_value: bool,
     ctx: *mut c_void,
     on_value: OnBytes,
 ) {
     abort_on_panic(|| {
-        let values = if is_link_header_value {
-            get_decode_and_split_link_header_value(value.as_slice())
-        } else {
-            get_decode_and_split_header_value(value.as_slice())
-        };
-        for value in &values {
+        for value in &get_decode_and_split_header_value(value.as_slice()) {
             // SAFETY: The caller passes a callback for `ctx`.
             unsafe { on_value(ctx, Span::new(value.as_bytes())) };
         }
@@ -318,10 +309,12 @@ pub struct FfiOptionalUnixDateTime {
 
 impl From<Option<UnixDateTime>> for FfiOptionalUnixDateTime {
     fn from(time: Option<UnixDateTime>) -> Self {
+        let (seconds, nanoseconds) =
+            time.map_or((0, 0), |time| floored_seconds_and_nanoseconds(time.offset_to_epoch()));
         Self {
             has_value: time.is_some(),
-            seconds: time.map_or(0, UnixDateTime::seconds_since_epoch),
-            nanoseconds: time.map_or(0, UnixDateTime::nanoseconds_within_second),
+            seconds,
+            nanoseconds,
         }
     }
 }
@@ -447,7 +440,11 @@ pub unsafe extern "C" fn http_parsed_cookie_from_cookie(
             name,
             value,
             same_site: cookie.same_site,
-            expiry_time: UnixDateTime::from_parts(cookie.expiry_time_seconds, cookie.expiry_time_nanoseconds),
+            expiry_time: UnixDateTime::epoch()
+                + duration_from_floored_seconds_and_nanoseconds(
+                    cookie.expiry_time_seconds,
+                    cookie.expiry_time_nanoseconds,
+                ),
             domain,
             path,
             secure: cookie.secure,
@@ -518,24 +515,31 @@ pub struct FfiDuration {
     pub nanoseconds: u32,
 }
 
+fn floored_seconds_and_nanoseconds(duration: Duration) -> (i64, u32) {
+    (duration.to_floored_seconds(), duration.nanoseconds_within_second())
+}
+
+fn duration_from_floored_seconds_and_nanoseconds(seconds: i64, nanoseconds: u32) -> Duration {
+    Duration::maybe_from_seconds_and_nanoseconds(seconds, nanoseconds)
+        .expect("a duration from C++ has less than a second of nanoseconds")
+}
+
 impl From<Duration> for FfiDuration {
     fn from(duration: Duration) -> Self {
-        Self {
-            seconds: duration.to_floored_seconds(),
-            nanoseconds: duration.nanoseconds_within_second(),
-        }
+        let (seconds, nanoseconds) = floored_seconds_and_nanoseconds(duration);
+        Self { seconds, nanoseconds }
     }
 }
 
 impl From<FfiDuration> for Duration {
     fn from(duration: FfiDuration) -> Self {
-        Duration::from_parts(duration.seconds, duration.nanoseconds)
+        duration_from_floored_seconds_and_nanoseconds(duration.seconds, duration.nanoseconds)
     }
 }
 
 impl From<FfiDuration> for UnixDateTime {
     fn from(offset: FfiDuration) -> Self {
-        UnixDateTime::from_parts(offset.seconds, offset.nanoseconds)
+        UnixDateTime::epoch() + Duration::from(offset)
     }
 }
 
@@ -549,7 +553,7 @@ impl From<Option<Duration>> for FfiOptionalDuration {
     fn from(duration: Option<Duration>) -> Self {
         Self {
             has_value: duration.is_some(),
-            duration: duration.unwrap_or(Duration::ZERO).into(),
+            duration: duration.unwrap_or(Duration::zero()).into(),
         }
     }
 }
@@ -592,41 +596,9 @@ unsafe fn lend_headers(headers: &HeaderList, ctx: *mut c_void, on_header: OnHead
     }
 }
 
-/// Calls `on_value` with each of the byte strings, if there are any. Returns whether there are.
-///
-/// # Safety
-///
-/// `on_value` must be safe to call with `ctx`.
-unsafe fn lend_optional_byte_strings(values: Option<&[Vec<u8>]>, ctx: *mut c_void, on_value: OnBytes) -> bool {
-    for value in values.into_iter().flatten() {
-        // SAFETY: The caller passes a callback for `ctx`.
-        unsafe { on_value(ctx, Span::new(value)) };
-    }
-    values.is_some()
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn http_compute_maximum_disk_cache_size(free_bytes: u64, limit_maximum_disk_cache_size: u64) -> i64 {
     abort_on_panic(|| compute_maximum_disk_cache_size(free_bytes, limit_maximum_disk_cache_size))
-}
-
-/// Calls `on_name` with each request field name that the response varies on, unless no request can be matched against
-/// the response. Returns whether one can.
-///
-/// # Safety
-///
-/// `on_name` must be safe to call with `ctx`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn http_vary_field_names(
-    response_headers: Span<'_, FfiHeader<'_>>,
-    ctx: *mut c_void,
-    on_name: OnBytes,
-) -> bool {
-    abort_on_panic(|| {
-        let field_names = vary_field_names(response_headers.as_slice());
-        // SAFETY: The caller passes a callback for `ctx`.
-        unsafe { lend_optional_byte_strings(field_names.as_deref(), ctx, on_name) }
-    })
 }
 
 /// Writes the key of the variant that the request selects to `vary_key`, unless the response cannot be matched.
@@ -649,20 +621,6 @@ pub extern "C" fn http_create_vary_key(
 #[unsafe(no_mangle)]
 pub extern "C" fn http_is_cacheable_request(method: Span<'_, u8>, request_headers: Span<'_, FfiHeader<'_>>) -> bool {
     abort_on_panic(|| is_cacheable_request(method.as_slice(), request_headers.as_slice()))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn http_has_preconditions(request_headers: Span<'_, FfiHeader<'_>>) -> bool {
-    abort_on_panic(|| has_preconditions(request_headers.as_slice()))
-}
-
-/// `cache_mode` is the value of an HTTP::CacheMode, which may have come from another process unchecked.
-#[unsafe(no_mangle)]
-pub extern "C" fn http_request_permits_stale_responses(
-    cache_mode: u8,
-    request_headers: Span<'_, FfiHeader<'_>>,
-) -> bool {
-    abort_on_panic(|| request_permits_stale_responses(CacheMode::from_u8(cache_mode), request_headers.as_slice()))
 }
 
 #[unsafe(no_mangle)]

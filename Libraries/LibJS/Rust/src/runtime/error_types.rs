@@ -13,8 +13,7 @@ use crate::utf16::{Utf16Display, Utf16StringBuilder, utf16_formatted};
 
 macro_rules! define_error_types {
     ($($name:ident => $format:literal,)*) => {
-        /// The messages of the errors the runtime throws, as in Libraries/LibJS/Runtime/ErrorTypes.h. Each `{}` in a
-        /// format is replaced by the next argument.
+        /// The messages of the errors the runtime throws. Each `{}` in a format is replaced by the next argument.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum ErrorType {
             $($name,)*
@@ -103,7 +102,6 @@ define_error_types! {
     InvalidFractionDigits => "Fraction Digits must be an integer no less than 0, and no greater than 100",
     InvalidHint => "Invalid hint: \"{}\"",
     InvalidIndex => "Index must be a positive integer no greater than 2^53-1",
-    InvalidLeftHandAssignment => "Invalid left-hand side in assignment",
     InvalidLength => "Invalid {} length",
     InvalidNormalizationForm => "The normalization form must be one of NFC, NFD, NFKC, NFKD. Got '{}'",
     InvalidOrAmbiguousExportEntry => "Invalid or ambiguous export entry '{}'",
@@ -203,7 +201,6 @@ define_error_types! {
     ReferenceNullishDeleteProperty => "Cannot delete property '{}' of {}",
     ReferenceNullishSetProperty => "Cannot set property '{}' of {}",
     ReferencePrimitiveSetProperty => "Cannot set property '{}' of {} '{}'",
-    ReferenceUnresolvable => "Unresolvable reference",
     RegExpBacktrackLimitExceeded => "Regular expression backtrack limit exceeded",
     RegExpCompileError => "RegExp compile error: {}",
     RegExpObjectBadFlag => "Invalid RegExp flag '{}'",
@@ -255,6 +252,7 @@ define_error_types! {
     TemporalMissingStartingPoint => "A starting point is required for comparing {}",
     TemporalMissingUnits => "One or both of smallestUnit or largestUnit is required",
     TemporalObjectMustBePartialTemporalObject => "Object must be a partial Temporal object",
+    TemporalRoundingNearTimeZoneTransition => "Cannot round a duration this close to a time zone transition",
     ThisHasNotBeenInitialized => "|this| has not been initialized",
     ThisIsAlreadyInitialized => "|this| is already initialized",
     ToObjectNullOrUndefined => "ToObject on null or undefined",
@@ -277,7 +275,6 @@ define_error_types! {
     TypedArrayPrototypeOneArg => "TypedArray.prototype.{}() requires at least one argument",
     TypedArrayTypeIsNot => "Typed array {} element type is not {}",
     UnknownIdentifier => "'{}' is not defined",
-    UnsupportedDeleteSuperProperty => "Can't delete a property on 'super'",
     URIMalformed => "URI malformed",
     WrappedFunctionCallThrowCompletion => "Call of wrapped target function did not complete normally",
     WrappedFunctionCopyNameAndLengthThrowCompletion => "Trying to copy target name and length did not complete normally",

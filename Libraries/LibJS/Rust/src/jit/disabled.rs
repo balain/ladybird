@@ -51,6 +51,8 @@ impl JitState {
     pub fn abandon_compile_jobs(&self) {}
 
     pub fn flush_coverage(&self) {}
+
+    pub fn print_hint_stats(&self) {}
 }
 
 unsafe impl Trace for JitState {
@@ -214,15 +216,6 @@ pub mod translate {
     }
 
     pub fn resolve_deferred_arguments(_vm: &Vm, _frame: &ExecutionContext) {}
-}
-
-pub mod snapshot {
-    use crate::layout::cell::{CellHeader, Gc};
-    use crate::layout::function_object::EcmascriptFunctionObject;
-
-    pub fn ecmascript_function(_cell: Option<Gc<CellHeader>>) -> Option<Gc<EcmascriptFunctionObject>> {
-        unreachable!("nothing collects call feedback");
-    }
 }
 
 pub mod calls {

@@ -13,42 +13,38 @@ block0:
   [  14] End value:reg5
 
 
-f$db486fcd switch-with-block-scope-return.js:2:13
+f$28b0bdce switch-with-block-scope-return.js:2:13
   Registers: 8
-  Blocks:    6
+  Blocks:    5
+  Environment layout 0:
+    [0] `y` StrictImmutable = <Empty>
   Constants:
-    [0] = Int32(1)
-    [1] = Int32(2)
-    [2] = String("one")
-    [3] = String("two")
-    [4] = Undefined
-    [5] = String("other")
+    [0] = String("one")
+    [1] = String("two")
+    [2] = Undefined
+    [3] = String("other")
 
 block0:
   [   0] Enter
   [   1] GetLexicalEnvironment dst:reg4
   [   3] Mov dst:reg5, src:arg0
-  [   6] CreateLexicalEnvironment dst:reg6, parent:reg4, capacity:1, is_catch_environment:false
-  [  12] CreateVariable `y`, is_immutable:true, is_global:false, is_strict:true
-  [  19] JumpStrictlyEquals arith_feedback:0, lhs:Int32(1), rhs:reg5, true_target:block3, false_target:block1
+  [   6] CreateLexicalEnvironment dst:reg6, parent:reg4, layout:0
+  [   d] JumpStrictlyEqualsRhsInt32 arith_feedback:0, lhs:reg5, rhs:1, true_target:block2, false_target:block1
 
 block1:
-  [  26] JumpStrictlyEquals arith_feedback:1, lhs:Int32(2), rhs:reg5, true_target:block4, false_target:block2
+  [  1d] JumpStrictlyEqualsRhsInt32 arith_feedback:1, lhs:reg5, rhs:2, true_target:block3, false_target:block4
 
 block2:
-  [  33] Jump target:block5
+  [  2d] SetLexicalEnvironment environment:reg4
+  [  2f] Return value:String("one")
 
 block3:
-  [  38] SetLexicalEnvironment environment:reg4
-  [  3a] Return value:String("one")
+  [  31] InitializeLexicalBinding `y`, src:String("two")
+  [  36] NewFunction dst:reg7, shared_function_data_index:0
+  [  3b] Call call_feedback:0, dst:reg7, callee:reg7, this_value:Undefined
+  [  42] SetLexicalEnvironment environment:reg4
+  [  44] Return value:reg7
 
 block4:
-  [  3c] InitializeLexicalBinding `y`, src:String("two")
-  [  43] NewFunction dst:reg7, shared_function_data_index:0
-  [  4a] Call call_feedback:0, dst:reg7, callee:reg7, this_value:Undefined
-  [  51] SetLexicalEnvironment environment:reg4
-  [  53] Return value:reg7
-
-block5:
-  [  55] SetLexicalEnvironment environment:reg4
-  [  57] Return value:String("other")
+  [  46] SetLexicalEnvironment environment:reg4
+  [  48] Return value:String("other")

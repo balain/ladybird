@@ -13,7 +13,7 @@ interface Document : Node {
     [ImplementedIn=Rust] readonly attribute DOMString contentType;
 
     [ImplementedIn=Rust] readonly attribute DocumentType? doctype;
-    [ImplementedIn=Rust] readonly attribute Element? documentElement;
+    [ImplementedIn=Rust, DirectGetter=first_element_child] readonly attribute Element? documentElement;
     [ImplementedIn=Rust] HTMLCollection getElementsByTagName(DOMString tagName);
     [ImplementedIn=Rust] HTMLCollection getElementsByTagNameNS(DOMString? namespace, DOMString localName);
     [ImplementedIn=Rust] HTMLCollection getElementsByClassName(DOMString classNames);
@@ -59,8 +59,8 @@ dictionary ImportNodeOptions {
 // https://html.spec.whatwg.org/multipage/dom.html#document
 [LegacyOverrideBuiltIns]
 partial interface Document {
-    [NeedsCallerRealm, ImplementedInBindings] static Document parseHTMLUnsafe((TrustedHTML or DOMString) html, optional (ParseHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
-    [NeedsCallerRealm, ImplementedInBindings] static Document parseHTML(DOMString html, optional SetHTMLOptions options = {});
+    [ImplementedIn=Rust] static Document parseHTMLUnsafe((TrustedHTML or DOMString) html, optional (ParseHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
+    [ImplementedIn=Rust] static Document parseHTML(DOMString html, optional SetHTMLOptions options = {});
 
     // resource metadata management
     [PutForwards=href, LegacyUnforgeable] readonly attribute Location? location;
@@ -133,14 +133,6 @@ partial interface Document {
     [ImplementedIn=Rust] undefined releaseEvents();
 
     [SameObject, ImplementedIn=Rust] readonly attribute HTMLAllCollection all;
-};
-
-// https://w3c.github.io/pointerlock/#extensions-to-the-document-interface
-// FIXME: Move this to a proper home when we have a pointerlock spec folder.
-partial interface Document {
-    [FIXME] attribute EventHandler onpointerlockchange;
-    [FIXME] attribute EventHandler onpointerlockerror;
-    [ImplementedIn=Rust] undefined exitPointerLock();
 };
 
 Document includes DocumentOrShadowRoot;

@@ -71,7 +71,7 @@ impl IntlObject for PluralRules {
     }
 
     // 17.2.3 Internal slots, https://tc39.es/ecma402/#sec-intl.pluralrules-internal-slots
-    fn resolution_option_descriptors<'vm>(&self, _: &'vm Vm) -> Vec<ResolutionOptionDescriptor<'vm>> {
+    fn resolution_option_descriptors(&self) -> Vec<ResolutionOptionDescriptor> {
         // The value of the [[ResolutionOptionDescriptors]] internal slot is « ».
         Vec::new()
     }
@@ -137,5 +137,5 @@ pub fn resolve_plural_range(
     // 8. Let compactDisplay be pluralRules.[[CompactDisplay]].
     // 9. Return PluralRuleSelectRange(locale, type, notation, compactDisplay, xp.[[PluralCategory]], yp.[[PluralCategory]]).
     let (start, end) = (start.to_value(), end.to_value());
-    Ok(plural_rules.with_formatter(|formatter| formatter.select_plural_range(&start, &end)))
+    Ok(plural_rules.with_range_formatter(vm, |formatter| formatter.select_plural_range(&start, &end)))
 }

@@ -6,12 +6,10 @@
 
 //! The map element, https://html.spec.whatwg.org/multipage/image-maps.html#the-map-element
 
-use crate::dom::hooks;
 use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::strings::BorrowedString;
-use crate::dom::strings::units_equal_ascii;
 use crate::stage::MainThread;
 
 // NB: Which images a map is associated with hangs on its name or id and on where it is in the tree, so inserting or
@@ -20,7 +18,10 @@ use crate::stage::MainThread;
 
 /// The insertion steps of a map or area element.
 pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: NodeRef) {
-    hooks::image_map_areas_need_publication(main_thread, inserted_node.document());
+    inserted_node
+        .read(main_thread)
+        .document_core()
+        .set_image_map_areas_need_publication();
 }
 
 /// The removing steps of a map or area element.
@@ -31,7 +32,10 @@ pub(crate) fn removing_steps(
     _old_ancestor: NodeRef,
     _old_root: NodeRef,
 ) {
-    hooks::image_map_areas_need_publication(main_thread, removed_node.document());
+    removed_node
+        .read(main_thread)
+        .document_core()
+        .set_image_map_areas_need_publication();
 }
 
 /// The attribute change steps of a map element.
@@ -42,8 +46,11 @@ pub(crate) fn attribute_change_steps(
     _old_value: Option<BorrowedString>,
     _value_changed: bool,
 ) {
-    let local_name = name.local_name().units();
-    if units_equal_ascii(local_name, "name") || units_equal_ascii(local_name, "id") {
-        hooks::image_map_areas_need_publication(main_thread, element.document());
+    let local_name = name.local_name().raw_identity();
+    if local_name == ak::fly_string_raw!("name") || local_name == ak::fly_string_raw!("id") {
+        element
+            .read(main_thread)
+            .document_core()
+            .set_image_map_areas_need_publication();
     }
 }

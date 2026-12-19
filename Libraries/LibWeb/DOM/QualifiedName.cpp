@@ -12,6 +12,8 @@ namespace Web::DOM {
 static_assert(sizeof(QualifiedName) == sizeof(void*));
 static_assert(sizeof(QualifiedName::Impl) == 56 && alignof(QualifiedName::Impl) == 8);
 static_assert(offsetof(QualifiedName::Impl, reference_count) == 0);
+static_assert(offsetof(QualifiedName::Impl, local_name_filter_bit_index) == 4);
+static_assert(offsetof(QualifiedName::Impl, local_name_facts) == 6);
 static_assert(offsetof(QualifiedName::Impl, local_name) == 8);
 static_assert(offsetof(QualifiedName::Impl, lowercased_local_name) == 16);
 static_assert(offsetof(QualifiedName::Impl, prefix) == 24);
@@ -32,12 +34,6 @@ QualifiedName::QualifiedName(Utf16FlyString const& local_name, Optional<Utf16Fly
 Utf16FlyString const& QualifiedName::ascii_uppercased_as_string() const
 {
     return m_impl->ascii_uppercased_as_string.ensure([&] { return m_impl->as_string.to_ascii_uppercase(); });
-}
-
-void QualifiedName::set_prefix(Optional<Utf16FlyString> value)
-{
-    auto* impl = rust_dom_qualified_name_ensure(m_impl->local_name.raw_identity(), raw_or_zero(value), raw_or_zero(m_impl->namespace_));
-    release(exchange(m_impl, impl));
 }
 
 }

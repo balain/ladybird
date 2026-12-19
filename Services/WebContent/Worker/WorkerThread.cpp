@@ -12,7 +12,6 @@
 #include <LibCore/EventLoop.h>
 #include <LibIPC/Transport.h>
 #include <LibIPC/TransportHandle.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibThreading/Thread.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
@@ -65,7 +64,7 @@ static intptr_t run_worker_thread(IPC::TransportHandle const& worker_handle, Web
     //     the transport, the event loop, the agent and the connection. None of those is a cell, and whatever cells they
     //     hold are rooted, so no frame that is still on the stack in the outermost turn holds the only reference to a
     //     cell. Keep it that way. See initialize_process() in WebContent's main.cpp for the main thread.
-    JS::VM::the().heap().set_outermost_event_loop_turn_holds_no_cells(true);
+    GC::Heap::the().set_outermost_event_loop_turn_holds_no_cells(true);
 
     auto event_loop_reference = Core::EventLoop::current_weak();
     {
@@ -98,7 +97,7 @@ static ErrorOr<void> start_thread(IPC::TransportHandle worker_handle, Web::HTML:
     auto thread = TRY(Threading::Thread::try_create("WebWorker"sv, [worker_handle = move(worker_handle), agent_type, dedicated_worker_thread_link = move(dedicated_worker_thread_link)] {
         return run_worker_thread(worker_handle, agent_type, dedicated_worker_thread_link);
     }));
-    thread->set_stack_size(JS::VM::MINIMUM_THREAD_STACK_SIZE);
+    thread->set_stack_size(Web::Bindings::agent_thread_stack_size());
 
     ++s_worker_thread_count;
     if (auto result = thread->try_start(); result.is_error()) {
@@ -116,13 +115,13 @@ ErrorOr<void> start_worker_thread(IPC::TransportHandle worker_handle, Web::HTML:
     return start_thread(move(worker_handle), agent_type, nullptr);
 }
 
-ErrorOr<StartedDedicatedWorkerThread> start_dedicated_worker_thread(Web::HTML::WorkerAgentOwnerToken owner_token)
+ErrorOr<StartedDedicatedWorkerThread> start_dedicated_worker_thread(Web::HTML::WorkerAgentOwnerToken owner_token, Optional<Web::CompositorContextId> display_tick_context_id)
 {
     if (s_worker_thread_count >= Web::HTML::maximum_worker_count)
         return Error::from_string_literal("This process already runs as many workers as it may");
 
     auto worker_connection = TRY(IPC::TransportHandle::create_pair());
-    auto link = DedicatedWorkerThreadLink::create(owner_token);
+    auto link = DedicatedWorkerThreadLink::create(owner_token, display_tick_context_id);
     TRY(start_thread(move(worker_connection.first), Web::HTML::AgentType::DedicatedWorker, link));
     return StartedDedicatedWorkerThread { move(link), move(worker_connection.second) };
 }

@@ -7,16 +7,15 @@
 
 //! BufferedChangeEvent, https://w3c.github.io/media-source/#bufferedchangeevent-interface
 
-use core::ffi::c_void;
-use core::ptr::NonNull;
+use core::mem::offset_of;
 
 use ak::Utf16String;
 use libjs_rust::api::Trace;
 
-use crate::bindings::event_target::CppEvent;
-use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
-use crate::dom::event::EventInit;
+use crate::bindings::WebIdlResult;
+use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::world::BrandedCallContext;
+use crate::dom::event::{Event, EventInit};
 use crate::html::time_ranges::TimeRanges;
 
 /// The dictionary BufferedChangeEventInit of MediaSourceExtensions/BufferedChangeEvent.idl.
@@ -30,36 +29,30 @@ pub(crate) struct BufferedChangeEventInit {
 
 // https://w3c.github.io/media-source/#bufferedchangeevent-interface
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct BufferedChangeEvent {
-    event: CppEvent,
+    event: Event,
 }
 
-impl Wrappable for BufferedChangeEvent {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.event.as_cpp_parent()
+impl Inherits<Event> for BufferedChangeEvent {
+    const PARENT_IS_AT_START: bool = offset_of!(Self, event) == 0;
+
+    fn parent(&self) -> &Event {
+        &self.event
     }
 }
 
+impl Wrappable for BufferedChangeEvent {}
+
 impl BufferedChangeEvent {
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: BufferedChangeEventInit,
     ) -> WebIdlResult<Ref<BufferedChangeEvent>> {
         let event_init = event_init_dict.parent;
-        let event = CppEvent::create_for_owner(
-            cx.realm(),
-            &r#type,
-            event_init.bubbles,
-            event_init.cancelable,
-            event_init.composed,
-        );
+        let event = Event::new::<BufferedChangeEvent>(cx.realm(), &r#type, &event_init);
         let object = allocate(cx.vm(), |_| BufferedChangeEvent { event });
-        object.event.set_owner(object);
         Ok(object)
-    }
-
-    pub(crate) fn event(&self) -> &CppEvent {
-        &self.event
     }
 }

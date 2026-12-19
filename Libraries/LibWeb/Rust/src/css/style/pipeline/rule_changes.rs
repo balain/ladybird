@@ -72,8 +72,7 @@ struct RestyleWalk<'a> {
     index: &'a RuleIndex,
     records: &'a RetainedRecords,
     matcher: Matcher<'a>,
-    filter: AncestorFilter,
-    ancestors: Vec<(StyleNodeID, SmallVec<[u32; 8]>)>,
+    ancestors: super::bloom::AncestorPath,
     matches: Vec<ElementMatch>,
     /// NB: Match lists are interned, and a run of alike elements holds one of them.
     last_list: Option<(&'a MatchList, bool)>,
@@ -101,8 +100,7 @@ impl<'a> RestyleWalk<'a> {
                 state,
                 changes.first_arrived_entry.unwrap_or(0) as usize,
             ),
-            filter: AncestorFilter::new(),
-            ancestors: Vec::new(),
+            ancestors: super::bloom::AncestorPath::new(),
             matches: Vec::new(),
             last_list: None,
             // NB: Entries numbered anew leave no list of them to keep.
@@ -116,69 +114,6 @@ impl<'a> RestyleWalk<'a> {
                 false => changes.arrived.bucket_key_bits(),
             },
         }
-    }
-
-    /// Make the filter hold exactly the keys of `parent` and its ancestors.
-    fn enter_parent(&mut self, parent: Option<StyleNodeID>) {
-        let held = self.ancestors.last().map(|(node, _)| *node);
-        if held == parent {
-            return;
-        }
-        let tree = &self.state.projection;
-        if let Some(node) = parent
-            && tree.parent(node) == held
-        {
-            self.hold_ancestor(node);
-            return;
-        }
-        // NB: The ancestors held run down from a root, so a parent held among them is held with
-        //     all of its own; ascending to it only lets go of those under it.
-        if let Some(node) = parent
-            && let Some(position) = self.ancestors.iter().rposition(|(held, _)| *held == node)
-        {
-            self.let_go_of_ancestors_after(position + 1);
-            return;
-        }
-        let mut chain: SmallVec<[StyleNodeID; 32]> = SmallVec::new();
-        let mut ancestor = parent;
-        while let Some(node) = ancestor {
-            chain.push(node);
-            ancestor = tree.parent(node);
-        }
-        chain.reverse();
-        let common = self
-            .ancestors
-            .iter()
-            .zip(&chain)
-            .take_while(|((held, _), wanted)| held == *wanted)
-            .count();
-        self.let_go_of_ancestors_after(common);
-        for &node in &chain[common..] {
-            self.hold_ancestor(node);
-        }
-    }
-
-    /// Take the keys of every ancestor held past the first `count` out of the filter.
-    fn let_go_of_ancestors_after(&mut self, count: usize) {
-        while self.ancestors.len() > count {
-            let (_, keys) = self.ancestors.pop().expect("an ancestor was held");
-            for key in keys {
-                self.filter.remove(key);
-            }
-        }
-    }
-
-    /// Put the keys of `node`, a child of the last ancestor held, into the filter.
-    fn hold_ancestor(&mut self, node: StyleNodeID) {
-        let keys = self
-            .state
-            .projection
-            .row_of(node)
-            .map_or_else(SmallVec::new, super::ancestor_keys_of);
-        for &key in &keys {
-            self.filter.insert(key);
-        }
-        self.ancestors.push((node, keys));
     }
 
     fn walk(&mut self, elements: &[StyleNodeID]) -> Vec<(StyleNodeID, Restyled)> {
@@ -201,9 +136,12 @@ impl<'a> RestyleWalk<'a> {
         if changes.arrived_entries == 0 || facts.dispatch_bloom(true) & self.reaching_bits == 0 {
             return false;
         }
-        self.enter_parent(self.state.projection.parent(node));
+        self.ancestors
+            .enter_parent(&self.state.projection, self.state.projection.parent(node));
         self.matches.clear();
-        let matching = self.matcher.match_element(node, facts, &self.filter, &mut self.matches);
+        let matching = self
+            .matcher
+            .match_element(node, facts, &self.ancestors.filter, &mut self.matches);
         matching.is_err() || !self.matches.is_empty()
     }
 
@@ -228,11 +166,12 @@ impl<'a> RestyleWalk<'a> {
         }
         self.matches.clear();
         if changes.arrived_entries > 0 && facts.dispatch_bloom(true) & self.reaching_bits != 0 {
-            self.enter_parent(self.state.projection.parent(node));
+            self.ancestors
+                .enter_parent(&self.state.projection, self.state.projection.parent(node));
             // NB: An element whose match is not known is restyled, which finds out.
             if self
                 .matcher
-                .match_element(node, facts, &self.filter, &mut self.matches)
+                .match_element(node, facts, &self.ancestors.filter, &mut self.matches)
                 .is_err()
             {
                 return Some(Restyled::Anew);
@@ -442,6 +381,11 @@ impl RuleIndexChanges {
         pool: Option<&rayon::ThreadPool>,
         mut visit: impl FnMut(StyleNodeID, Restyled),
     ) {
+        // The roots cover all affected scopes, including the regrouped trees.
+        // If none held a style, neither walk below can find a record to restyle.
+        if roots.is_empty() {
+            return;
+        }
         if self.arrived_entries == 0 && self.regrouped.is_empty() {
             if !self.left_any {
                 return;
@@ -529,10 +473,19 @@ impl RuleIndexChanges {
         }
         let mut filter = AncestorFilter::new();
         filter.fill();
+        let mut joined_buckets = HashMap::default();
         for regrouped in &self.regrouped {
-            Self::for_each_regrouped(regrouped, state, index, records, &filter, &mut |node| {
-                visit(node, Restyled::Anew);
-            });
+            Self::for_each_regrouped(
+                regrouped,
+                state,
+                index,
+                records,
+                &filter,
+                &mut joined_buckets,
+                &mut |node| {
+                    visit(node, Restyled::Anew);
+                },
+            );
         }
     }
 
@@ -569,6 +522,7 @@ impl RuleIndexChanges {
         index: &RuleIndex,
         records: &RetainedRecords,
         filter: &AncestorFilter,
+        joined_buckets: &mut HashMap<ScopeGroupID, RuleIndex>,
         visit: &mut impl FnMut(StyleNodeID),
     ) {
         let tree = &state.projection;
@@ -580,33 +534,42 @@ impl RuleIndexChanges {
         else {
             return;
         };
-        let joined = regrouped
-            .joined
-            .map(|group| index.buckets_of(&index.live_entries_of(group)));
-        let mut matcher = joined.as_ref().map(|joined| Matcher::reaching(index, joined, state));
-        let mut matches = Vec::new();
-        for node in tree.style_preorder(host) {
-            let Some(facts) = tree.facts(node) else {
-                continue;
-            };
-            if records.get(node).is_none() {
-                continue;
-            }
-            let left_one = regrouped.left.is_some_and(|left| {
-                records.matches_of(node).is_none_or(|matched| {
-                    matched.iter().any(|&entry| {
-                        index
-                            .entries
-                            .get(entry as usize)
-                            .is_none_or(|_| index.entries.placement(entry as usize).group == left)
+        // The elements of the tree that hold a record, with whether each matched an entry of the group the tree left.
+        // NB: A tree that just arrived holds none, and many trees arriving at once join one group: the buckets of a
+        //     group are made once, and only where an element is there to match against them.
+        let held: Vec<(StyleNodeID, bool)> = tree
+            .style_preorder(host)
+            .filter(|&node| tree.facts(node).is_some() && records.get(node).is_some())
+            .map(|node| {
+                let left_one = regrouped.left.is_some_and(|left| {
+                    records.matches_of(node).is_none_or(|matched| {
+                        matched.iter().any(|&entry| {
+                            index
+                                .entries
+                                .get(entry as usize)
+                                .is_none_or(|_| index.entries.placement(entry as usize).group == left)
+                        })
                     })
-                })
-            });
+                });
+                (node, left_one)
+            })
+            .collect();
+        let joined = match held.iter().all(|&(_, left_one)| left_one) {
+            true => None,
+            false => regrouped.joined.map(|group| {
+                &*joined_buckets
+                    .entry(group)
+                    .or_insert_with(|| index.buckets_of(&index.live_entries_of(group)))
+            }),
+        };
+        let mut matcher = joined.map(|joined| Matcher::reaching(index, joined, state));
+        let mut matches = Vec::new();
+        for (node, left_one) in held {
             if left_one {
                 visit(node);
                 continue;
             }
-            let Some(matcher) = matcher.as_mut() else {
+            let (Some(matcher), Some(facts)) = (matcher.as_mut(), tree.facts(node)) else {
                 continue;
             };
             matches.clear();

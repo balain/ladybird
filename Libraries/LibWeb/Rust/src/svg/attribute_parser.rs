@@ -6,7 +6,7 @@
 
 use super::parser::{Input, Parser};
 use crate::css::ffi_support::FfiUtf16View;
-use std::ffi::c_void;
+use libgfx_rust::{AffineTransform, multiply_affine};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct NumberPercentage {
@@ -15,9 +15,9 @@ struct NumberPercentage {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Transform {
-    kind: u8,
-    values: [f32; 6],
+pub(crate) struct Transform {
+    pub(super) kind: u8,
+    pub(super) values: [f32; 6],
 }
 
 pub const TRANSFORM_TRANSLATE: u8 = 0;
@@ -194,23 +194,79 @@ fn parse_table_values(input: Input<'_>) -> Vec<f32> {
     values
 }
 
+/// The number after a comma-wsp, if one follows. A comma no number follows is an error.
+fn parse_optional_comma_whitespace_number(parser: &mut Parser<'_>) -> Result<Option<f32>, ()> {
+    parser.parse_whitespace();
+    if parser.done() || parser.current_ascii() == Some(b')') {
+        return Ok(None);
+    }
+    if parser.current_ascii() == Some(b',') {
+        parser.consume();
+        parser.parse_whitespace();
+    }
+    parser.parse_number().map(Some)
+}
+
+fn transform_arguments(parser: &mut Parser<'_>, kind: u8) -> Option<[f32; 6]> {
+    let mut values = [0.0; 6];
+    values[0] = parser.parse_number().ok()?;
+    match kind {
+        // translate: "translate" wsp* "(" wsp* number ( comma-wsp number )? wsp* ")"
+        TRANSFORM_TRANSLATE => {
+            values[1] = parse_optional_comma_whitespace_number(parser).ok()?.unwrap_or(0.0);
+        }
+        // scale: "scale" wsp* "(" wsp* number ( comma-wsp number )? wsp* ")"
+        TRANSFORM_SCALE => {
+            values[1] = parse_optional_comma_whitespace_number(parser)
+                .ok()?
+                .unwrap_or(values[0]);
+        }
+        // rotate: "rotate" wsp* "(" wsp* number ( comma-wsp number comma-wsp number )? wsp* ")"
+        TRANSFORM_ROTATE => {
+            if let Some(center_x) = parse_optional_comma_whitespace_number(parser).ok()? {
+                values[1] = center_x;
+                parser.parse_optional_comma_whitespace();
+                values[2] = parser.parse_number().ok()?;
+            }
+        }
+        TRANSFORM_SKEW_X | TRANSFORM_SKEW_Y => {}
+        TRANSFORM_MATRIX => {
+            for value in values.iter_mut().skip(1) {
+                parser.parse_optional_comma_whitespace();
+                *value = parser.parse_number().ok()?;
+            }
+        }
+        _ => unreachable!(),
+    }
+
+    Some(values)
+}
+
+pub(super) fn animation_transform(kind: u8, input: &[u16]) -> Option<Transform> {
+    let mut parser = Parser::new(Input::Utf16(input));
+    parser.parse_whitespace();
+    let values = transform_arguments(&mut parser, kind)?;
+    parser.parse_whitespace();
+    parser.done().then_some(Transform { kind, values })
+}
+
 fn parse_transform(input: Input<'_>) -> Option<Vec<Transform>> {
     let mut parser = Parser::new(input);
     let mut transforms = Vec::new();
     parser.parse_whitespace();
     while !parser.done() {
-        let (kind, defaults, parameter_count) = if parser.consume_specific(b"translate") {
-            (TRANSFORM_TRANSLATE, [0.0; 6], 2)
+        let kind = if parser.consume_specific(b"translate") {
+            TRANSFORM_TRANSLATE
         } else if parser.consume_specific(b"scale") {
-            (TRANSFORM_SCALE, [0.0; 6], 2)
+            TRANSFORM_SCALE
         } else if parser.consume_specific(b"rotate") {
-            (TRANSFORM_ROTATE, [0.0; 6], 3)
+            TRANSFORM_ROTATE
         } else if parser.consume_specific(b"skewX") {
-            (TRANSFORM_SKEW_X, [0.0; 6], 1)
+            TRANSFORM_SKEW_X
         } else if parser.consume_specific(b"skewY") {
-            (TRANSFORM_SKEW_Y, [0.0; 6], 1)
+            TRANSFORM_SKEW_Y
         } else if parser.consume_specific(b"matrix") {
-            (TRANSFORM_MATRIX, [0.0; 6], 6)
+            TRANSFORM_MATRIX
         } else {
             return None;
         };
@@ -222,33 +278,7 @@ fn parse_transform(input: Input<'_>) -> Option<Vec<Transform>> {
         parser.consume();
         parser.parse_whitespace();
 
-        let mut values = defaults;
-        values[0] = parser.parse_number().ok()?;
-        match kind {
-            TRANSFORM_TRANSLATE => {
-                parser.parse_optional_comma_whitespace();
-                values[1] = parser.parse_number().unwrap_or(0.0);
-            }
-            TRANSFORM_SCALE => {
-                parser.parse_optional_comma_whitespace();
-                values[1] = parser.parse_number().unwrap_or(values[0]);
-            }
-            TRANSFORM_ROTATE => {
-                parser.parse_optional_comma_whitespace();
-                values[1] = parser.parse_number().unwrap_or(0.0);
-                parser.parse_optional_comma_whitespace();
-                values[2] = parser.parse_number().unwrap_or(0.0);
-            }
-            TRANSFORM_SKEW_X | TRANSFORM_SKEW_Y => {}
-            TRANSFORM_MATRIX => {
-                for value in values.iter_mut().take(parameter_count).skip(1) {
-                    parser.parse_optional_comma_whitespace();
-                    *value = parser.parse_number().ok()?;
-                }
-            }
-            _ => unreachable!(),
-        }
-
+        let values = transform_arguments(&mut parser, kind)?;
         parser.parse_whitespace();
         if parser.current_ascii() != Some(b')') {
             return None;
@@ -367,18 +397,48 @@ fn is_whitespace(unit: u16) -> bool {
     matches!(unit, 0x09 | 0x0a | 0x0c | 0x0d | 0x20)
 }
 
+/// The matrix [a b c d e f] that a transform list gives.
 #[derive(Clone, Copy)]
 #[repr(C)]
-pub struct FfiSvgPoint {
-    pub x: f32,
-    pub y: f32,
+pub struct FfiSvgTransformMatrix {
+    pub a: f32,
+    pub b: f32,
+    pub c: f32,
+    pub d: f32,
+    pub e: f32,
+    pub f: f32,
 }
 
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub struct FfiSvgTransform {
-    pub kind: u8,
-    pub values: [f32; 6],
+/// The matrix that the transform functions `transforms` multiply to.
+/// https://svgwg.org/svg2-draft/coords.html#TransformProperty
+pub(super) fn transform_matrix(transforms: impl IntoIterator<Item = Transform>) -> AffineTransform {
+    // NB: This rounds as AK::to_radians() does, which multiplies by pi before dividing by 180.
+    let to_radians = |degrees: f32| degrees * core::f32::consts::PI / 180.0;
+    transforms
+        .into_iter()
+        .fold(AffineTransform::identity(), |transform, Transform { kind, values }| {
+            let [a, b, c, ..] = values;
+            let next = match kind {
+                TRANSFORM_TRANSLATE => AffineTransform::new(1.0, 0.0, 0.0, 1.0, a, b),
+                TRANSFORM_SCALE => AffineTransform::new(a, 0.0, 0.0, b, 0.0, 0.0),
+                TRANSFORM_ROTATE => {
+                    let (sin, cos) = ak::math::sincos(to_radians(a));
+                    let rotation = AffineTransform::new(cos, sin, -sin, cos, 0.0, 0.0);
+                    let around_center = multiply_affine(AffineTransform::new(1.0, 0.0, 0.0, 1.0, b, c), rotation);
+                    multiply_affine(around_center, AffineTransform::new(1.0, 0.0, 0.0, 1.0, -b, -c))
+                }
+                TRANSFORM_SKEW_X => AffineTransform::new(1.0, 0.0, ak::math::tan(to_radians(a)), 1.0, 0.0, 0.0),
+                TRANSFORM_SKEW_Y => AffineTransform::new(1.0, ak::math::tan(to_radians(a)), 0.0, 1.0, 0.0, 0.0),
+                TRANSFORM_MATRIX => AffineTransform { values },
+                _ => unreachable!("the parser makes transforms of the known kinds"),
+            };
+            multiply_affine(transform, next)
+        })
+}
+
+/// The matrix that the transform list of a ‘transform’ value gives, as SVG parses it.
+pub(crate) fn parse_svg_transform_matrix(input: ak::Utf16StringUnits<'_>) -> Option<AffineTransform> {
+    parse_transform(units_input(input)).map(transform_matrix)
 }
 
 fn with_input<T>(input: FfiUtf16View<'_>, parse: impl FnOnce(Input<'_>) -> T) -> Option<T> {
@@ -390,67 +450,15 @@ pub fn parse_svg_integer(input: &[u16]) -> Option<i32> {
     parse_integer(Input::Utf16(input))
 }
 
+/// Writes the matrix that the transform list of a ‘transform’ value gives into `matrix`, and returns whether the value
+/// is a valid transform list.
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_parse_svg_number(input: FfiUtf16View<'_>, value: &mut f32) -> bool {
-    let Some(parsed_value) = with_input(input, parse_number).flatten() else {
+pub extern "C" fn rust_parse_svg_transform_matrix(input: FfiUtf16View<'_>, matrix: &mut FfiSvgTransformMatrix) -> bool {
+    let Some(transform) = with_input(input, parse_transform).flatten().map(transform_matrix) else {
         return false;
     };
-    *value = parsed_value;
-    true
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_parse_svg_number_percentage(
-    input: FfiUtf16View<'_>,
-    value: &mut f32,
-    is_percentage: &mut bool,
-) -> bool {
-    let Some(parsed_value) = with_input(input, parse_number_percentage).flatten() else {
-        return false;
-    };
-    *value = parsed_value.value;
-    *is_percentage = parsed_value.is_percentage;
-    true
-}
-
-/// # Safety
-/// `context` must be valid for `set_points`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_parse_svg_points(
-    input: FfiUtf16View<'_>,
-    context: *mut c_void,
-    set_points: unsafe extern "C" fn(*mut c_void, *const FfiSvgPoint, usize),
-) {
-    let points = with_input(input, parse_points).unwrap_or_default();
-    let points: Vec<_> = points
-        .into_iter()
-        .map(|point| FfiSvgPoint {
-            x: point[0],
-            y: point[1],
-        })
-        .collect();
-    unsafe { set_points(context, points.as_ptr(), points.len()) };
-}
-
-/// # Safety
-/// `context` must be valid for `set_transforms`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_parse_svg_transform(
-    input: FfiUtf16View<'_>,
-    context: *mut c_void,
-    set_transforms: unsafe extern "C" fn(*mut c_void, *const FfiSvgTransform, usize),
-) -> bool {
-    let Some(transforms) = with_input(input, parse_transform).flatten() else {
-        return false;
-    };
-    let transforms: Vec<_> = transforms
-        .into_iter()
-        .map(|transform| FfiSvgTransform {
-            kind: transform.kind,
-            values: transform.values,
-        })
-        .collect();
-    unsafe { set_transforms(context, transforms.as_ptr(), transforms.len()) };
+    let [a, b, c, d, e, f] = transform.values;
+    *matrix = FfiSvgTransformMatrix { a, b, c, d, e, f };
     true
 }
 
@@ -464,6 +472,21 @@ fn units_input(input: ak::Utf16StringUnits<'_>) -> Input<'_> {
 /// The indices of the alignment and of the meet-or-slice keywords of a ‘preserveAspectRatio’ value, as SVG parses it.
 pub fn parse_svg_preserve_aspect_ratio(input: ak::Utf16StringUnits<'_>) -> Option<(u8, u8)> {
     parse_preserve_aspect_ratio(units_input(input))
+}
+
+/// Whether a units value like ‘gradientUnits’ is objectBoundingBox (0) or userSpaceOnUse (1), as SVG parses it.
+pub fn parse_svg_units(input: ak::Utf16StringUnits<'_>) -> Option<u8> {
+    parse_units(units_input(input))
+}
+
+/// Whether a ‘spreadMethod’ value is pad (0), repeat (1) or reflect (2), as SVG parses it.
+pub fn parse_svg_spread_method(input: ak::Utf16StringUnits<'_>) -> Option<u8> {
+    parse_spread_method(units_input(input))
+}
+
+/// The minimum x, minimum y, width and height of a ‘viewBox’ value, as SVG parses it.
+pub fn parse_svg_view_box(input: ak::Utf16StringUnits<'_>) -> Option<[f64; 4]> {
+    parse_view_box(units_input(input))
 }
 
 /// The value of a <number>, as SVG parses it.
@@ -502,75 +525,78 @@ pub fn parse_svg_transform(input: ak::Utf16StringUnits<'_>) -> Option<Vec<(u8, [
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_parse_svg_preserve_aspect_ratio(
-    input: FfiUtf16View<'_>,
-    align: &mut u8,
-    meet_or_slice: &mut u8,
-) -> bool {
-    let Some((parsed_align, parsed_meet_or_slice)) = with_input(input, parse_preserve_aspect_ratio).flatten() else {
-        return false;
-    };
-    *align = parsed_align;
-    *meet_or_slice = parsed_meet_or_slice;
-    true
+fn trim_ascii_whitespace(mut units: &[u16]) -> &[u16] {
+    while let [first, rest @ ..] = units
+        && is_whitespace(*first)
+    {
+        units = rest;
+    }
+    while let [rest @ .., last] = units
+        && is_whitespace(*last)
+    {
+        units = rest;
+    }
+    units
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_parse_svg_units(input: FfiUtf16View<'_>, value: &mut u8) -> bool {
-    let Some(parsed_value) = with_input(input, parse_units).flatten() else {
-        return false;
-    };
-    *value = parsed_value;
-    true
+/// The view box that an SVG view specification gives, if `fragment` is one: the fragment is no view specification at
+/// all when it doesn't follow the grammar, names an attribute more than once, or holds an attribute value that doesn't
+/// parse.
+/// https://svgwg.org/svg2-draft/linking.html#SVGFragmentIdentifiersDefinitions
+pub(crate) fn parse_view_specification(fragment: &[u16]) -> Option<Option<[f64; 4]>> {
+    // "SVGViewSpec ::= 'svgView(' SVGViewAttributes ')'"
+    let prefix = b"svgView(";
+    if fragment.len() <= prefix.len()
+        || !ascii_token_equals(&fragment[..prefix.len()], prefix)
+        || fragment.last() != Some(&u16::from(b')'))
+    {
+        return None;
+    }
+    // "Spaces are allowed in fragment specifications."
+    let attributes = trim_ascii_whitespace(&fragment[prefix.len()..fragment.len() - 1]);
+    if attributes.is_empty() {
+        return None;
+    }
+
+    // "SVGViewAttributes ::= SVGViewAttribute | SVGViewAttribute ';' SVGViewAttributes"
+    // "SVGViewAttribute ::= viewBoxSpec | preserveAspectRatioSpec | transformSpec | zoomAndPanSpec"
+    let mut view_box = None;
+    let mut seen = [false; 4];
+    for attribute in attributes.split(|unit| *unit == u16::from(b';')) {
+        let attribute = trim_ascii_whitespace(attribute);
+        let open_paren = attribute.iter().position(|unit| *unit == u16::from(b'('))?;
+        if open_paren == 0 || attribute.last() != Some(&u16::from(b')')) {
+            return None;
+        }
+        let name = trim_ascii_whitespace(&attribute[..open_paren]);
+        let value = &attribute[open_paren + 1..attribute.len() - 1];
+        let (index, value_parses) = if ascii_token_equals(name, b"viewBox") {
+            view_box = parse_view_box(Input::Utf16(value));
+            (0, view_box.is_some())
+        } else if ascii_token_equals(name, b"preserveAspectRatio") {
+            (1, parse_preserve_aspect_ratio(Input::Utf16(value)).is_some())
+        } else if ascii_token_equals(name, b"transform") {
+            (2, parse_transform(Input::Utf16(value)).is_some())
+        } else if ascii_token_equals(name, b"zoomAndPan") {
+            let keyword = trim_ascii_whitespace(value);
+            (
+                3,
+                ascii_token_equals(keyword, b"disable") || ascii_token_equals(keyword, b"magnify"),
+            )
+        } else {
+            return None;
+        };
+        if seen[index] || !value_parses {
+            return None;
+        }
+        seen[index] = true;
+    }
+    Some(view_box)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_parse_svg_spread_method(input: FfiUtf16View<'_>, value: &mut u8) -> bool {
-    let Some(parsed_value) = with_input(input, parse_spread_method).flatten() else {
-        return false;
-    };
-    *value = parsed_value;
-    true
-}
-
-/// # Safety
-/// `context` must be valid for `set_values`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_parse_svg_table_values(
-    input: FfiUtf16View<'_>,
-    context: *mut c_void,
-    set_values: unsafe extern "C" fn(*mut c_void, *const f32, usize),
-) {
-    let values = with_input(input, parse_table_values).unwrap_or_default();
-    unsafe { set_values(context, values.as_ptr(), values.len()) };
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_parse_svg_view_box(
-    input: FfiUtf16View<'_>,
-    min_x: &mut f64,
-    min_y: &mut f64,
-    width: &mut f64,
-    height: &mut f64,
-) -> bool {
-    let Some(values) = with_input(input, parse_view_box).flatten() else {
-        return false;
-    };
-    *min_x = values[0];
-    *min_y = values[1];
-    *width = values[2];
-    *height = values[3];
-    true
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_parse_svg_clock_value_in_milliseconds(input: FfiUtf16View<'_>, value: &mut f64) -> bool {
-    let Some(parsed_value) = with_input(input, parse_clock_value_in_milliseconds).flatten() else {
-        return false;
-    };
-    *value = parsed_value;
-    true
+/// The length of a <clock-value> in milliseconds, as SVG parses it.
+pub(crate) fn parse_svg_clock_value_in_milliseconds(input: ak::Utf16StringUnits<'_>) -> Option<f64> {
+    parse_clock_value_in_milliseconds(units_input(input))
 }
 
 #[cfg(test)]
@@ -641,6 +667,18 @@ mod tests {
         assert_eq!(transforms[2].values[..3], [4.0, 5.0, 6.0]);
         assert_eq!(transforms[5].values, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
         assert_eq!(parse_transform(input("translate()")), None);
+        assert_eq!(parse_transform(input("rotate(90 20)")), None);
+        assert_eq!(parse_transform(input("rotate(90,)")), None);
+        assert_eq!(parse_transform(input("rotate(90, 20,)")), None);
+        assert_eq!(parse_transform(input("translate(1,)")), None);
+        assert_eq!(
+            parse_transform(input("rotate(90 )")).unwrap()[0].values[..3],
+            [90.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            parse_transform(input("translate(1-2)")).unwrap()[0].values[..2],
+            [1.0, -2.0]
+        );
     }
 
     #[test]

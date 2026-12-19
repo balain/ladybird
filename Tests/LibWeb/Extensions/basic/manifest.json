@@ -1,0 +1,134 @@
+{
+    "manifest_version": 2,
+    "name": "Basic test extension",
+    "version": "1.0",
+    "default_locale": "en",
+    "browser_specific_settings": {
+        "gecko": {
+            "id": "basic@extensions.tests.ladybird.org"
+        }
+    },
+    "permissions": [
+        "alarms",
+        "browserSettings",
+        "contextMenus",
+        "declarativeNetRequest",
+        "dns",
+        "idle",
+        "notifications",
+        "privacy",
+        "publicSuffix",
+        "scripting",
+        "storage",
+        "webNavigation",
+        "webRequest",
+        "webRequestBlocking",
+        "*://*.webrequest.localhost/*",
+        "http://*.shared.localhost/*",
+        "*://*.executescript.localhost/*"
+    ],
+    "background": {
+        "scripts": ["background.js"]
+    },
+    "page_action": {
+        "default_title": "Basic page"
+    },
+    "browser_action": {
+        "default_title": "Basic",
+        "default_popup": "popup/popup.html?from=manifest"
+    },
+    "web_accessible_resources": ["war/*"],
+    "commands": {
+        "lock": {
+            "description": "Lock the extension"
+        }
+    },
+    "content_scripts": [
+        {
+            "matches": ["http://*.matching.executescript.localhost/*"],
+            "js": ["content/frame-origin.js"],
+            "run_at": "document_start",
+            "all_frames": true,
+            "match_origin_as_fallback": true
+        },
+        {
+            "matches": ["*://*.contentscript.localhost/*"],
+            "exclude_globs": ["*excluded*"],
+            "js": ["content/start.js"],
+            "run_at": "document_start",
+            "all_frames": true,
+            "match_about_blank": true
+        },
+        {
+            "matches": ["*://*.contentscript.localhost/*"],
+            "js": ["content/end.js"],
+            "css": ["content/style.css"],
+            "run_at": "document_end",
+            "all_frames": true
+        },
+        {
+            "matches": ["*://top.contentscript.localhost/*"],
+            "js": ["content/idle.js"]
+        },
+        {
+            "matches": ["*://*.contentscript.localhost/*history-check*"],
+            "js": ["content/history.js"],
+            "run_at": "document_start"
+        },
+        {
+            "matches": ["*://*.contentscript.localhost/*stops-at-start*"],
+            "js": ["content/stop.js", "content/after-stop.js"],
+            "run_at": "document_start"
+        },
+        {
+            "matches": ["*://*.contentscript.localhost/*stops-at-start*"],
+            "js": ["content/stopped-end.js"],
+            "run_at": "document_end"
+        },
+        {
+            "matches": ["*://*.executescript.localhost/*after-injection*"],
+            "js": ["content/after-injection-end.js"],
+            "run_at": "document_end"
+        },
+        {
+            "matches": ["*://*.executescript.localhost/*after-injection*"],
+            "js": ["content/after-injection-idle.js"],
+            "run_at": "document_idle"
+        },
+        {
+            "matches": ["*://*.contentscript.localhost/*imports*"],
+            "js": ["content/imports.js"]
+        },
+        {
+            "matches": ["*://*.contentscript.localhost/*early*"],
+            "js": ["content/early.js"],
+            "run_at": "document_start",
+            "all_frames": true
+        },
+        {
+            "matches": ["*://*.contentscript.localhost/*api*"],
+            "js": ["content/api.js"],
+            "all_frames": true
+        },
+        {
+            "matches": ["*://*.contentscript.localhost/*main-world*"],
+            "js": ["content/main-world-isolated.js"],
+            "run_at": "document_start",
+            "all_frames": true
+        },
+        {
+            "matches": ["*://*.contentscript.localhost/*main-world*"],
+            "js": ["content/main-world-start.js"],
+            "run_at": "document_start",
+            "world": "MAIN",
+            "all_frames": true
+        },
+        {
+            "matches": ["*://*.contentscript.localhost/*main-world*"],
+            "js": ["content/main-world-end.js"],
+            "run_at": "document_end",
+            "world": "MAIN",
+            "all_frames": true
+        }
+    ]
+}

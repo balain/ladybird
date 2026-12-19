@@ -5,15 +5,15 @@
  */
 
 //! What the rule index reads of an entry's selector, from its components: which families of
-//! buckets it is in, whether it revalidates, the ids it tests for, and the key a compound reached
+//! buckets it is in, whether it revalidates, the ids and classes it tests for, and the key a compound reached
 //! by no name is bucketed by.
 
-use super::StyleAtomID;
 use super::component_matching::{CompoundTarget, EntrySelector, compound_target, mentions};
 use super::index::DispatchKey;
+use super::{HashSet, StyleAtomID};
 use crate::css::selector::{
-    Combinator, CompoundRef, PseudoClassType, PseudoElementType, PseudoElementValue, Selector, SelectorListView,
-    SimpleSelector,
+    Combinator, CompoundRef, NamespaceType, PseudoClassType, PseudoElementType, PseudoElementValue, Selector,
+    SelectorListView, SimpleSelector,
 };
 use crate::css::selector_arena::{Nesting, SheetNamespaces};
 use smallvec::SmallVec;
@@ -25,6 +25,7 @@ pub(super) struct EntryFacts {
     pub(super) scoped: bool,
     pub(super) revalidates: bool,
     pub(super) host: bool,
+    pub(super) host_only: bool,
     pub(super) slotted: bool,
     pub(super) part: bool,
 }
@@ -45,6 +46,11 @@ impl EntryFacts {
             // NB: Asking the host is the wider of the two answers where the subject may be the
             //     scoping root, which can be the host.
             host: scoped || names_the_host(&first),
+            // A direct :host in the subject requires the host. One on an ancestor or in an
+            // alternative like :is(:host, button) can still match elements inside the tree.
+            host_only: first.simple_selectors.iter().any(|simple| {
+                matches!(simple, SimpleSelector::PseudoClass(pseudo_class) if pseudo_class.pseudo_class == PseudoClassType::Host)
+            }),
             slotted: pseudo_element == Some(PseudoElementType::Slotted),
             part: pseudo_element == Some(PseudoElementType::Part),
         }
@@ -97,9 +103,9 @@ fn names_the_host(compound: &CompoundRef<'_>) -> bool {
 }
 
 /// Whether a selector can tell apart two elements that agree on the style sharing key: their tag,
-/// namespace, classes and states, the absence of an id a selector tests for, and parents that are
-/// the same element or themselves shared a style, all the way up. What it reads of the elements
-/// and their ancestors beyond that key, such as attributes, siblings and tree position, it has to
+/// namespace, relevant attributes, classes and states, the absence of an id a selector tests for, and
+/// parents that are the same element or themselves shared a style, all the way up. What it reads
+/// of the elements and their ancestors beyond that key, such as siblings and tree position, it has to
 /// be evaluated for.
 fn revalidates(selector: Selector<'_>) -> bool {
     let mut compound = Some(subject_compound(selector));
@@ -124,6 +130,22 @@ fn revalidates(selector: Selector<'_>) -> bool {
     false
 }
 
+/// Distinct IDs and class tokens often go untested. Keep revalidating selectors
+/// on the raw ID and class attributes so these elements can still share.
+pub(super) fn revalidated_attributes() -> [StyleAtomID; 2] {
+    let style = crate::render_state::process_style();
+    style
+        .revalidated_attributes
+        .get_or_init(|| {
+            [
+                style.atoms().intern(&b"id".map(u16::from)),
+                style.atoms().intern(&b"class".map(u16::from)),
+            ]
+        })
+        .each_ref()
+        .map(|name| name.atom())
+}
+
 fn simple_revalidates(simple: &SimpleSelector<'_>) -> bool {
     let any = |list: SelectorListView<'_>| list.iter().any(revalidates);
     match simple {
@@ -131,8 +153,23 @@ fn simple_revalidates(simple: &SimpleSelector<'_>) -> bool {
         | SimpleSelector::TagName(_)
         | SimpleSelector::Id(_)
         | SimpleSelector::Class(_) => false,
+        SimpleSelector::Attribute(attribute)
+            if matches!(
+                attribute.qualified_name.namespace_type,
+                NamespaceType::Default | NamespaceType::None
+            ) && attribute.qualified_name.name_is_ascii_lowercase
+                && !revalidated_attributes().contains(&attribute.qualified_name.name) =>
+        {
+            false
+        }
         SimpleSelector::PseudoClass(pseudo_class) => match pseudo_class.pseudo_class {
-            PseudoClassType::Root => false,
+            // The style sharing key already compares the element's language, directionality
+            // and heading level. SharingCache::find() also compares the custom states.
+            PseudoClassType::Root
+            | PseudoClassType::Lang
+            | PseudoClassType::Dir
+            | PseudoClassType::Heading
+            | PseudoClassType::State => false,
             PseudoClassType::Is | PseudoClassType::Where | PseudoClassType::Not => {
                 any(pseudo_class.argument_selector_list)
             }
@@ -143,19 +180,15 @@ fn simple_revalidates(simple: &SimpleSelector<'_>) -> bool {
     }
 }
 
-/// Collect the ids `selector`, which does not revalidate, tests for, in each form an element
-/// carries them.
-pub(super) fn collect_tested_ids(selector: Selector<'_>, ids: &mut Vec<StyleAtomID>) {
-    let atoms = super::process_atoms();
+/// Collect the ids and classes tested by a selector that does not revalidate, including the
+/// lowercase forms elements carry in quirks mode.
+pub(super) fn collect_tested_names(selector: Selector<'_>, names: &mut HashSet<DispatchKey>) {
     for current in subject_compound(selector).compounds() {
         for simple in current.simple_selectors.iter() {
             let simple = &simple;
             match simple {
-                SimpleSelector::Id(name) => {
-                    ids.push(name.name);
-                    if !name.is_ascii_lowercase {
-                        ids.push(atoms.ascii_lowercase(name.name));
-                    }
+                SimpleSelector::Id(_) | SimpleSelector::Class(_) => {
+                    names.extend(simple_dispatch_keys(simple).expect("ids and classes have dispatch keys"));
                 }
                 SimpleSelector::PseudoClass(pseudo_class)
                     if matches!(
@@ -164,12 +197,12 @@ pub(super) fn collect_tested_ids(selector: Selector<'_>, ids: &mut Vec<StyleAtom
                     ) =>
                 {
                     for selector in pseudo_class.argument_selector_list {
-                        collect_tested_ids(selector, ids);
+                        collect_tested_names(selector, names);
                     }
                 }
                 SimpleSelector::Nesting(Nesting::Rule(parent)) => {
                     for selector in *parent {
-                        collect_tested_ids(selector, ids);
+                        collect_tested_names(selector, names);
                     }
                 }
                 _ => {}
@@ -252,7 +285,7 @@ fn simple_dispatch_keys(simple: &SimpleSelector<'_>) -> Option<SmallVec<[Dispatc
         .filter(|_| {
             matches!(
                 attribute.qualified_name.namespace_type,
-                crate::css::selector::NamespaceType::Default | crate::css::selector::NamespaceType::None
+                NamespaceType::Default | NamespaceType::None
             )
         }),
         SimpleSelector::PseudoClass(pseudo_class) => match pseudo_class.pseudo_class {
@@ -313,7 +346,37 @@ pub(in crate::css::style) struct SelectorSummary {
     pub(super) relational_arrival_keys: Vec<DispatchKey>,
 }
 
+/// What the selectors of a document's engine ask, as its host last learned it (see [`SelectorSummary`]). Only the
+/// selectors the engine publishes add to what they ask. A sweep of the engine's atoms only takes names away, so what
+/// the host learned holds at least what they ask until it learns again.
+pub(crate) struct KnownSelectorAsks<'a> {
+    pub(crate) tested_attribute_names: &'a super::SelectorAttributeNames,
+    pub(crate) attribute_value_text_names: &'a super::SelectorAttributeNames,
+    pub(crate) test_local_link: bool,
+    pub(crate) test_validity: bool,
+    pub(crate) relational_arrival_keys: &'a super::RelationalArrivalKeys,
+}
+
 impl SelectorSummary {
+    /// Whether the selectors this sums up ask nothing but what `known` asks already, so that an engine that asks
+    /// `known` asks the same once it has noted them.
+    pub(super) fn asks_no_more_than(&self, known: &KnownSelectorAsks<'_>) -> bool {
+        (!self.tests_local_link || known.test_local_link)
+            && (!self.tests_validity || known.test_validity)
+            && self
+                .tested_attribute_names
+                .iter()
+                .all(|name| known.tested_attribute_names.contains(name))
+            && self
+                .attribute_value_text_names
+                .iter()
+                .all(|name| known.attribute_value_text_names.contains(name))
+            && self
+                .relational_arrival_keys
+                .iter()
+                .all(|key| known.relational_arrival_keys.keys.contains(key))
+    }
+
     /// The summary of the selectors of `list`, inside the `@scope` levels `scope`.
     pub(super) fn of(list: SelectorListView<'_>, scope: Option<&super::bridge::BoundScopeChain>) -> Self {
         let mut summary = Self::default();
@@ -379,13 +442,11 @@ impl SelectorSummary {
                 // `[*|x]` tests the name qualified by no namespace, `[ns|x]` the one qualified by the
                 // namespace the prefix names, and `[x]` the bare local name.
                 let qualifier = match attribute.qualified_name.namespace_type {
-                    crate::css::selector::NamespaceType::Any => Some(StyleAtomID::NONE),
-                    crate::css::selector::NamespaceType::Named => {
-                        match namespaces.namespace_of(attribute.qualified_name.namespace) {
-                            Some(namespace) => Some(namespace),
-                            None => return,
-                        }
-                    }
+                    NamespaceType::Any => Some(StyleAtomID::NONE),
+                    NamespaceType::Named => match namespaces.namespace_of(attribute.qualified_name.namespace) {
+                        Some(namespace) => Some(namespace),
+                        None => return,
+                    },
                     _ => None,
                 };
                 // NB: The selector's arena leases the qualified names too, which keeps them live
@@ -438,6 +499,8 @@ impl SelectorSummary {
                                     | super::input_types::StateFact::Invalid
                                     | super::input_types::StateFact::UserValid
                                     | super::input_types::StateFact::UserInvalid
+                                    | super::input_types::StateFact::InRange
+                                    | super::input_types::StateFact::OutOfRange
                             );
                             self.arrival_key(in_argument, DispatchKey::State(fact));
                         }

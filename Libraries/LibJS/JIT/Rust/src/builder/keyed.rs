@@ -39,6 +39,7 @@ use crate::ir::TypedArrayElement;
 use crate::ir::value;
 use crate::snapshot::Forwarding;
 use crate::snapshot::Intrinsic;
+use crate::snapshot::keyed_feedback_bits::DIRECT_INDEXED_GETTER;
 use crate::snapshot::keyed_feedback_bits::HOLEY;
 use crate::snapshot::keyed_feedback_bits::INT32_INDEX;
 use crate::snapshot::keyed_feedback_bits::KEY_KINDS_MASK;
@@ -48,13 +49,13 @@ use crate::snapshot::keyed_feedback_bits::OUT_OF_BOUNDS;
 use crate::snapshot::keyed_feedback_bits::PACKED;
 use crate::snapshot::keyed_feedback_bits::STRING_KEY;
 use crate::snapshot::keyed_feedback_bits::SYMBOL_KEY;
-use crate::snapshot::keyed_feedback_bits::TYPED_ARRAY_SHIFT;
+use crate::snapshot::keyed_feedback_bits::TYPED_ARRAY_MASK;
 use ak::ZoneVec;
 
 /// What a site is built for without keyed feedback: every key and every
 /// elements kind, like the interpreter handles them inline.
 const UNKNOWN_KEYED_FEEDBACK: u32 =
-    INT32_INDEX | PACKED | HOLEY | STRING_KEY | SYMBOL_KEY | OTHER_KEY | (0x1ff << TYPED_ARRAY_SHIFT);
+    INT32_INDEX | PACKED | HOLEY | STRING_KEY | SYMBOL_KEY | OTHER_KEY | TYPED_ARRAY_MASK;
 
 /// Where a keyed access continues for each kind of key: the block for
 /// int32 keys, with the index, and the block for other keys, with the key.
@@ -227,18 +228,30 @@ impl<'a> GraphBuilder<'a, '_> {
         };
         let bits = self.keyed_access_bits(instruction);
         let kinds = self.elements_kinds_seen(bits);
+        let host_objects = bits & DIRECT_INDEXED_GETTER != 0;
         let strings = bits & OTHER_KEY != 0 && self.runtime.layout.single_ascii_character_strings != 0;
-        let indexed = !kinds.is_empty() || strings;
+        let indexed = !kinds.is_empty() || strings || host_objects;
         let named = bits & (STRING_KEY | SYMBOL_KEY) != 0;
         // NB: Holes and indices past the end read undefined where the
         //     prototype chain is the realm's default one, without indexed
         //     properties. Sites that saw any are built to read them.
         let reads_missing_elements = bits & OUT_OF_BOUNDS != 0;
-        if reads_missing_elements {
+        if reads_missing_elements && !kinds.is_empty() {
             self.embed(self.runtime.array_prototype);
             self.embed(self.runtime.object_prototype);
         }
         let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
+        // NB: Indexed reads of ordinary packed and holey elements handle missing elements above
+        //     a plain prototype chain. Exit on an unexpected key, receiver or prototype chain so
+        //     that a possible getter on that path does not invalidate loads around every read.
+        if reads_missing_elements
+            && bits & KEY_KINDS_MASK == INT32_INDEX
+            && bits & OTHER_ELEMENTS == 0
+            && bits & (PACKED | HOLEY) != 0
+            && bits & TYPED_ARRAY_MASK == 0
+        {
+            self.exit_instead_of_slow_path(&mut slow_paths);
+        }
         let object = self.read(base)?;
         let key = self.read(property)?;
         let Some(paths) = self.split_key(&mut slow_paths, key, indexed, named) else {
@@ -252,7 +265,7 @@ impl<'a> GraphBuilder<'a, '_> {
                 &mut slow_paths,
                 object,
                 &conditions,
-                strings,
+                strings || host_objects,
                 |builder, slow_paths, case, object| {
                     let kind = kinds[case];
                     let address = builder.cell_address(object);
@@ -296,8 +309,22 @@ impl<'a> GraphBuilder<'a, '_> {
                     }
                 },
             );
-            // NB: The feedback counts the characters of strings as other keys.
+            let mut string_path = None;
+            if host_objects {
+                if strings {
+                    let (host, other) = self.branch_both_ways(BranchCondition::Object, &[object]);
+                    self.block = host;
+                    string_path = Some(other);
+                }
+                let element = self.emit(Op::ProbeDirectIndexedGetter, &[object, index], Some(Repr::Tagged));
+                let element = self.branch_if_empty(&mut slow_paths, element);
+                self.end_hot_path(&mut slow_paths, &[element]);
+            }
             if strings {
+                if let Some(block) = string_path {
+                    self.block = block;
+                }
+                // NB: The feedback counts the characters of strings as other keys.
                 let code_unit = self.string_code_unit(&mut slow_paths, object, index);
                 let character = self.ascii_character_string(&mut slow_paths, code_unit);
                 self.end_hot_path(&mut slow_paths, &[character]);
@@ -402,6 +429,7 @@ impl<'a> GraphBuilder<'a, '_> {
         if let Some((block, key)) = paths.named {
             self.block = block;
             let executable = self.function.index;
+            self.reserve_for_keyed_store(object, cache);
             let stored = self.emit(
                 Op::ProbeKeyedStore { executable, cache },
                 &[object, key, value],
@@ -562,6 +590,9 @@ impl<'a> GraphBuilder<'a, '_> {
     ) -> Result<Option<Flow>, CompileFailure> {
         if self.holds_virtual_arguments(lhs) || self.holds_virtual_arguments(rhs) {
             return Ok(None);
+        }
+        if self.try_build_element_presence(dst, lhs, rhs)? {
+            return Ok(Some(Flow::Continue));
         }
         let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
         let has = self.probe_has_property(false, rhs, lhs)?;

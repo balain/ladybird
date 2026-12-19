@@ -20,6 +20,15 @@
 
 namespace Web::Selection {
 
+// The callbacks through which the selection algorithms in Rust, see Rust/src/selection/core.rs and
+// Rust/src/selection/modifier.rs, tell the rest of the engine that the range of a selection changed or that the user
+// moved it, and read the height of the window, which DOM::Node registers with the other DOM hooks.
+struct RustSelectionHooks {
+    static void selection_range_changed(DOM::Node* document, DOM::AbstractRange* old_range, DOM::AbstractRange* new_range);
+    static void selection_moved_by_user(DOM::Node* document, bool reset_cursor_blink_cycle);
+    static i32 window_inner_height(DOM::Node* document);
+};
+
 // https://w3c.github.io/selection-api/#selection-interface
 // The state and the algorithms of a selection are in Rust, in Bindings/Rust/src/selection/selection.rs. The C++ code
 // holds selections as this, and reaches their state through the accessors below.
@@ -41,12 +50,8 @@ public:
     GC::Ptr<DOM::Node> focus_node() const;
     unsigned focus_offset() const;
     bool is_collapsed() const;
-    void add_range(GC::Ref<DOM::Range>);
     void remove_all_ranges();
     WebIDL::ExceptionOr<void> collapse(GC::Ptr<DOM::Node>, unsigned offset);
-    WebIDL::ExceptionOr<void> collapse_to_start();
-    WebIDL::ExceptionOr<void> collapse_to_end();
-    WebIDL::ExceptionOr<void> extend(GC::Ref<DOM::Node>, unsigned offset);
     WebIDL::ExceptionOr<void> set_base_and_extent(GC::Ref<DOM::Node> anchor_node, unsigned anchor_offset, GC::Ref<DOM::Node> focus_node, unsigned focus_offset);
     WebIDL::ExceptionOr<void> select_all_children(GC::Ref<DOM::Node>);
     bool contains_node(GC::Ref<DOM::Node>, bool allow_partial_containment) const;
@@ -66,21 +71,9 @@ public:
     // Non-standard: which visual line the focus renders on when it sits at a soft wrap boundary. Reset to
     // Downstream by every selection mutation; internal caret navigation assigns it after moving.
     TextAffinity focus_affinity() const;
-    void set_focus_affinity(TextAffinity);
-
-    // Non-standard: repeated vertical moves preserve the inline-axis coordinate chosen by the first move. A
-    // non-vertical move clears it so the next vertical sequence starts from the caret's new visual position.
-    Optional<CSSPixels> preferred_inline_coordinate() const;
-    void set_preferred_inline_coordinate(Optional<CSSPixels>);
 
     // Non-standard
     void scroll_focus_into_view();
-    void move_offset_to_next_character(bool collapse_selection);
-    void move_offset_to_previous_character(bool collapse_selection);
-    void move_offset_to_next_word(bool collapse_selection);
-    void move_offset_to_previous_word(bool collapse_selection);
-    void move_offset_to_next_line(bool collapse_selection);
-    void move_offset_to_previous_line(bool collapse_selection);
 };
 
 }

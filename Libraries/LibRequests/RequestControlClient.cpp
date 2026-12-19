@@ -26,10 +26,13 @@ void RequestControlClient::die()
         promise->reject(Error::from_string_literal("RequestServer process died"));
     for (auto& [id, promise] : m_pending_cache_access_profile_requests)
         promise->reject(Error::from_string_literal("RequestServer process died"));
+    for (auto& [id, promise] : m_pending_dns_server_detections)
+        promise->reject(Error::from_string_literal("RequestServer process died"));
 
     m_pending_cache_size_estimations.clear();
     m_pending_clear_cache_requests.clear();
     m_pending_cache_access_profile_requests.clear();
+    m_pending_dns_server_detections.clear();
 
     if (!m_pending_adopter_designations.is_empty()) {
         Core::deferred_invoke([pending_adopter_designations = move(m_pending_adopter_designations)] {
@@ -80,6 +83,75 @@ void RequestControlClient::retrieve_http_cookie(int client_id, u64 request_id, R
     async_retrieved_http_cookie(client_id, request_id, request_type, cookie_request_id, cookie);
 }
 
+RequestControlClient::DecideWebRequest RequestControlClient::decide_web_request(u64 web_request_id)
+{
+    return [weak_this = make_weak_ptr<RequestControlClient>(), web_request_id](WebRequestDecision decision) {
+        auto self = weak_this.strong_ref();
+        if (!self)
+            return;
+        if (decision.response_body_filter_id.has_value())
+            self->async_filter_response_body(web_request_id, *decision.response_body_filter_id);
+        auto replaces_headers = decision.headers.has_value();
+        auto headers = move(decision.headers).value_or({});
+        self->async_decided_web_request(web_request_id, decision.cancel, move(decision.redirect_url), move(decision.response_body), move(decision.response_content_type), replaces_headers, move(headers), decision.extension_request_id, move(decision.supplied_username), move(decision.supplied_password));
+    };
+}
+
+void RequestControlClient::web_request_will_start(int client_id, Optional<u64> page_id, u64 web_request_id, u64 web_request_chain_id, URL::URL url, ByteString method, ByteString resource_type, Optional<URL::URL> document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, Optional<Vector<ByteString>> request_body_form_data, Optional<ByteBuffer> request_body_bytes, u64 request_body_size, Optional<ByteString> request_body_error)
+{
+    auto decide = decide_web_request(web_request_id);
+    if (!on_web_request_will_start) {
+        decide({});
+        return;
+    }
+    on_web_request_will_start(client_id, page_id, web_request_id, web_request_chain_id, url, method, resource_type, document_url, document_namespace_id, document_local_id, move(request_body_form_data), move(request_body_bytes), request_body_size, move(request_body_error), move(decide));
+}
+
+void RequestControlClient::web_request_will_send_headers(int client_id, Optional<u64> page_id, u64 web_request_id, u64 extension_request_id, URL::URL url, ByteString method, ByteString resource_type, Optional<URL::URL> document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, Vector<HTTP::Header> request_headers)
+{
+    auto decide = decide_web_request(web_request_id);
+    if (!on_web_request_will_send_headers) {
+        decide({});
+        return;
+    }
+    on_web_request_will_send_headers(client_id, page_id, web_request_id, extension_request_id, url, method, resource_type, document_url, document_namespace_id, document_local_id, request_headers, move(decide));
+}
+
+void RequestControlClient::web_request_finished(int client_id, Optional<u64> page_id, u64 extension_request_id, URL::URL url, ByteString method, ByteString resource_type, Optional<URL::URL> document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, u32 status_code, ByteString status_line, ByteString ip, Vector<HTTP::Header> response_headers, Optional<NetworkError> network_error, bool was_stopped, u64 awaited_web_request_id, bool from_cache)
+{
+    if (on_web_request_finished)
+        on_web_request_finished(client_id, page_id, extension_request_id, url, method, resource_type, document_url, document_namespace_id, document_local_id, status_code, status_line, ip, response_headers, network_error, was_stopped, awaited_web_request_id, from_cache);
+}
+
+void RequestControlClient::web_request_headers_received(int client_id, Optional<u64> page_id, u64 web_request_id, u64 extension_request_id, URL::URL url, ByteString method, ByteString resource_type, Optional<URL::URL> document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, u32 status_code, ByteString status_line, ByteString ip, Vector<HTTP::Header> response_headers, bool from_cache, bool takes_supplied_credentials)
+{
+    auto decide = decide_web_request(web_request_id);
+    if (!on_web_request_headers_received) {
+        decide({});
+        return;
+    }
+    on_web_request_headers_received(client_id, page_id, web_request_id, extension_request_id, url, method, resource_type, document_url, document_namespace_id, document_local_id, status_code, status_line, ip, response_headers, from_cache, takes_supplied_credentials, move(decide));
+}
+
+// NB: The UI process only gets these for filters that it asked for, which have their handlers set up first.
+void RequestControlClient::response_body_filter_data(u64 filter_id, ByteBuffer data)
+{
+    if (on_response_body_filter_data)
+        on_response_body_filter_data(filter_id, move(data));
+}
+
+void RequestControlClient::response_body_filter_finished(u64 filter_id)
+{
+    if (on_response_body_filter_finished)
+        on_response_body_filter_finished(filter_id);
+}
+
+void RequestControlClient::response_body_filter_failed(u64 filter_id, u8 reason)
+{
+    if (on_response_body_filter_failed)
+        on_response_body_filter_failed(filter_id, reason);
+}
+
 void RequestControlClient::look_up_known_hsts_host(int client_id, u64 lookup_id, String host)
 {
     auto is_known = on_look_up_known_hsts_host ? on_look_up_known_hsts_host(client_id, host) : true;
@@ -99,9 +171,10 @@ void RequestControlClient::resolve_host_with_system_resolver(u64 resolution_id, 
         // A lookup that waited in the queue past the deadline has no one left to answer, so it isn't made, and
         // RequestServer gets a failure for it, which it drops.
         Optional<Vector<ByteString>> addresses;
+        Optional<ByteString> canonical_name;
         if (MonotonicTime::now() - queued_at < SYSTEM_LOOKUP_DEADLINE) {
             auto family = ipv6 ? Core::Socket::AddressFamily::IPv6Only : Core::Socket::AddressFamily::IPv4Only;
-            auto addresses_or_error = Core::Socket::resolve_host(host, Core::Socket::SocketType::Stream, family);
+            auto addresses_or_error = Core::Socket::look_up_host(host, Core::Socket::SocketType::Stream, family, &canonical_name);
             if (!addresses_or_error.is_error()) {
                 addresses = Vector<ByteString> {};
                 for (auto const& address : addresses_or_error.value())
@@ -109,9 +182,9 @@ void RequestControlClient::resolve_host_with_system_resolver(u64 resolution_id, 
             }
         }
 
-        event_loop->deferred_invoke([weak_this = move(weak_this), resolution_id, addresses = move(addresses)] mutable {
+        event_loop->deferred_invoke([weak_this = move(weak_this), resolution_id, addresses = move(addresses), canonical_name = move(canonical_name)] mutable {
             if (auto self = weak_this.strong_ref())
-                self->async_resolved_host_with_system_resolver(resolution_id, move(addresses));
+                self->async_resolved_host_with_system_resolver(resolution_id, move(addresses), move(canonical_name));
         });
     });
 }
@@ -226,6 +299,28 @@ void RequestControlClient::response_body_prefix_read(u64 read_id, Optional<ByteB
 {
     if (auto promise = m_pending_response_body_prefix_reads.take(read_id); promise.has_value())
         (*promise)->resolve({ move(prefix), timing_info });
+}
+
+NonnullRefPtr<Core::Promise<ByteString>> RequestControlClient::detect_dns_server(ByteString host, u16 port)
+{
+    auto promise = Core::Promise<ByteString>::construct();
+    if (!is_open()) {
+        promise->reject(Error::from_string_literal("RequestServer process died"));
+        return promise;
+    }
+
+    auto detection_id = m_next_dns_server_detection_id++;
+    m_pending_dns_server_detections.set(detection_id, promise);
+
+    async_detect_dns_server(detection_id, move(host), port);
+
+    return promise;
+}
+
+void RequestControlClient::detected_dns_server(u64 detection_id, ByteString server)
+{
+    if (auto promise = m_pending_dns_server_detections.take(detection_id); promise.has_value())
+        (*promise)->resolve(move(server));
 }
 
 }

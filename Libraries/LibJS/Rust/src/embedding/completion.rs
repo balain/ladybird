@@ -5,7 +5,7 @@
  */
 
 //! Logging every exception where it is thrown, which WebContent's --log-all-js-exceptions turns on through
-//! JS::set_log_all_js_exceptions().
+//! set_log_all_exceptions().
 //!
 //! The runtime logs when it throws an error of its own, when an exception leaves the bytecode it runs, and where it
 //! turns a value it did not throw into a throw completion, such as the rejection that resumes an async function or that
@@ -26,6 +26,7 @@ use crate::layout::cell::Gc;
 use crate::layout::host_class::{JSVM, JSValue};
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::runtime::common_property_names::NAMES;
 use crate::utf16::Utf16View;
 
 static LOG_ALL_EXCEPTIONS: AtomicBool = AtomicBool::new(false);
@@ -64,6 +65,26 @@ pub unsafe extern "C" fn js_completion_set_log_all_exceptions(enabled: bool, lin
     *EXCEPTION_LOG_LINE_WRITER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = line_writer;
+    LOG_ALL_EXCEPTIONS.store(enabled, Ordering::Relaxed);
+}
+
+/// Turns logging every exception where it is thrown on or off for the whole process, as
+/// js_completion_set_log_all_exceptions() does, with each line of the log going to `write_line`, or to the standard
+/// error without one.
+pub fn set_log_all_exceptions(enabled: bool, write_line: Option<fn(&[u8])>) {
+    unsafe extern "C" fn append(context: *mut c_void, bytes: *const u8, length: usize) -> bool {
+        // SAFETY: The context is the function that set_log_all_exceptions() was given.
+        let write_line = unsafe { core::mem::transmute::<*mut c_void, fn(&[u8])>(context) };
+        // SAFETY: The log hands over bytes that outlive the call.
+        write_line(unsafe { ak::slice_from_raw_parts(bytes, length) });
+        true
+    }
+    *EXCEPTION_LOG_LINE_WRITER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = write_line.map(|write_line| ExceptionLogLineWriter {
+        context: write_line as *mut c_void,
+        append,
+    });
     LOG_ALL_EXCEPTIONS.store(enabled, Ordering::Relaxed);
 }
 
@@ -109,13 +130,13 @@ fn log_exception(vm: &Vm, value: Value) {
 // shows as the object stores it. Throws while the message is read are logged too, but read no message with a getter,
 // so that a getter that throws its own object cannot recurse.
 fn message_of_thrown_object(vm: &Vm, object: Gc<Object>) -> Value {
-    let stored_message = || object.get_without_side_effects(vm, &vm.names.message);
+    let stored_message = || object.get_without_side_effects(vm, &NAMES.message);
     // The embedder can throw before entering JavaScript. A getter needs a running execution context.
     if vm.running_execution_context().is_none() || IS_READING_MESSAGE_OF_THROWN_OBJECT.get() {
         return stored_message();
     }
     IS_READING_MESSAGE_OF_THROWN_OBJECT.set(true);
-    let message = object.get(vm, &vm.names.message);
+    let message = object.get(vm, &NAMES.message);
     IS_READING_MESSAGE_OF_THROWN_OBJECT.set(false);
     message.unwrap_or_else(|_| stored_message())
 }

@@ -219,7 +219,7 @@ unsafe fn rethrow_in_interpreter(
         if super::helpers::unwind(context, store, exception, frame, pc) {
             return 1;
         }
-        store.pending_trap = Some(Trap::UncaughtException(exception));
+        store.roots.pending_trap = Some(Trap::UncaughtException(exception));
         0
     }
 }
@@ -426,6 +426,23 @@ pub unsafe fn redirect_fault(_context: *mut libc::c_void) -> bool {
     false
 }
 
+/// Whether the code at `address` runs in a frame with a compiled function's header, as compiled functions and the stubs
+/// do. Async-signal-safe.
+#[cfg(wasm_interpreter)]
+pub fn runs_in_compiled_frame(address: usize) -> bool {
+    if !CODE_RANGES.contains(address) {
+        return false;
+    }
+    // The entry trampoline keeps the frame record where native code does (see `stubs_aarch64.rs`).
+    #[cfg(target_arch = "aarch64")]
+    if let Some(stubs) = native::STUBS.get().and_then(Option::as_ref)
+        && (stubs.entry..stubs.entry_end).contains(&(address as u64))
+    {
+        return false;
+    }
+    true
+}
+
 /// Appends a line for code at `address` to the process's perf map.
 #[cfg(wasm_interpreter)]
 fn write_perf_map_entry(address: u64, size: usize, name: &str) {
@@ -463,7 +480,9 @@ pub struct CallShape {
 }
 
 /// Where compiled code passes one value: its type, its place, the slot of its home (or of its place among the
-/// results), the slots it takes, and for a register, its position among the registers of its class.
+/// results), the slots it takes, and for a register, its position among the registers of its class. For the runtime
+/// adapter (see `call_from_native()`), also whether the value is in the adapter's save area, the slot it is at there
+/// or in the memory it is in otherwise, and the bits of a slot that are the value's (see `slot_bits()`).
 #[derive(Clone, Copy)]
 struct ValueShape {
     ty: libwasm_jit::ir::Type,
@@ -471,6 +490,9 @@ struct ValueShape {
     home: usize,
     slots: usize,
     register: usize,
+    in_save_area: bool,
+    adapter_slot: usize,
+    slot_mask: u64,
 }
 
 impl CallShape {
@@ -488,12 +510,22 @@ impl CallShape {
                     if let convention::Place::Register(_) = place {
                         *counter += 1;
                     }
+                    let adapter_slot = match place {
+                        convention::Place::Register(_) if ty.uses_xmm() => {
+                            convention::GPR_ARGUMENTS.len() + 2 * register
+                        }
+                        convention::Place::Register(_) => register,
+                        convention::Place::Memory(slot) => slot as usize,
+                    };
                     ValueShape {
                         ty,
                         place,
                         home: convention::home_slot(types, index) as usize,
                         slots: ty.slots() as usize,
                         register,
+                        in_save_area: matches!(place, convention::Place::Register(_)),
+                        adapter_slot,
+                        slot_mask: slot_bits(ty, u64::MAX),
                     }
                 })
                 .collect()
@@ -579,7 +611,6 @@ unsafe fn call_compiled(context: *mut ExecutionContext) -> u64 {
 /// header, `arguments[1]` the adapter's save area, and `arguments[2]` the adapter's frame, above which the home
 /// slots of the arguments are. Returns 0 with the results in place, or a trap code, with the trap in the store.
 unsafe fn call_from_native(context: *mut ExecutionContext) -> u64 {
-    use libwasm_jit::convention::Place;
     unsafe {
         let [header, save_area, frame, ..] = (*context).arguments;
         let function = &*(header as *const FunctionInstance);
@@ -587,12 +618,9 @@ unsafe fn call_from_native(context: *mut ExecutionContext) -> u64 {
         let save_area = save_area as *mut u64;
         let frame = frame as *mut u64;
         // Where a value is in the adapter's save area, or in the home slots above its frame.
-        let location = |value: &ValueShape| match value.place {
-            Place::Register(_) if value.ty.uses_xmm() => {
-                save_area.add(libwasm_jit::convention::GPR_ARGUMENTS.len() + 2 * value.register)
-            }
-            Place::Register(_) => save_area.add(value.register),
-            Place::Memory(slot) => frame.add(slot as usize),
+        let location = |value: &ValueShape| {
+            let base = if value.in_save_area { save_area } else { frame };
+            base.add(value.adapter_slot)
         };
         let store = store_of(context);
         let address = FunctionAddress::from_ptr(function);
@@ -618,6 +646,11 @@ unsafe fn call_from_native(context: *mut ExecutionContext) -> u64 {
         for param in &shape.params {
             let source = location(param);
             let start = parameter_slots - param.home - param.slots;
+            // OPTIMIZATION: Only a vector has more than one slot, and one slot needs no loop.
+            if param.slots == 1 {
+                arguments[start] = *source & param.slot_mask;
+                continue;
+            }
             for slot in 0..param.slots {
                 arguments[start + slot] = slot_bits(param.ty, *source.add(slot));
             }
@@ -645,7 +678,7 @@ unsafe fn call_from_native(context: *mut ExecutionContext) -> u64 {
             }
             Err(trap) => {
                 let code = trap.code();
-                store.pending_trap = Some(trap);
+                store.roots.pending_trap = Some(trap);
                 return u64::from(code);
             }
         }
@@ -655,14 +688,13 @@ unsafe fn call_from_native(context: *mut ExecutionContext) -> u64 {
             std::ptr::null_mut()
         };
         for result in &shape.results {
-            let destination = match result.place {
-                Place::Register(_) if result.ty.uses_xmm() => {
-                    save_area.add(libwasm_jit::convention::GPR_ARGUMENTS.len() + 2 * result.register)
-                }
-                Place::Register(_) => save_area.add(result.register),
-                Place::Memory(slot) => area.add(slot as usize),
-            };
+            let base = if result.in_save_area { save_area } else { area };
+            let destination = base.add(result.adapter_slot);
             let start = result_slots - result.home - result.slots;
+            if result.slots == 1 {
+                *destination = results[start] & result.slot_mask;
+                continue;
+            }
             for slot in 0..result.slots {
                 *destination.add(slot) = slot_bits(result.ty, results[start + slot]);
             }
@@ -688,6 +720,8 @@ mod native {
     pub struct Stubs {
         pub trap_exit: u64,
         pub entry: u64,
+        #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+        pub entry_end: u64,
         /// Where the entry trampoline's call of compiled code returns to.
         pub entry_return: u64,
         pub adapter: u64,
@@ -772,6 +806,7 @@ mod native {
         Some(Stubs {
             trap_exit,
             entry,
+            entry_end: entry + trampoline.len() as u64,
             entry_return: entry + return_offset as u64,
             adapter,
             runtime,
@@ -998,7 +1033,7 @@ mod native {
 
         #[test]
         fn traps_inside_one_entry_free_their_large_images() {
-            use crate::runtime::{ExternValue, FunctionAddress, Store, Value};
+            use crate::runtime::{ExternValue, FunctionAddress, MarkedValues, Store, Value};
             use std::cell::Cell;
             use std::rc::Rc;
             if !crate::runtime::jit::enabled() {
@@ -1022,7 +1057,7 @@ mod native {
                     for _ in 0..1_000_000 {
                         assert!(store.invoke(wide, &arguments).is_err());
                     }
-                    Ok(Vec::new())
+                    Ok(MarkedValues::default())
                 }),
             );
             let instance = store
@@ -1047,7 +1082,7 @@ mod native {
 
         #[test]
         fn tail_calls_across_tiers_keep_the_stack_bounded() {
-            use crate::runtime::{ExternValue, Store, Value};
+            use crate::runtime::{ExternValue, MarkedValues, Store, Value};
             if !crate::runtime::jit::enabled() {
                 return;
             }
@@ -1067,13 +1102,16 @@ mod native {
                 super::CompileState::Compiled
             );
             unsafe { odd.get_mut() }.header.tier_up_budget = u32::MAX;
-            assert_eq!(store.invoke(even, &[Value::I64(1_000_000)]), Ok(vec![Value::I64(44)]));
+            assert_eq!(
+                store.invoke(even, &[Value::I64(1_000_000)]),
+                Ok(MarkedValues::without_references(&[Value::I64(44)]))
+            );
             assert_ne!(unsafe { odd.get() }.header.kind, crate::abi::FUNCTION_KIND_COMPILED);
         }
 
         #[test]
         fn tail_calls_from_compiled_code_pass_more_arguments_to_the_interpreter() {
-            use crate::runtime::{ExternValue, Store, Value};
+            use crate::runtime::{ExternValue, MarkedValues, Store, Value};
             if !crate::runtime::jit::enabled() {
                 return;
             }
@@ -1091,12 +1129,15 @@ mod native {
                 super::CompileState::Compiled
             );
             unsafe { many.get_mut() }.header.tier_up_budget = u32::MAX;
-            assert_eq!(store.invoke(few, &[Value::I64(5)]), Ok(vec![Value::I64(5039)]));
+            assert_eq!(
+                store.invoke(few, &[Value::I64(5)]),
+                Ok(MarkedValues::without_references(&[Value::I64(5039)]))
+            );
         }
 
         #[test]
         fn frames_continued_compiled_at_a_loop_tail_call_the_interpreter() {
-            use crate::runtime::{ExternValue, FunctionKind, Store, Value};
+            use crate::runtime::{ExternValue, FunctionKind, MarkedValues, Store, Value};
             if !crate::runtime::jit::enabled() {
                 return;
             }
@@ -1119,12 +1160,15 @@ mod native {
             let key = jit.key(module, *index, Some(body.code.start));
             assert_eq!(jit.compile(key, super::Compile::Now), super::CompileState::Compiled);
             unsafe { loops.get_mut() }.header.tier_up_budget = crate::abi::TIER_UP_CALL_COST;
-            assert_eq!(store.invoke(loops, &[Value::I64(3)]), Ok(vec![Value::I64(6039)]));
+            assert_eq!(
+                store.invoke(loops, &[Value::I64(3)]),
+                Ok(MarkedValues::without_references(&[Value::I64(6039)]))
+            );
         }
 
         #[test]
         fn interpreted_handlers_catch_exceptions_of_compiled_callees_that_called_the_host() {
-            use crate::runtime::{ExternValue, Store, Value};
+            use crate::runtime::{ExternValue, MarkedValues, Store, Value};
             use std::rc::Rc;
             if !crate::runtime::jit::enabled() {
                 return;
@@ -1137,7 +1181,7 @@ mod native {
                     params: Vec::new(),
                     results: Vec::new(),
                 },
-                Rc::new(|_: &mut Store, _: &[Value]| Ok(Vec::new())),
+                Rc::new(|_: &mut Store, _: &[Value]| Ok(MarkedValues::default())),
             );
             let instance = store
                 .instantiate(module, &[ExternValue::Function(host)])
@@ -1154,7 +1198,10 @@ mod native {
                 super::CompileState::Compiled
             );
             unsafe { catches.get_mut() }.header.tier_up_budget = u32::MAX;
-            assert_eq!(store.invoke(catches, &[]), Ok(vec![Value::I32(42)]));
+            assert_eq!(
+                store.invoke(catches, &[]),
+                Ok(MarkedValues::without_references(&[Value::I32(42)]))
+            );
         }
 
         #[test]

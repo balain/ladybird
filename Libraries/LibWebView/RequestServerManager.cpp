@@ -17,6 +17,7 @@
 #include <LibHTTP/Cache/Utilities.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BrowsingSession.h>
+#include <LibWebView/ExtensionWebRequests.h>
 #include <LibWebView/HSTSStore.h>
 #include <LibWebView/HelperProcess.h>
 #include <LibWebView/RequestServerManager.h>
@@ -50,10 +51,22 @@ RequestServerInstance::RequestServerInstance(NonnullRefPtr<BrowsingSession> sess
 
 RequestServerInstance::~RequestServerInstance() = default;
 
+bool RequestServerInstance::navigation_client_matches(int client_id, Optional<u64> performance_owner, Optional<NavigationFrame> frame) const
+{
+    auto client = m_navigation_clients.get(client_id);
+    return client.has_value() && client->performance_owner == performance_owner && client->frame == frame;
+}
+
 bool RequestServerInstance::navigation_client_may_use_cookies_under(int client_id, Utf16String const& top_level_site) const
 {
     auto client = m_navigation_clients.get(client_id);
     return client.has_value() && client->top_level_site == top_level_site;
+}
+
+Optional<NavigationFrame> RequestServerInstance::navigation_client_frame(int client_id) const
+{
+    auto client = m_navigation_clients.get(client_id);
+    return client.has_value() ? client->frame : Optional<NavigationFrame> {};
 }
 
 Optional<u64> RequestServerInstance::navigation_client_performance_owner(int client_id) const
@@ -182,7 +195,9 @@ ErrorOr<void> RequestServerManager::launch_process(RequestServerInstance& instan
         control_client->async_trust_certificate(exception.host, exception.port, exception.fingerprint, exception.errors, exception.error_details);
 
     instance.m_control_client = move(control_client);
-    instance.m_ui_client = nullptr;
+    // NB: The client that is replaced may not have heard yet that its process went away.
+    if (auto old_ui_client = move(instance.m_ui_client))
+        old_ui_client->fail_host_lookups();
 
     auto connection = TRY(connect_new_client(instance, instance.session(), RequestServer::SiteBinding::Unrestricted));
     auto transport = TRY(connection.handle.create_transport());
@@ -216,7 +231,7 @@ ErrorOr<RequestServerClientConnection> RequestServerManager::connect_new_client(
     return Error::from_string_literal("RequestServer keeps handing out client IDs that are in use");
 }
 
-ErrorOr<RequestServerClientConnection> RequestServerManager::connect_navigation_client(BrowsingSession& session, Optional<NavigationRequestSites> const& sites, Optional<u64> performance_owner)
+ErrorOr<RequestServerClientConnection> RequestServerManager::connect_navigation_client(BrowsingSession& session, Optional<NavigationRequestSites> const& sites, Optional<u64> performance_owner, Optional<NavigationFrame> frame)
 {
     auto instance = sites.has_value() ? TRY(instance_for_site(session, sites->top_level_site)) : TRY(browser_instance(session));
     auto connection = TRY(connect_new_client(*instance, session, RequestServer::SiteBinding::Bound));
@@ -224,7 +239,7 @@ ErrorOr<RequestServerClientConnection> RequestServerManager::connect_navigation_
     //     its navigation clients get every grant.
     if (sites.has_value() && !send_sync_to_helper<Messages::RequestServerControl::BindClientToSite>(instance->control_client(), connection.client_id, sites->top_level_site, sites->frame_site, true, true))
         return Error::from_string_literal("Failed to bind a navigation client to its sites");
-    instance->m_navigation_clients.set(connection.client_id, { sites.map([](auto const& sites) { return sites.top_level_site; }), performance_owner });
+    instance->m_navigation_clients.set(connection.client_id, { sites.map([](auto const& sites) { return sites.top_level_site; }), performance_owner, frame });
     return connection;
 }
 
@@ -382,6 +397,14 @@ void RequestServerManager::disk_cache_settings_changed()
     evict_least_recently_used_cache_entries_if_needed();
 }
 
+void RequestServerManager::web_request_interception_changed()
+{
+    for (auto& instance : m_instances) {
+        auto events = ExtensionWebRequests::observed_events(instance->session().is_private());
+        instance->control_client().async_set_web_request_interception(events.before_request, events.before_send_headers, events.headers_received, events.finished, events.request_body_url_patterns);
+    }
+}
+
 void RequestServerManager::dns_settings_changed()
 {
     for (auto& instance : m_instances)
@@ -406,10 +429,24 @@ ByteBuffer RequestServerManager::load_or_create_site_cache_key() const
 {
     auto path = LexicalPath::join(Application::request_server_options().cache_path, "RequestServer"sv, "SiteCacheKey"sv);
 
-    if (auto file = Core::File::open(path.string(), Core::File::OpenMode::Read); !file.is_error()) {
-        if (auto key = file.value()->read_until_eof(); !key.is_error() && key.value().size() == site_cache_key_size)
-            return key.release_value();
-    }
+    // NB: Only a regular file of the key's size is read, so a link or a special file such as a FIFO is never followed or
+    //     waited on.
+    auto read_key = [&]() -> ErrorOr<ByteBuffer> {
+        auto mode = Core::File::OpenMode::Read | Core::File::OpenMode::NoFollow;
+#if !defined(AK_OS_WINDOWS)
+        // NB: Opening a FIFO for reading waits for a writer unless the open is non-blocking.
+        mode |= Core::File::OpenMode::Nonblocking;
+#endif
+        auto file = TRY(Core::File::open(path.string(), mode));
+        auto stat = TRY(file->stat());
+        if (!S_ISREG(stat.st_mode) || static_cast<u64>(stat.st_size) != site_cache_key_size)
+            return Error::from_errno(EINVAL);
+        auto key = TRY(ByteBuffer::create_uninitialized(site_cache_key_size));
+        TRY(file->read_until_filled(key.bytes()));
+        return key;
+    };
+    if (auto key = read_key(); !key.is_error())
+        return key.release_value();
 
     // Nothing can find the caches of sites that were named with another key.
     (void)FileSystem::remove(sites_directory(), FileSystem::RecursionMode::Allowed);
@@ -419,7 +456,9 @@ ByteBuffer RequestServerManager::load_or_create_site_cache_key() const
 
     auto store_key = [&]() -> ErrorOr<void> {
         TRY(Core::Directory::create(path.parent(), Core::Directory::CreateDirectories::Yes));
-        auto file = TRY(Core::File::open(path.string(), Core::File::OpenMode::Write, 0600));
+        // NB: The old key file is unlinked and a new one created, so that a link left in its place is never written through.
+        (void)FileSystem::remove(path.string(), FileSystem::RecursionMode::Disallowed);
+        auto file = TRY(Core::File::open(path.string(), Core::File::OpenMode::Write | Core::File::OpenMode::MustBeNew, 0600));
         return file->write_until_depleted(key.bytes());
     };
     if (auto result = store_key(); result.is_error())
@@ -448,28 +487,55 @@ Vector<ByteString> RequestServerManager::dormant_site_cache_paths()
     return paths;
 }
 
-static void for_each_file_under(ByteString const& directory, Function<void(ByteString const&, struct stat const&)> const& callback)
+// NB: A RequestServer can plant links in its cache directory, so they are neither followed nor counted.
+static void for_each_file_under(ByteString const& directory, Function<void(struct stat const&)> const& callback)
 {
+#ifdef AK_OS_WINDOWS
+    // FIXME: Walk with directory handles, so that an entry swapped for a reparse point mid-walk is not followed.
+    if (FileSystem::is_link(directory))
+        return;
     Core::DirIterator iterator(directory, Core::DirIterator::SkipParentAndBaseDir);
     while (iterator.has_next()) {
         auto path = iterator.next_full_path();
+        if (FileSystem::is_link(path))
+            continue;
         auto stat = Core::File::stat(path);
         if (stat.is_error())
             continue;
         if (S_ISDIR(stat.value().st_mode))
             for_each_file_under(path, callback);
-        else
-            callback(path, stat.value());
+        else if (S_ISREG(stat.value().st_mode))
+            callback(stat.value());
     }
+#else
+    // NB: The totals are kept and used again without another walk, so one entry that cannot be read must not cut them
+    //     short.
+    FileSystem::EntryCallback visit = [&](int, StringView, struct stat const& stat) -> ErrorOr<void> {
+        if (S_ISREG(stat.st_mode))
+            callback(stat);
+        return {};
+    };
+    (void)FileSystem::for_each_entry_without_following_links(directory, visit, FileSystem::UnreadableEntries::Skip);
+#endif
 }
 
 static UnixDateTime last_use_of_site_cache(ByteString const& path)
 {
     UnixDateTime last_use;
-    for_each_file_under(path, [&](auto const&, struct stat const& stat) {
+    for_each_file_under(path, [&](struct stat const& stat) {
         last_use = max(last_use, UnixDateTime::from_seconds_since_epoch(stat.st_mtime));
     });
     return last_use;
+}
+
+RequestServerManager::DormantSiteCache RequestServerManager::measure_site_cache(ByteString const& path)
+{
+    DormantSiteCache cache;
+    for_each_file_under(path, [&](struct stat const& stat) {
+        cache.last_use = max(cache.last_use, UnixDateTime::from_seconds_since_epoch(stat.st_mtime));
+        cache.size += stat.st_size;
+    });
+    return cache;
 }
 
 NonnullRefPtr<Core::Promise<Requests::CacheSizes>> RequestServerManager::estimate_cache_size_accessed_since(UnixDateTime since)
@@ -482,7 +548,7 @@ NonnullRefPtr<Core::Promise<Requests::CacheSizes>> RequestServerManager::estimat
     auto estimation = adopt_ref(*new Estimation);
 
     for (auto const& path : dormant_site_cache_paths()) {
-        for_each_file_under(path, [&](auto const&, struct stat const& stat) {
+        for_each_file_under(path, [&](struct stat const& stat) {
             estimation->sizes.total += stat.st_size;
             if (UnixDateTime::from_seconds_since_epoch(stat.st_mtime) >= since)
                 estimation->sizes.since_requested_time += stat.st_size;
@@ -537,18 +603,36 @@ NonnullRefPtr<Core::Promise<Empty>> RequestServerManager::clear_cache(UnixDateTi
     return clearing->promise;
 }
 
+void RequestServerManager::clear_cache_of_site(Utf16String const& site)
+{
+    // FIXME: Without site RequestServers, the responses of all sites share one cache, which cannot tell them apart.
+    if (!uses_site_request_servers())
+        return;
+
+    auto path = cache_path_for_site(site);
+    if (!is_live_cache_path(path)) {
+        auto result = FileSystem::remove(path, FileSystem::RecursionMode::Allowed);
+        if (!m_dormant_site_caches.has_value())
+            return;
+        // NB: What could not be removed still counts against the size limit.
+        if (result.is_error() && FileSystem::exists(path))
+            m_dormant_site_caches->set(path, measure_site_cache(path));
+        else
+            m_dormant_site_caches->remove(path);
+        return;
+    }
+    for (auto& instance : m_instances) {
+        if (instance->cache_path() == path)
+            (void)instance->control_client().clear_cache(UnixDateTime::earliest());
+    }
+}
+
 HashMap<ByteString, RequestServerManager::DormantSiteCache>& RequestServerManager::dormant_site_caches()
 {
     if (!m_dormant_site_caches.has_value()) {
         HashMap<ByteString, DormantSiteCache> caches;
-        for (auto const& path : dormant_site_cache_paths()) {
-            DormantSiteCache cache;
-            for_each_file_under(path, [&](auto const&, struct stat const& stat) {
-                cache.last_use = max(cache.last_use, UnixDateTime::from_seconds_since_epoch(stat.st_mtime));
-                cache.size += stat.st_size;
-            });
-            caches.set(path, cache);
-        }
+        for (auto const& path : dormant_site_cache_paths())
+            caches.set(path, measure_site_cache(path));
         m_dormant_site_caches = move(caches);
     }
     return *m_dormant_site_caches;

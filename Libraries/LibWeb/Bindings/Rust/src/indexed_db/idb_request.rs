@@ -18,16 +18,17 @@ use core::ptr::NonNull;
 use ak::Utf16String;
 use libjs_rust::api::{EmbedderCell, Gc, GcRefCell, GcWeak, Realm, Trace, Value, Vm};
 
-use crate::bindings::conversions::{CppInterface, ToJs};
+use crate::bindings::conversions::ToJs;
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{Inherits, Ref, Wrappable, Wrapped, allocate};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
-use crate::indexed_db::cpp::DomException;
+use crate::bindings::world::{self, BrandedCallContext, StoredValue};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::indexed_db::idb_cursor::AnyIDBCursor;
 use crate::indexed_db::idb_index::IDBIndex;
 use crate::indexed_db::idb_object_store::IDBObjectStore;
 use crate::indexed_db::idb_open_db_request::IDBOpenDBRequest;
 use crate::indexed_db::idb_transaction::IDBTransaction;
+use crate::webidl::dom_exception::AnyDOMException;
 
 /// The enumeration IDBRequestReadyState of IndexedDB/IDBRequest.idl.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,8 +69,8 @@ pub(crate) struct IDBRequest {
     done: Cell<bool>,
 
     // A request has a result and an error
-    result: Cell<Value>,
-    error: GcRefCell<Option<DomException>>,
+    result: Cell<StoredValue>,
+    error: GcRefCell<Option<AnyDOMException>>,
 
     // A request has a source object.
     source: Cell<IDBRequestSource>,
@@ -107,7 +108,7 @@ impl IDBRequest {
             event_target: CppEventTarget::new(),
             processed: Cell::new(false),
             done: Cell::new(false),
-            result: Cell::new(Value::UNDEFINED),
+            result: Cell::new(StoredValue::UNDEFINED),
             error: GcRefCell::new(None),
             source: Cell::new(source),
             realm,
@@ -156,10 +157,10 @@ impl IDBRequest {
     }
 
     pub(crate) fn set_result(&self, result: Value) {
-        self.result.set(result);
+        self.result.set(result.into());
     }
 
-    pub(crate) fn set_error(&self, vm: &Vm, error: Option<DomException>) {
+    pub(crate) fn set_error(&self, vm: &Vm, error: Option<AnyDOMException>) {
         *self.error.borrow_mut(vm) = error;
     }
 
@@ -184,12 +185,12 @@ impl IDBRequest {
     }
 
     /// The error, without the done flag check of the getter.
-    pub(crate) fn error_object(&self) -> Option<DomException> {
+    pub(crate) fn error_object(&self) -> Option<AnyDOMException> {
         self.error.borrow().clone()
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbrequest-result
-    pub(crate) fn result(&self, _: &mut CallContext) -> WebIdlResult<Value> {
+    pub(crate) fn result<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Value<'w>> {
         // 1. If this's done flag is false, then throw an "InvalidStateError" DOMException.
         if !self.done() {
             return Err(Exception::Dom(
@@ -200,14 +201,17 @@ impl IDBRequest {
 
         // 2. Return this's result, or undefined if the request resulted in an error.
         if self.has_error() {
-            return Ok(Value::UNDEFINED);
+            return Ok(world::Value::UNDEFINED);
         }
 
-        Ok(self.result.get())
+        // NB: The result of an open request is the wrapper of the connection in the realm of the database, which script
+        //     of another world sees through its own wrapper. Any other result is of the realm of the call that made the
+        //     request.
+        Ok(self.result.get().load(cx))
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbrequest-error
-    pub(crate) fn error(&self, cx: &mut CallContext) -> WebIdlResult<Option<CppInterface>> {
+    pub(crate) fn error(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<AnyDOMException>> {
         // 1. If this's done flag is false, then throw an "InvalidStateError" DOMException.
         if !self.done.get() {
             return Err(Exception::Dom(
@@ -217,10 +221,13 @@ impl IDBRequest {
         }
 
         // 2. Return this's error, or null if no error occurred.
-        Ok(self.error_object().map(|error| error.wrapper(cx)))
+        Ok(self.error_object())
     }
 
-    pub(crate) fn source(&self, _: &mut CallContext) -> WebIdlResult<Option<IDBObjectStoreOrIDBIndexOrIDBCursor>> {
+    pub(crate) fn source(
+        &self,
+        _: &BrandedCallContext<'_>,
+    ) -> WebIdlResult<Option<IDBObjectStoreOrIDBIndexOrIDBCursor>> {
         Ok(match self.source.get() {
             IDBRequestSource::Empty => None,
             IDBRequestSource::ObjectStore(object_store) => {
@@ -231,11 +238,11 @@ impl IDBRequest {
         })
     }
 
-    pub(crate) fn transaction(&self, _: &mut CallContext) -> WebIdlResult<Option<Ref<IDBTransaction>>> {
+    pub(crate) fn transaction(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<IDBTransaction>>> {
         Ok(self.transaction.get())
     }
 
-    pub(crate) fn ready_state(&self, _: &mut CallContext) -> WebIdlResult<IDBRequestReadyState> {
+    pub(crate) fn ready_state(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<IDBRequestReadyState> {
         // The readyState getter steps are to return "pending" if this's done flag is false, and "done" otherwise.
         Ok(if self.done() {
             IDBRequestReadyState::Done
@@ -266,7 +273,7 @@ impl Deref for AnyIDBRequest {
 }
 
 impl ToJs for AnyIDBRequest {
-    fn to_js(self, cx: &CallContext) -> libjs_rust::api::ThrowCompletionOr<Value> {
+    fn to_js(self, cx: &BrandedCallContext<'_>) -> libjs_rust::api::ThrowCompletionOr<Value> {
         match self {
             Self::IDBRequest(request) => request.to_js(cx),
             Self::IDBOpenDBRequest(request) => request.to_js(cx),

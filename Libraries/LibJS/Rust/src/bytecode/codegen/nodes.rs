@@ -8,25 +8,17 @@
 //! what a generating function needs of it right then: nothing here builds a view of a whole node, and the small structs
 //! are the fields of one tag, which are gone again once inlined.
 
-use crate::ast::AssignmentOp;
-use crate::ast::BinaryOp;
-use crate::ast::ClassMethodKind;
-use crate::ast::DeclarationKind;
-use crate::ast::LocalType;
-use crate::ast::LogicalOp;
 use crate::ast::Name;
 use crate::ast::SyntaxTree;
-use crate::ast::UnaryOp;
-use crate::ast::UpdateOp;
 use crate::parser::literals;
 pub(super) use crate::parser::literals::EscapeMode;
 pub(super) use crate::parser::literals::StringLiteralText;
 use crate::parser::literals::has_escape_sequence;
 use crate::utf16::Utf16View;
 use ak::Utf16String;
+use libjs_abi::ClassElementKind;
 use libjs_parser::columns::NONE;
 use libjs_parser::columns::tag;
-use libjs_parser::token::T;
 
 /// A node of the tree. Zero stands for no node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,20 +57,32 @@ impl<'t> NodeList<'t> {
     }
 }
 
-/// An identifier with what scope analysis found out about it.
 #[derive(Clone, Copy)]
-pub(super) struct Identifier {
-    pub(super) name: Name,
-    pub(super) local_type: Option<LocalType>,
-    pub(super) local_index: u32,
-    pub(super) is_global: bool,
-    pub(super) declaration_kind: Option<DeclarationKind>,
+pub(super) enum Property {
+    Member(Name),
+    Index,
+    SuperMember(Name),
+    SuperIndex,
+    PrivateMember(Name),
 }
 
-impl Identifier {
+impl Property {
     #[inline(always)]
-    pub(super) fn is_local(&self) -> bool {
-        self.local_type.is_some()
+    pub(super) fn of_row(row_tag: u8, b: u32) -> Option<Self> {
+        match row_tag {
+            tag::MEMBER | tag::OPT_MEMBER | tag::OPT_MEMBER_CALLEE | tag::MEMBER_CALLEE..=tag::MEMBER_DELETE => {
+                Some(Self::Member(Name(b)))
+            }
+            tag::INDEX | tag::OPT_INDEX | tag::OPT_INDEX_CALLEE | tag::INDEX_CALLEE..=tag::INDEX_DELETE => {
+                Some(Self::Index)
+            }
+            tag::SUPER_MEMBER | tag::SUPER_MEMBER_CALLEE..=tag::SUPER_MEMBER_DELETE => Some(Self::SuperMember(Name(b))),
+            tag::SUPER_INDEX | tag::SUPER_INDEX_CALLEE..=tag::SUPER_INDEX_DELETE => Some(Self::SuperIndex),
+            tag::PRIVATE_MEMBER
+            | tag::OPT_PRIVATE_MEMBER
+            | tag::PRIVATE_MEMBER_CALLEE..=tag::PRIVATE_MEMBER_READ_TARGET => Some(Self::PrivateMember(Name(b))),
+            _ => None,
+        }
     }
 }
 
@@ -111,31 +115,31 @@ impl ClassData<'_> {
 /// The key of a class element.
 #[derive(Clone, Copy)]
 pub(super) enum ClassElementKey {
-    /// A name that stands for itself as a string.
-    Name(Name),
-    /// Anything else: a literal, a private name or a computed key.
-    Expression(NodeId),
+    Fixed(NodeId),
+    Private(Name),
+    Computed(NodeId),
+}
+
+impl ClassElementKey {
+    /// Computed keys get their names when the class is evaluated.
+    pub(super) fn identifier(self, tree: &SyntaxTree<'_>) -> Option<Utf16String> {
+        match self {
+            Self::Private(name) => Some(tree.private_name_text(name)),
+            Self::Fixed(key) => Some(tree.fixed_key_text(key.0).into_string()),
+            Self::Computed(_) => None,
+        }
+    }
 }
 
 /// A class element, with `static` taken off.
 #[derive(Clone, Copy)]
-pub(super) enum ClassElementData {
-    Method {
-        key: ClassElementKey,
-        function: NodeId,
-        kind: ClassMethodKind,
-        is_static: bool,
-    },
-    Field {
-        key: ClassElementKey,
-        initializer: Option<NodeId>,
-        /// The field itself, which the function that evaluates `initializer` goes by.
-        field: NodeId,
-        is_static: bool,
-    },
-    StaticInitializer {
-        block: NodeId,
-    },
+pub(super) struct ClassElementData {
+    pub(super) kind: ClassElementKind,
+    pub(super) is_static: bool,
+    pub(super) key: Option<ClassElementKey>,
+    /// The node whose `b` is the row of the function of the element.
+    pub(super) function: Option<NodeId>,
+    pub(super) initializer: Option<NodeId>,
 }
 
 #[derive(Clone, Copy)]
@@ -210,7 +214,7 @@ impl SyntaxTree<'_> {
     /// The value of the numeric literal between two offsets of the source.
     #[inline(always)]
     pub(super) fn number_at(&self, start: u32, end: u32) -> f64 {
-        let text = self.source_range_units(start, end);
+        let text = self.source_units(start, end);
         // OPTIMIZATION: Nearly all numbers in code are short decimal integers, which an f64 holds exactly.
         if let Utf16View::Ascii(digits) | Utf16View::Latin1(digits) = text
             && digits.len() <= 15
@@ -225,34 +229,11 @@ impl SyntaxTree<'_> {
         literals::parse_numeric_value(text)
     }
 
-    /// The text between two offsets of the source.
-    #[inline(always)]
-    pub(super) fn source_range_units(&self, start: u32, end: u32) -> Utf16View<'_> {
-        Utf16View::of_string(&self.source).substring_view(start as usize, (end - start) as usize)
-    }
-
-    /// The text between the quotes of a string literal node.
-    #[inline(always)]
-    pub(super) fn string_literal_units(&self, node: NodeId) -> Utf16View<'_> {
-        self.source_range_units(self.node_pos(node) + 1, self.node_a(node) - 1)
-    }
-
-    /// The value of a string literal node, without a copy if that is possible.
-    #[inline(always)]
-    pub(super) fn string_literal_text(&self, node: NodeId) -> StringLiteralText<'_> {
-        literals::string_literal_text(self.string_literal_units(node))
-    }
-
-    /// The value of a string literal node.
-    pub(super) fn string_literal_value(&self, node: NodeId) -> Utf16String {
-        literals::process_escape_sequences_impl(self.string_literal_units(node), EscapeMode::StringLiteral).value
-    }
-
     /// The text of a template chunk node, as the source has it.
     #[inline(always)]
     pub(super) fn template_chunk_units(&self, chunk: NodeId) -> Utf16View<'_> {
         let start = self.node_a(chunk);
-        self.source_range_units(start, start + (self.node_b(chunk) >> 1))
+        self.source_units(start, start + (self.node_b(chunk) >> 1))
     }
 
     /// The value of a template chunk node, or `None` if an escape sequence in it makes it have none.
@@ -277,76 +258,14 @@ impl SyntaxTree<'_> {
             };
         }
         let element = self.skip_parens(element);
-        self.node_tag(element) == tag::STR && self.string_literal_text(element).view().length_in_code_units() == 0
-    }
-
-    /// The operator of a binary or logical expression tag.
-    #[inline(always)]
-    pub(super) fn binary_operator(node_tag: u8) -> BinaryOrLogical {
-        let operator = node_tag - tag::BINARY_BASE;
-        match crate::ast::BINARY_OPERATORS[operator as usize] {
-            Some(op) => BinaryOrLogical::Binary(op),
-            None => BinaryOrLogical::Logical(match operator {
-                0 => LogicalOp::NullishCoalescing,
-                1 => LogicalOp::Or,
-                _ => LogicalOp::And,
-            }),
-        }
-    }
-
-    /// The operator of an assignment tag. A default of a pattern in expression position is a plain assignment.
-    #[inline(always)]
-    pub(super) fn assignment_operator(node_tag: u8) -> AssignmentOp {
-        if node_tag == tag::ASSIGN_PATTERN {
-            return AssignmentOp::Assignment;
-        }
-        crate::ast::ASSIGNMENT_OPERATORS[(node_tag - tag::ASSIGN_BASE) as usize]
-    }
-
-    #[inline(always)]
-    pub(super) fn unary_operator(&self, node: NodeId) -> UnaryOp {
-        match self.node_b(node) {
-            token if token == T::Not as u32 => UnaryOp::Not,
-            token if token == T::Tilde as u32 => UnaryOp::BitwiseNot,
-            token if token == T::Plus as u32 => UnaryOp::Plus,
-            token if token == T::Minus as u32 => UnaryOp::Minus,
-            token if token == T::KTypeof as u32 => UnaryOp::Typeof,
-            token if token == T::KVoid as u32 => UnaryOp::Void,
-            _ => UnaryOp::Delete,
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn update_operator(&self, node: NodeId) -> UpdateOp {
-        if self.node_b(node) == T::Inc as u32 {
-            UpdateOp::Increment
-        } else {
-            UpdateOp::Decrement
-        }
+        self.node_tag(element) == tag::STR && self.string_literal_text(element.0).view().length_in_code_units() == 0
     }
 
     /// The cases of a switch statement.
     #[inline(always)]
     pub(super) fn switch_data(&self, node: NodeId) -> SwitchData<'_> {
         SwitchData {
-            cases: self.node_list(self.extra_at(self.node_b(node))),
-        }
-    }
-
-    /// The text of the key of a property of a pattern, which refers to no binding.
-    pub(super) fn pattern_key_text(&self, key: NodeId) -> StringLiteralText<'_> {
-        match self.node_tag(key) {
-            tag::IDENT | tag::IDENT_KEY => StringLiteralText::Source(self.name_text(Name(self.node_a(key)))),
-            tag::STR | tag::STR_KEY => self.string_literal_text(key),
-            tag::NUM | tag::NUM_KEY => StringLiteralText::Processed(crate::host::js_number_to_utf16(
-                literals::parse_numeric_value(self.source_range_units(self.node_pos(key), self.node_a(key))),
-            )),
-            _ => {
-                let literal = self.source_range_units(self.node_pos(key), self.node_a(key)).to_utf8();
-                let value = crate::bytecode::constant_fold::parse_bigint(literal.trim_end_matches('n'))
-                    .expect("the lexer only accepts valid BigInts");
-                StringLiteralText::Processed(Utf16String::from_utf8(&value.to_string()))
-            }
+            cases: self.node_list(self.node_b(node)),
         }
     }
 
@@ -355,28 +274,28 @@ impl SyntaxTree<'_> {
         let name = self.node_a(class);
         let extra = self.node_b(class);
         let super_class = self.extra_at(extra);
-        let constructor = self.extra_at(extra + 3);
         let elements = self.node_list(self.extra_at(extra + 1));
-        let constructor_index = elements.iter().position(|element| {
-            constructor != 0 && self.node_tag(element) == tag::METHOD && self.node_b(element) == constructor
-        });
+        let constructor_index = self.extra_at(extra + 2);
+        let constructor_index = (constructor_index != NONE).then_some(constructor_index as usize);
         ClassData {
             name: (name != NONE).then_some(Name(name)),
-            super_class: (super_class != 0).then(|| self.skip_parens(NodeId(super_class))),
-            constructor: constructor_index.map(|_| NodeId(constructor)),
+            super_class: (super_class != 0).then_some(NodeId(super_class)),
+            constructor: constructor_index.map(|index| NodeId(self.node_b(elements.at(index)))),
             elements,
             constructor_index,
             source_text_start: self.node_pos(class),
-            source_text_end: self.extra_at(extra + 4),
+            source_text_end: self.extra_at(extra + 3),
         }
     }
 
     #[inline(always)]
-    fn class_element_key(&self, key: NodeId, computed: bool) -> ClassElementKey {
-        if !computed && matches!(self.node_tag(key), tag::IDENT | tag::IDENT_KEY) {
-            ClassElementKey::Name(Name(self.node_a(key)))
-        } else {
-            ClassElementKey::Expression(self.skip_parens(key))
+    pub(super) fn class_element_key(&self, key: NodeId, computed: bool) -> ClassElementKey {
+        if computed {
+            return ClassElementKey::Computed(self.skip_parens(key));
+        }
+        match self.node_tag(key) {
+            tag::PRIVATE_NAME => ClassElementKey::Private(Name(self.node_a(key))),
+            _ => ClassElementKey::Fixed(key),
         }
     }
 
@@ -390,30 +309,28 @@ impl SyntaxTree<'_> {
         };
         let (a, b) = (NodeId(self.node_a(inner)), self.node_b(inner));
         let inner_tag = self.node_tag(inner);
-        match inner_tag {
-            tag::CLASS_FIELD | tag::COMPUTED_CLASS_FIELD => ClassElementData::Field {
-                key: self.class_element_key(a, inner_tag == tag::COMPUTED_CLASS_FIELD),
-                initializer: (b != 0).then(|| self.expression_a(NodeId(b))),
-                field: inner,
-                is_static,
+        let kind = match inner_tag {
+            tag::CLASS_FIELD | tag::COMPUTED_CLASS_FIELD => ClassElementKind::Field,
+            tag::CLASS_STATIC_BLOCK => ClassElementKind::StaticInitializer,
+            tag::GETTER | tag::COMPUTED_GETTER => ClassElementKind::Getter,
+            tag::SETTER | tag::COMPUTED_SETTER => ClassElementKind::Setter,
+            _ => ClassElementKind::Method,
+        };
+        let is_computed = matches!(
+            inner_tag,
+            tag::COMPUTED_CLASS_FIELD | tag::COMPUTED_METHOD | tag::COMPUTED_GETTER | tag::COMPUTED_SETTER
+        );
+        let field_initializer = (kind == ClassElementKind::Field && b != 0).then_some(NodeId(b));
+        ClassElementData {
+            kind,
+            is_static: is_static || kind == ClassElementKind::StaticInitializer,
+            key: (kind != ClassElementKind::StaticInitializer).then(|| self.class_element_key(a, is_computed)),
+            function: match kind {
+                ClassElementKind::Field => field_initializer,
+                ClassElementKind::StaticInitializer => Some(inner),
+                _ => Some(self.skip_parens(NodeId(b))),
             },
-            tag::CLASS_STATIC_BLOCK => ClassElementData::StaticInitializer { block: inner },
-            other => ClassElementData::Method {
-                key: self.class_element_key(
-                    a,
-                    matches!(
-                        other,
-                        tag::COMPUTED_METHOD | tag::COMPUTED_GETTER | tag::COMPUTED_SETTER
-                    ),
-                ),
-                function: self.skip_parens(NodeId(b)),
-                kind: match other {
-                    tag::GETTER | tag::COMPUTED_GETTER => ClassMethodKind::Getter,
-                    tag::SETTER | tag::COMPUTED_SETTER => ClassMethodKind::Setter,
-                    _ => ClassMethodKind::Method,
-                },
-                is_static,
-            },
+            initializer: field_initializer.map(|initializer| self.expression_a(initializer)),
         }
     }
 
@@ -432,10 +349,4 @@ impl SyntaxTree<'_> {
             finalizer: optional(extra + 2),
         }
     }
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum BinaryOrLogical {
-    Binary(BinaryOp),
-    Logical(LogicalOp),
 }

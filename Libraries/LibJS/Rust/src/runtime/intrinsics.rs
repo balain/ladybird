@@ -41,6 +41,7 @@ use crate::runtime::big_int_constructor::BigIntConstructor;
 use crate::runtime::big_int_prototype::BigIntPrototype;
 use crate::runtime::boolean_constructor::BooleanConstructor;
 use crate::runtime::boolean_prototype::BooleanPrototype;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::console_object::ConsoleObject;
 use crate::runtime::data_view_constructor::DataViewConstructor;
@@ -110,7 +111,7 @@ use crate::runtime::object_prototype::ObjectPrototype;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::promise_constructor::PromiseConstructor;
 use crate::runtime::promise_prototype::PromisePrototype;
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
+use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
 use crate::runtime::property_key::{PropertyKey, StringMayBeNumber};
 use crate::runtime::proxy_constructor::ProxyConstructor;
 use crate::runtime::realm::Realm;
@@ -169,6 +170,8 @@ use crate::runtime::weak_set_prototype::WeakSetPrototype;
 use crate::runtime::wrap_for_valid_iterator_prototype::WrapForValidIteratorPrototype;
 use crate::source_code::SourceCode;
 
+pub(crate) static IS_NAN_FUNCTION: crate::layout_forward::RawNativeFunctionPointer = raw_native!(GlobalObject::is_nan);
+
 /// Declares the intrinsics' slots, which all start out empty.
 macro_rules! define_intrinsics {
     ($($slot:ident: $type:ty,)*) => {
@@ -198,6 +201,10 @@ define_intrinsics! {
     new_regexp_object_shape: NullableMember<Shape>,
     new_array_shape: NullableMember<Shape>,
     bound_function_shape: NullableMember<Shape>,
+    proxy_object_shape: NullableMember<Shape>,
+
+    data_property_descriptor_shape: NullableMember<Shape>,
+    accessor_property_descriptor_shape: NullableMember<Shape>,
 
     iterator_result_object_shape: NullableMember<Shape>,
     iterator_result_object_value_offset: Cell<u32>,
@@ -662,7 +669,7 @@ macro_rules! initialize_builtin_types {
 
                     initialize_constructor(
                         vm,
-                        &vm.names.$name,
+                        &NAMES.$name,
                         &constructor,
                         Some(prototype.upcast()),
                         PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE),
@@ -722,7 +729,7 @@ macro_rules! initialize_builtin_function_types {
 
                     initialize_constructor(
                         vm,
-                        &vm.names.$name,
+                        &NAMES.$name,
                         &constructor,
                         Some(prototype.upcast()),
                         PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE),
@@ -775,7 +782,7 @@ macro_rules! initialize_typed_array_types {
 
                     initialize_constructor(
                         vm,
-                        &vm.names.$name,
+                        &NAMES.$name,
                         &constructor,
                         Some(prototype.upcast()),
                         PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE),
@@ -843,7 +850,7 @@ pub(crate) fn parse_builtin_file<'vm>(
     script_text: &'static str,
 ) -> MarkedVec<'vm, Gc<SharedFunctionInstanceData>> {
     // Every realm on this thread declares the same builtin files, so each is parsed once and its parse shared.
-    type BuiltinFile = (Rc<SourceCode>, crate::compile::ParsedBuiltinFile);
+    type BuiltinFile = (Rc<SourceCode>, Vec<crate::compile::SharedFunctionDescription>);
     thread_local! {
         static PARSED_BUILTIN_FILES: RefCell<HashMap<(usize, usize), Rc<BuiltinFile>>> =
             RefCell::new(HashMap::new());
@@ -862,16 +869,11 @@ pub(crate) fn parse_builtin_file<'vm>(
             })
             .clone()
     });
-    let (code, parsed) = &*parsed_file;
+    let (code, descriptions) = &*parsed_file;
 
     let shared_data_list = MarkedVec::new(vm);
-    for description in crate::compile::describe_builtin_file_functions(parsed) {
-        shared_data_list.push(SharedFunctionInstanceData::create(
-            vm,
-            &description,
-            description.strict,
-            Some(code),
-        ));
+    for description in descriptions {
+        shared_data_list.push(SharedFunctionInstanceData::create(vm, description, true, Some(code)));
     }
     shared_data_list
 }
@@ -1029,7 +1031,7 @@ impl Intrinsics {
 
         initialize_constructor(
             vm,
-            &vm.names.Iterator,
+            &NAMES.Iterator,
             &constructor,
             None,
             PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE),
@@ -1071,14 +1073,14 @@ fn initialize_constructor(
 ) {
     constructor.define_direct_property(
         vm,
-        &vm.names.name,
+        &NAMES.name,
         Value::from_string(PrimitiveString::create_from_fly_string(vm, property_key.as_string())),
         PropertyAttributes::new(Attribute::CONFIGURABLE),
     );
     if let Some(prototype) = prototype {
         prototype.define_direct_property(
             vm,
-            &vm.names.constructor,
+            &NAMES.constructor,
             Value::from_object(constructor.as_gc()),
             constructor_property_attributes,
         );
@@ -1119,7 +1121,7 @@ impl Intrinsics {
     }
 
     fn initialize_intrinsics(&self, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
         let attributes = PropertyAttributes::new;
         let configurable = attributes(Attribute::CONFIGURABLE);
         let writable_configurable = attributes(Attribute::WRITABLE | Attribute::CONFIGURABLE);
@@ -1299,12 +1301,7 @@ impl Intrinsics {
                 1,
                 &names.isFinite,
             ),
-            (
-                &self.is_nan_function,
-                raw_native!(GlobalObject::is_nan),
-                1,
-                &names.isNaN,
-            ),
+            (&self.is_nan_function, IS_NAN_FUNCTION, 1, &names.isNaN),
             (
                 &self.parse_float_function,
                 raw_native!(GlobalObject::parse_float),
@@ -1557,7 +1554,7 @@ impl Intrinsics {
         let shape = self
             .empty_object_shape()
             .create_prototype_transition(vm, Some(self.regexp_prototype(vm)))
-            .create_put_transition(vm, &vm.names.lastIndex, PropertyAttributes::new(Attribute::WRITABLE));
+            .create_put_transition(vm, &NAMES.lastIndex, PropertyAttributes::new(Attribute::WRITABLE));
         self.new_regexp_object_shape.set(Some(shape));
         shape
     }
@@ -1578,9 +1575,49 @@ impl Intrinsics {
         let shape = self
             .empty_object_shape()
             .create_prototype_transition(vm, Some(self.realm.function_prototype()))
-            .create_put_transition(vm, &vm.names.length, attributes)
-            .create_put_transition(vm, &vm.names.name, attributes);
+            .create_put_transition(vm, &NAMES.length, attributes)
+            .create_put_transition(vm, &NAMES.name, attributes);
         self.bound_function_shape.set(Some(shape));
+        shape
+    }
+
+    pub(super) fn data_property_descriptor_shape(&self, vm: &Vm) -> Gc<Shape> {
+        self.property_descriptor_shape(vm, &self.data_property_descriptor_shape, &NAMES.value, &NAMES.writable)
+    }
+
+    pub(super) fn accessor_property_descriptor_shape(&self, vm: &Vm) -> Gc<Shape> {
+        self.property_descriptor_shape(vm, &self.accessor_property_descriptor_shape, &NAMES.get, &NAMES.set)
+    }
+
+    /// The shape the four CreateDataProperty calls in FromPropertyDescriptor reach for a complete descriptor.
+    fn property_descriptor_shape(
+        &self,
+        vm: &Vm,
+        slot: &NullableMember<Shape>,
+        first: &PropertyKey,
+        second: &PropertyKey,
+    ) -> Gc<Shape> {
+        if let Some(shape) = slot.get() {
+            return shape;
+        }
+        let shape = self
+            .new_object_shape()
+            .create_put_transition(vm, first, DEFAULT_ATTRIBUTES)
+            .create_put_transition(vm, second, DEFAULT_ATTRIBUTES)
+            .create_put_transition(vm, &NAMES.enumerable, DEFAULT_ATTRIBUTES)
+            .create_put_transition(vm, &NAMES.configurable, DEFAULT_ATTRIBUTES);
+        slot.set(Some(shape));
+        shape
+    }
+
+    /// The shape of every Proxy object. No other object has it and no transition leads to or from it, so that a
+    /// property lookup cache entry for the shape of an ordinary object can never match a Proxy object.
+    pub fn proxy_object_shape(&self, vm: &Vm) -> Gc<Shape> {
+        if let Some(shape) = self.proxy_object_shape.get() {
+            return shape;
+        }
+        let shape = Shape::create(vm, self.realm);
+        self.proxy_object_shape.set(Some(shape));
         shape
     }
 

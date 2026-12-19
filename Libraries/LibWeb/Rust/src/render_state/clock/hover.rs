@@ -72,6 +72,83 @@ unsafe extern "C" {
     );
 }
 
+/// The cursors a page can ask its client to show, as Gfx::StandardCursor numbers them.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(dead_code, reason = "the client shows the cursors that no CSS cursor maps to")]
+pub enum StandardCursor {
+    None,
+    Hidden,
+    Arrow,
+    Crosshair,
+    IBeam,
+    ResizeHorizontal,
+    ResizeVertical,
+    ResizeDiagonalTLBR,
+    ResizeDiagonalBLTR,
+    ResizeColumn,
+    ResizeRow,
+    Hand,
+    Help,
+    OpenHand,
+    Drag,
+    DragCopy,
+    DragLink,
+    Move,
+    Wait,
+    Progress,
+    Disallowed,
+    Eyedropper,
+    ZoomIn,
+    ZoomOut,
+}
+
+/// The cursor the client shows for the CSS predefined cursor `css_cursor`, or None for `auto` and `context-menu`.
+pub(crate) fn standard_cursor_for_css_cursor(css_cursor: u8) -> StandardCursor {
+    use crate::css::css_enums::cursor_predefined;
+    match css_cursor {
+        cursor_predefined::CROSSHAIR | cursor_predefined::CELL => StandardCursor::Crosshair,
+        cursor_predefined::GRAB => StandardCursor::OpenHand,
+        cursor_predefined::GRABBING => StandardCursor::Drag,
+        cursor_predefined::POINTER => StandardCursor::Hand,
+        cursor_predefined::HELP => StandardCursor::Help,
+        cursor_predefined::NONE => StandardCursor::Hidden,
+        cursor_predefined::NOT_ALLOWED | cursor_predefined::NO_DROP => StandardCursor::Disallowed,
+        cursor_predefined::TEXT | cursor_predefined::VERTICAL_TEXT => StandardCursor::IBeam,
+        cursor_predefined::MOVE | cursor_predefined::ALL_SCROLL => StandardCursor::Move,
+        cursor_predefined::PROGRESS => StandardCursor::Progress,
+        cursor_predefined::WAIT => StandardCursor::Wait,
+        cursor_predefined::COL_RESIZE => StandardCursor::ResizeColumn,
+        cursor_predefined::E_RESIZE | cursor_predefined::W_RESIZE | cursor_predefined::EW_RESIZE => {
+            StandardCursor::ResizeHorizontal
+        }
+        cursor_predefined::ROW_RESIZE => StandardCursor::ResizeRow,
+        cursor_predefined::N_RESIZE | cursor_predefined::S_RESIZE | cursor_predefined::NS_RESIZE => {
+            StandardCursor::ResizeVertical
+        }
+        cursor_predefined::NE_RESIZE | cursor_predefined::SW_RESIZE | cursor_predefined::NESW_RESIZE => {
+            StandardCursor::ResizeDiagonalBLTR
+        }
+        cursor_predefined::NW_RESIZE | cursor_predefined::SE_RESIZE | cursor_predefined::NWSE_RESIZE => {
+            StandardCursor::ResizeDiagonalTLBR
+        }
+        cursor_predefined::ZOOM_IN => StandardCursor::ZoomIn,
+        cursor_predefined::ZOOM_OUT => StandardCursor::ZoomOut,
+        cursor_predefined::COPY => StandardCursor::DragCopy,
+        cursor_predefined::ALIAS => StandardCursor::DragLink,
+        cursor_predefined::DEFAULT => StandardCursor::Arrow,
+        // FIXME: No corresponding Gfx standard cursor, fall through to None.
+        // cursor_predefined::CONTEXT_MENU
+        _ => StandardCursor::None,
+    }
+}
+
+/// See standard_cursor_for_css_cursor().
+#[unsafe(no_mangle)]
+pub extern "C" fn render_state_standard_cursor_for_css_cursor(css_cursor: u8) -> StandardCursor {
+    standard_cursor_for_css_cursor(css_cursor)
+}
+
 /// The cursor of a page, which the host hands a hover with its plan: what the page asks its client to show, and the
 /// calls that reach it from any thread. The cursor is retained for as long as a plan holds it.
 #[repr(C)]
@@ -80,8 +157,8 @@ pub struct FfiPageCursor {
     pub cursor: *const std::ffi::c_void,
     pub retain: Option<unsafe extern "C" fn(*const std::ffi::c_void)>,
     pub release: Option<unsafe extern "C" fn(*const std::ffi::c_void)>,
-    /// Asks the page to show the cursor of a CSS predefined cursor, never `auto`.
-    pub request: Option<unsafe extern "C" fn(*const std::ffi::c_void, u8)>,
+    /// Asks the page to show a cursor.
+    pub request: Option<unsafe extern "C" fn(*const std::ffi::c_void, StandardCursor)>,
 }
 
 /// The cursor of a page a plan holds a reference to.
@@ -108,11 +185,11 @@ impl PageCursor {
         Some(Self(ffi))
     }
 
-    /// Asks the page to show the CSS predefined cursor `cursor`.
+    /// Asks the page to show the cursor of the CSS predefined cursor `cursor`, never `auto`.
     fn request(&self, cursor: u8) {
         if let Some(request) = self.0.request {
             // SAFETY: The reference keeps the cursor live.
-            unsafe { request(self.0.cursor, cursor) };
+            unsafe { request(self.0.cursor, standard_cursor_for_css_cursor(cursor)) };
         }
     }
 }
@@ -137,9 +214,9 @@ pub struct FfiHoverLinkReporter {
     /// Whether the given style node is a link.
     pub is_link: Option<unsafe extern "C" fn(*const std::ffi::c_void, u32) -> bool>,
     /// Tells the page of the link the given style node is, or of no link where it is none.
-    pub report: Option<unsafe extern "C" fn(*const std::ffi::c_void, u32)>,
+    pub report: Option<unsafe extern "C" fn(*const std::ffi::c_void, u32, u64)>,
     /// Tells the page that the pointer left the document, which ends the link it showed over the document.
-    pub withdraw: Option<unsafe extern "C" fn(*const std::ffi::c_void)>,
+    pub withdraw: Option<unsafe extern "C" fn(*const std::ffi::c_void, u64)>,
 }
 
 /// What tells a document's page the link a hover is over, which a plan holds a reference to.
@@ -181,19 +258,19 @@ impl HoverLinkReporter {
 
     /// Tells the page of the link `link` describes, as an element's lookup answers: the link, none for no link, and
     /// nothing at all where only the host knows, which tells as it handles the move.
-    fn report(&self, link: Option<Option<StyleNodeID>>) {
+    fn report(&self, link: Option<Option<StyleNodeID>>, input_event_id: u64) {
         let (Some(link), Some(report)) = (link, self.0.report) else {
             return;
         };
         // SAFETY: The reference keeps the reporter live.
-        unsafe { report(self.0.reporter, link.map_or(0, StyleNodeID::raw)) };
+        unsafe { report(self.0.reporter, link.map_or(0, StyleNodeID::raw), input_event_id) };
     }
 
     /// Tells the page that the pointer left the document.
-    fn withdraw(&self) {
+    fn withdraw(&self, input_event_id: u64) {
         if let Some(withdraw) = self.0.withdraw {
             // SAFETY: The reference keeps the reporter live.
-            unsafe { withdraw(self.0.reporter) };
+            unsafe { withdraw(self.0.reporter, input_event_id) };
         }
     }
 }
@@ -299,20 +376,21 @@ impl HoverPlan {
     }
 
     /// Tells the page of the link around what `hit` landed on.
-    fn report_link_of_hit(&self, state: &RenderState, hit: CursorHit) {
+    fn report_link_of_hit(&self, state: &RenderState, hit: CursorHit, input_event_id: u64) {
         if let Some(reporter) = &self.link_reporter {
             reporter.report(
                 state
                     .engine_ref()
                     .hover_enclosing_link(hit.element, |element| reporter.is_link(element)),
+                input_event_id,
             );
         }
     }
 
     /// Tells the page that the pointer left the document.
-    fn pointer_left(&self) {
+    fn pointer_left(&self, input_event_id: u64) {
         if let Some(reporter) = &self.link_reporter {
-            reporter.withdraw();
+            reporter.withdraw(input_event_id);
         }
     }
 
@@ -756,12 +834,12 @@ impl Lane {
         };
         let placed = pointer.buttons == 0 && !(pointer.scrolled_since_frame && self.scroll_offsets.is_empty());
         if pointer.position.is_none() {
-            plan.pointer_left();
+            plan.pointer_left(pointer.input_event_id);
         } else if placed
             && let Some(position) = pointer.position
             && let Ok(HoverTarget::Element(hit)) = self.hit_test(state, &plan, position, frame_time_nanoseconds)
         {
-            plan.report_link_of_hit(state, hit);
+            plan.report_link_of_hit(state, hit, pointer.input_event_id);
             if let Some(page_cursor) = &plan.page_cursor
                 && let Some(cursor) = cursor_for_hit(state, hit)
             {
@@ -814,11 +892,11 @@ impl Lane {
         // the move: the host shows the cursor of what it finds there as it handles the move. A move handed to an iframe
         // shows the cursor its lane finds.
         if pointer.position.is_none() {
-            plan.pointer_left();
+            plan.pointer_left(pointer.input_event_id);
         } else if !matches!(hovered, Err(HoverDeclined::Handed(_)))
             && let Some(hit) = cursor_hit
         {
-            plan.report_link_of_hit(state, hit);
+            plan.report_link_of_hit(state, hit, pointer.input_event_id);
             if let Some(page_cursor) = &plan.page_cursor
                 && let Some(cursor) = cursor_for_hit(state, hit)
             {
@@ -1320,7 +1398,7 @@ impl Lane {
         let mut nested = None;
         let target = (|| {
             let Some(position) = pointer.position else {
-                plan.pointer_left();
+                plan.pointer_left(pointer.input_event_id);
                 return Some(None);
             };
             if pointer.scrolled_since_frame && self.scroll_offsets.is_empty() {
@@ -1413,6 +1491,7 @@ impl Lane {
                     frame
                         .cursors
                         .enclosing_link(target, |element| reporter.is_link(element)),
+                    pointer.input_event_id,
                 );
             }
             use crate::css::css_enums::cursor_predefined;
@@ -1660,14 +1739,14 @@ impl Lane {
         // style node it carries.
         if is_anonymous(row)
             && arena.node(row).is_some_and(|data| data.generated_for() != 0)
-            && let Some(generator) = arena.node(row).and_then(|row| row.style_node())
+            && let Some(generator) = arena.node_style_node(row)
         {
             node = generator;
         }
         // A text node stands for the nearest element its box is in, starting with the box that admitted the hit.
         while node.text_index().is_some() {
             if !is_anonymous(row)
-                && let Some(row_node) = arena.node(row).and_then(|row| row.style_node())
+                && let Some(row_node) = arena.node_style_node(row)
                 && row_node != node
             {
                 node = row_node;
@@ -1736,11 +1815,7 @@ fn cursor_for_hit(state: &mut RenderState, hit: CursorHit) -> Option<u8> {
 
 /// Hands the clock lanes of `host`'s document that the pointer rests where the compositor's animations move what is
 /// under it, ticks them at `frame_time_nanoseconds`, and waits as [`document_host_inject_pointer`] does. For a test.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_inject_pointer_rest(
-    host: &crate::render_state::DocumentHost,
-    frame_time_nanoseconds: i64,
-) {
+pub(crate) fn inject_pointer_rest_for_testing(host: &crate::render_state::DocumentHost, frame_time_nanoseconds: i64) {
     super::settle_lanes_for_testing();
     host.clock_ticks().inject_pointer_rest(frame_time_nanoseconds);
     super::settle_lanes_for_testing();
@@ -1791,11 +1866,7 @@ pub extern "C" fn document_host_inject_pointer(
 
 /// Hands the clock lanes of `host`'s document the pointer leaving it, ticks them at `frame_time_nanoseconds`, and waits
 /// as [`document_host_inject_pointer`] does. For a test.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_inject_pointer_left(
-    host: &crate::render_state::DocumentHost,
-    frame_time_nanoseconds: i64,
-) {
+pub(crate) fn inject_pointer_left_for_testing(host: &crate::render_state::DocumentHost, frame_time_nanoseconds: i64) {
     super::settle_lanes_for_testing();
     host.clock_ticks().inject_pointer(
         PendingPointer {

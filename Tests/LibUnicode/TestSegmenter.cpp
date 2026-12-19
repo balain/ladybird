@@ -92,6 +92,53 @@ static void test_word_segmentation(StringView string, size_t const (&expected_bo
     EXPECT_EQ(boundaries, ReadonlySpan<size_t> { expected_boundaries });
 }
 
+TEST_CASE(backward_deletion_offset)
+{
+    auto test = [](Utf16View const& grapheme_cluster, size_t expected_offset) {
+        // Ensure the text is a single grapheme cluster.
+        auto segmenter = Unicode::Segmenter::create(Unicode::SegmenterGranularity::Grapheme);
+        segmenter->set_segmented_text(grapheme_cluster);
+        EXPECT_EQ(segmenter->next_boundary(0).value_or(0), grapheme_cluster.length_in_code_units());
+
+        EXPECT_EQ(Unicode::Segmenter::backward_deletion_offset(grapheme_cluster), expected_offset);
+    };
+
+    EXPECT_EQ(Unicode::Segmenter::backward_deletion_offset({}), 0u);
+
+    // A single code point.
+    test(u"a"sv, 0u);
+    test(u"é"sv, 0u);
+    test(u"\U0001d400"sv, 0u);
+    test(u"️"sv, 0u);
+
+    // Text that is typed one code point at a time.
+    test(u"é"sv, 1u);
+    test(u"ẹ́"sv, 2u);
+    test(u"ক্ষ"sv, 2u);
+    test(u"ที่"sv, 2u);
+    test(u"한"sv, 2u);
+    test(u"\U00011013\U00011046"sv, 2u);
+
+    // Variation selectors.
+    test(u"≩︀"sv, 0u);
+    test(u"葛\U000e0100"sv, 0u);
+    test(u"ᠠ᠋"sv, 0u);
+    test(u"é︀"sv, 1u);
+
+    // Emoji.
+    test(u"\U0001f600"sv, 0u);
+    test(u"❤️"sv, 0u);
+    test(u"\U0001f44d\U0001f3fd"sv, 0u);
+    test(u"\U0001f468‍\U0001f469‍\U0001f467‍\U0001f466"sv, 0u);
+    test(u"\U0001f1fa\U0001f1f8"sv, 0u);
+    test(u"1️⃣"sv, 0u);
+    test(u"\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f"sv, 0u);
+
+    // Line breaks.
+    test(u"\n"sv, 0u);
+    test(u"\r\n"sv, 0u);
+}
+
 TEST_CASE(word_segmentation)
 {
     auto segmenter = Unicode::Segmenter::create(Unicode::SegmenterGranularity::Word);
@@ -208,6 +255,55 @@ static void expect_ascii_line_segmentation_matches_icu(Utf16String const& string
     });
 
     EXPECT_EQ(ascii_boundaries, icu_boundaries);
+}
+
+TEST_CASE(next_boundary_inclusive)
+{
+    auto segmenter = Unicode::Segmenter::create(Unicode::SegmenterGranularity::Line);
+    auto check = [&](size_t offset, size_t expected) {
+        EXPECT_EQ(segmenter->next_boundary(offset, Unicode::Segmenter::Inclusive::Yes), expected);
+        EXPECT_EQ(segmenter->current_boundary(), expected);
+    };
+
+    segmenter->set_segmented_text("naïve café déjà vu"_string);
+    check(1, 7);
+    check(7, 7);
+    check(15, 20);
+    check(2, 7);
+    check(21, 22);
+    check(23, 22);
+
+    segmenter->set_segmented_text(u"猫 𠮷 猫"_utf16);
+    check(0, 0);
+    check(1, 2);
+    check(3, 2); // Inside the surrogate pair.
+    check(4, 5);
+    check(6, 6);
+}
+
+TEST_CASE(next_boundary_after_seeking)
+{
+    auto segmenter = Unicode::Segmenter::create(Unicode::SegmenterGranularity::Grapheme);
+    auto check = [&](size_t first, size_t second, size_t end) {
+        EXPECT_EQ(segmenter->next_boundary(0), first);
+        EXPECT_EQ(segmenter->next_boundary(first), second);
+        EXPECT_EQ(segmenter->next_boundary(second), end);
+        EXPECT(!segmenter->next_boundary(end).has_value());
+
+        EXPECT_EQ(segmenter->previous_boundary(second), first);
+        EXPECT_EQ(segmenter->next_boundary(first), second);
+        EXPECT_EQ(segmenter->next_boundary(first), second);
+        EXPECT_EQ(segmenter->current_boundary(), second);
+
+        EXPECT(!segmenter->previous_boundary(0).has_value());
+        EXPECT_EQ(segmenter->next_boundary(0), first);
+    };
+
+    segmenter->set_segmented_text("ä👏🏾猫"_string);
+    check(2, 10, 13);
+
+    segmenter->set_segmented_text(u"ä👏🏾猫"_utf16);
+    check(1, 5, 6);
 }
 
 TEST_CASE(ascii_line_segmentation)
@@ -449,4 +545,15 @@ TEST_CASE(out_of_bounds)
         result = segmenter->previous_boundary(0);
         EXPECT(!result.has_value());
     }
+}
+
+TEST_CASE(text_longer_than_icu_supports)
+{
+    static constexpr size_t MAX_ICU_LENGTH = NumericLimits<i32>::max() - 16;
+
+    // The text is never read, since its length is rejected first.
+    Utf16View text { u"foo", MAX_ICU_LENGTH + 1 };
+
+    auto segmenter = Unicode::Segmenter::create(Unicode::SegmenterGranularity::Grapheme);
+    EXPECT_DEATH("Segmenting text that is too long for ICU", segmenter->set_segmented_text(text));
 }

@@ -17,6 +17,15 @@ ConnectionFromWebContent::ConnectionFromWebContent(NonnullOwnPtr<IPC::Transport>
     , m_web_content_client_id(m_compositor_state->register_web_content_client(*this))
     , m_canvas_host(m_compositor_state->skia_backend_context(), m_compositor_state->canvas_surface_registry(), m_video_frame_holds)
 {
+    set_message_readiness_check([this](IPC::Message const& message) {
+        return m_compositor_state->is_web_content_message_ready(m_web_content_client_id, message.message_id());
+    });
+}
+
+void ConnectionFromWebContent::did_parse_raw_message(IPC::RawMessage& message)
+{
+    if (message.endpoint_magic() == CompositorWebContentServerEndpoint::static_magic())
+        m_compositor_state->prepare_message_from_web_content(m_web_content_client_id, message);
 }
 
 void ConnectionFromWebContent::die()
@@ -30,12 +39,19 @@ void ConnectionFromWebContent::die()
 
 void ConnectionFromWebContent::install_video_presentation_channel(IPC::TransportHandle handle)
 {
-    auto transport_or_error = handle.create_transport();
-    if (transport_or_error.is_error()) {
-        dbgln("Compositor: Could not take up a video presentation channel: {}", transport_or_error.error());
+    auto connection_or_error = VideoPresentationClient::create(
+        m_compositor_state->video_presentation_host(), move(handle),
+        [this](Media::VideoSinkHandle video_sink_handle, NonnullOwnPtr<VideoPresentationSink> sink) {
+            m_compositor_state->on_video_sink_ready(*this, video_sink_handle, move(sink));
+        },
+        [this](Media::VideoSinkHandle video_sink_handle, VideoSinkEffect effect) {
+            m_compositor_state->apply_video_sink_effect(*this, video_sink_handle, effect);
+        });
+    if (connection_or_error.is_error()) {
+        dbgln("Compositor: Could not take up a video presentation channel: {}", connection_or_error.error());
         return;
     }
-    m_video_presentation_connection = adopt_ref(*new Media::VideoPresentationClientConnection(transport_or_error.release_value()));
+    m_video_presentation_connection = connection_or_error.release_value();
     m_compositor_state->create_video_edges(*this);
 
     dbgln_if(VIDEO_PRESENTATION_CHANNEL_DEBUG, "Compositor: established video presentation channel for WebContent (client_id={})", client_id());
@@ -150,12 +166,12 @@ void ConnectionFromWebContent::release_video_frame_hold(Media::VideoSinkHandle v
         did_misbehave("WebContent released a video frame hold that it did not take");
 }
 
-void ConnectionFromWebContent::video_sink_presented_frame(Media::VideoSinkHandle video_sink_handle, RefPtr<Media::VideoFrame> frame, Media::DisplayingVideoSinkFrameCounts new_frame_counts)
+void ConnectionFromWebContent::video_sink_presented_frame(Media::VideoSinkHandle video_sink_handle, Optional<RetainedVideoFrame> frame, VideoSinkFrameCounts new_frame_counts)
 {
     m_video_frame_holds.present_frame(video_sink_handle, move(frame), new_frame_counts);
 }
 
-void ConnectionFromWebContent::video_sink_counted_frames(Media::VideoSinkHandle video_sink_handle, Media::DisplayingVideoSinkFrameCounts new_frame_counts)
+void ConnectionFromWebContent::video_sink_counted_frames(Media::VideoSinkHandle video_sink_handle, VideoSinkFrameCounts new_frame_counts)
 {
     m_video_frame_holds.add_frame_counts(video_sink_handle, new_frame_counts);
 }
@@ -174,9 +190,7 @@ void ConnectionFromWebContent::create_video_edge(Media::VideoSinkHandle video_si
 {
     if (!m_video_presentation_connection)
         return;
-    auto result = m_video_presentation_connection->create_edge(video_sink_handle, [this, video_sink_handle](NonnullRefPtr<Media::DisplayingVideoSink> sink) {
-        m_compositor_state->on_video_sink_ready(*this, video_sink_handle, move(sink));
-    });
+    auto result = m_video_presentation_connection->create_edge(video_sink_handle);
     if (result.is_error())
         dbgln("Compositor: Not showing video sink {}: {}", video_sink_handle.value(), result.error());
 }
@@ -266,10 +280,19 @@ void ConnectionFromWebContent::describe_canvas_2d_fonts(Vector<Compositing::Disp
         did_misbehave("WebContent described a font of a typeface it has not registered");
 }
 
-void ConnectionFromWebContent::stage_rasterization(u64 token, Vector<Compositing::DisplayListFontDescription> fonts, Vector<Compositing::ImageFrameResourceId> image_frame_ids, Gfx::ShareableBitmap target_bitmap)
+void ConnectionFromWebContent::stage_rasterization(u64 token, Vector<Compositing::DisplayListFontDescription> fonts, Vector<Compositing::ImageFrameResourceId> image_frame_ids, Optional<Gfx::ShareableBitmap> target_bitmap)
 {
     if (!m_compositor_state->stage_rasterization(*this, token, fonts, image_frame_ids, m_registered_typefaces, move(target_bitmap)))
         did_misbehave("WebContent staged a rasterization under a token in use, or with a typeface or an image frame it has not registered");
+}
+
+Messages::CompositorWebContentServer::DragImageForTestingResponse ConnectionFromWebContent::drag_image_for_testing(Web::CompositorContextId context_id, Gfx::IntPoint pixel)
+{
+    if (!context_is_owned_by_this_connection(context_id))
+        return { {}, {} };
+    Optional<Gfx::Color> pixel_color;
+    auto rect = m_compositor_state->drag_image_for_testing(*this, context_id, pixel, pixel_color);
+    return { rect, pixel_color };
 }
 
 Messages::CompositorWebContentServer::AllocatePlaceholderCanvasResponse ConnectionFromWebContent::allocate_placeholder_canvas()
@@ -300,25 +323,19 @@ Messages::CompositorWebContentServer::GetPlaceholderCanvasPixelsResponse Connect
     return { move(result.pixels), result.origin_clean };
 }
 
-void ConnectionFromWebContent::prepare_remote_descendants_for_screenshot(Web::CompositorContextId context_id, u64 request_id)
-{
-    if (!context_is_owned_by_this_connection(context_id)) {
-        async_remote_descendants_prepared_for_screenshot(request_id);
-        return;
-    }
-    m_compositor_state->prepare_remote_descendants_for_screenshot(*this, context_id, request_id);
-}
-
 void ConnectionFromWebContent::did_paint_contexts_for_screenshot(u64 preparation_id)
 {
     m_compositor_state->did_paint_contexts_for_screenshot(*this, preparation_id);
 }
 
-void ConnectionFromWebContent::request_screenshot(Web::CompositorContextId context_id, Compositing::ScreenshotRequestId request_id, Gfx::ShareableBitmap target_bitmap, Gfx::IntPoint origin)
+void ConnectionFromWebContent::prepare_remote_descendants_for_screenshot(Compositing::ScreenshotRequestId request_id, Web::CompositorContextId context_id)
 {
-    if (!context_is_owned_by_this_connection(context_id))
-        return;
-    m_compositor_state->request_screenshot(*this, context_id, request_id, move(target_bitmap), origin);
+    m_compositor_state->prepare_remote_descendants_for_screenshot(*this, request_id, context_id);
+}
+
+void ConnectionFromWebContent::screenshot_frame_ready(Compositing::ScreenshotRequestId request_id, Web::CompositorContextId context_id, Gfx::IntSize size, Gfx::IntPoint origin)
+{
+    m_compositor_state->screenshot_frame_ready(*this, request_id, context_id, size, origin);
 }
 
 }

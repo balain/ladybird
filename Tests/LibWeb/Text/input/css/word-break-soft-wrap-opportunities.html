@@ -59,6 +59,11 @@
             ["break-all", "a\u00a0a"],
             ["break-all", "a\u00bba"],
             ["keep-all", "\u30d5\u30a9\u30d5"],
+            // Alternate between ICU boundaries and runs handled by the ASCII rules.
+            ["normal", "\u6587abc-def\u{20000}ghi-jkl\u5b57"],
+            ["normal", "Ab12c\u0301def"],
+            ["normal", "Ab12\uFE0F\u20E3cd"],
+            ["break-all", "Ab12c\u0301def"],
         ]) {
             text.style.wordBreak = wordBreak;
             if (splitAt === undefined) {
@@ -69,6 +74,24 @@
             }
             const nodes = [...text.childNodes].map(node => JSON.stringify(node.data)).join(" + ");
             println(`${wordBreak} ${nodes}: ${JSON.stringify(softWrapOpportunities(text))}`);
+        }
+
+        // A preserved space counts toward the width of the word before it.
+        text.style.wordBreak = "normal";
+        text.style.whiteSpace = "break-spaces";
+        text.style.overflowWrap = "break-word";
+        text.style.width = "120px";
+        for (const content of ["a b cc d e fg h", "a b d ef g h i j", "a b c  d e f g h", "a b c d abcdefgh a b c"]) {
+            text.textContent = content;
+            println(`break-spaces ${JSON.stringify(softWrapOpportunities(text))}`);
+        }
+
+        text.style.overflowWrap = "normal";
+        for (const whiteSpace of ["normal", "pre-wrap"]) {
+            text.style.whiteSpace = whiteSpace;
+            text.textContent = "a b cc d e fg h i jk";
+            // The six letters and spaces fit, with the next space collapsed or hanging at the line end.
+            println(`${whiteSpace} lines: ${text.offsetHeight / 20}`);
         }
     });
 </script>

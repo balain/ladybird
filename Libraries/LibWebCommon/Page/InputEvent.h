@@ -53,6 +53,8 @@ struct WEBCOMMON_API KeyEvent {
 
     // The key at the same position on a US keyboard, or Key_Invalid where the UI can't tell.
     Web::UIEvents::KeyCode physical_key { Web::UIEvents::KeyCode::Key_Invalid };
+    // The key for the character the key types with no modifiers held, or Key_Invalid where the UI can't tell.
+    Web::UIEvents::KeyCode unmodified_key { Web::UIEvents::KeyCode::Key_Invalid };
 };
 
 inline bool is_keyboard_scroll_key(Web::UIEvents::KeyCode key, u32 modifiers)
@@ -199,6 +201,11 @@ struct WEBCOMMON_API MouseEvent {
     Optional<Web::ScrollbarDraggedByCompositor> scrollbar_dragged_by_compositor {};
     PointerInputData pointer_data {};
     Optional<WheelGestureMark> wheel_gesture_mark {};
+    // How far a locked pointer moved, in device pixels, which the UI measures. Every event of a locked pointer has one,
+    // and goes to the pointer-lock target of the page that holds the lock, or nowhere once that lock ended, but for the
+    // release of a button, which the page still hears of.
+    Optional<Gfx::FloatPoint> locked_pointer_movement {};
+    bool ends_middle_button_scroll { false };
 };
 
 struct WEBCOMMON_API PinchEvent {

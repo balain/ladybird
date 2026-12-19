@@ -5,39 +5,77 @@
  */
 
 //! DOM nodes as the bindings of the members of the node interfaces that are implemented in Rust hold them: the C++
-//! object behind a wrapper, found and checked without calling into C++, as the C++ bindings find it with impl_from(),
-//! and handed to libweb_rust's entry points for the bindings, libweb_rust::dom::bindings.
+//! object behind a wrapper, found and checked without calling into C++, and handed to libweb_rust's entry points for
+//! the bindings, libweb_rust::dom::bindings.
 
 use core::ffi::c_void;
+use core::marker::PhantomData;
+use core::ops::Deref;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
 use libjs_rust::api::{
-    ErrorKind, ErrorType, Gc, Object, Realm, ThrowCompletionOr, Trace, Value, Visitor, Vm, wrappable_of,
+    ErrorKind, ErrorType, Gc, Object, Realm, Throw, ThrowCompletionOr, Trace, Value, Visitor, Vm,
+    log_exception_if_enabled, wrappable_of,
 };
 use libweb_rust::dom::bindings::{
-    self as dom_bindings, CollectionFilter, HookException, NodeOrString, NodeOrStringKind, NodesOrStringsMethod,
-    PreInsertValidity,
+    self as dom_bindings, CollectionFilter, HookException, KeptObject, NodeOrString, NodeOrStringKind,
+    NodesOrStringsMethod, PreInsertValidity,
 };
 use libweb_rust::dom::node::NodeCell;
-use libweb_rust::dom::node_class::NodeClassId;
+use libweb_rust::dom::node_class::{NodeClass, NodeClassId, NodeSubclass, node_classes};
 use libweb_rust::dom::qualified_name;
 
 use crate::bindings::conversions::{CppInterface, ToJs};
-use crate::bindings::interface::{ConstructedCppObject, SecurityCheckType, perform_a_security_check};
-use crate::bindings::realm_data::wrapper_world_of;
-use crate::bindings::services::{
-    web_bindings_throw_hook_exception, web_bindings_wrap_wrappable, web_css_realm_document,
+use crate::bindings::cpp_cell::vm_of_cell;
+use crate::bindings::global_object::realm_window_associated_document;
+use crate::bindings::interface::{
+    ConstructedCppObject, Interface, InterfaceCell, Ref, SecurityCheckType, cell_from_abi, cell_into_abi,
+    perform_a_security_check,
 };
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::pending_exception::take_pending_exception;
+use crate::bindings::services::web_bindings_take_hook_exception;
+use crate::bindings::world::{BrandedCallContext, with_call_context};
+use crate::bindings::wrapper::wrap_wrappable_in_realm;
+use crate::bindings::{Exception, WebIdlResult};
+use crate::webidl::dom_exception::AnyDOMException;
+use crate::webidl::promise::{SimpleExceptionType, simple_exception_value};
 
 /// A node that a binding runs on, receives or returns, as the start of its cell.
 ///
 /// NB: A DomNode lives only on the stack, where the conservative scan recognizes the start of the node's cell and
 ///     keeps the node alive, as it does for a GC::Ref<DOM::Node> in C++. Nothing that the collector does not scan holds
 ///     one.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DomNode(NonNull<NodeCell>);
+#[repr(transparent)]
+pub(crate) struct DomNode<Class = node_classes::Node>(NonNull<NodeCell>, PhantomData<Class>);
+
+impl<Class> Clone for DomNode<Class> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Class> Copy for DomNode<Class> {}
+
+impl<Class> PartialEq for DomNode<Class> {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<Class> Eq for DomNode<Class> {}
+
+impl<Class: NodeSubclass> Deref for DomNode<Class> {
+    type Target = DomNode<Class::Parent>;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: The handles of a node of every class have the same layout, and the node is of the parent class too.
+        unsafe { &*core::ptr::from_ref(self).cast() }
+    }
+}
 
 impl DomNode {
     /// The node whose cell starts at `cell`.
@@ -47,7 +85,7 @@ impl DomNode {
     /// `cell` must be the start of a live node.
     #[inline(always)]
     pub(crate) unsafe fn from_cell(cell: &NodeCell) -> Self {
-        Self(NonNull::from(cell))
+        Self(NonNull::from(cell), PhantomData)
     }
 
     #[inline(always)]
@@ -69,7 +107,7 @@ impl DomNode {
     /// `node` must be null or the start of a live node.
     #[inline(always)]
     pub(crate) unsafe fn from_ptr(node: *mut c_void) -> Option<Self> {
-        NonNull::new(node.cast()).map(Self)
+        NonNull::new(node.cast()).map(|node| Self(node, PhantomData))
     }
 
     /// The node of the class `class`, or of one that descends from it, that the object wraps, if it is a wrapper of
@@ -80,13 +118,20 @@ impl DomNode {
         // SAFETY: The wrappable slot of a platform object holds a live Bindings::Wrappable, which its wrapper keeps
         //         alive.
         let class_id = unsafe { dom_bindings::node_class_id_of_wrappable(wrappable) };
-        class_id.is_a(class).then(|| Self(wrappable.cast()))
+        class_id.is_a(class).then(|| Self(wrappable.cast(), PhantomData))
+    }
+
+    #[inline(always)]
+    pub(crate) fn downcast<Class: NodeClass>(self) -> Option<DomNode<Class>> {
+        // SAFETY: A DomNode holds a live node, see above.
+        let class_id = unsafe { dom_bindings::node_class_id_of_wrappable(self.0.cast()) };
+        class_id.is_a(Class::ID).then_some(DomNode(self.0, PhantomData))
     }
 }
 
 // SAFETY: Visits the node in place, which keeps it where it is, as the list that holds the handle cannot be rewritten.
 //         A sequence of nodes that a binding returns holds them in a MarkedVec while their wrappers are made.
-unsafe impl Trace for DomNode {
+unsafe impl<Class> Trace for DomNode<Class> {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         // SAFETY: A DomNode holds a live node, see above.
         unsafe { visitor.visit_foreign_cell(self.0.cast()) };
@@ -118,6 +163,17 @@ pub(crate) fn this_node(
     this_is_not_a_node(vm, this_value, name, identifier, check_type)
 }
 
+#[inline(always)]
+pub(crate) fn this_node_of_class<Class: NodeClass>(
+    vm: &Vm,
+    name: &str,
+    identifier: &str,
+    check_type: SecurityCheckType,
+) -> ThrowCompletionOr<(DomNode<Class>, Gc<Realm>)> {
+    let (node, realm) = this_node(vm, Class::ID, name, identifier, check_type)?;
+    Ok((DomNode(node.0, PhantomData), realm))
+}
+
 #[cold]
 #[inline(never)]
 fn this_is_not_a_node(
@@ -147,58 +203,64 @@ pub(crate) fn to_dom_node(vm: &Vm, value: Value, class: NodeClassId, name: &str)
     vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAnObjectOfType, &[&name])
 }
 
-/// The wrapper of the node in the wrapper world of the realm of the call context, as Web::Bindings::wrap() finds or
-/// creates it. Only a node without a wrapper in the main world, or one wrapped in another world, takes a call into
-/// C++.
+/// The wrapper of the node in the wrapper world of the realm of the call context, which the first call for that world
+/// creates. Only a node without a wrapper in the main world, or one wrapped in another world, takes a call into C++.
 #[inline(always)]
-pub(crate) fn wrap_node(cx: &CallContext, node: DomNode) -> Gc<Object> {
+pub(crate) fn wrap_node(cx: &BrandedCallContext<'_>, node: DomNode) -> Gc<Object> {
     // SAFETY: A node is a live Bindings::Wrappable.
     unsafe { wrap_wrappable(cx, NonNull::from(node.cell()).cast()) }
 }
 
-/// The wrapper of the node in the wrapper world of `realm`, as Web::Bindings::wrap() finds or creates it there.
+/// The wrapper of the node in the wrapper world of `realm`, which the first call for that world creates.
 pub(crate) fn wrap_node_in_realm(realm: Gc<Realm>, node: &NodeCell) -> Gc<Object> {
-    // SAFETY: The realm is live, and a node is a live Bindings::GCAllocatedWrappable.
-    let wrapper =
-        unsafe { web_bindings_wrap_wrappable(realm.as_ptr().cast(), core::ptr::from_ref(node).cast_mut().cast()) };
-    let wrapper = NonNull::new(wrapper.cast::<Object>()).expect("LibWeb returns the wrapper of the wrappable");
-    // SAFETY: LibWeb returns a live wrapper.
-    unsafe { Gc::from_non_null(wrapper) }
+    // SAFETY: The realm is live, and a node is a live Bindings::Wrappable.
+    unsafe { wrap_wrappable_in_realm(vm_of_cell(realm.as_ptr().cast()), realm, NonNull::from(node).cast()) }
 }
 
 /// The HTMLCollection rooted at `this` with the filter `filter`, which `this` keeps, and so returns each time, as the
-/// attributes of the HTML elements that return a collection with the [SameObject] extended attribute do.
+/// attributes of the HTML elements that return a collection with the [SameObject] extended attribute do. `T` must be the
+/// interface of the collections with the filter.
 #[inline(always)]
-pub(crate) fn kept_collection(this: &DomNode, cx: &CallContext, filter: CollectionFilter) -> CppInterface {
-    // SAFETY: The node is live, a collection with the filter is one a node of its interface keeps, and the bindings
-    //         run on the main thread.
-    let collection = unsafe { dom_bindings::kept_collection(this.cell(), filter) };
-    // SAFETY: The node keeps the collection alive, a Bindings::GCAllocatedWrappable whose wrapper is a wrapper of an
-    //         HTMLCollection.
-    unsafe { CppInterface::from_wrapper(wrap_wrappable(cx, collection)) }
+pub(crate) fn kept_collection<T: Interface>(
+    this: &DomNode,
+    cx: &BrandedCallContext<'_>,
+    filter: CollectionFilter,
+) -> Ref<T> {
+    let collection = dom_bindings::kept_collection(cx, this.cell(), filter);
+    // SAFETY: The node keeps the cell of the collection alive.
+    unsafe { cell_from_abi(collection.as_ptr()) }
+}
+
+/// The object of `this` that `which` names, which `create` makes the first time it is asked for, and which `this` keeps
+/// and so returns each time, as the attributes with the [SameObject] extended attribute do. `T` must be the interface
+/// of the objects that `which` names.
+pub(crate) fn kept_object<T: Interface>(
+    this: &DomNode,
+    cx: &BrandedCallContext<'_>,
+    which: KeptObject,
+    create: impl FnOnce(&Vm) -> Ref<T>,
+) -> Ref<T> {
+    // SAFETY: `create` makes an object of the interface of the objects that `which` names.
+    let object = unsafe {
+        dom_bindings::kept_object(cx, this.cell(), which, || {
+            NonNull::new(cell_into_abi(create(cx.vm()))).expect("an object has a cell")
+        })
+    };
+    // SAFETY: The node keeps the cell of the object alive.
+    unsafe { cell_from_abi(object.as_ptr()) }
 }
 
 /// The wrapper of the Bindings::Wrappable whose cell starts at `wrappable` in the wrapper world of the realm of the
-/// call context, as Web::Bindings::wrap() finds or creates it. Only a wrappable without a wrapper in the main world,
-/// or one wrapped in another world, takes a call into C++.
+/// call context, which the first call for that world creates. Only a wrappable without a wrapper in the main world, or
+/// one wrapped in another world, takes a call into C++.
 ///
 /// # Safety
 ///
-/// `wrappable` must be the start of the cell of a live Bindings::GCAllocatedWrappable.
+/// `wrappable` must be the start of the cell of a live Bindings::Wrappable.
 #[inline(always)]
-pub(crate) unsafe fn wrap_wrappable(cx: &CallContext, wrappable: NonNull<c_void>) -> Gc<Object> {
+pub(crate) unsafe fn wrap_wrappable(cx: &BrandedCallContext<'_>, wrappable: NonNull<c_void>) -> Gc<Object> {
     // SAFETY: Guaranteed by the caller.
-    if let Some(wrapper) = unsafe { dom_bindings::wrappable_main_world_wrapper(wrappable) } {
-        // SAFETY: The weak reference holds a live wrapper.
-        let wrapper = unsafe { Gc::<Object>::from_non_null(wrapper.cast()) };
-        // NB: A wrapper in the main world is in a realm of the main world, so a call in the wrapper's own realm needs
-        //     no look at the world of the call's realm.
-        if wrapper.shape().realm() == cx.realm() || wrapper_world_of(cx.vm(), cx.realm()).is_main_world() {
-            return wrapper;
-        }
-    }
-    // SAFETY: Guaranteed by the caller.
-    unsafe { wrap_wrappable_in_cpp(cx, wrappable) }
+    unsafe { wrap_wrappable_in_realm(cx.vm(), cx.realm(), wrappable) }
 }
 
 /// The object that LibWeb returned, a Bindings::GCAllocatedWrappable whose cell starts at `wrappable`, as its wrapper in
@@ -209,29 +271,57 @@ pub(crate) unsafe fn wrap_wrappable(cx: &CallContext, wrappable: NonNull<c_void>
 /// `wrappable` must be null or the start of the cell of a live Bindings::GCAllocatedWrappable that implements the
 /// interface that the IDL names where the value is used.
 #[inline(always)]
-pub(crate) unsafe fn wrapped_cpp_object(cx: &CallContext, wrappable: *mut c_void) -> Option<CppInterface> {
+pub(crate) unsafe fn wrapped_cpp_object(cx: &BrandedCallContext<'_>, wrappable: *mut c_void) -> Option<CppInterface> {
     let wrappable = NonNull::new(wrappable)?;
     // SAFETY: Guaranteed by the caller.
     Some(unsafe { CppInterface::from_wrapper(wrap_wrappable(cx, wrappable)) })
 }
 
-#[inline(never)]
-unsafe fn wrap_wrappable_in_cpp(cx: &CallContext, wrappable: NonNull<c_void>) -> Gc<Object> {
-    // SAFETY: The realm is live, and the caller passes a live Bindings::GCAllocatedWrappable.
-    let wrapper = unsafe { web_bindings_wrap_wrappable(cx.realm().as_ptr().cast(), wrappable.as_ptr()) };
-    let wrapper = NonNull::new(wrapper.cast::<Object>()).expect("LibWeb returns the wrapper of the wrappable");
-    // SAFETY: LibWeb returns a live wrapper.
-    unsafe { Gc::from_non_null(wrapper) }
-}
-
 /// The current global object's associated Document, in which the constructors of the node interfaces create their
 /// nodes.
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-document-window
-pub(crate) fn current_global_object_associated_document(cx: &CallContext) -> DomNode {
-    // SAFETY: The realm is live, and its global object is a Window, as the node interfaces are exposed only to Window.
-    let document = unsafe { web_css_realm_document(cx.realm().as_ptr().cast()) };
+pub(crate) fn current_global_object_associated_document(cx: &BrandedCallContext<'_>) -> DomNode {
+    // NB: The global object is a Window, as the node interfaces are exposed only to Window.
+    let document = realm_window_associated_document(cx.realm());
     // SAFETY: LibWeb returns the live associated Document of the Window.
     unsafe { DomNode::from_ptr(document) }.expect("a Window has an associated Document")
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum HTMLElementLocalName {
+    Audio = 0,
+    Body = 1,
+    Head = 2,
+    Html = 3,
+    Image = 4,
+    Option = 5,
+    Title = 6,
+}
+
+unsafe extern "C" {
+    /// Creates an element given the document, the local name of the element, and the HTML namespace.
+    fn web_dom_create_an_html_element(document: *mut c_void, element: HTMLElementLocalName) -> *mut c_void;
+}
+
+/// https://dom.spec.whatwg.org/#concept-create-element
+pub(crate) fn create_an_html_element(document: DomNode, local_name: HTMLElementLocalName) -> DomNode {
+    // SAFETY: The document is live.
+    let element = unsafe { web_dom_create_an_html_element(document.as_ptr(), local_name) };
+    // SAFETY: LibWeb returns a live element.
+    unsafe { DomNode::from_ptr(element) }.expect("LibWeb creates an element")
+}
+
+/// Sets an attribute value for the element using the local name and the value, as the attribute's local name, which
+/// has no namespace and no prefix, is also its qualified name.
+/// https://dom.spec.whatwg.org/#concept-element-attributes-set-value
+pub(crate) fn set_an_attribute_value(
+    element: DomNode,
+    cx: &BrandedCallContext<'_>,
+    local_name: &str,
+    value: Utf16String,
+) {
+    dom_bindings::set_attribute(cx, element.cell(), &Utf16String::from_utf8(local_name), value);
 }
 
 impl ConstructedCppObject for DomNode {
@@ -244,7 +334,7 @@ impl ConstructedCppObject for DomNode {
 /// https://webidl.spec.whatwg.org/#js-interface
 impl ToJs for DomNode {
     #[inline(always)]
-    fn to_js(self, cx: &CallContext) -> ThrowCompletionOr<Value> {
+    fn to_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {
         Ok(Value::from_object(wrap_node(cx, self)))
     }
 }
@@ -259,6 +349,7 @@ pub(crate) enum NodeOrDOMString {
 /// Runs `method`, a method of the ParentNode or ChildNode mixin that takes nodes and strings, on `this` with `nodes`.
 pub(crate) fn insert_nodes_or_strings(
     this: &DomNode,
+    cx: &BrandedCallContext<'_>,
     method: NodesOrStringsMethod,
     nodes: &[NodeOrDOMString],
 ) -> WebIdlResult<()> {
@@ -284,11 +375,11 @@ pub(crate) fn insert_nodes_or_strings(
         }
         // SAFETY: The node is live, the nodes and strings of the arguments live for the call, and the bindings run on
         //         the main thread.
-        unsafe { dom_bindings::insert_nodes_or_strings(this.cell(), method, &arguments[..nodes.len()]) }
+        unsafe { dom_bindings::insert_nodes_or_strings(cx, this.cell(), method, &arguments[..nodes.len()]) }
     } else {
         let arguments: Vec<NodeOrString> = nodes.iter().map(argument).collect();
         // SAFETY: As above.
-        unsafe { dom_bindings::insert_nodes_or_strings(this.cell(), method, &arguments) }
+        unsafe { dom_bindings::insert_nodes_or_strings(cx, this.cell(), method, &arguments) }
     };
     check_validity(validity)
 }
@@ -385,12 +476,68 @@ pub(crate) fn hook_exception(vm: &Vm, exception: &mut HookException) -> Exceptio
 #[cold]
 #[inline(never)]
 pub(crate) fn hook_exception_in_realm(realm: Gc<Realm>, exception: &mut HookException) -> Exception {
+    Exception::Thrown(Throw::new(hook_exception_value(realm, exception)))
+}
+
+/// Drops the exception that the slot holds, for steps whose caller only needs to know that they threw.
+pub(crate) fn discard_hook_exception(exception: &mut HookException) {
+    let (mut simple_exception_type, mut message, mut dom_exception) = (0, 0, core::ptr::null_mut());
+    // SAFETY: The slot holds an exception, which LibWeb takes.
+    let kind = unsafe {
+        web_bindings_take_hook_exception(
+            core::ptr::from_mut(exception),
+            &mut simple_exception_type,
+            &mut message,
+            &mut dom_exception,
+        )
+    };
+    match kind {
+        // SAFETY: LibWeb hands over the message.
+        0 => drop(unsafe { Utf16String::from_raw_owned(message) }),
+        1 => {}
+        _ => drop(take_pending_exception()),
+    }
+}
+
+/// Throws the WebIDL::Exception that the slot holds, which C++ gives up, in the realm, for the special operations of the
+/// interfaces implemented in C++: a simple exception as a new error of the current realm, a DOMException as its wrapper
+/// in the wrapper world of the realm, and the pending JavaScript exception as itself.
+pub(crate) fn throw_hook_exception(realm: Gc<Realm>, exception: &mut HookException) -> Throw {
+    let value = hook_exception_value(realm, exception);
+    // NB: This is where the generated C++ bindings throw, so the exception is logged here if exceptions are logged.
+    log_exception_if_enabled(Vm::of_this_thread(), value);
+    Throw::new(value)
+}
+
+#[cold]
+#[inline(never)]
+fn hook_exception_value(realm: Gc<Realm>, exception: &mut HookException) -> Value {
     debug_assert!(exception.holds_exception());
-    // SAFETY: The realm is live, and the slot holds an exception, which LibWeb takes.
-    let completion =
-        unsafe { web_bindings_throw_hook_exception(realm.as_ptr().cast(), core::ptr::from_mut(exception)) };
-    match completion.into_completion() {
-        Err(throw) => Exception::Thrown(throw),
-        Ok(_) => unreachable!("throwing an exception throws"),
+    let (mut simple_exception_type, mut message, mut dom_exception) = (0, 0, core::ptr::null_mut());
+    // SAFETY: The slot holds an exception, which LibWeb takes.
+    let kind = unsafe {
+        web_bindings_take_hook_exception(
+            core::ptr::from_mut(exception),
+            &mut simple_exception_type,
+            &mut message,
+            &mut dom_exception,
+        )
+    };
+    let vm = Vm::of_this_thread();
+    match kind {
+        // NB: The C++ bindings created the error of a simple exception in the current realm.
+        // SAFETY: LibWeb hands over the message.
+        0 => simple_exception_value(
+            vm,
+            vm.current_realm().expect("a native function runs in a realm"),
+            SimpleExceptionType::from_raw(simple_exception_type),
+            unsafe { Utf16String::from_raw_owned(message) },
+        ),
+        1 => {
+            // SAFETY: LibWeb writes a live DOMException.
+            let dom_exception = AnyDOMException::of_cell(unsafe { InterfaceCell::from_raw(dom_exception) });
+            Value::from_object(with_call_context(vm, realm, |cx| dom_exception.wrap(cx)))
+        }
+        _ => take_pending_exception(),
     }
 }

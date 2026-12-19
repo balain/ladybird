@@ -148,7 +148,7 @@ impl StyleEngine {
                 return [old, new].into_iter().any(|id| !id.is_none() && moves(Trigger::Id(id)));
             }
             ElementChange::Feature(feature) => feature,
-            ElementChange::Relations(..) | ElementChange::ArrivingFacts => return true,
+            ElementChange::Relations { .. } => return true,
         };
         match feature {
             LocalFeatureKey::Class(class) => moves(Trigger::Class(class)),
@@ -159,20 +159,11 @@ impl StyleEngine {
                     .into_iter()
                     .any(|name| !name.is_none() && moves(Trigger::Attribute(name)))
                     // https://drafts.csswg.org/css-values-5/#attr-notation
-                    || std::iter::once(node)
-                        .chain(self.retained.backing_elements(node, u64::MAX))
-                        .any(|reader| {
-                            live.records.get(reader).is_some_and(|record| record.rare().reads.reads_attributes)
-                                || live
-                                    .records
-                                    .pseudo_element_records(reader)
-                                    .iter()
-                                    .any(|(_, record)| record.rare().reads.reads_attributes)
-                        })
+                    || live.attribute_readers(&self.retained, node).next().is_some()
             }
             LocalFeatureKey::CustomState(state) => moves(Trigger::CustomState(state)),
             LocalFeatureKey::Emptiness => moves(Trigger::Emptiness),
-            LocalFeatureKey::Language => moves(Trigger::Language),
+            LocalFeatureKey::Language => cfg!(target_os = "macos") || moves(Trigger::Language),
             LocalFeatureKey::Directionality => moves(Trigger::Directionality),
             LocalFeatureKey::HeadingLevel => moves(Trigger::Heading),
             LocalFeatureKey::Part(part) => moves(Trigger::Part(part)),
